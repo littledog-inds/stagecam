@@ -39,7 +39,7 @@ MulticamKit/                 local package: Package.swift (the pin), Sources, Te
 Config/                      Shared/Debug/Release xcconfigs, Local.xcconfig.example
 scripts/check-pin.sh         pin consistency + Team-ID leak check (bash, sed -E, python3)
 scripts/build.sh, test.sh    resolve + strict pin check + builds; package and simulator tests
-docs/development.md          process and rules (tracked; CLAUDE.md is local-only by org policy)
+docs/development.md          process and rules (tracked; AGENTS.md is local-only by org policy)
 docs/plans/, docs/future-work.md, docs/claude-code/ (agent + /chunk definitions)
 THIRD_PARTY_NOTICES.md       OpenCine Apache 2.0 attribution
 ```
@@ -94,7 +94,7 @@ Out-of-scope items went to `docs/future-work.md` (#1–#7).
 The cloud session could not compile. Chunk 1 is **Done** only after these pass:
 
 1. `cd ~/src/multicam && git pull` — chunk 1's files are committed and on GitHub
-   (littledog-inds/multicam). Do the first-session step in the local `CLAUDE.md` (installs the
+   (littledog-inds/multicam). Do the first-session step in the local `AGENTS.md` (installs the
    reviewer agent and `/chunk`, makes the scripts executable).
 2. `xcodebuild -version` — note it below.
 3. `scripts/build.sh` — resolves OpenCine at `936570cc…`, strict pin check, simulator and

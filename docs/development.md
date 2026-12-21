@@ -4,8 +4,8 @@ One iPad controls every camera at Jim's daughter's music recitals: Record All, p
 status, a timecode chirp for sync, and later an AI editor on the Mac. Universal iOS app: the iPad
 is the controller, an iPhone runs the same app in camera mode.
 
-This file is tracked. `CLAUDE.md` / `AGENTS.md` are local-only by org policy (the
-littledog-inds baseline `.gitignore`), so they just point here.
+This file is tracked. The local agent file, `AGENTS.md` (Jim uses it instead of `CLAUDE.md`), is
+ignored by org policy (the littledog-inds baseline `.gitignore`), so it just points here.
 
 **Read first:** `docs/design.md` (the design; source of truth), then `docs/plans/README.md`
 (chunk status and what's next), then the plan file of the chunk you're working on.
