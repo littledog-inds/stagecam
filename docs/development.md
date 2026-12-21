@@ -7,7 +7,8 @@ is the controller, an iPhone runs the same app in camera mode.
 This file is tracked. The local agent file, `AGENTS.md` (Jim uses it instead of `CLAUDE.md`), is
 ignored by org policy (the littledog-inds baseline `.gitignore`), so it just points here.
 
-**Read first:** `docs/design.md` (the design; source of truth), then `docs/plans/README.md`
+**Read first:** `docs/design.md` (the design; source of truth), `docs/project-notes.md`
+(requirements, working agreements, hardware, session log), then `docs/plans/README.md`
 (chunk status and what's next), then the plan file of the chunk you're working on.
 
 ## How we work (Jim's standard — not optional)
@@ -108,6 +109,8 @@ multicam engine. It is pinned to an exact commit in **one place**: `openCineRevi
   (Multicam app) keeps its copyright header. The Insta360 SDK is private: never commit it.
 - The LTC encoder on iOS is written for this app (no static libltc: LGPL). libltc is fine
   dynamically linked on the Mac side.
+
+Controller UI must be dark and readable at low brightness (used in a dark auditorium).
 
 ## Jim's environment
 

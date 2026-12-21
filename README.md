@@ -5,6 +5,7 @@ Universal iPad/iPhone app for controlling and syncing multi-camera recital shoot
 ## Documentation
 
 - [Design document](docs/design.md) — goals, camera matrix, architecture, timecode/audio plan, proof-test checklist, and phased build plan.
+- [Project notes](docs/project-notes.md) — requirements in Jim's words, working agreements, hardware, show tips, session log.
 - [Plan status](docs/plans/README.md) — Phase 1 chunks and where each stands.
 - [Development guide](docs/development.md) — process, build commands, OpenCine pin rules, GitHub workflow.
 

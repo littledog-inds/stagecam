@@ -12,3 +12,4 @@ own it. Move an item into that chunk's plan when the chunk starts; delete it her
 | 5 | A `scripts/bump-opencine.sh` that updates Package.swift and OpenCinePin together, re-resolves and runs build + tests. | 1-1 | Before the first OpenCine upgrade |
 | 6 | CI build: the org workflows lint and scan but do not build. Add a macOS job (or Xcode Cloud) running `scripts/check-pin.sh --strict`, `build.sh` and `test.sh` on PRs; preferably as an org reusable workflow. | 1-1 | Optional, after Phase 1 |
 | 7 | Let the user override the device role (e.g. an iPhone as controller, an old iPad as a camera). | 1-1 | 1-5 or 1-6 |
+| 8 | Controller UI is dark and usable at low screen brightness (dark auditorium; don't disturb the audience). Applies to every show-time screen. | design chat | 1-6 (Record All and status) |
