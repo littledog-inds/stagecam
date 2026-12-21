@@ -15,8 +15,8 @@ One iPad controls every camera at a recital: start and stop all of them together
 
 **First show (existing free apps, no new code):**
 
-- OpenPocketCine on the iPad runs both Pockets with group record over the Mudi 7 network
-- Multicam starts and stops the GO 3S; the iPhone records in its own Camera app
+- OpenPocketCine on the iPad runs Pocket 4P, Pocket 3 and Osmo Nano over the Mudi 7 `SHOW` network (channel 149) — no Split View or second remote app needed
+- iPhone 18 Pro Max records in its own Camera app (GO 3S kept only as an optional manual / Action Pod angle after Multicam proved unreliable on 2026-12-21)
 - A timecode chirp before the first piece and after the bows (plus native audio matching in Final Cut Pro; no clap slate at a live venue)
 - Every camera can be started by hand if an app fails
 
@@ -291,18 +291,18 @@ The first show runs on existing free apps, so the proof test is a home rehearsal
 
 ### Show kit to test (no new code)
 
-- **iPad:** OpenPocketCine (TestFlight) in Multiview on the Mudi 7’s network, controlling the Pocket 4P and Pocket 3 with group record. Jim’s iPad mini 5 meets both apps’ iOS 17 minimum; the rehearsal checks whether its A12 chip keeps up with several live previews at once.
-- **GO 3S:** the Multicam app, which also runs the X6, the Action 6 and the Nano, on the iPad in Split View beside OpenPocketCine, or the GO’s own button if Split View fails. Its Action Pod works within about 5 m.
+- **iPad:** OpenPocketCine (TestFlight) in Multiview on the Mudi 7’s `SHOW` network (channel 149), controlling Pocket 4P, Pocket 3 and Osmo Nano. Jim’s iPad mini 5 meets the iOS 17 minimum and held all three previews stably on 2026-12-21.
+- **GO 3S (set aside for first show):** Multicam failed to connect cleanly to the GO 3S on 2026-12-21 and was deemed unreliable for the first show; swapping in the Osmo Nano removed the need for Multicam and Split View. If the GO 3S is ever used in Phase 0, start it manually / via its Action Pod (~5 m range).
 - **iPhone:** the Camera app, started by hand.
 - **Sync:** an LTC timecode chirp played before the first piece and after the bows, backed by Final Cut Pro audio matching (no clap slate at a live venue).
 
 ### Proof-test checklist
 
-- [x] Both Pockets join the Mudi 7 network (client isolation off, 802.11k/v off, no internet required) from OpenPocketCine and show live previews together *(verified 2026-12-20 on iPad mini 5 after disabling `ieee80211k`/`bss_transition` on `SHOW`)*
-- [ ] Group record starts and stops both Pockets; check each camera body, not just the app *(2026-12-20: Pocket 4P starts/stops cleanly alone and via Multiview `…` menu; Pocket 3 Multiview `…` → Record was intermittent — 1 timeout with `"No confirmation · check camera"` and body stopped, followed by 2/2 successes; bottom Multiview button consistently stops both simultaneously once rolling, but does not start recording—workaround for Phase 0 is starting per-tile or on-body; investigate in Phase 1a Chunk 2)*
-- [ ] Multicam pairs the GO 3S through GPS Remote and starts and stops it reliably 10 times in a row
-- [ ] OpenPocketCine and Multicam both stay connected while side by side in Split View
-- [ ] A 60-minute run: batteries, heat (especially GO 3S standalone vs Action Pod), storage, file splits and connection drops on every camera
+- [x] Pocket 4P, Pocket 3 and Osmo Nano all join the Mudi 7 `SHOW` network (channel 149, client isolation off, 802.11k/v off, no internet required) from OpenPocketCine and show stable live previews together *(Pockets verified 2026-12-20; Osmo Nano added and all 3 DJI cameras verified stable together on iPad mini 5 on 2026-12-21)*
+- [ ] Group record starts and stops all three DJI cameras (Pocket 4P, Pocket 3, Osmo Nano); check each camera body, not just the app *(2026-12-20: Pocket 4P starts/stops cleanly alone and via Multiview `…` menu; Pocket 3 Multiview `…` → Record was intermittent — 1 timeout with `"No confirmation · check camera"` and body stopped, followed by 2/2 successes; bottom Multiview button consistently stops both simultaneously once rolling, but does not start recording—workaround for Phase 0 is starting per-tile or on-body; still need 3-camera record test including Nano; investigate in Phase 1a Chunk 2)*
+- [ ] ~~Multicam pairs the GO 3S through GPS Remote and starts and stops it reliably 10 times in a row~~ *(2026-12-21: **failed** — Multicam did not connect cleanly to GO 3S and was judged unreliable for the first show; swapped GO 3S for Osmo Nano in OpenPocketCine, eliminating Multicam and Split View for Phase 0; GO 3S driver still needs hardware investigation in Phase 1a Chunk 3)*
+- [ ] ~~OpenPocketCine and Multicam both stay connected while side by side in Split View~~ *(N/A for Phase 0 after swapping GO 3S for Osmo Nano; all 3 DJI cams run inside OpenPocketCine alone)*
+- [ ] A 60-minute run (Pocket 4P, Pocket 3, Osmo Nano, iPhone 18 Pro Max): batteries, heat (especially Osmo Nano bare vs Vision Dock), storage, file splits and connection drops on every camera
 - [ ] Check whether linking a DJI Mic transmitter replaces the Pocket’s internal audio track
 - [ ] Measured sync test: play a test LTC chirp before and after; verify actual `libltc` decoding and Final Cut Pro multicam audio alignment at start, middle and end across all four angles (including across split files)
 

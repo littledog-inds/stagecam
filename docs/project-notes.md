@@ -170,20 +170,29 @@ Show-kit plan for the first show (about two weeks out) using existing apps only.
     Pocket 3's intermittent station-mode Multiview start-record confirmation for investigation in
     Chunk 2 (explicit DJI start commands can also offer safe retry, unlike GO 3S's toggle).
 
+**2026-12-21, Phase 0 GO 3S / Osmo Nano hardware check.**
+- Tested *Multicam: Action Cam Remote* with the Insta360 GO 3S on the iPad mini 5: it did not
+  connect cleanly and was judged unreliable for the first show.
+- Swapped the GO 3S out for the **DJI Osmo Nano** for the first-show kit. Because `SHOW` is
+  already on 5 GHz channel 149 (5.725–5.850 GHz, the Nano's band), all three DJI cameras
+  (**Pocket 4P + Pocket 3 + Osmo Nano**) joined `SHOW` and appeared stably together in
+  **OpenPocketCine Multiview** on the iPad mini 5 — removing Multicam and Split View from Phase 0.
+- Deferred the 60-minute rehearsal (3:25 AM) and pivoted to Phase 1a Chunk 1 build/test on the Mac.
+
 ## Next steps (pick up here)
 
 ### Track A — Phase 0 (first recital prep, existing apps)
-1. **GO 3S + Split View test:** install/open *Multicam: Action Cam Remote* on the iPad mini 5,
-   force-close the Insta360 app on all devices, pair GO 3S via *Settings → Bluetooth Remote →
-   Insta360 GPS Remote*, test 10 consecutive start/stop cycles watching the physical camera light,
-   and confirm Split View coexistence alongside OpenPocketCine on `SHOW`.
-2. **60-minute home rehearsal:** test batteries, heat (especially GO 3S standalone ~29 min vs
-   Action Pod ~110 min), storage, ~16 GB file splits, whether linking a DJI Mic transmitter replaces
-   the Pocket's internal mic track, and measured `libltc` chirp decode + Final Cut Pro multicam
-   sync at start, middle, and end (start Phase 2a Mac sync/FCPXML experiments on these clips).
-3. **OpenPocketCine Multiview workaround:** start Pocket 4P and Pocket 3 via each tile's `…` menu
-   (or camera bodies); Multiview's bottom button stops both together. Keep `scripts/configure-mudi7.sh
-   --verify` handy to confirm `SHOW` settings before the show.
+1. **3-camera start/stop check:** verify starting/stopping all 3 DJI cameras (Pocket 4P, Pocket 3,
+   Osmo Nano) from OpenPocketCine Multiview on physical camera bodies (per-tile `…` menu + bottom
+   Stop button).
+2. **60-minute home rehearsal (Pocket 4P, Pocket 3, Osmo Nano, iPhone 18 Pro Max):** test
+   batteries, heat (especially Osmo Nano standalone vs Vision Dock), storage, ~16 GB file splits,
+   whether linking a DJI Mic transmitter replaces the Pocket's internal mic track, and measured
+   `libltc` chirp decode + Final Cut Pro multicam sync at start, middle, and end (start Phase 2a
+   Mac sync/FCPXML experiments on these clips).
+3. **OpenPocketCine Multiview workaround:** start cameras via each tile's `…` menu (or camera
+   bodies); Multiview's bottom button stops rolling cameras together. Keep
+   `scripts/configure-mudi7.sh --verify` handy to confirm `SHOW` settings before the show.
 
 ### Track B — Phase 1a (our custom app, Chunk 1 Mac handoff)
 1. Point `xcode-select` to Xcode (`sudo xcode-select -s /Applications/Xcode.app/Contents/Developer`;
