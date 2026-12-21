@@ -132,6 +132,103 @@ public struct AudioChannelLevel: Equatable, Hashable, Sendable {
     }
 }
 
+/// Severity tier for a camera's battery charge relative to the operator's preferences.
+public enum BatteryAlertLevel: String, Equatable, Hashable, Comparable, Sendable {
+    case normal
+    case warning
+    case critical
+
+    private var rank: Int {
+        switch self {
+        case .normal: 0
+        case .warning: 1
+        case .critical: 2
+        }
+    }
+
+    public static func < (lhs: BatteryAlertLevel, rhs: BatteryAlertLevel) -> Bool {
+        lhs.rank < rhs.rank
+    }
+}
+
+/// Comparison result between a camera's reported firmware and StageCam's known-latest table.
+public enum FirmwareStatus: Equatable, Hashable, Sendable {
+    case unknown
+    /// Camera reported a firmware string, but the model isn't in the catalog or format is non-standard.
+    case unlisted(reported: String)
+    case current(reported: String)
+    case downlevel(reported: String, latest: String)
+
+    public var reportedVersion: String? {
+        switch self {
+        case .unknown: nil
+        case .unlisted(let reported): reported
+        case .current(let reported): reported
+        case .downlevel(let reported, _): reported
+        }
+    }
+}
+
+/// Operator preferences persisted inside `ShowKit` (no secrets).
+public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
+    public var lowBatteryWarningPercent: Int
+    public var lowBatteryCriticalPercent: Int
+    public var lowBatteryHapticEnabled: Bool
+    public var keepScreenAwake: Bool
+    public var woodstockAsymmetricLayout: Bool
+
+    public init(
+        lowBatteryWarningPercent: Int = 25,
+        lowBatteryCriticalPercent: Int = 15,
+        lowBatteryHapticEnabled: Bool = true,
+        keepScreenAwake: Bool = true,
+        woodstockAsymmetricLayout: Bool = true
+    ) {
+        self.lowBatteryWarningPercent = lowBatteryWarningPercent
+        self.lowBatteryCriticalPercent = lowBatteryCriticalPercent
+        self.lowBatteryHapticEnabled = lowBatteryHapticEnabled
+        self.keepScreenAwake = keepScreenAwake
+        self.woodstockAsymmetricLayout = woodstockAsymmetricLayout
+        self.normalize()
+    }
+
+    /// Ensures thresholds stay within safe bounds and `critical < warning`.
+    public mutating func normalize() {
+        lowBatteryWarningPercent = min(max(lowBatteryWarningPercent, 10), 50)
+        lowBatteryCriticalPercent = min(max(lowBatteryCriticalPercent, 5), lowBatteryWarningPercent - 5)
+    }
+
+    public func normalized() -> ControllerPreferences {
+        var copy = self
+        copy.normalize()
+        return copy
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case lowBatteryWarningPercent
+        case lowBatteryCriticalPercent
+        case lowBatteryHapticEnabled
+        case keepScreenAwake
+        case woodstockAsymmetricLayout
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let warn = try c.decodeIfPresent(Int.self, forKey: .lowBatteryWarningPercent) ?? 25
+        let crit = try c.decodeIfPresent(Int.self, forKey: .lowBatteryCriticalPercent) ?? 15
+        let haptic = try c.decodeIfPresent(Bool.self, forKey: .lowBatteryHapticEnabled) ?? true
+        let awake = try c.decodeIfPresent(Bool.self, forKey: .keepScreenAwake) ?? true
+        let asymmetric = try c.decodeIfPresent(Bool.self, forKey: .woodstockAsymmetricLayout) ?? true
+        self.init(
+            lowBatteryWarningPercent: warn,
+            lowBatteryCriticalPercent: crit,
+            lowBatteryHapticEnabled: haptic,
+            keepScreenAwake: awake,
+            woodstockAsymmetricLayout: asymmetric
+        )
+    }
+}
+
 /// Camera-reported telemetry snapshot. Unreported values remain `nil` or `.unknown`.
 /// High-frequency `timecode` and `audioLevels` are isolated on the session so frame-rate updates
 /// do not invalidate recording controls on the iPad mini 5 (A12).
@@ -139,24 +236,42 @@ public struct CameraTelemetry: Equatable, Hashable, Sendable {
     public var recording: RecordingState
     public var batteryPercent: Int?
     public var isCharging: Bool?
+    public var batteryMilliVolts: Int?
+    public var batteryEstimatedMinutesRemaining: Int?
     public var storageFreeMB: Int?
     public var storageTotalMB: Int?
+    public var recordRemainingSeconds: Int?
     public var firmware: String?
 
     public init(
         recording: RecordingState = .unknown,
         batteryPercent: Int? = nil,
         isCharging: Bool? = nil,
+        batteryMilliVolts: Int? = nil,
+        batteryEstimatedMinutesRemaining: Int? = nil,
         storageFreeMB: Int? = nil,
         storageTotalMB: Int? = nil,
+        recordRemainingSeconds: Int? = nil,
         firmware: String? = nil
     ) {
         self.recording = recording
         self.batteryPercent = batteryPercent
         self.isCharging = isCharging
+        self.batteryMilliVolts = batteryMilliVolts
+        self.batteryEstimatedMinutesRemaining = batteryEstimatedMinutesRemaining
         self.storageFreeMB = storageFreeMB
         self.storageTotalMB = storageTotalMB
+        self.recordRemainingSeconds = recordRemainingSeconds
         self.firmware = firmware
+    }
+
+    /// Evaluates low-battery severity against `preferences`, suppressing alarms while charging.
+    public func batteryAlertLevel(preferences: ControllerPreferences) -> BatteryAlertLevel {
+        guard isCharging != true, let pct = batteryPercent else { return .normal }
+        let prefs = preferences.normalized()
+        if pct <= prefs.lowBatteryCriticalPercent { return .critical }
+        if pct <= prefs.lowBatteryWarningPercent { return .warning }
+        return .normal
     }
 }
 
@@ -259,10 +374,29 @@ public struct KitCamera: Codable, Equatable, Hashable, Identifiable, Sendable {
 public struct ShowKit: Codable, Equatable, Hashable, Sendable {
     public var showNetworkSSID: String
     public var cameras: [KitCamera]
+    public var preferences: ControllerPreferences
 
-    public init(showNetworkSSID: String = "", cameras: [KitCamera] = []) {
+    public init(
+        showNetworkSSID: String = "",
+        cameras: [KitCamera] = [],
+        preferences: ControllerPreferences = ControllerPreferences()
+    ) {
         self.showNetworkSSID = showNetworkSSID
         self.cameras = cameras
+        self.preferences = preferences.normalized()
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case showNetworkSSID
+        case cameras
+        case preferences
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.showNetworkSSID = try c.decodeIfPresent(String.self, forKey: .showNetworkSSID) ?? ""
+        self.cameras = try c.decodeIfPresent([KitCamera].self, forKey: .cameras) ?? []
+        self.preferences = (try c.decodeIfPresent(ControllerPreferences.self, forKey: .preferences) ?? ControllerPreferences()).normalized()
     }
 }
 

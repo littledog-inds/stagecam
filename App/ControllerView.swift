@@ -1,5 +1,8 @@
 import MulticamKit
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 private let recitalRolePresets = ["Wide", "Close-up", "Stage / Piano", "Handheld", "Overhead", "Custom…"]
 
@@ -9,14 +12,28 @@ struct ControllerView: View {
     let store: StageControllerStore
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var showingNetworkSheet = false
+    @State private var showingPreferencesSheet: Bool
     @State private var showingAddCameraSheet = false
     @State private var editingCamera: KitCamera?
     @State private var wireLogSession: DJIStationSession?
 
+    init(store: StageControllerStore, initiallyPresentPreferences: Bool = false) {
+        self.store = store
+        self._showingPreferencesSheet = State(initialValue: initiallyPresentPreferences)
+    }
+
     private var gridColumns: [GridItem] {
         let count = dynamicTypeSize.isAccessibilitySize ? 1 : 2
-        return Array(repeating: GridItem(.flexible(), spacing: 10), count: count)
+        return Array(repeating: GridItem(.flexible(), spacing: 6), count: count)
+    }
+
+    private var useAsymmetricMosaic: Bool {
+        store.kit.preferences.woodstockAsymmetricLayout
+            && !dynamicTypeSize.isAccessibilitySize
+            && horizontalSizeClass != .compact
+            && store.orderedSessions.count >= 3
     }
 
     private var recordingCount: Int {
@@ -27,16 +44,32 @@ struct ControllerView: View {
         store.orderedSessions.filter { $0.linkStatus.isConnected }.count
     }
 
+    private var lowBatteryCount: Int {
+        store.orderedSessions.filter {
+            $0.linkStatus.isConnected
+                && $0.telemetry.batteryAlertLevel(preferences: store.kit.preferences) != .normal
+        }.count
+    }
+
     private var displayNetworkName: String {
         let trimmed = store.kit.showNetworkSSID.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? "Set Show Wi-Fi" : trimmed
+    }
+
+    private var isStopAllDialogPresented: Binding<Bool> {
+        Binding(
+            get: { store.pendingStopAllPlan != nil },
+            set: { presented in
+                if !presented { store.cancelStopAll() }
+            }
+        )
     }
 
     var body: some View {
         NavigationStack {
             ZStack {
                 Color.black.ignoresSafeArea()
-                VStack(spacing: 10) {
+                VStack(spacing: 8) {
                     compactTopBar
                     if let status = store.commissioningStatus {
                         statusBanner(status, tint: .blue)
@@ -44,27 +77,40 @@ struct ControllerView: View {
                     if let error = store.lastError {
                         statusBanner(error, tint: .orange)
                     }
+                    if let groupSummary = store.lastGroupSummary {
+                        groupSummaryBanner(
+                            groupSummary,
+                            succeeded: store.lastGroupOutcomeSucceeded,
+                            exclusions: store.lastGroupExclusions
+                        )
+                    }
 
                     if store.orderedSessions.isEmpty {
                         emptyState
                         Spacer(minLength: 0)
                     } else {
                         ScrollView {
-                            LazyVGrid(columns: gridColumns, spacing: 10) {
-                                ForEach(store.orderedSessions, id: \.cameraID) { session in
-                                    WoodstockCameraTile(
-                                        store: store,
-                                        session: session,
-                                        onEdit: { editingCamera = session.camera },
-                                        onShowWireLog: { wireLogSession = session }
-                                    )
+                            if useAsymmetricMosaic {
+                                asymmetricWoodstockMosaic
+                            } else {
+                                LazyVGrid(columns: gridColumns, spacing: 6) {
+                                    ForEach(store.orderedSessions, id: \.cameraID) { session in
+                                        WoodstockCameraTile(
+                                            store: store,
+                                            session: session,
+                                            onEdit: { editingCamera = session.camera },
+                                            onShowWireLog: { wireLogSession = session }
+                                        )
+                                    }
                                 }
                             }
                         }
+
+                        globalTransportBar
                     }
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
             }
             .navigationTitle("StageCam")
             .navigationBarTitleDisplayMode(.inline)
@@ -76,7 +122,12 @@ struct ControllerView: View {
                         Label(displayNetworkName, systemImage: store.localStationIP != nil ? "wifi" : "wifi.slash")
                     }
                 }
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        showingPreferencesSheet = true
+                    } label: {
+                        Label("Preferences", systemImage: "gearshape")
+                    }
                     Button {
                         showingAddCameraSheet = true
                     } label: {
@@ -87,6 +138,14 @@ struct ControllerView: View {
             .sheet(isPresented: $showingNetworkSheet, onDismiss: { store.refreshLocalStationIP() }) {
                 ShowNetworkSheet(store: store)
             }
+            .sheet(isPresented: $showingPreferencesSheet) {
+                PreferencesView(
+                    store: store,
+                    onOpenShowNetwork: {
+                        showingNetworkSheet = true
+                    }
+                )
+            }
             .sheet(isPresented: $showingAddCameraSheet, onDismiss: { store.refreshLocalStationIP() }) {
                 AddDJICameraSheet(store: store)
             }
@@ -96,14 +155,164 @@ struct ControllerView: View {
             .sheet(item: $wireLogSession) { session in
                 WireLogSheet(session: session)
             }
-            .onAppear { store.refreshLocalStationIP() }
+            .confirmationDialog(
+                stopAllDialogTitle,
+                isPresented: isStopAllDialogPresented,
+                titleVisibility: .visible
+            ) {
+                Button("Stop \(store.pendingStopAllPlan?.targetCameraIDs.count ?? 0) Cameras", role: .destructive) {
+                    // Capture synchronously before SwiftUI dismisses the dialog and clears `pendingStopAllPlan`.
+                    let approvedPlan = store.pendingStopAllPlan
+                    Task { await store.confirmStopAll(approvedPlan) }
+                }
+                Button("Keep Recording", role: .cancel) {
+                    store.cancelStopAll()
+                }
+            } message: {
+                Text(stopAllDialogMessage)
+            }
+            .onAppear {
+                store.refreshLocalStationIP()
+                syncIdleTimer()
+            }
+            .onDisappear {
+                setIdleTimerDisabled(false)
+            }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active {
                     store.refreshLocalStationIP()
                 }
+                syncIdleTimer()
+            }
+            .onChange(of: store.shouldKeepScreenAwake) { _, _ in
+                syncIdleTimer()
             }
         }
         .preferredColorScheme(.dark)
+    }
+
+    private func syncIdleTimer() {
+        setIdleTimerDisabled(scenePhase == .active && store.shouldKeepScreenAwake)
+    }
+
+    private func setIdleTimerDisabled(_ disabled: Bool) {
+        #if canImport(UIKit)
+        UIApplication.shared.isIdleTimerDisabled = disabled
+        #endif
+    }
+
+    private var stopAllDialogTitle: String {
+        let count = store.pendingStopAllPlan?.targetCameraIDs.count ?? 0
+        return "Stop recording on \(count) camera\(count == 1 ? "" : "s")?"
+    }
+
+    private var stopAllDialogMessage: String {
+        guard let plan = store.pendingStopAllPlan else { return "" }
+        var lines: [String] = ["Will stop: \(plan.targetNames.joined(separator: ", "))."]
+        if !plan.exclusions.isEmpty {
+            let skipped = plan.exclusions.map { "\($0.nickname) (\($0.reason))" }.joined(separator: "; ")
+            lines.append("Skipped: \(skipped).")
+        }
+        return lines.joined(separator: " ")
+    }
+
+    /// Woodstock-style asymmetric split-screen rows: wide hero + narrow B-cam alternating per row
+    /// with razor-thin black hairline dividers on pure black. Uses a custom SwiftUI `Layout` so each
+    /// row measures both tiles at their assigned widths and adopts the taller natural height.
+    private var asymmetricWoodstockMosaic: some View {
+        let sessions = store.orderedSessions
+        let rows: [[DJIStationSession]] = stride(from: 0, to: sessions.count, by: 2).map { start in
+            Array(sessions[start..<min(start + 2, sessions.count)])
+        }
+        return VStack(spacing: 4) {
+            ForEach(Array(rows.enumerated()), id: \.offset) { rowIndex, row in
+                if row.count == 2 {
+                    let leftFraction: CGFloat = rowIndex.isMultiple(of: 2) ? 0.58 : 0.42
+                    AsymmetricWoodstockRowLayout(leftFraction: leftFraction, spacing: 4) {
+                        WoodstockCameraTile(
+                            store: store,
+                            session: row[0],
+                            onEdit: { editingCamera = row[0].camera },
+                            onShowWireLog: { wireLogSession = row[0] }
+                        )
+                        WoodstockCameraTile(
+                            store: store,
+                            session: row[1],
+                            onEdit: { editingCamera = row[1].camera },
+                            onShowWireLog: { wireLogSession = row[1] }
+                        )
+                    }
+                } else if let solo = row.first {
+                    WoodstockCameraTile(
+                        store: store,
+                        session: solo,
+                        onEdit: { editingCamera = solo.camera },
+                        onShowWireLog: { wireLogSession = solo }
+                    )
+                }
+            }
+        }
+    }
+
+    private var globalTransportBar: some View {
+        let eligibility = store.groupEligibility
+        let startCount = eligibility.startCount
+        let stopCount = eligibility.stopCount
+        return HStack(spacing: 10) {
+            Button {
+                Task { await store.startAllEligible() }
+            } label: {
+                Label(
+                    store.isGroupCommandInFlight ? "Working…" : "Start All (\(startCount))",
+                    systemImage: "record.circle.fill"
+                )
+                .font(.subheadline.weight(.bold))
+                .frame(maxWidth: .infinity, minHeight: 48)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(Color(red: 0.62, green: 0.12, blue: 0.12))
+            .disabled(store.isGroupCommandInFlight || startCount == 0)
+            .accessibilityLabel("Start recording on \(startCount) eligible cameras")
+
+            Button {
+                _ = store.prepareStopAll()
+            } label: {
+                Label("Stop All (\(stopCount))", systemImage: "stop.fill")
+                    .font(.subheadline.weight(.bold))
+                    .frame(maxWidth: .infinity, minHeight: 48)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(Color(white: 0.24))
+            .disabled(store.isGroupCommandInFlight || stopCount == 0)
+            .accessibilityLabel("Stop recording on \(stopCount) rolling cameras")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(Color(white: 0.08), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(recordingCount > 0 ? Color.red.opacity(0.45) : Color.white.opacity(0.10), lineWidth: 1)
+        )
+    }
+
+    private func groupSummaryBanner(_ text: String, succeeded: Bool, exclusions: [GroupExclusion]) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 8) {
+                Image(systemName: succeeded ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                    .foregroundStyle(succeeded ? .green : .orange)
+                Text(text)
+                    .font(.caption.weight(.semibold))
+                Spacer()
+            }
+            if !exclusions.isEmpty {
+                Text(exclusions.map { "\($0.nickname): \($0.reason)" }.joined(separator: " · "))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+        }
+        .padding(9)
+        .background(Color(white: 0.11), in: RoundedRectangle(cornerRadius: 10))
     }
 
     private var compactTopBar: some View {
@@ -127,6 +336,11 @@ struct ControllerView: View {
             Spacer()
 
             HStack(spacing: 10) {
+                if lowBatteryCount > 0 {
+                    Label("\(lowBatteryCount) low batt", systemImage: "battery.25")
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                        .foregroundStyle(.orange)
+                }
                 Label("\(connectedCount)/\(store.orderedSessions.count) online", systemImage: "antenna.radiowaves.left.and.right")
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
@@ -170,6 +384,45 @@ struct ControllerView: View {
     }
 }
 
+/// Proportional two-column SwiftUI `Layout` for asymmetric Woodstock rows. Measures each tile at
+/// its assigned width and gives the row the taller natural height so tiles never clip or overlap.
+private struct AsymmetricWoodstockRowLayout: Layout {
+    let leftFraction: CGFloat
+    let spacing: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard subviews.count == 2 else {
+            return subviews.first?.sizeThatFits(proposal) ?? .zero
+        }
+        let totalWidth = proposal.width ?? 600
+        let usable = max(0, totalWidth - spacing)
+        let leftWidth = (usable * leftFraction).rounded(.down)
+        let rightWidth = max(0, usable - leftWidth)
+        let leftSize = subviews[0].sizeThatFits(ProposedViewSize(width: leftWidth, height: nil))
+        let rightSize = subviews[1].sizeThatFits(ProposedViewSize(width: rightWidth, height: nil))
+        return CGSize(width: totalWidth, height: max(leftSize.height, rightSize.height))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard subviews.count == 2 else {
+            subviews.first?.place(at: bounds.origin, proposal: proposal)
+            return
+        }
+        let usable = max(0, bounds.width - spacing)
+        let leftWidth = (usable * leftFraction).rounded(.down)
+        let rightWidth = max(0, usable - leftWidth)
+        let rowHeight = bounds.height
+        subviews[0].place(
+            at: CGPoint(x: bounds.minX, y: bounds.minY),
+            proposal: ProposedViewSize(width: leftWidth, height: rowHeight)
+        )
+        subviews[1].place(
+            at: CGPoint(x: bounds.minX + leftWidth + spacing, y: bounds.minY),
+            proposal: ProposedViewSize(width: rightWidth, height: rowHeight)
+        )
+    }
+}
+
 /// One framed box in the Woodstock split-screen mosaic.
 /// Reserves bright red strictly for confirmed REC; keeps Disconnect/Edit/Restore/Remove in a menu.
 private struct WoodstockCameraTile: View {
@@ -182,15 +435,22 @@ private struct WoodstockCameraTile: View {
     @State private var stopTargetToken: (connection: UInt64, recording: UInt64)?
     @State private var confirmRestoreAP = false
     @State private var confirmRemove = false
+    @State private var lastAlertedBatteryLevel: BatteryAlertLevel = .normal
 
     private var isRecording: Bool { session.telemetry.recording.isConfirmedRecording }
     private var isStopped: Bool { session.telemetry.recording.isConfirmedStopped }
     private var isRestoring: Bool { store.isRestoringCamera(session.cameraID) }
     private var isBusy: Bool { session.isCommandInFlight || session.isTestingCapabilities || isRestoring }
+    private var batteryAlert: BatteryAlertLevel {
+        session.linkStatus.isConnected
+            ? session.telemetry.batteryAlertLevel(preferences: store.kit.preferences)
+            : .normal
+    }
 
     private var frameBorderColor: Color {
         if isRecording { return .red }
         if !session.linkStatus.isConnected { return Color.white.opacity(0.10) }
+        if batteryAlert == .critical { return .orange }
         if session.telemetry.recording == .unknown { return .orange.opacity(0.7) }
         return Color.white.opacity(0.18)
     }
@@ -277,14 +537,17 @@ private struct WoodstockCameraTile: View {
             }
 
             // Woodstock 16:9 "stage box": large glanceable REC / STOPPED / UNKNOWN display + live Wi-Fi & telemetry
-            VStack(spacing: 8) {
+            VStack(spacing: 7) {
                 recordingBanner
 
                 // Live Wi-Fi connection health & speed row
                 wifiHealthRow
 
-                // Battery, storage, and isolated timecode row
+                // Battery, ETA, storage/remaining record time, and firmware row
                 telemetryStrip
+
+                // Isolated stereo audio level meters (zero re-render cost on parent tile)
+                AudioMeterBar(session: session)
             }
             .padding(10)
             .frame(maxWidth: .infinity, minHeight: 112)
@@ -347,6 +610,15 @@ private struct WoodstockCameraTile: View {
         .onChange(of: session.recordingEpoch) { _, _ in
             confirmStop = false
             stopTargetToken = nil
+        }
+        .onChange(of: batteryAlert) { _, newLevel in
+            if newLevel > lastAlertedBatteryLevel && store.kit.preferences.lowBatteryHapticEnabled {
+                #if canImport(UIKit)
+                let generator = UINotificationFeedbackGenerator()
+                generator.notificationOccurred(newLevel == .critical ? .error : .warning)
+                #endif
+            }
+            lastAlertedBatteryLevel = newLevel
         }
         .confirmationDialog(
             "Return \(session.camera.nickname) to its own Wi-Fi AP?",
@@ -448,38 +720,163 @@ private struct WoodstockCameraTile: View {
     }
 
     private var telemetryStrip: some View {
-        HStack(spacing: 10) {
-            if let batt = session.telemetry.batteryPercent {
-                let battColor: Color = batt <= 10 ? .red : (batt <= 20 ? .orange : .secondary)
-                HStack(spacing: 3) {
-                    Image(systemName: session.telemetry.isCharging == true ? "battery.100.bolt" : "battery.75")
-                    Text("\(batt)%")
-                }
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(battColor)
+        let fwStatus = store.firmwareStatus(for: session)
+        let fwChanged = store.hasFirmwareChangedSinceTest(for: session)
+
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                batteryTelemetryView
+                    .fixedSize(horizontal: true, vertical: false)
+                storageTelemetryView
+                    .fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 4)
+                firmwareBadge(status: fwStatus, changedSinceTest: fwChanged)
+                    .fixedSize(horizontal: true, vertical: false)
             }
 
-            if let free = session.telemetry.storageFreeMB {
-                let storageText = free < 1024
-                    ? "\(free) MB free"
-                    : String(format: "%.1f GB free", Double(free) / 1024.0)
-                let storageColor: Color = free < 1024 ? .red : (free < 5120 ? .orange : .secondary)
-                HStack(spacing: 3) {
-                    Image(systemName: "internaldrive")
-                    Text(storageText)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 8) {
+                    batteryTelemetryView
+                    storageTelemetryView
+                    Spacer(minLength: 0)
                 }
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(storageColor)
-            }
-
-            Spacer()
-
-            if let fw = session.telemetry.firmware {
-                Text("FW \(fw)")
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.secondary)
+                firmwareBadge(status: fwStatus, changedSinceTest: fwChanged)
             }
         }
+    }
+
+    @ViewBuilder
+    private var batteryTelemetryView: some View {
+        if let batt = session.telemetry.batteryPercent {
+            let alert = session.telemetry.batteryAlertLevel(preferences: store.kit.preferences)
+            let battColor: Color = switch alert {
+            case .critical: .red
+            case .warning: .orange
+            case .normal: session.telemetry.isCharging == true ? .green : .secondary
+            }
+            let iconName: String = if session.telemetry.isCharging == true {
+                "battery.100.bolt"
+            } else if batt <= 15 {
+                "battery.25"
+            } else if batt <= 50 {
+                "battery.50"
+            } else {
+                "battery.75"
+            }
+            HStack(spacing: 3) {
+                Image(systemName: iconName)
+                Text(Self.formatBatterySummary(
+                    percent: batt,
+                    milliVolts: session.telemetry.batteryMilliVolts,
+                    estimatedMinutes: session.telemetry.batteryEstimatedMinutesRemaining
+                ))
+                if alert == .critical {
+                    Text("LOW")
+                        .font(.system(size: 9, weight: .heavy))
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(Color.red.opacity(0.24), in: Capsule())
+                } else if alert == .warning {
+                    Text("LOW")
+                        .font(.system(size: 9, weight: .bold))
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(Color.orange.opacity(0.22), in: Capsule())
+                }
+            }
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(battColor)
+            .lineLimit(1)
+        }
+    }
+
+    @ViewBuilder
+    private var storageTelemetryView: some View {
+        if let free = session.telemetry.storageFreeMB {
+            let storageText = free < 1024
+                ? "\(free) MB"
+                : String(format: "%.1f GB", Double(free) / 1024.0)
+            let storageColor: Color = free < 1024 ? .red : (free < 5120 ? .orange : .secondary)
+            HStack(spacing: 3) {
+                Image(systemName: "internaldrive")
+                if let remain = session.telemetry.recordRemainingSeconds {
+                    Text("\(storageText) · \(Self.formatRemainingSeconds(remain))")
+                } else {
+                    Text(storageText)
+                }
+            }
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(storageColor)
+            .lineLimit(1)
+        } else if let remain = session.telemetry.recordRemainingSeconds {
+            HStack(spacing: 3) {
+                Image(systemName: "internaldrive")
+                Text(Self.formatRemainingSeconds(remain))
+            }
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+        }
+    }
+
+    @ViewBuilder
+    private func firmwareBadge(status: FirmwareStatus, changedSinceTest: Bool) -> some View {
+        let driftSuffix = changedSinceTest ? " · Re-test" : ""
+        switch status {
+        case .unknown:
+            EmptyView()
+        case .unlisted(let reported):
+            Text("FW \(reported)\(driftSuffix)")
+                .font(.caption2.monospaced().weight(changedSinceTest ? .semibold : .regular))
+                .foregroundStyle(changedSinceTest ? .orange : .secondary)
+                .lineLimit(1)
+        case .current(let reported):
+            Text("FW \(reported)\(changedSinceTest ? driftSuffix : " ✓")")
+                .font(.caption2.monospaced().weight(changedSinceTest ? .semibold : .regular))
+                .foregroundStyle(changedSinceTest ? .orange : .secondary)
+                .lineLimit(1)
+        case .downlevel(let reported, let latest):
+            Text("FW \(reported) ↓\(driftSuffix)")
+                .font(.caption2.monospaced().weight(.semibold))
+                .foregroundStyle(.orange)
+                .lineLimit(1)
+                .accessibilityLabel(
+                    changedSinceTest
+                        ? "Firmware \(reported), update available \(latest), changed since last test"
+                        : "Firmware \(reported), update available \(latest)"
+                )
+        }
+    }
+
+    private static func formatBatterySummary(
+        percent: Int,
+        milliVolts: Int?,
+        estimatedMinutes: Int?
+    ) -> String {
+        var parts = ["\(percent)%"]
+        if let mv = milliVolts, mv > 0 {
+            parts.append(String(format: "%.2fV", Double(mv) / 1000.0))
+        }
+        if let eta = estimatedMinutes {
+            parts.append("~\(formatMinutes(eta))")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private static func formatMinutes(_ minutes: Int) -> String {
+        if minutes >= 60 {
+            let h = minutes / 60
+            let m = minutes % 60
+            return m == 0 ? "\(h)h" : "\(h)h\(m)m"
+        }
+        return "\(minutes)m"
+    }
+
+    private static func formatRemainingSeconds(_ seconds: Int) -> String {
+        if seconds < 60 {
+            return "\(max(1, seconds))s"
+        }
+        return formatMinutes(seconds / 60)
     }
 
     @ViewBuilder
@@ -574,6 +971,58 @@ private struct TimecodeBadge: View {
             Text(tc)
                 .font(.caption.monospaced())
                 .foregroundStyle(.secondary)
+        }
+    }
+}
+
+/// Isolates 10–30 Hz stereo audio level observation so meter updates never invalidate parent tiles.
+private struct AudioMeterBar: View {
+    let session: DJIStationSession
+
+    private func normalizedLevel(_ dbfs: Double) -> CGFloat {
+        // Map -60 dBFS...0 dBFS into 0.0...1.0
+        let clamped = min(max(dbfs, -60.0), 0.0)
+        return CGFloat((clamped + 60.0) / 60.0)
+    }
+
+    private func barColor(_ dbfs: Double) -> Color {
+        if dbfs >= -3.0 { return .red }
+        if dbfs >= -12.0 { return .orange }
+        return .green.opacity(0.85)
+    }
+
+    var body: some View {
+        if let levels = session.audioLevels,
+            levels.leftDBFS != nil || levels.rightDBFS != nil
+        {
+            VStack(spacing: 2) {
+                if let left = levels.leftDBFS {
+                    meterChannel(label: "L", dbfs: left)
+                }
+                if let right = levels.rightDBFS {
+                    meterChannel(label: "R", dbfs: right)
+                }
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Audio meter active")
+        }
+    }
+
+    private func meterChannel(label: String, dbfs: Double) -> some View {
+        HStack(spacing: 5) {
+            Text(label)
+                .font(.system(size: 8, weight: .bold, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .frame(width: 10, alignment: .leading)
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.white.opacity(0.08))
+                    Capsule()
+                        .fill(barColor(dbfs))
+                        .frame(width: max(2, geo.size.width * normalizedLevel(dbfs)))
+                }
+            }
+            .frame(height: 4)
         }
     }
 }

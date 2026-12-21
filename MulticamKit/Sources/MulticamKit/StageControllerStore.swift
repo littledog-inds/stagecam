@@ -1,5 +1,7 @@
 import Foundation
 import Observation
+import OpenCineCore
+import OpenCineMulticam
 
 /// Top-level `@MainActor` controller coordinating the minimal saved kit, Keychain-backed `SHOW`
 /// credentials, BLE discovery/station commissioning, manual IP fallback, and active DJI sessions.
@@ -15,7 +17,13 @@ public final class StageControllerStore {
     public private(set) var isScanningBLE = false
     public private(set) var commissioningStatus: String?
     public private(set) var restoringCameraIDs: Set<UUID> = []
+    public private(set) var isGroupCommandInFlight = false
+    public private(set) var lastGroupSummary: String?
+    public private(set) var lastGroupOutcomeSucceeded = true
+    public private(set) var lastGroupExclusions: [GroupExclusion] = []
+    public private(set) var pendingStopAllPlan: PendingGroupStopPlan?
     public private(set) var lastError: String?
+    public var firmwareCatalog: FirmwareCatalog = .bundled
 
     @ObservationIgnored private let transport: any DJIStationTransport
     @ObservationIgnored private let persistence: any ShowKitPersistence
@@ -57,6 +65,139 @@ public final class StageControllerStore {
 
     public var orderedSessions: [DJIStationSession] {
         kit.cameras.compactMap { sessions[$0.id] }
+    }
+
+    /// Keeps the iPad display awake whenever enabled in Preferences and at least one camera is
+    /// connected or confirmed recording.
+    public var shouldKeepScreenAwake: Bool {
+        kit.preferences.keepScreenAwake
+            && orderedSessions.contains { $0.linkStatus.isConnected || $0.telemetry.recording.isConfirmedRecording }
+    }
+
+    /// Evaluates Start All and Stop All eligible camera counts in a single context pass, reading
+    /// each session's observable `admissionRevision` so SwiftUI refreshes on mode/capability changes.
+    public var groupEligibility: (startCount: Int, stopCount: Int) {
+        let sessionsList = orderedSessions
+        for session in sessionsList {
+            _ = session.admissionRevision
+            _ = session.isCommandInFlight
+            _ = session.isTestingCapabilities
+            _ = session.linkStatus
+        }
+        let context = GroupRecordCoordinator.buildContext(
+            sessions: sessionsList,
+            busyCameraIDs: restoringCameraIDs
+        )
+        let startCount = GroupRecordCoordinator.makePlan(.start, context: context).targets.count
+        let stopCount = GroupRecordCoordinator.makePlan(.stop, context: context).targets.count
+        return (startCount: startCount, stopCount: stopCount)
+    }
+
+    /// Number of connected verified cameras currently eligible for Start All.
+    public var eligibleStartCount: Int { groupEligibility.startCount }
+
+    /// Number of connected verified cameras currently eligible for Stop All.
+    public var eligibleStopCount: Int { groupEligibility.stopCount }
+
+    /// Updates and persists operator preferences, rolling back in-memory state on save failure.
+    @discardableResult
+    public func updatePreferences(_ mutate: (inout ControllerPreferences) -> Void) -> Bool {
+        let previous = kit.preferences
+        var next = previous
+        mutate(&next)
+        next.normalize()
+        kit.preferences = next
+        guard persistKit() else {
+            kit.preferences = previous
+            return false
+        }
+        lastError = nil
+        return true
+    }
+
+    public func firmwareStatus(for session: DJIStationSession) -> FirmwareStatus {
+        firmwareCatalog.status(
+            forModel: session.camera.modelName,
+            reportedFirmware: session.telemetry.firmware
+        )
+    }
+
+    public func hasFirmwareChangedSinceTest(for session: DJIStationSession) -> Bool {
+        FirmwareCatalog.hasDriftedSinceTest(
+            reported: session.telemetry.firmware,
+            tested: session.camera.firmwareWhenTested
+        )
+    }
+
+    /// Explicit Start All across all eligible cameras via `OpenCineMulticam.RecordPlan.make(.eligibleSubset)`.
+    /// Never toggles; never stops rolling cameras on partial failure.
+    @discardableResult
+    public func startAllEligible() async -> GroupRecordResult? {
+        guard !isGroupCommandInFlight else { return nil }
+        pendingStopAllPlan = nil
+        isGroupCommandInFlight = true
+        defer { isGroupCommandInFlight = false }
+        lastError = nil
+
+        let result = await GroupRecordCoordinator.startAll(
+            sessions: orderedSessions,
+            busyCameraIDs: restoringCameraIDs
+        )
+        SessionLogStore.shared.append("group", "startAll targets=\(result.targetCount) confirmed=\(result.confirmedCameraIDs.count) failed=\(result.failedCameraIDs.count) skipped=\(result.exclusions.count) summary=\(result.summaryText)")
+        lastGroupSummary = result.summaryText
+        lastGroupOutcomeSucceeded = result.isFullSuccess
+        lastGroupExclusions = result.exclusions
+        return result
+    }
+
+    /// Evaluates a Stop All plan for confirmation UI without transmitting any Stop command.
+    @discardableResult
+    public func prepareStopAll() -> PendingGroupStopPlan? {
+        guard !isGroupCommandInFlight else { return nil }
+        let plan = GroupRecordCoordinator.prepareStopAll(
+            sessions: orderedSessions,
+            busyCameraIDs: restoringCameraIDs
+        )
+        pendingStopAllPlan = plan
+        if plan == nil {
+            lastGroupSummary = "No verified cameras confirmed recording to stop."
+            lastGroupOutcomeSucceeded = false
+            lastGroupExclusions = []
+        }
+        return plan
+    }
+
+    public func cancelStopAll() {
+        pendingStopAllPlan = nil
+    }
+
+    /// Revalidates `approvedPlan` (or `pendingStopAllPlan` when omitted) via `RecordPlan.isCurrent`
+    /// and per-take tokens, then stops every confirmed target. Passing the plan captured synchronously
+    /// in a confirmation button prevents SwiftUI's dismissal binding from racing the async Task.
+    @discardableResult
+    public func confirmStopAll(_ approvedPlan: PendingGroupStopPlan? = nil) async -> GroupRecordResult? {
+        guard !isGroupCommandInFlight, let pending = approvedPlan ?? pendingStopAllPlan else { return nil }
+        pendingStopAllPlan = nil
+        isGroupCommandInFlight = true
+        defer { isGroupCommandInFlight = false }
+        lastError = nil
+
+        guard let result = await GroupRecordCoordinator.confirmStopAll(
+            pending,
+            sessions: orderedSessions,
+            busyCameraIDs: restoringCameraIDs
+        ) else {
+            SessionLogStore.shared.append("group", "stopAll stale targets=\(pending.targetNames.joined(separator: ","))")
+            lastGroupSummary = "Cameras changed — review tiles and tap Stop All again."
+            lastGroupOutcomeSucceeded = false
+            lastGroupExclusions = []
+            return nil
+        }
+        SessionLogStore.shared.append("group", "stopAll targets=\(result.targetCount) confirmed=\(result.confirmedCameraIDs.count) failed=\(result.failedCameraIDs.count) skipped=\(result.exclusions.count) summary=\(result.summaryText)")
+        lastGroupSummary = result.summaryText
+        lastGroupOutcomeSucceeded = result.isFullSuccess
+        lastGroupExclusions = result.exclusions
+        return result
     }
 
     public func refreshLocalStationIP() {
@@ -175,6 +316,16 @@ public final class StageControllerStore {
         if let existingMatch, restoringCameraIDs.contains(existingMatch.id) {
             lastError = "\(existingMatch.nickname) is currently restoring its Wi-Fi AP."
             return nil
+        }
+        if let existingMatch, let existingSession = sessions[existingMatch.id] {
+            if existingSession.telemetry.recording.isConfirmedRecording {
+                lastError = "\(existingMatch.nickname) is currently recording. Stop recording before re-joining it over Bluetooth."
+                return nil
+            }
+            if existingSession.linkStatus.isConnected || existingSession.linkStatus.isAttemptingConnection {
+                lastError = "\(existingMatch.nickname) is already connected on \(kit.showNetworkSSID)."
+                return nil
+            }
         }
         let excludedHosts = claimedHosts(excludingCameraID: existingMatch?.id)
 

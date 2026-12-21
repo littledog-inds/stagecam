@@ -271,7 +271,10 @@ struct DJIStationSessionTests {
         if case .refused = refusedWhileUnknown {} else {
             Issue.record("Expected refusal while unknown, got \(refusedWhileUnknown)")
         }
-        #expect(transport.lastOpenedHandle?.sentFrames.isEmpty == true)
+        let recordFramesWhileUnknown = transport.lastOpenedHandle?.sentFrames.filter {
+            $0.frame.cmdSet == 0x02 && $0.frame.cmdId == 0x02
+        } ?? []
+        #expect(recordFramesWhileUnknown.isEmpty)
 
         transport.lastOnFrame?(makeStatus0280Frame(recording: true, elapsedSeconds: 14))
         transport.lastOnFrame?(makeBatteryFrame(percent: 87))
@@ -656,7 +659,10 @@ struct DJIStationSessionTests {
         transport.lastOnFrame?(makeStatus0280Frame(recording: true, elapsedSeconds: 10))
         let refusedWhileRec = await session.runCapabilityTest()
         #expect(!refusedWhileRec)
-        #expect(transport.lastOpenedHandle?.sentFrames.isEmpty == true)
+        let recordFramesWhileUnknown = transport.lastOpenedHandle?.sentFrames.filter {
+            $0.frame.cmdSet == 0x02 && $0.frame.cmdId == 0x02
+        } ?? []
+        #expect(recordFramesWhileUnknown.isEmpty)
 
         // When stopped (even with 0 MB free full card), Test 3 s runs and preserves 0 MB storage readout.
         transport.lastOnFrame?(makeStatus0280Frame(recording: false, totalMB: 64_000, freeMB: 0))
@@ -708,7 +714,9 @@ struct DJIStationSessionTests {
         #expect(saved.camera.bleAdvertisedName == "OsmoPocket3-9876")
         #expect(saved.camera.stationIdentity == Data([0x11, 0x22]))
 
-        // Re-commissioning the same BLE peripheral must upsert, not duplicate.
+        // Disconnect first (active sessions are protected from accidental BLE re-commissioning),
+        // then verify re-commissioning the same BLE peripheral upserts rather than duplicating.
+        store.sessions[saved.camera.id]?.disconnect()
         let recom = try #require(await store.addCameraByCommissioning(discovered, nickname: "Wide Updated", role: "Wide"))
         #expect(recom.camera.id == saved.camera.id)
         #expect(store.kit.cameras.count == 1)
