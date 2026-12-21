@@ -3,6 +3,7 @@ import Observation
 import OpenCineCameraVocabulary
 import OpenCineCore
 import OpenCineDJI
+import OpenCineMulticam
 
 /// Platform-neutral DJI station session wrapping OpenCine's `DJICameraSessionAdapter` and
 /// `DJIControlPort`.
@@ -63,6 +64,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     public private(set) var connectionGeneration: UInt64 = 0
     /// Monotonic token bumped each time the camera enters a new recording take.
     public private(set) var recordingEpoch: UInt64 = 0
+    /// Monotonic token bumped whenever admission-relevant state (mode/recording/link/capabilities) changes.
+    public private(set) var admissionRevision: UInt64 = 0
 
     @ObservationIgnored private let transport: any DJIStationTransport
     @ObservationIgnored private let claimedHosts: @MainActor () -> Set<String>
@@ -93,6 +96,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     @ObservationIgnored private var lastSampleInstant: MonotonicInstant?
     @ObservationIgnored private var receivedBytesSinceLastTick = 0
     @ObservationIgnored private var lastCommandRTTMs: Int?
+    @ObservationIgnored private var batteryDrainEstimator = BatteryDrainEstimator()
+    @ObservationIgnored private var lastBatteryFrameAt: MonotonicInstant?
+    @ObservationIgnored private var lastObservedAdmissionFingerprint: AdmissionFingerprint?
 
     private struct ActiveRecordAttempt {
         let id: UUID
@@ -140,7 +146,11 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
 
     /// Updates editable metadata (nickname, role, host) in place without resetting an active link.
     public func applyMetadataUpdate(_ updated: KitCamera) {
+        let verifiedChanged = camera.isHardwareVerified != updated.isHardwareVerified
         camera = updated
+        if verifiedChanged {
+            admissionRevision &+= 1
+        }
     }
 
     /// Resolved DJI `CameraModel` for OpenCine wire framing/decoding.
@@ -378,8 +388,15 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         camera.capabilities[.battery] = telemetry.batteryPercent != nil ? .confirmed : .unknown
         camera.capabilities[.storage] = telemetry.storageFreeMB != nil ? .confirmed : .unknown
         camera.capabilities[.readTimecode] = timecode != nil ? .confirmed : .unknown
-        camera.firmwareWhenTested = telemetry.firmware ?? camera.firmwareWhenTested
-        camera.lastTestedAt = dateNow()
+        // Only update the tested-firmware baseline after a passing capability test so a failed
+        // retest after a firmware upgrade never masks firmware drift.
+        if startConfirmed && stopConfirmed {
+            if let fw = telemetry.firmware, !fw.isEmpty {
+                camera.firmwareWhenTested = fw
+            }
+            camera.lastTestedAt = dateNow()
+        }
+        admissionRevision &+= 1
         onCameraUpdated(camera)
         return camera.isHardwareVerified
     }
@@ -461,6 +478,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         lastMetricErrors = initialMetrics.receiveErrors
         lastSampleInstant = currentNow
         receivedBytesSinceLastTick = 0
+        batteryDrainEstimator.reset()
         lastError = nil
         commandStatusMessage = nil
         linkStatus = .connected(host: host)
@@ -476,7 +494,20 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         controlPort.connectedModel = resolvedModel
         adapter.sessionDidChange()
         adapter.linkDidChange()
+        refreshAdmissionRevision()
         log("connected host=\(host)")
+
+        // Query DJI DUML GetVersion (0x00/0x00) so `CameraStatusDecoder` populates `telemetry.firmware`.
+        let getVersionFrame = Duml.Frame(
+            sender: Duml.senderApp,
+            receiver: Duml.rxCamera,
+            seq: 0,
+            flags: Duml.flagRequest,
+            cmdSet: 0x00,
+            cmdId: 0x00,
+            payload: []
+        )
+        _ = handle.send(getVersionFrame)
 
         if camera.lastKnownHost != host || camera.capabilities[.joinShowNetwork] != .confirmed {
             camera.lastKnownHost = host
@@ -595,6 +626,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                     self.telemetry = updated
                     self.commandStatusMessage = "Recording status stale — check camera"
                     self.adapter.sessionDidChange()
+                    self.refreshAdmissionRevision()
                     self.log("0x02/0x80 recording telemetry stale -> UNKNOWN (no stop sent)")
                 }
                 self.sampleLinkMetrics(handle: handle)
@@ -672,6 +704,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         lastSampleInstant = nil
         lastMetricErrors = 0
         receivedBytesSinceLastTick = 0
+        batteryDrainEstimator.reset()
+        lastBatteryFrameAt = nil
         if let handle = datalink {
             datalink = nil
             // Hard rule: close() never sends recordStop.
@@ -682,15 +716,20 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             linkMetrics = .offline
         }
         if resetRecordingToUnknown {
-            var updated = telemetry
-            updated.recording = .unknown
-            if updated != telemetry {
-                telemetry = updated
+            // Clear connection-scoped telemetry so reconnecting never surfaces stale low-battery
+            // alerts or firmware strings from a previous link before fresh reports land.
+            let cleared = CameraTelemetry(recording: .unknown)
+            if cleared != telemetry {
+                telemetry = cleared
             }
             if audioLevels != nil {
                 audioLevels = nil
             }
+            if timecode != nil {
+                timecode = nil
+            }
         }
+        refreshAdmissionRevision()
     }
 
     private func submitRecordingCommand(start: Bool) async -> CameraCommandOutcome {
@@ -927,9 +966,10 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                     commandStatusMessage = nil
                 }
             }
+            let isBatteryFrame = (frame.cmdSet == 0x0D && frame.cmdId == 0x02)
             // Skip display telemetry diffing on 20-50 Hz pure gimbal attitude heartbeats.
             if !(frame.cmdSet == 0x04 && frame.cmdId == 0x05) {
-                syncTelemetry(from: controlPort.rawStatus)
+                syncTelemetry(from: controlPort.rawStatus, isBatteryUpdate: isBatteryFrame, at: currentNow)
             }
             if let attempt = activeRecordAttempt,
                 controlPort.rawStatus.recordingReported,
@@ -949,10 +989,23 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             }
             // Use `sessionDidChange()` for telemetry updates (`linkDidChange()` aborts in-flight ops).
             adapter.sessionDidChange()
+            refreshAdmissionRevision()
         }
     }
 
-    private func syncTelemetry(from status: CameraStatus) {
+    private func refreshAdmissionRevision() {
+        let fp = AdmissionFingerprint(adapter.current)
+        if fp != lastObservedAdmissionFingerprint {
+            lastObservedAdmissionFingerprint = fp
+            admissionRevision &+= 1
+        }
+    }
+
+    private func syncTelemetry(
+        from status: CameraStatus,
+        isBatteryUpdate: Bool,
+        at currentNow: MonotonicInstant
+    ) {
         let recording: RecordingState
         if !status.recordingReported {
             recording = .unknown
@@ -963,6 +1016,25 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         }
 
         let battery: Int? = (0...100).contains(status.batteryPercent) ? status.batteryPercent : nil
+        let milliVolts: Int? = status.batteryMilliVolts > 0 ? status.batteryMilliVolts : nil
+        let estimatedMinutes: Int?
+        if isBatteryUpdate {
+            lastBatteryFrameAt = currentNow
+            estimatedMinutes = batteryDrainEstimator.recordSample(
+                percent: battery,
+                isCharging: status.chargingReading,
+                at: currentNow
+            )
+        } else if let lastBattAt = lastBatteryFrameAt,
+            (currentNow - lastBattAt) >= .seconds(180)
+        {
+            // Expire stale ETA if battery frames stopped arriving for 3+ minutes.
+            batteryDrainEstimator.reset()
+            estimatedMinutes = nil
+        } else {
+            estimatedMinutes = telemetry.batteryEstimatedMinutesRemaining
+        }
+        let remainSec: Int? = status.recordRemainingSec > 0 ? status.recordRemainingSec : nil
 
         let storageFree: Int?
         let storageTotal: Int?
@@ -996,8 +1068,11 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             recording: recording,
             batteryPercent: battery,
             isCharging: status.chargingReading,
+            batteryMilliVolts: milliVolts,
+            batteryEstimatedMinutesRemaining: estimatedMinutes,
             storageFreeMB: storageFree,
             storageTotalMB: storageTotal,
+            recordRemainingSeconds: remainSec,
             firmware: status.firmware ?? telemetry.firmware
         )
         let previousRecording = telemetry.recording
