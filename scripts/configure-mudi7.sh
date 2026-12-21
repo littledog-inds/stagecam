@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Applies or verifies the Multicam "SHOW" Wi-Fi profile on a GL.iNet Mudi 7 (GL-E5800).
+# Applies or verifies the StageCam "SHOW" Wi-Fi profile on a GL.iNet Mudi 7 (GL-E5800).
 # No passwords are stored in this script; SSH prompts on /dev/tty and the Wi-Fi key is either
 # kept as-is (--keep-key) or prompted securely (read -rs) and sent over encrypted SSH stdin
 # (never in local or remote argv/ps).

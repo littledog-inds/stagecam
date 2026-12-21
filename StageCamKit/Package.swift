@@ -1,7 +1,7 @@
 // swift-tools-version: 6.0
 import PackageDescription
 
-// MulticamKit: all app logic for the Multicam controller/camera app. The Xcode app target is a
+// StageCamKit: all app logic for the StageCam controller/camera app. The Xcode app target is a
 // thin shell over this package, so the logic builds and tests headless with `swift test`.
 //
 // The OpenCine pin. This line is the single source of truth: OpenCinePin.revision (Swift) and
@@ -11,19 +11,19 @@ import PackageDescription
 let openCineRevision = "936570cc38416701be5669f7d33c838b574d478f"
 
 let package = Package(
-    name: "MulticamKit",
+    name: "StageCamKit",
     // iOS 26 is the app's target (iPad mini 5's last release). macOS is listed only so that
     // `swift test` can run on the Mac; no macOS app ships.
     platforms: [.iOS("26.0"), .macOS(.v14)],
     products: [
-        .library(name: "MulticamKit", targets: ["MulticamKit"]),
+        .library(name: "StageCamKit", targets: ["StageCamKit"]),
     ],
     dependencies: [
         .package(url: "https://github.com/erik-sutton95/OpenCine.git", revision: openCineRevision),
     ],
     targets: [
         .target(
-            name: "MulticamKit",
+            name: "StageCamKit",
             dependencies: [
                 .product(name: "OpenCineCore", package: "OpenCine"),
                 .product(name: "OpenCineMulticam", package: "OpenCine"),
@@ -34,8 +34,8 @@ let package = Package(
             swiftSettings: [.swiftLanguageMode(.v6)]
         ),
         .testTarget(
-            name: "MulticamKitTests",
-            dependencies: ["MulticamKit"],
+            name: "StageCamKitTests",
+            dependencies: ["StageCamKit"],
             swiftSettings: [.swiftLanguageMode(.v6)]
         ),
     ]

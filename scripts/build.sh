@@ -5,7 +5,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-common=(-project Multicam.xcodeproj -scheme Multicam)
+common=(-project StageCam.xcodeproj -scheme StageCam)
 
 echo "== Resolve packages"
 xcodebuild "${common[@]}" -resolvePackageDependencies -quiet

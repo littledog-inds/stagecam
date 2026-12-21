@@ -3,7 +3,7 @@ import OpenCineCore
 import OpenCineDJI
 import OpenCineMulticam
 import Testing
-@testable import MulticamKit
+@testable import StageCamKit
 
 @MainActor
 private final class GroupTestHandle: DJIDatalinkHandle {

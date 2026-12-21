@@ -1,4 +1,4 @@
-import MulticamKit
+import StageCamKit
 import SwiftUI
 
 /// Dark auditorium Preferences sheet: show Wi-Fi, battery alerts, keep-awake, mosaic layout,

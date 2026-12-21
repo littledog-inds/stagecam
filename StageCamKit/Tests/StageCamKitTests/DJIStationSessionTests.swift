@@ -2,7 +2,7 @@ import Foundation
 import OpenCineCore
 import OpenCineDJI
 import Testing
-@testable import MulticamKit
+@testable import StageCamKit
 
 @MainActor
 private final class FakeDatalinkHandle: DJIDatalinkHandle {

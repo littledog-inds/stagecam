@@ -2,7 +2,7 @@
 //
 // DEVELOPMENT_TEAM: your 10-character Team ID, from developer.apple.com > Account > Membership,
 // or Xcode > Settings > Accounts > (your Apple ID) > the team.
-// BUNDLE_ID_PREFIX: a reverse-DNS prefix you control; the app's ID becomes <prefix>.multicam.
+// BUNDLE_ID_PREFIX: a reverse-DNS prefix you control; the app's ID becomes <prefix>.stagecam.
 // Bundle IDs are unique across all Apple developers, so pick something personal.
 
 DEVELOPMENT_TEAM = ABCDE12345

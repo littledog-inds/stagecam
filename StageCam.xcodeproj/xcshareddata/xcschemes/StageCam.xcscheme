@@ -15,9 +15,9 @@
             <BuildableReference
                BuildableIdentifier = "primary"
                BlueprintIdentifier = "4D1C0A000000000000000101"
-               BuildableName = "Multicam.app"
-               BlueprintName = "Multicam"
-               ReferencedContainer = "container:Multicam.xcodeproj">
+               BuildableName = "StageCam.app"
+               BlueprintName = "StageCam"
+               ReferencedContainer = "container:StageCam.xcodeproj">
             </BuildableReference>
          </BuildActionEntry>
       </BuildActionEntries>
@@ -32,10 +32,10 @@
             skipped = "NO">
             <BuildableReference
                BuildableIdentifier = "primary"
-               BlueprintIdentifier = "MulticamKitTests"
-               BuildableName = "MulticamKitTests"
-               BlueprintName = "MulticamKitTests"
-               ReferencedContainer = "container:MulticamKit">
+               BlueprintIdentifier = "StageCamKitTests"
+               BuildableName = "StageCamKitTests"
+               BlueprintName = "StageCamKitTests"
+               ReferencedContainer = "container:StageCamKit">
             </BuildableReference>
          </TestableReference>
       </Testables>
@@ -55,9 +55,9 @@
          <BuildableReference
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "4D1C0A000000000000000101"
-            BuildableName = "Multicam.app"
-            BlueprintName = "Multicam"
-            ReferencedContainer = "container:Multicam.xcodeproj">
+            BuildableName = "StageCam.app"
+            BlueprintName = "StageCam"
+            ReferencedContainer = "container:StageCam.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>
    </LaunchAction>
@@ -72,9 +72,9 @@
          <BuildableReference
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "4D1C0A000000000000000101"
-            BuildableName = "Multicam.app"
-            BlueprintName = "Multicam"
-            ReferencedContainer = "container:Multicam.xcodeproj">
+            BuildableName = "StageCam.app"
+            BlueprintName = "StageCam"
+            ReferencedContainer = "container:StageCam.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>
    </ProfileAction>

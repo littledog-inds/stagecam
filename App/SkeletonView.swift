@@ -1,4 +1,4 @@
-import MulticamKit
+import StageCamKit
 import SwiftUI
 
 /// Chunk 1 placeholder: shows the device role, the OpenCine pin and the linked-module probes.
