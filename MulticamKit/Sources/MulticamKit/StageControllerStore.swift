@@ -14,6 +14,7 @@ public final class StageControllerStore {
     public private(set) var discoveredCameras: [DJIDiscoveredCamera] = []
     public private(set) var isScanningBLE = false
     public private(set) var commissioningStatus: String?
+    public private(set) var restoringCameraIDs: Set<UUID> = []
     public private(set) var lastError: String?
 
     @ObservationIgnored private let transport: any DJIStationTransport
@@ -48,6 +49,10 @@ public final class StageControllerStore {
 
     public var isCommissioning: Bool {
         commissioningStatus != nil
+    }
+
+    public func isRestoringCamera(_ id: UUID) -> Bool {
+        restoringCameraIDs.contains(id)
     }
 
     public var orderedSessions: [DJIStationSession] {
@@ -150,10 +155,14 @@ public final class StageControllerStore {
 
         stopBLEScan()
         lastError = nil
-        commissioningStatus = "Connecting to \(discovered.name) over Bluetooth…"
+        commissioningStatus = "Pairing with \(discovered.name) over Bluetooth — tap Accept on the camera screen if prompted…"
         defer { commissioningStatus = nil }
 
-        let ssid = kit.showNetworkSSID
+        let ssid = kit.showNetworkSSID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !ssid.isEmpty else {
+            lastError = "Configure your Show Wi-Fi network name (SSID) first."
+            return nil
+        }
         let password: String
         do {
             password = try loadShowNetworkPassword() ?? ""
@@ -163,6 +172,10 @@ public final class StageControllerStore {
         }
 
         let existingMatch = kit.cameras.first(where: { $0.bleIdentifier == discovered.id })
+        if let existingMatch, restoringCameraIDs.contains(existingMatch.id) {
+            lastError = "\(existingMatch.nickname) is currently restoring its Wi-Fi AP."
+            return nil
+        }
         let excludedHosts = claimedHosts(excludingCameraID: existingMatch?.id)
 
         do {
@@ -215,7 +228,8 @@ public final class StageControllerStore {
 
             upsertCamera(saved, replaceSession: existingMatch != nil)
             if let session = sessions[saved.id] {
-                await session.connect(explicitHost: result.verifiedHost)
+                // Initial commissioning just ran BLE join; never trigger a second BLE join if LAN lags.
+                await session.connect(explicitHost: result.verifiedHost, allowBLEFallback: false)
                 let connected = session.linkStatus.isConnected
                 if !connected, let err = session.lastError {
                     lastError = err
@@ -271,7 +285,7 @@ public final class StageControllerStore {
         }
         upsertCamera(saved, replaceSession: existingMatch != nil)
         if let session = sessions[saved.id] {
-            await session.connect(explicitHost: trimmedHost)
+            await session.connect(explicitHost: trimmedHost, allowBLEFallback: false)
             let connected = session.linkStatus.isConnected
             if !connected, let err = session.lastError {
                 lastError = err
@@ -283,6 +297,8 @@ public final class StageControllerStore {
     }
 
     /// Edits an existing camera's nickname, role, and optional manual IP without re-commissioning.
+    /// Clears hardware-verified evidence when an identity-free camera changes host so an untested
+    /// camera body is never treated as verified.
     @discardableResult
     public func updateCamera(
         _ id: UUID,
@@ -290,8 +306,13 @@ public final class StageControllerStore {
         role: String,
         host: String?
     ) -> Bool {
+        guard !restoringCameraIDs.contains(id) else {
+            lastError = "Wait for AP restoration to finish before editing this camera."
+            return false
+        }
         guard let idx = kit.cameras.firstIndex(where: { $0.id == id }) else { return false }
-        var updated = kit.cameras[idx]
+        let previous = kit.cameras[idx]
+        var updated = previous
         let cleanName = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleanName.isEmpty {
             updated.nickname = cleanName
@@ -308,15 +329,26 @@ public final class StageControllerStore {
                 }
                 updated.lastKnownHost = trimmed
             }
+            if updated.stationIdentity == nil && updated.lastKnownHost != previous.lastKnownHost {
+                updated.capabilities = [:]
+                updated.lastTestedAt = nil
+            }
         }
         kit.cameras[idx] = updated
+        guard persistKit() else {
+            kit.cameras[idx] = previous
+            return false
+        }
         sessions[id]?.applyMetadataUpdate(updated)
-        persistKit()
         lastError = nil
         return true
     }
 
     public func connectCamera(_ id: UUID) async {
+        guard !restoringCameraIDs.contains(id) else {
+            lastError = "Wait for AP restoration to finish before connecting."
+            return
+        }
         await sessions[id]?.connect()
     }
 
@@ -329,7 +361,14 @@ public final class StageControllerStore {
     /// if restoration fails so the operator keeps its Bluetooth identifier to retry or remove anyway.
     @discardableResult
     public func removeCamera(_ id: UUID, restoreAccessPoint: Bool = false) async -> Bool {
+        guard !restoringCameraIDs.contains(id) else {
+            lastError = "AP restoration is already in progress for this camera."
+            return false
+        }
         guard let saved = kit.cameras.first(where: { $0.id == id }) else { return false }
+        restoringCameraIDs.insert(id)
+        defer { restoringCameraIDs.remove(id) }
+
         sessions[id]?.disconnect()
 
         if restoreAccessPoint, let bleID = saved.bleIdentifier {
@@ -344,21 +383,34 @@ public final class StageControllerStore {
             }
         }
 
-        sessions.removeValue(forKey: id)
+        // Disconnect again in case anything raced before removal.
+        sessions[id]?.disconnect()
+        let previousCameras = kit.cameras
         kit.cameras.removeAll { $0.id == id }
-        persistKit()
+        guard persistKit() else {
+            kit.cameras = previousCameras
+            return false
+        }
+        sessions.removeValue(forKey: id)
         lastError = nil
         return true
     }
 
     @discardableResult
     public func restoreAccessPoint(for id: UUID) async -> Bool {
+        guard !restoringCameraIDs.contains(id) else {
+            lastError = "AP restoration is already in progress for this camera."
+            return false
+        }
         guard let saved = kit.cameras.first(where: { $0.id == id }),
             let bleID = saved.bleIdentifier
         else {
             lastError = "Camera has no saved Bluetooth identifier for AP restore."
             return false
         }
+        restoringCameraIDs.insert(id)
+        defer { restoringCameraIDs.remove(id) }
+
         sessions[id]?.disconnect()
         let ok = await transport.restoreAccessPoint(
             bleIdentifier: bleID,
@@ -393,6 +445,13 @@ public final class StageControllerStore {
             camera: saved,
             transport: transport,
             claimedHosts: { [weak self] in self?.claimedHosts(excludingCameraID: saved.id) ?? [] },
+            showNetworkCredentials: { [weak self] in
+                guard let self else { return nil }
+                let ssid = self.kit.showNetworkSSID.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !ssid.isEmpty else { return nil }
+                let password = try self.loadShowNetworkPassword() ?? ""
+                return (ssid: ssid, password: password)
+            },
             onCameraUpdated: { [weak self] updated in
                 guard let self else { return }
                 if let idx = self.kit.cameras.firstIndex(where: { $0.id == updated.id }) {
@@ -414,11 +473,14 @@ public final class StageControllerStore {
         return hosts
     }
 
-    private func persistKit() {
+    @discardableResult
+    private func persistKit() -> Bool {
         do {
             try persistence.save(kit)
+            return true
         } catch {
             lastError = "Failed to save kit: \(error.localizedDescription)"
+            return false
         }
     }
 

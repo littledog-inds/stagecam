@@ -27,6 +27,11 @@ struct ControllerView: View {
         store.orderedSessions.filter { $0.linkStatus.isConnected }.count
     }
 
+    private var displayNetworkName: String {
+        let trimmed = store.kit.showNetworkSSID.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "Set Show Wi-Fi" : trimmed
+    }
+
     var body: some View {
         NavigationStack {
             ZStack {
@@ -68,7 +73,7 @@ struct ControllerView: View {
                     Button {
                         showingNetworkSheet = true
                     } label: {
-                        Label(store.kit.showNetworkSSID, systemImage: store.localStationIP != nil ? "wifi" : "wifi.slash")
+                        Label(displayNetworkName, systemImage: store.localStationIP != nil ? "wifi" : "wifi.slash")
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
@@ -106,7 +111,7 @@ struct ControllerView: View {
             HStack(spacing: 6) {
                 Image(systemName: store.localStationIP != nil ? "wifi" : "wifi.slash")
                     .foregroundStyle(store.localStationIP != nil ? .green : .orange)
-                Text(store.kit.showNetworkSSID)
+                Text(displayNetworkName)
                     .font(.caption.weight(.semibold))
                 if let ip = store.localStationIP {
                     Text(ip)
@@ -154,7 +159,7 @@ struct ControllerView: View {
                 .foregroundStyle(.secondary)
             Text("No cameras in show kit")
                 .font(.headline)
-            Text("Tap + to join Pocket 4P, Pocket 3, or Osmo Nano to \(store.kit.showNetworkSSID) over Bluetooth, or add by IP.")
+            Text("Tap + to join DJI cameras to your show Wi-Fi over Bluetooth, or add one by IP.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -174,12 +179,14 @@ private struct WoodstockCameraTile: View {
     let onShowWireLog: () -> Void
 
     @State private var confirmStop = false
+    @State private var stopTargetToken: (connection: UInt64, recording: UInt64)?
     @State private var confirmRestoreAP = false
     @State private var confirmRemove = false
 
     private var isRecording: Bool { session.telemetry.recording.isConfirmedRecording }
     private var isStopped: Bool { session.telemetry.recording.isConfirmedStopped }
-    private var isBusy: Bool { session.isCommandInFlight || session.isTestingCapabilities }
+    private var isRestoring: Bool { store.isRestoringCamera(session.cameraID) }
+    private var isBusy: Bool { session.isCommandInFlight || session.isTestingCapabilities || isRestoring }
 
     private var frameBorderColor: Color {
         if isRecording { return .red }
@@ -199,12 +206,19 @@ private struct WoodstockCameraTile: View {
                             .font(.subheadline.weight(.semibold))
                             .lineLimit(1)
                         if !session.camera.isHardwareVerified {
-                            Text("Unverified")
-                                .font(.system(size: 10, weight: .semibold))
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(Color.orange.opacity(0.20), in: Capsule())
-                                .foregroundStyle(.orange)
+                            Button {
+                                Task { await session.runCapabilityTest() }
+                            } label: {
+                                Text(session.isTestingCapabilities ? "Testing…" : "Unverified")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.orange.opacity(0.22), in: Capsule())
+                                    .foregroundStyle(.orange)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(!session.linkStatus.isConnected || !isStopped || isBusy)
+                            .accessibilityLabel("Verify \(session.camera.nickname) with 3 second test")
                         }
                     }
                     Text([session.camera.role, session.camera.modelName].filter { !$0.isEmpty }.joined(separator: " · "))
@@ -217,6 +231,7 @@ private struct WoodstockCameraTile: View {
                     Button { onEdit() } label: {
                         Label("Edit Name / Role / IP", systemImage: "pencil")
                     }
+                    .disabled(isRestoring)
                     Button {
                         Task { await session.runCapabilityTest() }
                     } label: {
@@ -231,23 +246,26 @@ private struct WoodstockCameraTile: View {
                     Divider()
 
                     if session.linkStatus.isConnected || session.linkStatus.isAttemptingConnection {
-                        Button { session.disconnect() } label: {
+                        Button { store.disconnectCamera(session.cameraID) } label: {
                             Label("Disconnect (Keeps Recording)", systemImage: "bolt.slash")
                         }
                     } else {
-                        Button { Task { await session.connect() } } label: {
+                        Button { Task { await store.connectCamera(session.cameraID) } } label: {
                             Label("Connect", systemImage: "bolt.fill")
                         }
+                        .disabled(isRestoring)
                     }
 
                     if session.camera.bleIdentifier != nil {
                         Button(role: .destructive) { confirmRestoreAP = true } label: {
                             Label("Restore Camera Wi-Fi AP", systemImage: "wifi.exclamationmark")
                         }
+                        .disabled(isRestoring)
                     }
                     Button(role: .destructive) { confirmRemove = true } label: {
                         Label("Remove from Kit", systemImage: "trash")
                     }
+                    .disabled(isRestoring)
                 } label: {
                     Image(systemName: "ellipsis.circle")
                         .font(.title3)
@@ -301,9 +319,34 @@ private struct WoodstockCameraTile: View {
             titleVisibility: .visible
         ) {
             Button("Stop Recording", role: .destructive) {
+                guard let token = stopTargetToken,
+                    token.connection == session.connectionGeneration,
+                    token.recording == session.recordingEpoch,
+                    isRecording
+                else {
+                    stopTargetToken = nil
+                    return
+                }
+                stopTargetToken = nil
                 Task { await session.stopRecording() }
             }
-            Button("Keep Recording", role: .cancel) {}
+            Button("Keep Recording", role: .cancel) {
+                stopTargetToken = nil
+            }
+        }
+        .onChange(of: session.telemetry.recording) { _, newValue in
+            if !newValue.isConfirmedRecording {
+                confirmStop = false
+                stopTargetToken = nil
+            }
+        }
+        .onChange(of: session.connectionGeneration) { _, _ in
+            confirmStop = false
+            stopTargetToken = nil
+        }
+        .onChange(of: session.recordingEpoch) { _, _ in
+            confirmStop = false
+            stopTargetToken = nil
         }
         .confirmationDialog(
             "Return \(session.camera.nickname) to its own Wi-Fi AP?",
@@ -315,7 +358,7 @@ private struct WoodstockCameraTile: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Disconnects from \(store.kit.showNetworkSSID) so DJI Mimo can connect directly. Active recording is never stopped.")
+            Text("Disconnects from your show Wi-Fi so DJI Mimo can connect directly. Active recording is never stopped.")
         }
         .confirmationDialog(
             "Remove \(session.camera.nickname) from show kit?",
@@ -446,6 +489,10 @@ private struct WoodstockCameraTile: View {
             HStack(spacing: 10) {
                 if isRecording {
                     Button {
+                        stopTargetToken = (
+                            connection: session.connectionGeneration,
+                            recording: session.recordingEpoch
+                        )
                         confirmStop = true
                     } label: {
                         Label(
@@ -503,14 +550,15 @@ private struct WoodstockCameraTile: View {
 
         case .disconnected:
             Button {
-                Task { await session.connect() }
+                Task { await store.connectCamera(session.cameraID) }
             } label: {
-                Label("Connect", systemImage: "bolt.fill")
+                Label(isRestoring ? "Restoring AP…" : "Connect", systemImage: "bolt.fill")
                     .font(.subheadline.weight(.semibold))
                     .frame(maxWidth: .infinity, minHeight: 46)
             }
             .buttonStyle(.borderedProminent)
             .tint(.blue)
+            .disabled(isRestoring)
             .accessibilityLabel("Connect \(session.camera.nickname)")
         }
     }
@@ -573,8 +621,8 @@ private struct ShowNetworkSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("Mudi 7 Show Network") {
-                    TextField("SSID", text: $ssid)
+                Section {
+                    TextField("Wi-Fi Network Name (SSID)", text: $ssid)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                     HStack {
@@ -600,6 +648,10 @@ private struct ShowNetworkSheet: View {
                         .buttonStyle(.plain)
                         .accessibilityLabel(showPassword ? "Hide password" : "Show password")
                     }
+                } header: {
+                    Text("Show Wi-Fi Network")
+                } footer: {
+                    Text("Works with any 5 GHz Wi-Fi router or travel router (channel 149–165 recommended for Osmo Nano; AP isolation and 802.11k/v off).")
                 }
                 if let keychainReadError {
                     Section {
@@ -662,6 +714,7 @@ private struct AddDJICameraSheet: View {
     @State private var nickname = ""
     @State private var selectedRole = "Wide"
     @State private var customRole = ""
+    @State private var roleEdited = false
     @State private var manualIP = ""
     @State private var manualModel = "Osmo Pocket 4 Pro"
 
@@ -671,11 +724,26 @@ private struct AddDJICameraSheet: View {
         selectedRole == "Custom…" ? customRole : selectedRole
     }
 
+    private func submittedRole(forExistingBLE bleID: UUID) -> String {
+        if !roleEdited, store.kit.cameras.contains(where: { $0.bleIdentifier == bleID }) {
+            return ""
+        }
+        return resolvedRole
+    }
+
+    private func submittedRole(forExistingHost host: String) -> String {
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !roleEdited, store.kit.cameras.contains(where: { $0.lastKnownHost == trimmed }) {
+            return ""
+        }
+        return resolvedRole
+    }
+
     var body: some View {
         NavigationStack {
             Form {
                 if let status = store.commissioningStatus {
-                    Section("Joining \(store.kit.showNetworkSSID)") {
+                    Section("Joining \(store.kit.showNetworkSSID.isEmpty ? "Show Wi-Fi" : store.kit.showNetworkSSID)") {
                         HStack(spacing: 10) {
                             ProgressView()
                             Text(status)
@@ -697,8 +765,10 @@ private struct AddDJICameraSheet: View {
                     Picker("Role", selection: $selectedRole) {
                         ForEach(recitalRolePresets, id: \.self) { Text($0).tag($0) }
                     }
+                    .onChange(of: selectedRole) { _, _ in roleEdited = true }
                     if selectedRole == "Custom…" {
                         TextField("Custom role", text: $customRole)
+                            .onChange(of: customRole) { _, _ in roleEdited = true }
                     }
                 }
                 .disabled(store.isCommissioning)
@@ -727,7 +797,7 @@ private struct AddDJICameraSheet: View {
                                 if let outcome = await store.addCameraByCommissioning(
                                     camera,
                                     nickname: nickname,
-                                    role: resolvedRole
+                                    role: submittedRole(forExistingBLE: camera.id)
                                 ), outcome.connected {
                                     dismiss()
                                 }
@@ -748,7 +818,7 @@ private struct AddDJICameraSheet: View {
                     Text("Force-close DJI Mimo and OpenPocketCine on all nearby devices. Approve any pairing prompt on the camera screen.")
                 }
 
-                Section("Manual IP Fallback (Already on \(store.kit.showNetworkSSID))") {
+                Section("Manual IP Fallback (Already on Show Wi-Fi)") {
                     Picker("Model", selection: $manualModel) {
                         ForEach(modelOptions, id: \.self) { Text($0).tag($0) }
                     }
@@ -759,7 +829,7 @@ private struct AddDJICameraSheet: View {
                             if let outcome = await store.addCameraByManualIP(
                                 host: manualIP,
                                 nickname: nickname,
-                                role: resolvedRole,
+                                role: submittedRole(forExistingHost: manualIP),
                                 modelName: manualModel
                             ), outcome.connected {
                                 dismiss()
@@ -797,6 +867,7 @@ private struct EditCameraSheet: View {
     @State private var selectedRole = "Wide"
     @State private var customRole = ""
     @State private var host = ""
+    @State private var initialHost = ""
 
     private var resolvedRole: String {
         selectedRole == "Custom…" ? customRole : selectedRole
@@ -829,11 +900,13 @@ private struct EditCameraSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
+                        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let hostUpdate: String? = trimmedHost == initialHost ? nil : trimmedHost
                         if store.updateCamera(
                             camera.id,
                             nickname: nickname,
                             role: resolvedRole,
-                            host: host
+                            host: hostUpdate
                         ) {
                             dismiss()
                         }
@@ -842,7 +915,9 @@ private struct EditCameraSheet: View {
             }
             .onAppear {
                 nickname = camera.nickname
-                host = camera.lastKnownHost ?? ""
+                let currentHost = camera.lastKnownHost ?? ""
+                host = currentHost
+                initialHost = currentHost
                 if recitalRolePresets.contains(camera.role) && camera.role != "Custom…" {
                     selectedRole = camera.role
                 } else if camera.role.isEmpty {

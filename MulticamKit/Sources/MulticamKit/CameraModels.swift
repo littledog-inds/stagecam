@@ -260,7 +260,7 @@ public struct ShowKit: Codable, Equatable, Hashable, Sendable {
     public var showNetworkSSID: String
     public var cameras: [KitCamera]
 
-    public init(showNetworkSSID: String = "SHOW", cameras: [KitCamera] = []) {
+    public init(showNetworkSSID: String = "", cameras: [KitCamera] = []) {
         self.showNetworkSSID = showNetworkSSID
         self.cameras = cameras
     }

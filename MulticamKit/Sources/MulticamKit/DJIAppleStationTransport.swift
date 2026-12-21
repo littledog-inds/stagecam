@@ -264,7 +264,7 @@ public final class DJIAppleStationTransport: DJIStationTransport {
         )
 
         // OpenCine's `StationJoin` returns `.joined` directly on a normal `[0, 0]` reply without
-        // invoking `verifyOnNetwork`; wait for Mudi 7 DHCP and verify the camera's `07/07` LAN
+        // invoking `verifyOnNetwork`; wait for router DHCP and verify the camera's `07/07` LAN
         // identity so we capture the exact IP for this body without failing a completed join on
         // transient Wi-Fi bounces.
         if outcome == .joined, verifiedHost == nil {

@@ -29,7 +29,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         public init(
             readbackTimeout: Duration = .seconds(6),
             wireTimeout: Duration = .seconds(5),
-            retransmitDelay: Duration = .milliseconds(300),
+            retransmitDelay: Duration = .milliseconds(1200),
             keepaliveInterval: Duration = .seconds(1),
             staleLinkTimeout: Duration = .seconds(10),
             reconnectDelays: [Duration] = [.seconds(1), .seconds(2), .seconds(4), .seconds(8)],
@@ -59,9 +59,14 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     public private(set) var commandLog: [CommandTimingEntry] = []
     public private(set) var isCommandInFlight = false
     public private(set) var isTestingCapabilities = false
+    /// Monotonic token bumped on each connection lifecycle change; used to bind Stop dialogs.
+    public private(set) var connectionGeneration: UInt64 = 0
+    /// Monotonic token bumped each time the camera enters a new recording take.
+    public private(set) var recordingEpoch: UInt64 = 0
 
     @ObservationIgnored private let transport: any DJIStationTransport
     @ObservationIgnored private let claimedHosts: @MainActor () -> Set<String>
+    @ObservationIgnored private let showNetworkCredentials: @MainActor () throws -> (ssid: String, password: String)?
     @ObservationIgnored private let onCameraUpdated: @MainActor (KitCamera) -> Void
     @ObservationIgnored private let timing: TimingPolicy
     @ObservationIgnored private let now: @Sendable () -> MonotonicInstant
@@ -72,6 +77,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     @ObservationIgnored private var datalink: (any DJIDatalinkHandle)?
     @ObservationIgnored private var controlPort: PortBridge!
     @ObservationIgnored public private(set) var adapter: DJICameraSessionAdapter!
+    @ObservationIgnored private var activeConnectTask: Task<Void, Never>?
     @ObservationIgnored private var keepaliveTask: Task<Void, Never>?
     @ObservationIgnored private var reconnectTask: Task<Void, Never>?
     @ObservationIgnored private var retransmitTask: Task<Void, Never>?
@@ -83,6 +89,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
 
     // 1 Hz throughput & latency sampling state (not observed directly).
     @ObservationIgnored private var lastMetricDatagrams = 0
+    @ObservationIgnored private var lastMetricErrors = 0
+    @ObservationIgnored private var lastSampleInstant: MonotonicInstant?
     @ObservationIgnored private var receivedBytesSinceLastTick = 0
     @ObservationIgnored private var lastCommandRTTMs: Int?
 
@@ -102,6 +110,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         camera: KitCamera,
         transport: any DJIStationTransport,
         claimedHosts: @escaping @MainActor () -> Set<String> = { [] },
+        showNetworkCredentials: @escaping @MainActor () throws -> (ssid: String, password: String)? = { nil },
         onCameraUpdated: @escaping @MainActor (KitCamera) -> Void = { _ in },
         timing: TimingPolicy = TimingPolicy(),
         now: @escaping @Sendable () -> MonotonicInstant = MonotonicInstant.now,
@@ -113,6 +122,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         self.camera = camera
         self.transport = transport
         self.claimedHosts = claimedHosts
+        self.showNetworkCredentials = showNetworkCredentials
         self.onCameraUpdated = onCameraUpdated
         self.timing = timing
         self.now = now
@@ -141,30 +151,118 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         )
     }
 
-    /// Connects to the camera over the `SHOW` station network, trying `explicitHost` / `lastKnownHost`
-    /// first (when unclaimed by a sibling). Identity-verified cameras fall back to subnet discovery
-    /// on DHCP IP change; identity-free manual-IP cameras stay restricted to their configured host.
+    /// Connects to the camera over the configured show Wi-Fi network, trying `explicitHost` /
+    /// `lastKnownHost` (and verified subnet discovery when `stationIdentity` is known) first.
+    /// If the iPad is on Wi-Fi and the camera is unreachable on LAN (e.g. after a camera power
+    /// cycle reverts DJI cameras to AP mode) and a saved `bleIdentifier` + show Wi-Fi SSID are
+    /// available, automatically shifts it back onto the show Wi-Fi over Bluetooth.
     public func connect(explicitHost: String? = nil) async {
+        await connect(explicitHost: explicitHost, allowBLEFallback: true)
+    }
+
+    /// Connects with explicit control over whether a LAN failure may fall back to Bluetooth
+    /// station commissioning (disabled immediately after initial BLE commissioning).
+    public func connect(explicitHost: String?, allowBLEFallback: Bool) async {
+        activeConnectTask?.cancel()
+        activeConnectTask = nil
         reconnectTask?.cancel()
         reconnectTask = nil
         intentionallyDisconnected = false
         lastError = nil
         commandStatusMessage = nil
         generation += 1
+        connectionGeneration &+= 1
         let myGen = generation
 
         teardownDatalink(resetRecordingToUnknown: true)
-        linkStatus = .connecting(phase: "Looking for camera on show network")
+        linkStatus = .connecting(phase: "Looking for camera on show Wi-Fi…")
         controlPort.link = .connecting(.negotiating)
         adapter.linkDidChange()
-        log("connect start preferred=\(explicitHost ?? camera.lastKnownHost ?? "none") hasIdentity=\(camera.stationIdentity != nil)")
+        log("connect start preferred=\(explicitHost ?? camera.lastKnownHost ?? "none") hasIdentity=\(camera.stationIdentity != nil) hasBLE=\(camera.bleIdentifier != nil) allowBLE=\(allowBLEFallback)")
 
-        do {
-            let (host, handle) = try await openVerifiedDatalink(
-                preferred: explicitHost ?? camera.lastKnownHost,
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.runConnect(
+                explicitHost: explicitHost,
+                allowBLEFallback: allowBLEFallback,
                 generation: myGen
             )
-            guard generation == myGen, !intentionallyDisconnected else {
+            if self.generation == myGen {
+                self.activeConnectTask = nil
+            }
+        }
+        activeConnectTask = task
+        await task.value
+    }
+
+    private func runConnect(
+        explicitHost: String?,
+        allowBLEFallback: Bool,
+        generation myGen: Int
+    ) async {
+        do {
+            let (host, handle): (String, any DJIDatalinkHandle)
+            do {
+                (host, handle) = try await openVerifiedDatalink(
+                    preferred: explicitHost ?? camera.lastKnownHost,
+                    generation: myGen
+                )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let lanError {
+                guard allowBLEFallback,
+                    generation == myGen,
+                    !intentionallyDisconnected,
+                    let bleID = camera.bleIdentifier
+                else {
+                    throw lanError
+                }
+
+                // Do not reconfigure a camera over Bluetooth if the iPad itself has no Wi-Fi LAN.
+                guard transport.localStationAddress() != nil else {
+                    throw DJIStationError.noLocalStationNetwork
+                }
+
+                // Propagate Keychain read failures instead of silently sending an empty password.
+                guard let creds = try showNetworkCredentials(), !creds.ssid.isEmpty else {
+                    throw lanError
+                }
+
+                // Camera is likely back in AP mode after a power cycle; shift it onto show Wi-Fi via BLE.
+                log("LAN connect failed (\(lanError.localizedDescription)); shifting camera onto \(creds.ssid) via Bluetooth")
+                linkStatus = .connecting(phase: "Connecting over Bluetooth to join \(creds.ssid) — tap Accept on camera if prompted…")
+                let discovered = DJIDiscoveredCamera(
+                    id: bleID,
+                    name: camera.bleAdvertisedName ?? camera.modelName,
+                    modelName: camera.modelName,
+                    modelId: camera.modelId
+                )
+                let result = try await transport.commissionToStation(
+                    camera: discovered,
+                    ssid: creds.ssid,
+                    password: creds.password,
+                    excludingHosts: claimedHosts(),
+                    progress: { [weak self] step in
+                        guard let self, self.generation == myGen else { return }
+                        self.linkStatus = .connecting(phase: step)
+                    }
+                )
+                guard !Task.isCancelled, generation == myGen, !intentionallyDisconnected else {
+                    throw CancellationError()
+                }
+                if !result.stationIdentity.isEmpty {
+                    camera.stationIdentity = result.stationIdentity
+                }
+                if let verifiedHost = result.verifiedHost {
+                    camera.lastKnownHost = verifiedHost
+                }
+                onCameraUpdated(camera)
+                (host, handle) = try await openVerifiedDatalink(
+                    preferred: result.verifiedHost ?? camera.lastKnownHost,
+                    generation: myGen
+                )
+            }
+            guard !Task.isCancelled, generation == myGen, !intentionallyDisconnected else {
                 handle.close()
                 return
             }
@@ -189,10 +287,13 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         }
     }
 
-    /// Disconnects the local datalink (or cancels an active reconnect) without ever sending stop.
+    /// Disconnects the local datalink (or cancels an active connect/reconnect) without ever sending stop.
     public func disconnect() {
         intentionallyDisconnected = true
         generation += 1
+        connectionGeneration &+= 1
+        activeConnectTask?.cancel()
+        activeConnectTask = nil
         reconnectTask?.cancel()
         reconnectTask = nil
         teardownDatalink(resetRecordingToUnknown: true)
@@ -351,10 +452,14 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
 
     private func adoptDatalink(_ handle: any DJIDatalinkHandle, host: String, generation myGen: Int) {
         datalink = handle
+        connectionGeneration &+= 1
         let currentNow = now()
         lastFrameReceivedAt = currentNow
         lastRecordingStatusAt = nil
-        lastMetricDatagrams = handle.metricsSnapshot().receivedDatagrams
+        let initialMetrics = handle.metricsSnapshot()
+        lastMetricDatagrams = initialMetrics.receivedDatagrams
+        lastMetricErrors = initialMetrics.receiveErrors
+        lastSampleInstant = currentNow
         receivedBytesSinceLastTick = 0
         lastError = nil
         commandStatusMessage = nil
@@ -500,16 +605,38 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
 
     private func sampleLinkMetrics(handle: any DJIDatalinkHandle) {
         let raw = handle.metricsSnapshot()
-        let deltaDatagrams = max(0, raw.receivedDatagrams - lastMetricDatagrams)
-        lastMetricDatagrams = raw.receivedDatagrams
+        let currentNow = now()
 
-        let intervalSeconds = max(
-            0.1,
-            Double(timing.keepaliveInterval.components.seconds)
-                + (Double(timing.keepaliveInterval.components.attoseconds) / 1e18)
-        )
-        let pktPerSec = Int((Double(deltaDatagrams) / intervalSeconds).rounded())
-        let bytesPerSec = Int((Double(receivedBytesSinceLastTick) / intervalSeconds).rounded())
+        let deltaDatagrams: Int
+        let deltaErrors: Int
+        if raw.receivedDatagrams < lastMetricDatagrams || raw.receiveErrors < lastMetricErrors {
+            // Underlying socket reset its counters; start a fresh delta baseline.
+            deltaDatagrams = raw.receivedDatagrams
+            deltaErrors = raw.receiveErrors
+        } else {
+            deltaDatagrams = raw.receivedDatagrams - lastMetricDatagrams
+            deltaErrors = raw.receiveErrors - lastMetricErrors
+        }
+        lastMetricDatagrams = raw.receivedDatagrams
+        lastMetricErrors = raw.receiveErrors
+
+        let elapsedSeconds: Double
+        if let prev = lastSampleInstant {
+            let delta = currentNow - prev
+            let seconds = Double(delta.components.seconds)
+                + (Double(delta.components.attoseconds) / 1e18)
+            elapsedSeconds = max(0.05, seconds)
+        } else {
+            elapsedSeconds = max(
+                0.1,
+                Double(timing.keepaliveInterval.components.seconds)
+                    + (Double(timing.keepaliveInterval.components.attoseconds) / 1e18)
+            )
+        }
+        lastSampleInstant = currentNow
+
+        let pktPerSec = Int((Double(deltaDatagrams) / elapsedSeconds).rounded())
+        let bytesPerSec = Int((Double(receivedBytesSinceLastTick) / elapsedSeconds).rounded())
         receivedBytesSinceLastTick = 0
 
         let health: LinkHealth
@@ -517,7 +644,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             health = .degraded
         } else if let age = raw.lastDatagramAge, age >= 4.0 {
             health = .degraded
-        } else if (raw.lastDatagramAge ?? 0) >= 2.0 || raw.receiveErrors > 0 {
+        } else if (raw.lastDatagramAge ?? 0) >= 2.0 || deltaErrors > 0 {
             health = .fair
         } else {
             health = .good
@@ -542,6 +669,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         retransmitTask = nil
         activeRecordAttempt = nil
         lastRecordingStatusAt = nil
+        lastSampleInstant = nil
+        lastMetricErrors = 0
         receivedBytesSinceLastTick = 0
         if let handle = datalink {
             datalink = nil
@@ -750,31 +879,42 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             frame.cmdId == attempt.cmdId,
             attempt.activeSequences.contains(frame.seq)
         {
-            retransmitTask?.cancel()
-            retransmitTask = nil
             let reply = CameraReply.parse(frame.payload)
             let label = attempt.targetRecording ? "startRecording" : "stopRecording"
-            let rtt = elapsedMilliseconds(since: attempt.startedAt)
-            lastCommandRTTMs = rtt
-            if reply.isSuccess {
-                attempt.acknowledged = true
-                activeRecordAttempt = attempt
+            if attempt.acknowledged {
+                // First packet was already accepted (0x00); ignore any late reply (e.g. 0xDF
+                // "already recording") from a retransmitted packet so we never falsely reject.
                 appendLog(
                     command: label,
-                    stage: "acknowledged",
+                    stage: "duplicateReplyIgnored",
                     startedAt: attempt.startedAt,
-                    detail: String(format: "reply 0x00 seq=%u", frame.seq)
+                    detail: String(format: "seq=%u %@", frame.seq, reply.message)
                 )
-                attempt.onStage?(.acknowledged)
             } else {
-                appendLog(
-                    command: label,
-                    stage: "refused",
-                    startedAt: attempt.startedAt,
-                    detail: reply.message
-                )
-                activeRecordAttempt = nil
-                attempt.onStage?(.refused)
+                retransmitTask?.cancel()
+                retransmitTask = nil
+                let rtt = elapsedMilliseconds(since: attempt.startedAt)
+                lastCommandRTTMs = rtt
+                if reply.isSuccess {
+                    attempt.acknowledged = true
+                    activeRecordAttempt = attempt
+                    appendLog(
+                        command: label,
+                        stage: "acknowledged",
+                        startedAt: attempt.startedAt,
+                        detail: String(format: "reply 0x00 seq=%u", frame.seq)
+                    )
+                    attempt.onStage?(.acknowledged)
+                } else {
+                    appendLog(
+                        command: label,
+                        stage: "refused",
+                        startedAt: attempt.startedAt,
+                        detail: reply.message
+                    )
+                    activeRecordAttempt = nil
+                    attempt.onStage?(.refused)
+                }
             }
         }
 
@@ -860,8 +1000,19 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             storageTotalMB: storageTotal,
             firmware: status.firmware ?? telemetry.firmware
         )
+        let previousRecording = telemetry.recording
         if next != telemetry {
             telemetry = next
+        }
+        switch (previousRecording, recording) {
+        case (.recording(let oldSec), .recording(let newSec)):
+            if let oldSec, let newSec, newSec < oldSec {
+                recordingEpoch &+= 1
+            }
+        case (_, .recording):
+            recordingEpoch &+= 1
+        default:
+            break
         }
     }
 

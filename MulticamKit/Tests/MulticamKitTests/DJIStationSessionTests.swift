@@ -55,6 +55,7 @@ private final class FakeDJIStationTransport: DJIStationTransport {
     var discoveredHosts: [String] = []
     var discoverError: Error?
     var hostIdentities: [String: Data] = [:]
+    var requireExpectedIdentity = false
     var emitFrameBeforeOpenError: Duml.Frame?
     var openErrorsRemaining: [Error] = []
     var openError: Error?
@@ -63,6 +64,9 @@ private final class FakeDJIStationTransport: DJIStationTransport {
     var onOpen: ((FakeDatalinkHandle, @escaping @MainActor (Duml.Frame) -> Void) -> Void)?
     var restoredAPCalls: [(UUID, String, Int?)] = []
     var restoreAPSucceeds = true
+    var commissionCalls: [(DJIDiscoveredCamera, String, String)] = []
+    var onCommission: (() -> Void)?
+    var commissionHandler: (@MainActor (DJIDiscoveredCamera, String, String) async throws -> DJICommissionResult)?
     var commissionResult = DJICommissionResult(verifiedHost: "192.168.8.203", stationIdentity: Data([0xAA, 0xBB]))
     var bleEvents: [DJIBLEScanEvent] = []
     var discoverCallsExcluding: [Set<String>] = []
@@ -99,6 +103,13 @@ private final class FakeDJIStationTransport: DJIStationTransport {
             }
             throw DJIStationError.identityMismatch(host)
         }
+        if requireExpectedIdentity {
+            guard let expectedIdentity, !expectedIdentity.isEmpty,
+                hostIdentities[host] == expectedIdentity
+            else {
+                throw DJIStationError.identityMismatch(host)
+            }
+        }
         let handle = FakeDatalinkHandle(host: host)
         lastOpenedHandle = handle
         lastOnFrame = onFrame
@@ -123,7 +134,12 @@ private final class FakeDJIStationTransport: DJIStationTransport {
         excludingHosts: Set<String>,
         progress: @escaping @MainActor (String) -> Void
     ) async throws -> DJICommissionResult {
+        commissionCalls.append((camera, ssid, password))
         progress("Joining \(ssid)")
+        if let commissionHandler {
+            return try await commissionHandler(camera, ssid, password)
+        }
+        onCommission?()
         return commissionResult
     }
 
@@ -1001,6 +1017,426 @@ struct DJIStationSessionTests {
             $0.frame.cmdSet == 0x02 && $0.frame.cmdId == 0x02 && $0.frame.payload == [0x00]
         } ?? []
         #expect(stopFrames.isEmpty)
+        session.disconnect()
+    }
+
+    @Test("Connect automatically shifts a power-cycled camera onto configured show Wi-Fi and updates identity")
+    @MainActor
+    func connectFallsBackToBLECommissionAfterCameraPowerCycle() async {
+        let transport = FakeDJIStationTransport()
+        transport.requireExpectedIdentity = true
+        // Camera powered off and rebooted into its own AP, so it is NOT on Wi-Fi yet.
+        transport.reachableHosts = []
+        transport.discoveredHosts = []
+        let oldIdentity = Data([0x11, 0x22])
+        let newIdentity = Data([0x55, 0x66])
+        transport.commissionResult = DJICommissionResult(
+            verifiedHost: "192.168.10.42",
+            stationIdentity: newIdentity
+        )
+        transport.onCommission = {
+            // Once BLE commissioning shifts the camera onto Venue5G, it answers on .42 with newIdentity.
+            transport.reachableHosts = ["192.168.10.42"]
+            transport.hostIdentities = ["192.168.10.42": newIdentity]
+        }
+
+        let bleID = UUID()
+        let camera = KitCamera(
+            nickname: "Pocket 4P",
+            role: "Close-up",
+            family: .djiStation,
+            modelName: "Osmo Pocket 4 Pro",
+            modelId: 0x0022,
+            bleIdentifier: bleID,
+            bleAdvertisedName: "OsmoPocket4P",
+            stationIdentity: oldIdentity,
+            lastKnownHost: "192.168.10.19"
+        )
+        var updatedCameras: [KitCamera] = []
+        let session = DJIStationSession(
+            camera: camera,
+            transport: transport,
+            showNetworkCredentials: { (ssid: "Venue5G", password: "router-password") },
+            onCameraUpdated: { updatedCameras.append($0) },
+            timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
+        )
+
+        await session.connect()
+        #expect(transport.commissionCalls.count == 1)
+        #expect(transport.commissionCalls.first?.0.id == bleID)
+        #expect(transport.commissionCalls.first?.1 == "Venue5G")
+        #expect(transport.commissionCalls.first?.2 == "router-password")
+        #expect(session.linkStatus == .connected(host: "192.168.10.42"))
+        #expect(session.camera.lastKnownHost == "192.168.10.42")
+        #expect(session.camera.stationIdentity == newIdentity)
+        #expect(updatedCameras.last?.stationIdentity == newIdentity)
+        session.disconnect()
+
+        // A mismatched host identity after BLE commissioning must be rejected.
+        transport.reachableHosts = []
+        transport.onCommission = {
+            transport.reachableHosts = ["192.168.10.42"]
+            transport.hostIdentities = ["192.168.10.42": Data([0x99, 0x99])]
+        }
+        await session.connect()
+        #expect(session.linkStatus == .disconnected)
+        #expect(session.lastError?.contains("different DJI camera") == true)
+    }
+
+    @Test("Disconnect cancels an in-flight Bluetooth commissioning task")
+    @MainActor
+    func disconnectCancelsActiveBLECommissioning() async {
+        let transport = FakeDJIStationTransport()
+        transport.reachableHosts = []
+        transport.discoveredHosts = []
+
+        var commissioningStarted = false
+        var commissioningCancelled = false
+        transport.commissionHandler = { _, _, _ in
+            commissioningStarted = true
+            do {
+                try await Task.sleep(for: .seconds(10))
+                return DJICommissionResult(verifiedHost: "192.168.8.203", stationIdentity: Data([0xAA]))
+            } catch is CancellationError {
+                commissioningCancelled = true
+                throw CancellationError()
+            }
+        }
+
+        let camera = KitCamera(
+            nickname: "Pocket 3",
+            family: .djiStation,
+            modelName: "Osmo Pocket 3",
+            modelId: 0x0020,
+            bleIdentifier: UUID(),
+            lastKnownHost: "192.168.8.187"
+        )
+        let session = DJIStationSession(
+            camera: camera,
+            transport: transport,
+            showNetworkCredentials: { (ssid: "Venue5G", password: "secret") },
+            timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
+        )
+
+        let connectTask = Task { await session.connect() }
+        for _ in 0..<40 where !commissioningStarted {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(commissioningStarted)
+
+        session.disconnect()
+        await connectTask.value
+        #expect(commissioningCancelled)
+        #expect(session.linkStatus == .disconnected)
+    }
+
+    @Test("BLE fallback skips when iPad has no Wi-Fi, propagates Keychain errors, and never double-joins")
+    @MainActor
+    func bleFallbackGuardsAndSingleCommission() async {
+        struct FakeKeychainFailure: Error, LocalizedError {
+            var errorDescription: String? { "Keychain locked" }
+        }
+        final class ToggleSecretStore: SecretStore, @unchecked Sendable {
+            var shouldThrow = false
+            var value: String?
+            func readSecret(account: String) throws -> String? {
+                if shouldThrow { throw FakeKeychainFailure() }
+                return value
+            }
+            func writeSecret(_ value: String, account: String) throws { self.value = value }
+            func deleteSecret(account: String) throws { self.value = nil }
+        }
+
+        let transport = FakeDJIStationTransport()
+        let secrets = ToggleSecretStore()
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let persistence = JSONFileShowKitStore(fileURL: tempDir.appendingPathComponent("show-kit.json"))
+        let store = StageControllerStore(
+            transport: transport,
+            persistence: persistence,
+            secrets: secrets,
+            timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
+        )
+        #expect(store.saveShowNetwork(ssid: "Venue5G", password: ""))
+
+        // 1. Initial commissioning returns nil verifiedHost + LAN unreachable -> must NOT trigger a 2nd BLE join.
+        transport.reachableHosts = []
+        transport.discoveredHosts = []
+        let bleID = UUID()
+        transport.commissionResult = DJICommissionResult(verifiedHost: nil, stationIdentity: Data([0x33, 0x44]))
+        let discovered = DJIDiscoveredCamera(id: bleID, name: "OsmoNano", modelName: "Osmo Nano", modelId: 0x0019)
+        let outcome = await store.addCameraByCommissioning(discovered, nickname: "Nano", role: "Overhead")
+        #expect(outcome != nil)
+        #expect(outcome?.connected == false)
+        #expect(transport.commissionCalls.count == 1)
+
+        guard let cameraID = outcome?.camera.id else { return }
+
+        // 2. No local Wi-Fi on iPad -> Connect must NOT attempt BLE commissioning.
+        transport.localIP = nil
+        await store.connectCamera(cameraID)
+        #expect(transport.commissionCalls.count == 1)
+        #expect(store.sessions[cameraID]?.lastError == DJIStationError.noLocalStationNetwork.localizedDescription)
+
+        // 3. Keychain read error -> Connect must NOT silently send an empty password.
+        transport.localIP = "192.168.10.5"
+        secrets.shouldThrow = true
+        await store.connectCamera(cameraID)
+        #expect(transport.commissionCalls.count == 1)
+        #expect(store.sessions[cameraID]?.lastError?.contains("Keychain locked") == true)
+
+        // 4. Open network (Keychain returns nil without error) -> BLE fallback succeeds with empty password.
+        secrets.shouldThrow = false
+        secrets.value = nil
+        transport.commissionResult = DJICommissionResult(verifiedHost: "192.168.10.88", stationIdentity: Data([0x33, 0x44]))
+        transport.onCommission = {
+            transport.reachableHosts = ["192.168.10.88"]
+            transport.hostIdentities = ["192.168.10.88": Data([0x33, 0x44])]
+        }
+        await store.connectCamera(cameraID)
+        #expect(transport.commissionCalls.count == 2)
+        #expect(transport.commissionCalls.last?.2 == "")
+        #expect(store.sessions[cameraID]?.linkStatus == .connected(host: "192.168.10.88"))
+        store.disconnectCamera(cameraID)
+    }
+
+    @Test("Capability test hold across disconnect and reconnect never sends Stop to replacement link")
+    @MainActor
+    func capabilityTestHoldAcrossReconnectNeverStopsReplacementLink() async {
+        let transport = FakeDJIStationTransport()
+        var openedHandles: [FakeDatalinkHandle] = []
+        transport.onOpen = { handle, onFrame in
+            openedHandles.append(handle)
+            handle.onSend = { seq, frame in
+                guard frame.cmdSet == 0x02 && frame.cmdId == 0x02 else { return }
+                let wantRecording = frame.payload == [0x01]
+                Task { @MainActor in
+                    onFrame(makeRecordReplyFrame(seq: seq, code: 0x00))
+                    onFrame(makeStatus0280Frame(recording: wantRecording, elapsedSeconds: wantRecording ? 1 : 0))
+                }
+            }
+        }
+
+        final class ContinuationBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var continuation: CheckedContinuation<Void, Error>?
+            var isWaiting: Bool { lock.withLock { continuation != nil } }
+            func store(_ cont: CheckedContinuation<Void, Error>) {
+                lock.withLock { continuation = cont }
+            }
+            func resume() {
+                let cont = lock.withLock { () -> CheckedContinuation<Void, Error>? in
+                    defer { continuation = nil }
+                    return continuation
+                }
+                cont?.resume()
+            }
+        }
+        let holdBox = ContinuationBox()
+        let session = DJIStationSession(
+            camera: KitCamera(
+                nickname: "Pocket 4P",
+                family: .djiStation,
+                modelName: "Osmo Pocket 4 Pro",
+                modelId: 0x0022,
+                lastKnownHost: "192.168.8.203"
+            ),
+            transport: transport,
+            timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero, capabilityTestHold: .seconds(3)),
+            sleep: { _ in
+                try await withCheckedThrowingContinuation { cont in
+                    holdBox.store(cont)
+                }
+            }
+        )
+
+        await session.connect()
+        transport.lastOnFrame?(makeStatus0280Frame(recording: false))
+
+        let testTask = Task { await session.runCapabilityTest() }
+        for _ in 0..<40 where !holdBox.isWaiting {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(holdBox.isWaiting)
+
+        // Disconnect and reconnect on a replacement link that is actively recording.
+        session.disconnect()
+        await session.connect()
+        transport.lastOnFrame?(makeStatus0280Frame(recording: true, elapsedSeconds: 5))
+
+        // Resume the suspended 3 s hold from the old link; it MUST abort and NEVER send Stop.
+        holdBox.resume()
+        let passed = await testTask.value
+        #expect(!passed)
+        #expect(!session.camera.isHardwareVerified)
+        for handle in openedHandles {
+            let stopFrames = handle.sentFrames.filter {
+                $0.frame.cmdSet == 0x02 && $0.frame.cmdId == 0x02 && $0.frame.payload == [0x00]
+            }
+            #expect(stopFrames.isEmpty)
+        }
+        session.disconnect()
+    }
+
+    @Test("Manual IP edit invalidates hardware evidence and persistence failures roll back cleanly")
+    @MainActor
+    func manualIPChangeInvalidatesEvidenceAndPersistenceFailureRollsBack() async {
+        struct SaveFailure: Error, LocalizedError {
+            var errorDescription: String? { "Disk full" }
+        }
+        final class FailingPersistence: ShowKitPersistence, @unchecked Sendable {
+            var stored = ShowKit()
+            var failSave = false
+            func load() throws -> ShowKit { stored }
+            func save(_ kit: ShowKit) throws {
+                if failSave { throw SaveFailure() }
+                stored = kit
+            }
+        }
+
+        let transport = FakeDJIStationTransport()
+        let persistence = FailingPersistence()
+        let verifiedCamera = KitCamera(
+            nickname: "Stage Left",
+            role: "Wide",
+            family: .djiStation,
+            modelName: "Osmo Pocket 3",
+            lastKnownHost: "192.168.8.187",
+            capabilities: [.startStopRecording: .confirmed, .recordingState: .confirmed],
+            lastTestedAt: Date()
+        )
+        persistence.stored = ShowKit(showNetworkSSID: "Venue5G", cameras: [verifiedCamera])
+
+        let store = StageControllerStore(
+            transport: transport,
+            persistence: persistence,
+            secrets: InMemorySecretStore(),
+            timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
+        )
+
+        // Editing nickname/role with host: nil preserves host and hardware evidence.
+        #expect(store.updateCamera(verifiedCamera.id, nickname: "Stage Left Renamed", role: "Wide", host: nil))
+        #expect(store.kit.cameras.first?.isHardwareVerified == true)
+
+        // Changing manual IP on an identity-free camera MUST clear verified evidence.
+        #expect(store.updateCamera(verifiedCamera.id, nickname: "Stage Left Renamed", role: "Wide", host: "192.168.8.199"))
+        #expect(store.kit.cameras.first?.lastKnownHost == "192.168.8.199")
+        #expect(store.kit.cameras.first?.isHardwareVerified == false)
+        #expect(store.kit.cameras.first?.lastTestedAt == nil)
+
+        // Persistence failure on updateCamera rolls back in-memory kit and preserves lastError.
+        persistence.failSave = true
+        #expect(!store.updateCamera(verifiedCamera.id, nickname: "Should Fail", role: "Close-up", host: nil))
+        #expect(store.kit.cameras.first?.nickname == "Stage Left Renamed")
+        #expect(store.lastError?.contains("Disk full") == true)
+
+        // Persistence failure on removeCamera rolls back in-memory kit and preserves lastError.
+        #expect(!(await store.removeCamera(verifiedCamera.id, restoreAccessPoint: false)))
+        #expect(store.kit.cameras.count == 1)
+        #expect(store.lastError?.contains("Disk full") == true)
+    }
+
+    @Test("SessionLogStore rotates on complete UTF-8 line boundaries with multibyte names")
+    func sessionLogRotatesAtUTF8LineBoundaries() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let logURL = dir.appendingPathComponent("session.log")
+        let logStore = SessionLogStore(fileURL: logURL, maxBytes: 180, keepBytes: 90)
+
+        for i in 0..<12 {
+            logStore.append("cam:🎹 Café №\(i)", "status=ok emoji=🎥 line=\(i)")
+        }
+        logStore.flush()
+
+        let data = try Data(contentsOf: logURL)
+        let text = String(bytes: data, encoding: .utf8)
+        #expect(text != nil)
+        let lines = (text ?? "").split(separator: "\n")
+        #expect(!lines.isEmpty)
+        for line in lines {
+            // Every retained line starts cleanly with an ISO-8601 year prefix (no truncated fragments).
+            #expect(line.first?.isNumber == true)
+            #expect(line.contains("[cam:🎹 Café"))
+        }
+    }
+
+    @Test("Link health recovers from fair to good when receive error count stops climbing")
+    @MainActor
+    func linkHealthMeasuresDeltaReceiveErrors() async {
+        let transport = FakeDJIStationTransport()
+        let clock = ManualClock()
+        let session = DJIStationSession(
+            camera: KitCamera(
+                nickname: "Pocket 3",
+                family: .djiStation,
+                modelName: "Osmo Pocket 3",
+                lastKnownHost: "192.168.8.203"
+            ),
+            transport: transport,
+            timing: .init(retransmitDelay: .zero, keepaliveInterval: .milliseconds(25), staleLinkTimeout: .seconds(60)),
+            now: { clock.now() },
+            sleep: { _ in
+                clock.advance(milliseconds: 1_000)
+                try await Task.sleep(for: .milliseconds(15))
+            }
+        )
+
+        await session.connect()
+        transport.lastOpenedHandle?.metrics = DJIDatalinkMetrics(receivedDatagrams: 20, receiveErrors: 1, lastDatagramAge: 0.1)
+        for _ in 0..<30 where session.linkMetrics.health != .fair {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(session.linkMetrics.health == .fair)
+
+        // Next sample has more healthy datagrams and no NEW errors (cumulative remains 1).
+        transport.lastOpenedHandle?.metrics = DJIDatalinkMetrics(receivedDatagrams: 60, receiveErrors: 1, lastDatagramAge: 0.1)
+        for _ in 0..<30 where session.linkMetrics.health != .good {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(session.linkMetrics.health == .good)
+        session.disconnect()
+    }
+
+    @Test("Late 0xDF reply on retransmitted startRecording after 0x00 ACK does not reject recording")
+    @MainActor
+    func lateRefusalOnRetransmitAfterAckIsIgnored() async {
+        let transport = FakeDJIStationTransport()
+        var sentSeqs: [UInt16] = []
+        transport.onOpen = { handle, onFrame in
+            handle.onSend = { seq, frame in
+                guard frame.cmdSet == 0x02 && frame.cmdId == 0x02 else { return }
+                sentSeqs.append(seq)
+                if sentSeqs.count == 2 {
+                    // Simulate live Pocket 4 Pro behavior: seq1 ACKs 0x00, then seq2 replies 0xDF
+                    // ("already recording") 10 ms later, followed by 0x02/0x80 recording=true.
+                    let firstSeq = sentSeqs[0]
+                    let secondSeq = sentSeqs[1]
+                    Task { @MainActor in
+                        onFrame(makeRecordReplyFrame(seq: firstSeq, code: 0x00))
+                        onFrame(makeRecordReplyFrame(seq: secondSeq, code: 0xDF))
+                        onFrame(makeStatus0280Frame(recording: true, elapsedSeconds: 1))
+                    }
+                }
+            }
+        }
+
+        let session = DJIStationSession(
+            camera: KitCamera(
+                nickname: "Pocket 4P",
+                family: .djiStation,
+                modelName: "Osmo Pocket 4 Pro",
+                modelId: 0x0022,
+                lastKnownHost: "192.168.8.203"
+            ),
+            transport: transport,
+            timing: .init(retransmitDelay: .milliseconds(20), keepaliveInterval: .zero)
+        )
+
+        await session.connect()
+        transport.lastOnFrame?(makeStatus0280Frame(recording: false))
+        let outcome = await session.startRecording()
+        #expect(outcome == .confirmed)
+        #expect(session.telemetry.recording == .recording(elapsedSeconds: 1))
+        #expect(session.commandLog.contains(where: { $0.stage == "duplicateReplyIgnored" }))
         session.disconnect()
     }
 }
