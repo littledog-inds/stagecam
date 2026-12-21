@@ -4,6 +4,7 @@ import UIKit
 
 @main
 struct StageCamApp: App {
+    @Environment(\.scenePhase) private var scenePhase
     private let role: DeviceRole
     @State private var controllerStore: StageControllerStore?
     #if DEBUG
@@ -39,16 +40,31 @@ struct StageCamApp: App {
             switch role {
             case .controller:
                 if let controllerStore {
+                    let keepAwake = scenePhase == .active && controllerStore.shouldKeepScreenAwake
                     #if DEBUG
                     ControllerView(
                         store: controllerStore,
-                        initiallyPresentPreferences: demoScene == .preferences
+                        initiallyPresentPreferences: demoScene == .preferences,
+                        initiallyPresentWoodstock: demoScene == .woodstock,
+                        demoMode: demoScene != nil
                     )
                     .task {
                         await demoPopulate?()
                     }
+                    .onAppear {
+                        UIApplication.shared.isIdleTimerDisabled = keepAwake
+                    }
+                    .onChange(of: keepAwake) { _, next in
+                        UIApplication.shared.isIdleTimerDisabled = next
+                    }
                     #else
                     ControllerView(store: controllerStore)
+                        .onAppear {
+                            UIApplication.shared.isIdleTimerDisabled = keepAwake
+                        }
+                        .onChange(of: keepAwake) { _, next in
+                            UIApplication.shared.isIdleTimerDisabled = next
+                        }
                     #endif
                 }
             case .camera:

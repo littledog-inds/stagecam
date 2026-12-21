@@ -370,26 +370,178 @@ public struct KitCamera: Codable, Equatable, Hashable, Identifiable, Sendable {
     }
 }
 
+/// Live HEVC/AVC preview state for one camera tile.
+public enum LivePreviewState: Equatable, Hashable, Sendable {
+    case idle
+    case waitingForKeyframe
+    case streaming
+    case stalled
+    case pausedForThermal
+}
+
+/// Platform-neutral thermal tier mirroring `ProcessInfo.ThermalState` for A12 preview throttling.
+public enum PreviewThermalLevel: Int, Equatable, Hashable, Sendable, Comparable {
+    case nominal = 0
+    case fair = 1
+    case serious = 2
+    case critical = 3
+
+    public static func < (lhs: Self, rhs: Self) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+
+    public static var current: Self {
+        switch ProcessInfo.processInfo.thermalState {
+        case .nominal: .nominal
+        case .fair: .fair
+        case .serious: .serious
+        case .critical: .critical
+        @unknown default: .fair
+        }
+    }
+}
+
+/// Video resolution choices supported by StageCam pre-roll presets.
+public enum PresetResolution: String, CaseIterable, Codable, Hashable, Sendable {
+    case p1080 = "1080p"
+    case p4K = "4K"
+
+    public var label: String { rawValue }
+}
+
+/// Frame-rate choices supported by StageCam pre-roll presets.
+public enum PresetFrameRate: Int, CaseIterable, Codable, Hashable, Sendable {
+    case fps24 = 24
+    case fps25 = 25
+    case fps30 = 30
+    case fps50 = 50
+    case fps60 = 60
+
+    public var label: String { "\(rawValue)p" }
+}
+
+/// Color profile choices supported by StageCam pre-roll presets.
+public enum PresetColorMode: String, CaseIterable, Codable, Hashable, Sendable {
+    case normal
+    case normal10
+    case dLogM
+    case hdr
+
+    public var label: String {
+        switch self {
+        case .normal: "Normal"
+        case .normal10: "Normal 10-bit"
+        case .dLogM: "D-Log M"
+        case .hdr: "HDR"
+        }
+    }
+}
+
+/// Saved DJI pre-roll camera preset pushed when cameras are confirmed stopped.
+public struct CameraPreset: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public var id: UUID
+    public var name: String
+    public var resolution: PresetResolution
+    public var frameRate: PresetFrameRate
+    public var colorMode: PresetColorMode
+
+    public init(
+        id: UUID = UUID(),
+        name: String,
+        resolution: PresetResolution,
+        frameRate: PresetFrameRate,
+        colorMode: PresetColorMode
+    ) {
+        self.id = id
+        self.name = name
+        self.resolution = resolution
+        self.frameRate = frameRate
+        self.colorMode = colorMode
+    }
+
+    public var summary: String {
+        "\(resolution.label) · \(frameRate.label) · \(colorMode.label)"
+    }
+
+    public static let defaults: [CameraPreset] = [
+        CameraPreset(
+            id: UUID(uuidString: "A1000000-0000-4000-8000-000000000001")!,
+            name: "Show 4K30 Normal",
+            resolution: .p4K,
+            frameRate: .fps30,
+            colorMode: .normal
+        ),
+        CameraPreset(
+            id: UUID(uuidString: "A1000000-0000-4000-8000-000000000002")!,
+            name: "Show 4K30 D-Log M",
+            resolution: .p4K,
+            frameRate: .fps30,
+            colorMode: .dLogM
+        ),
+        CameraPreset(
+            id: UUID(uuidString: "A1000000-0000-4000-8000-000000000003")!,
+            name: "Action 4K60 Normal",
+            resolution: .p4K,
+            frameRate: .fps60,
+            colorMode: .normal
+        ),
+        CameraPreset(
+            id: UUID(uuidString: "A1000000-0000-4000-8000-000000000004")!,
+            name: "Low-Light 1080p30",
+            resolution: .p1080,
+            frameRate: .fps30,
+            colorMode: .normal
+        ),
+    ]
+}
+
+/// Summary of pushing a pre-roll preset across connected cameras.
+public struct PresetBatchResult: Equatable, Sendable {
+    public let presetName: String
+    public let appliedCameraNames: [String]
+    public let skippedReasons: [String]
+
+    public init(presetName: String, appliedCameraNames: [String], skippedReasons: [String]) {
+        self.presetName = presetName
+        self.appliedCameraNames = appliedCameraNames
+        self.skippedReasons = skippedReasons
+    }
+
+    public var summary: String {
+        if appliedCameraNames.isEmpty {
+            return skippedReasons.first ?? "No idle connected cameras available for \(presetName)."
+        }
+        if skippedReasons.isEmpty {
+            return "Applied \(presetName) to \(appliedCameraNames.count) camera\(appliedCameraNames.count == 1 ? "" : "s")."
+        }
+        return "Applied \(presetName) to \(appliedCameraNames.count) camera\(appliedCameraNames.count == 1 ? "" : "s"); skipped \(skippedReasons.count)."
+    }
+}
+
 /// Minimal single-kit persistence model for Phase 1a (expanded into full catalog/inventory in Chunk 9).
 public struct ShowKit: Codable, Equatable, Hashable, Sendable {
     public var showNetworkSSID: String
     public var cameras: [KitCamera]
     public var preferences: ControllerPreferences
+    public var presets: [CameraPreset]
 
     public init(
         showNetworkSSID: String = "",
         cameras: [KitCamera] = [],
-        preferences: ControllerPreferences = ControllerPreferences()
+        preferences: ControllerPreferences = ControllerPreferences(),
+        presets: [CameraPreset] = CameraPreset.defaults
     ) {
         self.showNetworkSSID = showNetworkSSID
         self.cameras = cameras
         self.preferences = preferences.normalized()
+        self.presets = presets.isEmpty ? CameraPreset.defaults : presets
     }
 
     private enum CodingKeys: String, CodingKey {
         case showNetworkSSID
         case cameras
         case preferences
+        case presets
     }
 
     public init(from decoder: any Decoder) throws {
@@ -397,6 +549,8 @@ public struct ShowKit: Codable, Equatable, Hashable, Sendable {
         self.showNetworkSSID = try c.decodeIfPresent(String.self, forKey: .showNetworkSSID) ?? ""
         self.cameras = try c.decodeIfPresent([KitCamera].self, forKey: .cameras) ?? []
         self.preferences = (try c.decodeIfPresent(ControllerPreferences.self, forKey: .preferences) ?? ControllerPreferences()).normalized()
+        let decodedPresets = try c.decodeIfPresent([CameraPreset].self, forKey: .presets) ?? CameraPreset.defaults
+        self.presets = decodedPresets.isEmpty ? CameraPreset.defaults : decodedPresets
     }
 }
 

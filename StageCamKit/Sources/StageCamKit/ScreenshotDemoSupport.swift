@@ -9,6 +9,7 @@ public enum ScreenshotDemoScene: String, Sendable {
     case ready
     case recording
     case preferences
+    case woodstock
 
     public static func fromProcessArguments(_ args: [String] = ProcessInfo.processInfo.arguments) -> ScreenshotDemoScene? {
         guard let idx = args.firstIndex(of: "--screenshot-demo"),
@@ -159,7 +160,7 @@ public enum ScreenshotDemoBootstrap {
         )
 
         let populate: @MainActor () async -> Void = {
-            let isRecording = (scene == .recording)
+            let isRecording = (scene == .recording || scene == .woodstock)
             for fixture in fixtures {
                 guard let cam = store.kit.cameras.first(where: { $0.lastKnownHost == fixture.host }),
                       let session = store.sessions[cam.id]

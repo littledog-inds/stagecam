@@ -15,13 +15,22 @@ struct ControllerView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var showingNetworkSheet = false
     @State private var showingPreferencesSheet: Bool
+    @State private var showingWoodstockMosaic: Bool
     @State private var showingAddCameraSheet = false
     @State private var editingCamera: KitCamera?
     @State private var wireLogSession: DJIStationSession?
+    private let demoMode: Bool
 
-    init(store: StageControllerStore, initiallyPresentPreferences: Bool = false) {
+    init(
+        store: StageControllerStore,
+        initiallyPresentPreferences: Bool = false,
+        initiallyPresentWoodstock: Bool = false,
+        demoMode: Bool = false
+    ) {
         self.store = store
         self._showingPreferencesSheet = State(initialValue: initiallyPresentPreferences)
+        self._showingWoodstockMosaic = State(initialValue: initiallyPresentWoodstock)
+        self.demoMode = demoMode
     }
 
     private var gridColumns: [GridItem] {
@@ -84,6 +93,9 @@ struct ControllerView: View {
                             exclusions: store.lastGroupExclusions
                         )
                     }
+                    if let presetSummary = store.lastPresetSummary {
+                        statusBanner(presetSummary, tint: .blue)
+                    }
 
                     if store.orderedSessions.isEmpty {
                         emptyState
@@ -124,6 +136,28 @@ struct ControllerView: View {
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button {
+                        showingWoodstockMosaic = true
+                    } label: {
+                        Label("Woodstock", systemImage: "rectangle.split.2x2.fill")
+                    }
+                    .disabled(store.orderedSessions.isEmpty)
+                    .accessibilityLabel("Open pure-video Woodstock mosaic")
+
+                    Menu {
+                        ForEach(store.kit.presets) { preset in
+                            Button {
+                                Task { _ = await store.applyPresetToAllIdle(preset) }
+                            } label: {
+                                Text("\(preset.name) (\(preset.summary))")
+                            }
+                        }
+                    } label: {
+                        Label("Presets", systemImage: "slider.horizontal.3")
+                    }
+                    .disabled(store.orderedSessions.isEmpty || store.isGroupCommandInFlight)
+                    .accessibilityLabel("Apply pre-roll camera preset")
+
+                    Button {
                         showingPreferencesSheet = true
                     } label: {
                         Label("Preferences", systemImage: "gearshape")
@@ -134,6 +168,9 @@ struct ControllerView: View {
                         Label("Add Camera", systemImage: "plus")
                     }
                 }
+            }
+            .fullScreenCover(isPresented: $showingWoodstockMosaic) {
+                WoodstockMosaicView(store: store, demoMode: demoMode)
             }
             .sheet(isPresented: $showingNetworkSheet, onDismiss: { store.refreshLocalStationIP() }) {
                 ShowNetworkSheet(store: store)
@@ -173,32 +210,14 @@ struct ControllerView: View {
             }
             .onAppear {
                 store.refreshLocalStationIP()
-                syncIdleTimer()
-            }
-            .onDisappear {
-                setIdleTimerDisabled(false)
             }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active {
                     store.refreshLocalStationIP()
                 }
-                syncIdleTimer()
-            }
-            .onChange(of: store.shouldKeepScreenAwake) { _, _ in
-                syncIdleTimer()
             }
         }
         .preferredColorScheme(.dark)
-    }
-
-    private func syncIdleTimer() {
-        setIdleTimerDisabled(scenePhase == .active && store.shouldKeepScreenAwake)
-    }
-
-    private func setIdleTimerDisabled(_ disabled: Bool) {
-        #if canImport(UIKit)
-        UIApplication.shared.isIdleTimerDisabled = disabled
-        #endif
     }
 
     private var stopAllDialogTitle: String {
@@ -336,6 +355,28 @@ struct ControllerView: View {
             Spacer()
 
             HStack(spacing: 10) {
+                if store.disconnectedCount > 0 || store.isConnectingAll {
+                    Button {
+                        Task { await store.connectAllOffline() }
+                    } label: {
+                        if store.isConnectingAll {
+                            HStack(spacing: 4) {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                Text("Connecting…")
+                                    .font(.caption2.weight(.semibold))
+                            }
+                        } else {
+                            Label("Connect All (\(store.disconnectedCount))", systemImage: "bolt.horizontal.fill")
+                                .font(.caption2.weight(.semibold).monospacedDigit())
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.blue)
+                    .controlSize(.mini)
+                    .disabled(store.isConnectingAll || store.commissioningStatus != nil)
+                    .accessibilityLabel("Connect all \(store.disconnectedCount) offline cameras")
+                }
                 if lowBatteryCount > 0 {
                     Label("\(lowBatteryCount) low batt", systemImage: "battery.25")
                         .font(.caption2.weight(.bold).monospacedDigit())
@@ -492,6 +533,44 @@ private struct WoodstockCameraTile: View {
                         Label("Edit Name / Role / IP", systemImage: "pencil")
                     }
                     .disabled(isRestoring)
+                    if !session.supportedZoomStops.isEmpty {
+                        Menu {
+                            ForEach(session.supportedZoomStops, id: \.self) { factor in
+                                Button {
+                                    Task { _ = await session.setZoom(factor: factor) }
+                                } label: {
+                                    let label = factor == floor(factor)
+                                        ? "\(Int(factor))x"
+                                        : String(format: "%.1fx", factor)
+                                    if abs(session.currentZoomFactor - factor) < 0.05 {
+                                        Label(label, systemImage: "checkmark")
+                                    } else {
+                                        Text(label)
+                                    }
+                                }
+                            }
+                        } label: {
+                            Label(
+                                String(format: "Live Zoom (%.1fx)", session.currentZoomFactor),
+                                systemImage: "plus.magnifyingglass"
+                            )
+                        }
+                        .disabled(!session.linkStatus.isConnected)
+                    }
+
+                    Menu {
+                        ForEach(store.kit.presets) { preset in
+                            Button {
+                                Task { _ = await session.applyPreset(preset) }
+                            } label: {
+                                Text("\(preset.name) (\(preset.summary))")
+                            }
+                        }
+                    } label: {
+                        Label("Pre-Roll Preset", systemImage: "slider.horizontal.3")
+                    }
+                    .disabled(!session.linkStatus.isConnected || !isStopped || isBusy)
+
                     Button {
                         Task { await session.runCapabilityTest() }
                     } label: {

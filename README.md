@@ -6,9 +6,9 @@ The app wraps a pinned revision of [OpenCine](https://github.com/erik-sutton95/O
 
 ## Screenshots
 
-| Ready (Woodstock mosaic) | All 4 cameras rolling | Preferences |
-|---|---|---|
-| ![StageCam Woodstock mosaic with four connected DJI cameras ready to record](docs/screenshots/woodstock-ready.png) | ![StageCam with all four DJI cameras actively recording](docs/screenshots/woodstock-recording.png) | ![StageCam dark auditorium Preferences sheet](docs/screenshots/preferences.png) |
+| Full-screen Woodstock video mosaic | Controls (all 4 rolling) | Controls (ready) | Preferences |
+|---|---|---|---|
+| ![StageCam pure full-screen Woodstock multi-angle video mosaic](docs/screenshots/woodstock-mosaic.png) | ![StageCam controls with all four DJI cameras actively recording](docs/screenshots/woodstock-recording.png) | ![StageCam controls with four connected DJI cameras ready to record](docs/screenshots/woodstock-ready.png) | ![StageCam dark auditorium Preferences sheet](docs/screenshots/preferences.png) |
 
 Captured on the iPad mini Simulator using `scripts/screenshots.sh` (a Debug-only fixture feeding real DUML telemetry frames through `StageControllerStore`).
 
@@ -19,10 +19,10 @@ Phase 1a is under hardware validation on an iPad mini 5 (`iPadOS 26`) with four 
 Working on hardware today:
 - Project skeleton, CI, and pinned OpenCine integration (Chunk 1).
 - Router-agnostic DJI Wi-Fi station mode, Bluetooth provisioning, automatic BLE-to-Wi-Fi re-join after power cycles, Keychain Wi-Fi password storage, and rolling diagnostic logs (Chunk 2).
-- Coordinated `Start All` and confirmed `Stop All`, Woodstock-style mosaic and single-column layouts, battery voltage and discharge ETA, low-battery warnings, bundled firmware catalog checks with re-test drift warnings, audio level meters, screen keep-awake, and the Preferences sheet (Chunk 4, verified on hardware).
+- Coordinated `Start All` and confirmed `Stop All`, Woodstock-style mosaic and single-column control layouts, battery voltage and discharge ETA, low-battery warnings, bundled firmware catalog checks with re-test drift warnings, audio level meters, screen keep-awake, and the Preferences sheet (Chunk 4, verified on hardware).
+- Pure full-screen Woodstock live video mosaic (`AVSampleBufferDisplayLayer` zero-copy HEVC/AVC decode with A12 thermal guardrails and a tap-to-reveal HUD), saved DJI pre-roll presets (`0x02/0x18`, `0x02/0x42`), and model-gated live zoom (`0x02/0xB8`) (`v0.2.0`, built and unit-tested; ready for 4-camera live hardware soak).
 
 Planned next:
-- Live HEVC video previews inside the Woodstock mosaic, one-tap DJI pre-roll presets (resolution, frame rate, D-Log M), and live zoom control while recording.
 - Insta360 GO 3S Bluetooth control (Chunk 3) and extra Bluetooth cameras such as X6 (Chunk 8).
 - iPhone camera mode with fragmented local recording and remote control (Chunk 5).
 - Custom iOS LTC audio chirp and pre-show kit checklist (Chunk 6).
@@ -53,14 +53,19 @@ Note on camera power: DJI cameras cannot cold-wake over Bluetooth once fully pow
 
 StageCam pairs with each DJI camera over Bluetooth, sends your show Wi-Fi credentials, and waits for the camera to join the local network. When a camera loses its Wi-Fi session after a reboot, tapping Connect runs the Bluetooth join path again automatically. If a camera gets stuck in a stale station-mode session and stops answering Bluetooth identity probes (observed on the Osmo Pocket 3), StageCam sends a Bluetooth AP-reset command (`0x07/0x48 00`), pauses briefly, and retries the Wi-Fi join.
 
-### Monitoring and layout
+### Monitoring, Woodstock live mosaic, and presets
 
-Switch between a single-column control list and an asymmetric Woodstock-style multi-angle mosaic from the toolbar or Preferences. Each camera tile displays:
+Tap **Woodstock** from the toolbar to open a pure full-screen multi-angle video view: connected cameras fill the screen edge to edge in asymmetric split-screen boxes (`62% / 38%` top and `38% / 62%` bottom for four cameras) separated by `2 pt` black seams, with no permanent controls over the video. Tap anywhere to reveal an auto-hiding HUD for `Start All`, confirmed `Stop All`, pre-roll presets, live zoom (on zoom-capable models such as the Pocket 4 Pro and Pocket 3), optional camera labels, or returning to Controls.
+
+Live HEVC and AVC streams decode straight into `AVSampleBufferDisplayLayer`. If the iPad heats up, `PreviewThermalPolicy` drops secondary panes to keyframes at `.serious` and pauses preview decode at `.critical` without closing datalinks or stopping recording.
+
+In Controls view (single-column or mosaic), each camera tile displays:
 - Recording state and monotonic take timer.
 - Wi-Fi link health, signal quality, and live transfer rate sampled at 1 Hz.
 - Battery percentage, cell voltage, remaining card record time, and a discharge ETA calculated only after at least a 2% drop over 60 seconds.
 - Live audio level bars and low-battery warnings with optional haptics.
 - Installed firmware version checked against a bundled DJI catalog, plus an independent re-test warning if firmware changes after a camera passes its capability check.
+- Saved DJI pre-roll presets (resolution, frame rate, and Normal / D-Log M / HLG color mode, blocked while recording or unknown) and model-gated live zoom (`0x02/0xB8`).
 
 ### Group control and diagnostics
 
@@ -98,7 +103,7 @@ scripts/build.sh
 scripts/test.sh
 ```
 
-`scripts/build.sh` resolves Swift packages, verifies the pinned OpenCine commit (`936570cc38416701be5669f7d33c838b574d478f`), builds Debug for the iOS Simulator, and builds an unsigned Release binary for `arm64` iOS devices. `scripts/test.sh` runs the `StageCamKit` Swift Testing suite (37 tests across 3 suites) on macOS and on the newest available iPad simulator running iOS 26 or later.
+`scripts/build.sh` resolves Swift packages, verifies the pinned OpenCine commit (`936570cc38416701be5669f7d33c838b574d478f`), builds Debug for the iOS Simulator, and builds an unsigned Release binary for `arm64` iOS devices. `scripts/test.sh` runs the `StageCamKit` Swift Testing suite (43 tests across 4 suites) on macOS and on the newest available iPad simulator running iOS 26 or later.
 
 ### Running on a physical iPad or iPhone
 
@@ -139,12 +144,12 @@ The script never stores passwords on disk or passes them on the command line.
 ## Repository layout
 
 ```text
-App/                     Thin SwiftUI shell (ControllerView, PreferencesView, StageCamApp)
-StageCamKit/             Local Swift 6 package with all camera, group-control, and store logic
+App/                     Thin SwiftUI shell (ControllerView, WoodstockMosaicView, PreferencesView, StageCamApp)
+StageCamKit/             Local Swift 6 package with all camera, video preview, preset, and store logic
   Sources/StageCamKit/   Brand-neutral CameraSessionController seam, DJI station transport,
-                         GroupRecordCoordinator, BatteryDrainEstimator, FirmwareCatalog,
-                         ShowKitStore, SessionLogStore, StageControllerStore
-  Tests/StageCamKitTests/ Swift Testing suites (37 tests; runs on macOS and iPad Simulator)
+                         LiveVideoStreamController, GroupRecordCoordinator, BatteryDrainEstimator,
+                         FirmwareCatalog, ShowKitStore, SessionLogStore, StageControllerStore
+  Tests/StageCamKitTests/ Swift Testing suites (43 tests; runs on macOS and iPad Simulator)
 Config/                  Shared, Debug, Release, and gitignored Local xcconfig files
 StageCam.xcodeproj/      Universal iOS/iPadOS 26 Xcode project
 scripts/                 Pin verification, build, test, screenshot, and Mudi 7 scripts

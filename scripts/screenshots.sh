@@ -80,6 +80,7 @@ capture_scene() {
 
 capture_scene ready woodstock-ready.png
 capture_scene recording woodstock-recording.png
+capture_scene woodstock woodstock-mosaic.png
 capture_scene preferences preferences.png
 
 xcrun simctl terminate "$udid" "$bundle_id" >/dev/null 2>&1 || true

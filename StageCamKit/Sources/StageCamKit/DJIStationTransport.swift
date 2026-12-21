@@ -62,6 +62,23 @@ public protocol DJIDatalinkHandle: AnyObject {
     func metricsSnapshot() -> DJIDatalinkMetrics
     func keepalive()
     func close()
+    func startLiveView(model: CameraModel)
+    func recoverStalledLiveView(model: CameraModel)
+    func stopLiveView(model: CameraModel)
+    func setVideoCallbacks(
+        onAccessUnit: (@MainActor ([UInt8]) -> Void)?,
+        onDiscontinuity: (@MainActor () -> Void)?
+    )
+}
+
+public extension DJIDatalinkHandle {
+    func startLiveView(model: CameraModel) {}
+    func recoverStalledLiveView(model: CameraModel) { startLiveView(model: model) }
+    func stopLiveView(model: CameraModel) {}
+    func setVideoCallbacks(
+        onAccessUnit: (@MainActor ([UInt8]) -> Void)?,
+        onDiscontinuity: (@MainActor () -> Void)?
+    ) {}
 }
 
 /// Transport seam separating platform-neutral DJI session logic from CoreBluetooth/Network on iOS.

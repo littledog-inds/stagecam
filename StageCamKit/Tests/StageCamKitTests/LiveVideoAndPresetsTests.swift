@@ -1,0 +1,509 @@
+import Foundation
+import OpenCineCore
+import OpenCineDJI
+import Testing
+@testable import StageCamKit
+
+@MainActor
+private final class VideoTestHandle: DJIDatalinkHandle {
+    let host: String
+    let commandOwner = DJICommandOwner()
+    var isFlowHealthy = true
+    var isClosed = false
+    var sentFrames: [(seq: UInt16, frame: Duml.Frame)] = []
+    var startLiveViewCount = 0
+    var recoverStalledCount = 0
+    var stopLiveViewCount = 0
+    var onSend: ((UInt16, Duml.Frame) -> Void)?
+    var onAccessUnit: (@MainActor ([UInt8]) -> Void)?
+    var onDiscontinuity: (@MainActor () -> Void)?
+    private var nextSeq: UInt16 = 0xB000
+
+    init(host: String) { self.host = host }
+
+    @discardableResult
+    func send(_ frame: Duml.Frame) -> UInt16? {
+        guard !isClosed else { return nil }
+        let seq = nextSeq
+        nextSeq &+= 1
+        sentFrames.append((seq, frame))
+        onSend?(seq, frame)
+        return seq
+    }
+
+    func send(_ frame: Duml.Frame, admission: DJICommandAdmission) -> UInt16? {
+        guard admission.admits(commandOwner) else { return nil }
+        return send(frame)
+    }
+
+    func metricsSnapshot() -> DJIDatalinkMetrics { DJIDatalinkMetrics() }
+    func keepalive() {}
+    func close() { isClosed = true }
+
+    func startLiveView(model: CameraModel) { startLiveViewCount += 1 }
+    func recoverStalledLiveView(model: CameraModel) { recoverStalledCount += 1 }
+    func stopLiveView(model: CameraModel) { stopLiveViewCount += 1 }
+    func setVideoCallbacks(
+        onAccessUnit: (@MainActor ([UInt8]) -> Void)?,
+        onDiscontinuity: (@MainActor () -> Void)?
+    ) {
+        self.onAccessUnit = onAccessUnit
+        self.onDiscontinuity = onDiscontinuity
+    }
+}
+
+@MainActor
+private final class VideoTestTransport: DJIStationTransport {
+    var handlesByHost: [String: VideoTestHandle] = [:]
+    var onFrameByHost: [String: @MainActor (Duml.Frame) -> Void] = [:]
+    var replyStatusByCmdId: [UInt8: UInt8] = [0x18: 0x00, 0x42: 0x00, 0xB8: 0x00]
+    var autoReplySettings = true
+    var reachableHosts: Set<String>? = nil
+    var commissionedOrder: [UUID] = []
+    var commissionedHostsByID: [UUID: String] = [:]
+
+    func localStationAddress() -> String? { "192.168.8.175" }
+    func discoverCandidateHosts(excluding: Set<String>) async throws -> [String] { [] }
+    func probeHost(_ host: String) async -> Bool {
+        if let reachableHosts { return reachableHosts.contains(host) }
+        return true
+    }
+
+    func openDatalink(
+        host: String,
+        model: CameraModel,
+        expectedIdentity: Data?,
+        onFrame: @escaping @MainActor (Duml.Frame) -> Void
+    ) async throws -> any DJIDatalinkHandle {
+        let handle = VideoTestHandle(host: host)
+        handlesByHost[host] = handle
+        onFrameByHost[host] = onFrame
+        handle.onSend = { [weak self] seq, frame in
+            guard let self, self.autoReplySettings, frame.cmdSet == 0x02,
+                  let status = self.replyStatusByCmdId[frame.cmdId]
+            else { return }
+            Task { @MainActor in
+                onFrame(Duml.Frame(
+                    sender: Duml.rxCamera,
+                    receiver: Duml.senderApp,
+                    seq: seq,
+                    flags: 0xC0,
+                    cmdSet: 0x02,
+                    cmdId: frame.cmdId,
+                    payload: [status]
+                ))
+            }
+        }
+        return handle
+    }
+
+    func scanBLE() -> AsyncStream<DJIBLEScanEvent> { AsyncStream { $0.finish() } }
+    func stopBLEScan() {}
+    func commissionToStation(
+        camera: DJIDiscoveredCamera,
+        ssid: String,
+        password: String,
+        excludingHosts: Set<String>,
+        progress: @escaping @MainActor (String) -> Void
+    ) async throws -> DJICommissionResult {
+        commissionedOrder.append(camera.id)
+        let host = commissionedHostsByID[camera.id]
+        if let host {
+            reachableHosts?.insert(host)
+        }
+        return DJICommissionResult(verifiedHost: host, stationIdentity: Data("id-\(camera.name)".utf8))
+    }
+    func restoreAccessPoint(bleIdentifier: UUID, name: String, modelId: Int?) async -> Bool { true }
+}
+
+private func makeVideoStatusFrame(recording: Bool, shootingMode: UInt8 = 0x01) -> Duml.Frame {
+    var payload = [UInt8](repeating: 0, count: 58)
+    payload[0] = recording ? 0x81 : 0x01
+    payload[57] = shootingMode
+    return Duml.Frame(
+        sender: Duml.rxCamera,
+        receiver: Duml.senderApp,
+        seq: 1,
+        flags: 0x00,
+        cmdSet: 0x02,
+        cmdId: 0x80,
+        payload: payload
+    )
+}
+
+private func makeVideoFormatPushFrame(resolution: VideoResolution, frameRate: VideoFrameRate) -> Duml.Frame {
+    let payload = SubscribePush.pack(
+        name: "cam_video_param_v2",
+        value: [resolution.rawValue, frameRate.rawValue]
+    )
+    return Duml.Frame(
+        sender: Duml.rxCamera,
+        receiver: Duml.senderApp,
+        seq: 2,
+        flags: 0x00,
+        cmdSet: 0x00,
+        cmdId: 0x99,
+        payload: payload
+    )
+}
+
+/// Minimal synthetic HEVC Annex-B NAL helpers (header byte = `(nalType << 1)`).
+private func annexBNAL(_ bytes: [UInt8]) -> [UInt8] { [0, 0, 0, 1] + bytes }
+private func hevcNAL(type: Int, payload: [UInt8] = [0xAA, 0xBB]) -> [UInt8] {
+    [UInt8((type & 0x3F) << 1), 0x01] + payload
+}
+
+@Suite("v0.2.0 Live HEVC Mosaic, Thermal Policy, Presets & Live Zoom", .serialized)
+struct LiveVideoAndPresetsTests {
+    @Test("HEVC parser gates on parameter sets + BLA_W_LP/IDR keyframe, preserves param-only format changes, and skips Nano SEI")
+    func hevcParserKeyframeGatingAndNanoSEI() {
+        var parser = LiveVideoFrameParser()
+        let vps = hevcNAL(type: 32, payload: [0x01, 0x02])
+        let sps = hevcNAL(type: 33, payload: [0x03, 0x04])
+        let pps = hevcNAL(type: 34, payload: [0x05, 0x06])
+        let trail = hevcNAL(type: 1, payload: [0x11, 0x22])
+        let blaKey = hevcNAL(type: 16, payload: [0x33, 0x44]) // Pocket 4 Pro BLA_W_LP
+
+        // Leading inter-frame before parameter sets must drop.
+        #expect(parser.parse(annexBNAL(trail)) == nil)
+
+        // Parameter sets + trailing slice (non-IRAP) must still wait for keyframe.
+        let nonKeyWithParams = annexBNAL(vps) + annexBNAL(sps) + annexBNAL(pps) + annexBNAL(trail)
+        #expect(parser.parse(nonKeyWithParams) == nil)
+
+        // Nano private SEI (0x06 0xF0 0x19 ... 0x80) embedded before BLA_W_LP keyframe is skipped cleanly.
+        var nanoSEI = [UInt8](repeating: 0x00, count: 29)
+        nanoSEI[0] = 0x06
+        nanoSEI[1] = 0xF0
+        nanoSEI[2] = 25
+        nanoSEI[28] = 0x80
+        let firstKeyAU = [0, 0, 1] + nanoSEI + annexBNAL(blaKey)
+        let parsedKey = parser.parse(firstKeyAU)
+        #expect(parsedKey != nil)
+        #expect(parsedKey?.codec == .hevc)
+        #expect(parsedKey?.isKeyframe == true)
+        #expect(parsedKey?.vclNALs == [blaKey])
+
+        // Length-prefixed HVCC bytes match 4-byte big-endian length + NAL payload.
+        let hvcc = LiveVideoFrameParser.lengthPrefixedBytes(from: [blaKey])
+        #expect(hvcc.prefix(4) == [0, 0, 0, UInt8(blaKey.count)])
+
+        // Inter-frame succeeds in normal mode, drops in keyframeOnly mode.
+        #expect(parser.parse(annexBNAL(trail), keyframeOnly: false)?.isKeyframe == false)
+        #expect(parser.parse(annexBNAL(trail), keyframeOnly: true) == nil)
+
+        // Parameter-set-only AU with changed SPS must re-arm awaitingKeyframe so next inter-frame drops!
+        let newSPS = hevcNAL(type: 33, payload: [0x99, 0x88])
+        #expect(parser.parse(annexBNAL(newSPS)) == nil)
+        #expect(parser.awaitingKeyframe)
+        #expect(parser.parse(annexBNAL(trail)) == nil)
+
+        // Next IDR satisfies the keyframe gate under the new SPS.
+        let idr = hevcNAL(type: 20, payload: [0x55, 0x66])
+        let afterFormatChange = parser.parse(annexBNAL(idr))
+        #expect(afterFormatChange?.isKeyframe == true)
+        #expect(afterFormatChange?.parameterSets.sps == newSPS)
+    }
+
+    @Test("AVC parser detects H.264 SPS/PPS/IDR and gates inter-frames")
+    func avcParserDetectionAndGating() {
+        var parser = LiveVideoFrameParser()
+        let sps: [UInt8] = [0x67, 0x42, 0x00, 0x1F]
+        let pps: [UInt8] = [0x68, 0xCE, 0x3C, 0x80]
+        let idr: [UInt8] = [0x65, 0x88, 0x84, 0x01]
+        let slice: [UInt8] = [0x41, 0x9A, 0x02]
+
+        #expect(parser.parse(annexBNAL(slice)) == nil)
+        let key = parser.parse(annexBNAL(sps) + annexBNAL(pps) + annexBNAL(idr))
+        #expect(key?.codec == .avc)
+        #expect(key?.isKeyframe == true)
+        #expect(parser.parse(annexBNAL(slice))?.isKeyframe == false)
+        #expect(parser.parse(annexBNAL(slice), keyframeOnly: true) == nil)
+    }
+
+    @Test("A12 thermal policy degrades streaming secondary pane safely, requires keyframe on recovery, and resets on deactivate")
+    @MainActor
+    func thermalPolicyAndOfflinePreviewSafety() async {
+        #expect(PreviewThermalPolicy.policy(for: .nominal, paneIndex: 0) == .init(decodeEnabled: true, keyframeOnly: false))
+        #expect(PreviewThermalPolicy.policy(for: .fair, paneIndex: 3) == .init(decodeEnabled: true, keyframeOnly: false))
+        #expect(PreviewThermalPolicy.policy(for: .serious, paneIndex: 0) == .init(decodeEnabled: true, keyframeOnly: false))
+        #expect(PreviewThermalPolicy.policy(for: .serious, paneIndex: 1) == .init(decodeEnabled: true, keyframeOnly: true))
+        #expect(PreviewThermalPolicy.policy(for: .critical, paneIndex: 0) == .init(decodeEnabled: false, keyframeOnly: true))
+
+        let transport = VideoTestTransport()
+        let camHero = KitCamera(nickname: "Pocket 4P", family: .djiStation, modelName: "Osmo Pocket 4 Pro", lastKnownHost: "192.168.8.101")
+        let camSecondary = KitCamera(nickname: "Pocket 3", family: .djiStation, modelName: "Osmo Pocket 3", lastKnownHost: "192.168.8.102")
+        let camOffline = KitCamera(nickname: "Action 6", family: .djiStation, modelName: "Osmo Action 6", lastKnownHost: "192.168.8.103")
+        let store = StageControllerStore(
+            transport: transport,
+            persistence: InMemoryShowKitStore(initial: ShowKit(showNetworkSSID: "SHOW", cameras: [camHero, camSecondary, camOffline])),
+            secrets: InMemorySecretStore(),
+            timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
+        )
+        let heroSession = store.sessions[camHero.id]!
+        let secondarySession = store.sessions[camSecondary.id]!
+        let offlineSession = store.sessions[camOffline.id]!
+        await heroSession.connect(explicitHost: "192.168.8.101", allowBLEFallback: false)
+        await secondarySession.connect(explicitHost: "192.168.8.102", allowBLEFallback: false)
+        transport.onFrameByHost["192.168.8.101"]?(makeVideoStatusFrame(recording: true))
+        transport.onFrameByHost["192.168.8.102"]?(makeVideoStatusFrame(recording: true))
+
+        store.setWoodstockPreviewActive(true)
+        #expect(transport.handlesByHost["192.168.8.101"]?.startLiveViewCount == 1)
+        #expect(transport.handlesByHost["192.168.8.102"]?.startLiveViewCount == 1)
+        // Offline camera stays `.idle` (shows Offline instead of infinite spinner).
+        #expect(offlineSession.liveVideo.state == .idle)
+
+        // Feed valid HEVC keyframe + inter-frame into secondary pane (paneIndex = 1).
+        let vps = hevcNAL(type: 32, payload: [0x01, 0x02])
+        let sps = hevcNAL(type: 33, payload: [0x03, 0x04])
+        let pps = hevcNAL(type: 34, payload: [0x05, 0x06])
+        let idr = hevcNAL(type: 19, payload: [0x33, 0x44])
+        let trail = hevcNAL(type: 1, payload: [0x11, 0x22])
+        let keyAU = annexBNAL(vps) + annexBNAL(sps) + annexBNAL(pps) + annexBNAL(idr)
+        let interAU = annexBNAL(trail)
+
+        // Pure parser + controller enqueue on secondary pane under .nominal accepts keyframe & inter-frame.
+        let secHandle = transport.handlesByHost["192.168.8.102"]!
+        secHandle.onAccessUnit?(keyAU)
+        // Queuing alone on a synthetic bitstream without a rendered picture must NOT confirm `.livePreview`.
+        #expect(!secondarySession.liveVideo.hasRenderedPicture)
+        #expect(secondarySession.camera.capabilities[.livePreview] != .confirmed)
+
+        // Direct LiveVideoStreamController secondary-pane thermal recovery test:
+        // verify .serious enters keyframeOnly and .serious -> .fair rejects inter-frames until next keyframe.
+        let secondaryController = LiveVideoStreamController()
+        secondaryController.activate()
+        secondaryController.applyPolicy(PreviewThermalPolicy.policy(for: .nominal, paneIndex: 1))
+        #expect(secondaryController.policy.keyframeOnly == false)
+        // Enter .serious on pane 1 -> keyframeOnly = true.
+        secondaryController.applyPolicy(PreviewThermalPolicy.policy(for: .serious, paneIndex: 1))
+        #expect(secondaryController.policy.keyframeOnly == true)
+        let dropsBeforeSeriousInter = secondaryController.droppedFrames
+        #expect(!secondaryController.ingestAccessUnit(interAU, at: .now()))
+        #expect(secondaryController.droppedFrames == dropsBeforeSeriousInter + 1)
+
+        // Step down .serious -> .fair: inter-frame MUST still drop until a fresh keyframe resets the gate!
+        secondaryController.applyPolicy(PreviewThermalPolicy.policy(for: .fair, paneIndex: 1))
+        #expect(secondaryController.policy.keyframeOnly == false)
+        let dropsAfterStepDown = secondaryController.droppedFrames
+        #expect(!secondaryController.ingestAccessUnit(interAU, at: .now()))
+        #expect(secondaryController.droppedFrames == dropsAfterStepDown + 1)
+
+        // Decode failure resets picture evidence and enters .stalled.
+        secondaryController.handleDecodeFailure()
+        #expect(!secondaryController.hasRenderedPicture)
+        #expect(secondaryController.state == .stalled)
+
+        // Deactivate resets enqueued/decoded counters and rendered-picture evidence for next connection.
+        secondaryController.deactivate()
+        #expect(secondaryController.enqueuedFrames == 0)
+        #expect(secondaryController.decodedFrames == 0)
+        #expect(!secondaryController.hasRenderedPicture)
+        #expect(secondaryController.state == .idle)
+
+        // Critical thermal pauses preview decode without disconnecting or sending recordStop!
+        store.applyThermalLevel(.critical)
+        #expect(heroSession.liveVideo.state == .pausedForThermal)
+        #expect(secondarySession.liveVideo.state == .pausedForThermal)
+        #expect(heroSession.linkStatus.isConnected)
+        let stopFrames = transport.handlesByHost["192.168.8.101"]?.sentFrames.filter {
+            $0.frame.cmdSet == 0x02 && $0.frame.cmdId == 0x02 && $0.frame.payload == [0x00]
+        } ?? []
+        #expect(stopFrames.isEmpty)
+
+        store.setWoodstockPreviewActive(false)
+        #expect(heroSession.liveVideo.state == .idle)
+        #expect(transport.handlesByHost["192.168.8.101"]?.stopLiveViewCount == 1)
+        heroSession.disconnect()
+        secondarySession.disconnect()
+    }
+
+    @Test("Pre-roll presets await camera ACKs, serialize busy writes, and respect recording guards")
+    @MainActor
+    func preRollPresetsAndSerializationSafety() async throws {
+        let transport = VideoTestTransport()
+        let camIdle = KitCamera(nickname: "Pocket 3", family: .djiStation, modelName: "Osmo Pocket 3", lastKnownHost: "192.168.8.101")
+        let camRolling = KitCamera(nickname: "Pocket 4P", family: .djiStation, modelName: "Osmo Pocket 4 Pro", lastKnownHost: "192.168.8.102")
+        let camNano = KitCamera(nickname: "Osmo Nano", family: .djiStation, modelName: "Osmo Nano", lastKnownHost: "192.168.8.103")
+
+        let store = StageControllerStore(
+            transport: transport,
+            persistence: InMemoryShowKitStore(initial: ShowKit(showNetworkSSID: "SHOW", cameras: [camIdle, camRolling, camNano])),
+            secrets: InMemorySecretStore(),
+            timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
+        )
+        let idleSession = store.sessions[camIdle.id]!
+        let rollingSession = store.sessions[camRolling.id]!
+        let nanoSession = store.sessions[camNano.id]!
+        await idleSession.connect(explicitHost: "192.168.8.101", allowBLEFallback: false)
+        await rollingSession.connect(explicitHost: "192.168.8.102", allowBLEFallback: false)
+        await nanoSession.connect(explicitHost: "192.168.8.103", allowBLEFallback: false)
+
+        // Unknown recording state must block pre-roll preset.
+        let dlogPreset = CameraPreset(name: "4K30 D-Log M", resolution: .p4K, frameRate: .fps30, colorMode: .dLogM)
+        let unknownApplied = await idleSession.applyPreset(dlogPreset)
+        #expect(!unknownApplied)
+
+        // Mark camIdle & camNano stopped, camRolling recording.
+        transport.onFrameByHost["192.168.8.101"]?(makeVideoStatusFrame(recording: false))
+        transport.onFrameByHost["192.168.8.102"]?(makeVideoStatusFrame(recording: true))
+        transport.onFrameByHost["192.168.8.103"]?(makeVideoStatusFrame(recording: false))
+
+        let batch = await store.applyPresetToAllIdle(dlogPreset)
+        #expect(batch.appliedCameraNames == ["Pocket 3", "Osmo Nano"])
+        #expect(batch.skippedReasons.count == 1)
+        #expect(batch.skippedReasons[0].contains("recording"))
+        #expect(store.lastPresetOutcomeSucceeded == false)
+
+        // Rejected color reply (0xE0) must fail applyPreset honestly instead of reporting applied.
+        transport.replyStatusByCmdId[0x42] = 0xE0
+        let rejectedColorApplied = await idleSession.applyPreset(dlogPreset)
+        #expect(!rejectedColorApplied)
+        #expect(idleSession.lastError?.contains("color profile failed") == true)
+        transport.replyStatusByCmdId[0x42] = 0x00
+
+        // Preset serialization: while applyPreset awaits its format reply, isCommandInFlight is true
+        // so a second concurrent applyPreset is immediately refused (never interleaves writes).
+        transport.autoReplySettings = false
+        let initialSentCount = transport.handlesByHost["192.168.8.101"]?.sentFrames.count ?? 0
+        let firstPresetTask = Task { @MainActor in
+            await idleSession.applyPreset(dlogPreset)
+        }
+        for _ in 0..<100 where (transport.handlesByHost["192.168.8.101"]?.sentFrames.count ?? 0) == initialSentCount {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(idleSession.isCommandInFlight)
+        let concurrentApplied = await idleSession.applyPreset(dlogPreset)
+        #expect(!concurrentApplied)
+        #expect(idleSession.lastError?.contains("busy") == true)
+        // Reply to pending format + color frames so firstPresetTask completes cleanly.
+        transport.autoReplySettings = true
+        if let pending = transport.handlesByHost["192.168.8.101"]?.sentFrames.last {
+            transport.onFrameByHost["192.168.8.101"]?(Duml.Frame(
+                sender: Duml.rxCamera, receiver: Duml.senderApp, seq: pending.seq,
+                flags: 0xC0, cmdSet: 0x02, cmdId: pending.frame.cmdId, payload: [0x00]
+            ))
+        }
+        let firstPresetResult = await firstPresetTask.value
+        #expect(firstPresetResult)
+        #expect(!idleSession.isCommandInFlight)
+
+        // Legacy ShowKit JSON without presets decodes default presets cleanly.
+        let legacy = try JSONDecoder().decode(ShowKit.self, from: Data(#"{"showNetworkSSID":"SHOW","cameras":[]}"#.utf8))
+        #expect(legacy.presets.count == CameraPreset.defaults.count)
+
+        idleSession.disconnect()
+        rollingSession.disconnect()
+        nanoSession.disconnect()
+    }
+
+    @Test("Live zoom obeys DJICaptureCapabilityProfile mode and resolution ceilings")
+    @MainActor
+    func liveZoomCapabilityProfileLimits() async {
+        let transport = VideoTestTransport()
+        let camPocket3 = KitCamera(nickname: "Pocket 3", family: .djiStation, modelName: "Osmo Pocket 3", lastKnownHost: "192.168.8.101")
+        let camPocket4P = KitCamera(nickname: "Pocket 4P", family: .djiStation, modelName: "Osmo Pocket 4 Pro", lastKnownHost: "192.168.8.102")
+        let camNano = KitCamera(nickname: "Osmo Nano", family: .djiStation, modelName: "Osmo Nano", lastKnownHost: "192.168.8.103")
+
+        let store = StageControllerStore(
+            transport: transport,
+            persistence: InMemoryShowKitStore(initial: ShowKit(showNetworkSSID: "SHOW", cameras: [camPocket3, camPocket4P, camNano])),
+            secrets: InMemorySecretStore(),
+            timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
+        )
+        let pocket3Session = store.sessions[camPocket3.id]!
+        let pocket4PSession = store.sessions[camPocket4P.id]!
+        let nanoSession = store.sessions[camNano.id]!
+        await pocket3Session.connect(explicitHost: "192.168.8.101", allowBLEFallback: false)
+        await pocket4PSession.connect(explicitHost: "192.168.8.102", allowBLEFallback: false)
+        await nanoSession.connect(explicitHost: "192.168.8.103", allowBLEFallback: false)
+
+        transport.onFrameByHost["192.168.8.101"]?(makeVideoStatusFrame(recording: false))
+        transport.onFrameByHost["192.168.8.102"]?(makeVideoStatusFrame(recording: true))
+        transport.onFrameByHost["192.168.8.103"]?(makeVideoStatusFrame(recording: false))
+
+        // Non-zoom body (Osmo Nano) refuses remote zoom cleanly without sending 0x02/0xB8.
+        #expect(nanoSession.supportedZoomStops.isEmpty)
+        let nanoZoom = await nanoSession.setZoom(factor: 2.0)
+        #expect(!nanoZoom)
+
+        // Pocket 3 at 4K caps zoom stops to [1, 2] per DJICaptureCapabilityProfile and clamps setZoom(4.0) to 2.0.
+        transport.onFrameByHost["192.168.8.101"]?(makeVideoFormatPushFrame(resolution: .p4K, frameRate: .fps30))
+        #expect(pocket3Session.supportedZoomStops == [1.0, 2.0])
+        let pocket3Zoom = await pocket3Session.setZoom(factor: 4.0)
+        #expect(pocket3Zoom)
+        #expect(pocket3Session.currentZoomFactor == 2.0)
+
+        // Pocket 3 in SlowMo disables zoom completely (menus empty + setZoom rejected).
+        transport.onFrameByHost["192.168.8.101"]?(makeVideoStatusFrame(recording: false, shootingMode: ShootingMode.slowMo.rawValue))
+        #expect(pocket3Session.supportedZoomStops.isEmpty)
+        let slowMoZoom = await pocket3Session.setZoom(factor: 2.0)
+        #expect(!slowMoZoom)
+
+        // Zoom-capable body (Pocket 4 Pro) succeeds while rolling, confirms capability on 0x00 ACK,
+        // and clamps to model zoomMax.
+        #expect(!pocket4PSession.supportedZoomStops.isEmpty)
+        let pocket4PZoom = await pocket4PSession.setZoom(factor: 99.0)
+        #expect(pocket4PZoom)
+        #expect(pocket4PSession.currentZoomFactor == CameraModel.resolve(modelId: nil, name: "Osmo Pocket 4 Pro").zoomMax)
+        #expect(pocket4PSession.camera.capabilities[.switchLensOrZoom] == .confirmed)
+
+        // Rejected zoom reply must not update currentZoomFactor.
+        transport.replyStatusByCmdId[0xB8] = 0xE0
+        let prevZoom = pocket4PSession.currentZoomFactor
+        let rejectedZoom = await pocket4PSession.setZoom(factor: 1.0)
+        #expect(!rejectedZoom)
+        #expect(pocket4PSession.currentZoomFactor == prevZoom)
+
+        pocket3Session.disconnect()
+        pocket4PSession.disconnect()
+        nanoSession.disconnect()
+    }
+
+    @Test("Connect All connects LAN-ready cameras concurrently first and runs BLE fallback serially")
+    @MainActor
+    func connectAllTwoPhaseLANThenSerialBLE() async throws {
+        let transport = VideoTestTransport()
+        let ble1 = UUID()
+        let ble2 = UUID()
+        let camLAN = KitCamera(
+            nickname: "Pocket 4P",
+            family: .djiStation,
+            modelName: "Osmo Pocket 4 Pro",
+            bleIdentifier: ble1,
+            lastKnownHost: "192.168.8.101"
+        )
+        let camNeedsBLE = KitCamera(
+            nickname: "Pocket 3",
+            family: .djiStation,
+            modelName: "Osmo Pocket 3",
+            bleIdentifier: ble2,
+            lastKnownHost: "192.168.8.102"
+        )
+        transport.reachableHosts = ["192.168.8.101"]
+        transport.commissionedHostsByID = [ble2: "192.168.8.102"]
+
+        let secrets = InMemorySecretStore()
+        try secrets.writeSecret("showpass123", account: StageControllerStore.showPasswordAccount)
+        let store = StageControllerStore(
+            transport: transport,
+            persistence: InMemoryShowKitStore(initial: ShowKit(showNetworkSSID: "SHOW", cameras: [camLAN, camNeedsBLE])),
+            secrets: secrets,
+            timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
+        )
+
+        #expect(store.disconnectedCount == 2)
+        await store.connectAllOffline()
+
+        #expect(!store.isConnectingAll)
+        #expect(store.disconnectedCount == 0)
+        #expect(store.sessions[camLAN.id]?.linkStatus == .connected(host: "192.168.8.101"))
+        #expect(store.sessions[camNeedsBLE.id]?.linkStatus == .connected(host: "192.168.8.102"))
+        // LAN-ready camera never triggered BLE commissioning; only the offline power-cycled body did.
+        #expect(transport.commissionedOrder == [ble2])
+
+        store.sessions[camLAN.id]?.disconnect()
+        store.sessions[camNeedsBLE.id]?.disconnect()
+    }
+}

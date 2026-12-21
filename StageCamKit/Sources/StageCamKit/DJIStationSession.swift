@@ -3,6 +3,7 @@ import Observation
 import OpenCineCameraVocabulary
 import OpenCineCore
 import OpenCineDJI
+import OpenCineMedia
 import OpenCineMulticam
 
 /// Platform-neutral DJI station session wrapping OpenCine's `DJICameraSessionAdapter` and
@@ -60,6 +61,10 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     public private(set) var commandLog: [CommandTimingEntry] = []
     public private(set) var isCommandInFlight = false
     public private(set) var isTestingCapabilities = false
+    public private(set) var isLivePreviewRequested = false
+    public private(set) var currentZoomFactor: Double = 1.0
+    public private(set) var lastAppliedPresetName: String?
+    public let liveVideo = LiveVideoStreamController()
     /// Monotonic token bumped on each connection lifecycle change; used to bind Stop dialogs.
     public private(set) var connectionGeneration: UInt64 = 0
     /// Monotonic token bumped each time the camera enters a new recording take.
@@ -99,6 +104,28 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     @ObservationIgnored private var batteryDrainEstimator = BatteryDrainEstimator()
     @ObservationIgnored private var lastBatteryFrameAt: MonotonicInstant?
     @ObservationIgnored private var lastObservedAdmissionFingerprint: AdmissionFingerprint?
+    @ObservationIgnored private var lastLiveViewEnableAt: MonotonicInstant?
+    @ObservationIgnored private var didFirstPictureFormatPoke = false
+    @ObservationIgnored private var awaitingSettingKeys: Set<PendingSettingKey> = []
+    @ObservationIgnored private var receivedSettingReplies: [PendingSettingKey: CameraReply] = [:]
+
+    private struct PendingSettingKey: Hashable {
+        let cmdId: UInt8
+        let seq: UInt16
+    }
+
+    /// Optical/digital zoom stops supported by this camera model in its current resolution and
+    /// shooting mode (uses OpenCine's `DJICaptureCapabilityProfile` mode and resolution ceilings;
+    /// empty on non-zoom bodies like Nano/Action 6 or restricted shooting modes).
+    public var supportedZoomStops: [Double] {
+        guard resolvedModel.supportsZoom else { return [] }
+        let profile = resolvedModel.captureProfile ?? DJICaptureCapabilityProfile.make(for: resolvedModel)
+        guard let zoom = profile.zoom else { return [] }
+        let rawMode = controlPort.rawStatus.shootingMode
+        let resolution = controlPort.rawStatus.videoFormat?.resolution ?? controlPort.rawStatus.videoResolution
+        let stops = zoom.choices(resolution: resolution, shootingMode: rawMode).filter { $0 >= 1.0 }
+        return stops.count > 1 ? stops : []
+    }
 
     private struct ActiveRecordAttempt {
         let id: UUID
@@ -121,7 +148,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         timing: TimingPolicy = TimingPolicy(),
         now: @escaping @Sendable () -> MonotonicInstant = MonotonicInstant.now,
         dateNow: @escaping @Sendable () -> Date = Date.init,
-        sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+        // Use OpenCineCore's named `hostSleep(for:)` instead of a closure-literal default to avoid
+        // Swift 6.2 cross-module async context size mismatch (swiftlang/swift#92017).
+        sleep: @escaping @Sendable (Duration) async throws -> Void = hostSleep(for:),
         logStore: SessionLogStore? = SessionLogStore.shared
     ) {
         self.cameraID = camera.id
@@ -515,7 +544,346 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             onCameraUpdated(camera)
         }
 
+        if isLivePreviewRequested {
+            wireLivePreview(on: handle, generation: myGen)
+        }
+
         startKeepaliveLoop(generation: myGen)
+    }
+
+    /// Enables or pauses live HEVC/AVC preview decoding for this camera without affecting
+    /// recording state or the control datalink.
+    public func setLivePreviewActive(_ active: Bool) {
+        isLivePreviewRequested = active
+        guard let handle = datalink, !handle.isClosed else {
+            // Keep offline cameras in `.idle` so Woodstock shows "Offline" rather than a spinner.
+            liveVideo.onFirstPictureRendered = nil
+        liveVideo.deactivate()
+            return
+        }
+        if active {
+            wireLivePreview(on: handle, generation: generation)
+        } else {
+            lastLiveViewEnableAt = nil
+            didFirstPictureFormatPoke = false
+            handle.stopLiveView(model: resolvedModel)
+            liveVideo.onFirstPictureRendered = nil
+        liveVideo.deactivate()
+            log("livePreview stopped")
+        }
+    }
+
+    /// Updates A12 thermal decode policy for this camera's live preview without touching control.
+    public func applyPreviewPolicy(_ policy: PreviewPanePolicy) {
+        let wasDisabled = !liveVideo.policy.decodeEnabled
+        liveVideo.applyPolicy(policy)
+        if wasDisabled, policy.decodeEnabled, isLivePreviewRequested,
+           let handle = datalink, !handle.isClosed
+        {
+            wireLivePreview(on: handle, generation: generation)
+        }
+    }
+
+    private func wireLivePreview(on handle: any DJIDatalinkHandle, generation myGen: Int) {
+        liveVideo.activate()
+        liveVideo.onFirstPictureRendered = { [weak self] in
+            guard let self, self.generation == myGen else { return }
+            if self.camera.capabilities[.livePreview] != .confirmed {
+                self.camera.capabilities[.livePreview] = .confirmed
+                self.onCameraUpdated(self.camera)
+            }
+        }
+        handle.setVideoCallbacks(
+            onAccessUnit: { [weak self] annexB in
+                guard let self, self.generation == myGen, self.isLivePreviewRequested else { return }
+                let nowInstant = self.now()
+                self.receivedBytesSinceLastTick += annexB.count
+                _ = self.liveVideo.ingestAccessUnit(annexB, at: nowInstant)
+            },
+            onDiscontinuity: { [weak self] in
+                guard let self, self.generation == myGen else { return }
+                self.liveVideo.noteDiscontinuity()
+            }
+        )
+        if liveVideo.policy.decodeEnabled {
+            lastLiveViewEnableAt = now()
+            handle.startLiveView(model: resolvedModel)
+            log("livePreview started receiver=0x\(String(resolvedModel.liveViewEnableReceiver, radix: 16))")
+        }
+    }
+
+    /// Pushes a saved resolution/FPS/color preset to an idle connected camera and waits for
+    /// camera ACK replies (`0x00`) on both `0x02/0x18` and `0x02/0x42` before reporting success.
+    /// Strictly blocked while recording, while a recording/test command is in flight, or when
+    /// recording state is unknown.
+    @discardableResult
+    public func applyPreset(_ preset: CameraPreset) async -> Bool {
+        let startGen = generation
+        guard hasHealthyDatalink else {
+            lastError = "\(camera.nickname) is not connected."
+            return false
+        }
+        guard !isCommandInFlight, !isTestingCapabilities else {
+            lastError = "\(camera.nickname) is busy with another command."
+            return false
+        }
+        guard telemetry.recording.isConfirmedStopped else {
+            lastError = "Stop \(camera.nickname) before changing resolution, frame rate, or color profile."
+            return false
+        }
+
+        // Reserve the session across both format and color writes so Start All, concurrent presets,
+        // and preview recovery cannot interleave mid-change.
+        isCommandInFlight = true
+
+        let startedAt = now()
+        let resolution: VideoResolution = switch preset.resolution {
+        case .p1080: .p1080
+        case .p4K: .p4K
+        }
+        let fps: VideoFrameRate = VideoFrameRate.fromFps(preset.frameRate.rawValue) ?? .fps30
+        let color: ColorMode = switch preset.colorMode {
+        case .normal: .normal
+        case .normal10: .normal10
+        case .dLogM: .dLogM
+        case .hdr: .hdr
+        }
+
+        let formatFrame = Commands.setVideoFormat(
+            resolution: resolution,
+            frameRate: fps,
+            shootingMode: controlPort.currentShootingMode ?? .video
+        )
+        let formatOutcome = await sendSettingAndAwaitReply(
+            formatFrame,
+            expectedGeneration: startGen
+        )
+        guard case .accepted = formatOutcome else {
+            isCommandInFlight = false
+            let reason = formatOutcome.description
+            appendLog(command: "applyPreset(format)", stage: reason, startedAt: startedAt, detail: preset.name)
+            lastError = "\(camera.nickname) rejected format change (\(reason))."
+            return false
+        }
+
+        // Re-check recording/generation guards before sending the second frame (we hold isCommandInFlight).
+        guard generation == startGen,
+              !isTestingCapabilities,
+              telemetry.recording.isConfirmedStopped,
+              hasOpenDatalink
+        else {
+            isCommandInFlight = false
+            lastError = "\(camera.nickname) state changed after format change; color profile skipped."
+            return false
+        }
+
+        let colorFrame = Commands.setColorMode(color, model: resolvedModel)
+        let colorOutcome = await sendSettingAndAwaitReply(
+            colorFrame,
+            expectedGeneration: startGen
+        )
+        guard case .accepted = colorOutcome else {
+            isCommandInFlight = false
+            let reason = colorOutcome.description
+            appendLog(command: "applyPreset(color)", stage: reason, startedAt: startedAt, detail: preset.name)
+            lastError = "\(camera.nickname) applied format, but color profile failed (\(reason))."
+            return false
+        }
+
+        isCommandInFlight = false
+        lastAppliedPresetName = preset.name
+        lastError = nil
+        appendLog(command: "applyPreset", stage: "confirmed", startedAt: startedAt, detail: preset.summary)
+        return true
+    }
+
+    /// Sends a live zoom factor (`0x02/0xB8`) on zoom-capable bodies and confirms the camera reply
+    /// before marking zoom supported or updating the displayed stop. Safe while recording or stopped.
+    @discardableResult
+    public func setZoom(factor: Double) async -> Bool {
+        let startGen = generation
+        let allowedStops = supportedZoomStops
+        guard resolvedModel.supportsZoom, let maxAllowed = allowedStops.max(), maxAllowed > 1.0 else {
+            lastError = "\(camera.nickname) does not allow remote zoom in its current mode."
+            return false
+        }
+        guard hasHealthyDatalink else {
+            lastError = "\(camera.nickname) is not connected."
+            return false
+        }
+        guard factor.isFinite else { return false }
+        let clamped = min(maxAllowed, max(1.0, factor))
+        let startedAt = now()
+        let frame = Commands.setZoom(factor: clamped)
+        let outcome = await sendSettingAndAwaitReply(
+            frame,
+            expectedGeneration: startGen
+        )
+        guard case .accepted = outcome else {
+            let reason = outcome.description
+            appendLog(command: "setZoom", stage: reason, startedAt: startedAt, detail: String(format: "%.1fx", clamped))
+            lastError = "\(camera.nickname) zoom failed (\(reason))."
+            return false
+        }
+        if let reported = controlPort.rawStatus.zoomFactor {
+            currentZoomFactor = reported
+        } else {
+            currentZoomFactor = clamped
+        }
+        lastError = nil
+        if camera.capabilities[.switchLensOrZoom] != .confirmed {
+            camera.capabilities[.switchLensOrZoom] = .confirmed
+            onCameraUpdated(camera)
+        }
+        appendLog(command: "setZoom", stage: "confirmed", startedAt: startedAt, detail: String(format: "%.1fx", currentZoomFactor))
+        return true
+    }
+
+    private var hasOpenDatalink: Bool {
+        guard let handle = datalink else { return false }
+        return !handle.isClosed
+    }
+
+    private var hasHealthyDatalink: Bool {
+        guard let handle = datalink else { return false }
+        return !handle.isClosed && handle.isFlowHealthy
+    }
+
+    private enum SettingReplyOutcome {
+        case accepted
+        case refused(String)
+        case timedOut
+        case notSent
+
+        var description: String {
+            switch self {
+            case .accepted: "accepted"
+            case .refused(let msg): "refused: \(msg)"
+            case .timedOut: "timed out"
+            case .notSent: "not sent"
+            }
+        }
+    }
+
+    private func sendSettingAndAwaitReply(
+        _ frame: Duml.Frame,
+        expectedGeneration: Int,
+        timeout: Duration = .seconds(2)
+    ) async -> SettingReplyOutcome {
+        guard generation == expectedGeneration,
+              let seq = datalink?.send(frame)
+        else { return .notSent }
+
+        let key = PendingSettingKey(cmdId: frame.cmdId, seq: seq)
+        awaitingSettingKeys.insert(key)
+        let deadline = now() + timeout
+        var result: SettingReplyOutcome = .timedOut
+        while !Task.isCancelled {
+            guard generation == expectedGeneration, datalink != nil else {
+                result = .notSent
+                break
+            }
+            if let reply = receivedSettingReplies.removeValue(forKey: key) {
+                result = reply.isSuccess ? .accepted : .refused(reply.message)
+                break
+            }
+            if now() >= deadline {
+                result = .timedOut
+                break
+            }
+            do {
+                try await Task.sleep(for: .milliseconds(10))
+            } catch {
+                result = .timedOut
+                break
+            }
+        }
+        awaitingSettingKeys.remove(key)
+        receivedSettingReplies.removeValue(forKey: key)
+        return result
+    }
+
+    /// Pocket 3 first-picture recovery: temporarily switches to an advertised alternate format and
+    /// restores the camera's known recording format when no rendered picture has arrived yet.
+    /// Holds `isCommandInFlight` across the entire cycle so Start All / presets cannot run while
+    /// the camera is temporarily on the kick format, and refuses if the original format is unknown.
+    private func runPocket3FirstPicturePokeIfSafe(generation myGen: Int) async {
+        guard resolvedModel.needsFirstPictureFormatPoke,
+              !didFirstPictureFormatPoke,
+              !liveVideo.hasRenderedPicture,
+              telemetry.recording.isConfirmedStopped,
+              !isCommandInFlight,
+              !isTestingCapabilities,
+              generation == myGen,
+              hasOpenDatalink
+        else { return }
+
+        // Require a known reported recording format so opening Woodstock can never silently
+        // overwrite an unknown format with a guessed 4K30 default.
+        let status = controlPort.rawStatus
+        guard VideoFormat.hasKnownRecordingFormat(
+            format: status.videoFormat,
+            resolution: status.videoResolution,
+            fps: status.fps,
+            availableCount: 0
+        ) else {
+            log("livePreview Pocket 3 first-picture poke skipped (recording format unknown)")
+            return
+        }
+        let original = VideoFormat.firstPictureOriginal(
+            format: status.videoFormat,
+            resolution: status.videoResolution,
+            fps: status.fps
+        )
+        let kick = VideoFormat.firstPictureEncoderKick(
+            from: original,
+            available: status.availableVideoFormats
+        )
+        guard kick != original else { return }
+
+        didFirstPictureFormatPoke = true
+        isCommandInFlight = true
+
+        let mode = controlPort.currentShootingMode ?? .video
+        let kickOutcome = await sendSettingAndAwaitReply(
+            Commands.setVideoFormat(kick, shootingMode: mode),
+            expectedGeneration: myGen
+        )
+        guard case .accepted = kickOutcome else {
+            isCommandInFlight = false
+            log("livePreview Pocket 3 first-picture poke rejected (\(kickOutcome.description))")
+            return
+        }
+        log("livePreview Pocket 3 first-picture format poke accepted (\(kick.chipLabel))")
+
+        let settleDuration = Duration.seconds(CameraSoftAP.firstPictureFormatPokeMinSettle)
+        try? await sleep(settleDuration)
+
+        guard generation == myGen,
+              hasOpenDatalink,
+              telemetry.recording.isConfirmedStopped,
+              !isTestingCapabilities
+        else {
+            isCommandInFlight = false
+            return
+        }
+
+        let restoreOutcome = await sendSettingAndAwaitReply(
+            Commands.setVideoFormat(original, shootingMode: mode),
+            expectedGeneration: myGen
+        )
+        guard case .accepted = restoreOutcome else {
+            isCommandInFlight = false
+            let msg = "\(camera.nickname) preview recovery changed format to \(kick.chipLabel) and failed to restore \(original.chipLabel) (\(restoreOutcome.description))."
+            lastError = msg
+            log("livePreview Pocket 3 format restore FAILED: \(msg)")
+            return
+        }
+        try? await sleep(settleDuration)
+        isCommandInFlight = false
+        guard generation == myGen, let liveHandle = datalink, !liveHandle.isClosed else { return }
+        liveHandle.startLiveView(model: resolvedModel)
+        log("livePreview Pocket 3 format restored (\(original.chipLabel)) + liveView re-enabled")
     }
 
     /// Resolves and opens a verified datalink. Tries `preferred` directly first. Only falls back to
@@ -630,6 +998,22 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                     self.log("0x02/0x80 recording telemetry stale -> UNKNOWN (no stop sent)")
                 }
                 self.sampleLinkMetrics(handle: handle)
+                if self.isLivePreviewRequested,
+                   self.activeRecordAttempt == nil,
+                   !self.isCommandInFlight,
+                   !self.isTestingCapabilities,
+                   self.liveVideo.markStalledIfNeeded(now: currentNow)
+                {
+                    let canRecover = self.lastLiveViewEnableAt.map { (currentNow - $0) >= .seconds(8) } ?? true
+                    if canRecover {
+                        self.lastLiveViewEnableAt = currentNow
+                        handle.recoverStalledLiveView(model: self.resolvedModel)
+                        self.log("livePreview stall recovery (reRegister + enable) sent")
+                        if self.resolvedModel.needsFirstPictureFormatPoke && !self.liveVideo.hasRenderedPicture {
+                            await self.runPocket3FirstPicturePokeIfSafe(generation: myGen)
+                        }
+                    }
+                }
                 handle.keepalive()
             }
         }
@@ -706,6 +1090,12 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         receivedBytesSinceLastTick = 0
         batteryDrainEstimator.reset()
         lastBatteryFrameAt = nil
+        lastLiveViewEnableAt = nil
+        didFirstPictureFormatPoke = false
+        awaitingSettingKeys.removeAll()
+        receivedSettingReplies.removeAll()
+        liveVideo.onFirstPictureRendered = nil
+        liveVideo.deactivate()
         if let handle = datalink {
             datalink = nil
             // Hard rule: close() never sends recordStop.
@@ -911,6 +1301,14 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         lastFrameReceivedAt = currentNow
         receivedBytesSinceLastTick += frame.payload.count + 13
 
+        // Capture camera ACK replies for pending setting commands (0x02/0x18, 0x02/0x42, 0x02/0xB8).
+        if frame.cmdSet == 0x02, Duml.isCommandReply(frame.flags) {
+            let settingKey = PendingSettingKey(cmdId: frame.cmdId, seq: frame.seq)
+            if awaitingSettingKeys.contains(settingKey) {
+                receivedSettingReplies[settingKey] = CameraReply.parse(frame.payload)
+            }
+        }
+
         // Match only genuine command replies for the in-flight record command's opcode and sequence.
         if frame.cmdSet == 0x02,
             Duml.isCommandReply(frame.flags),
@@ -1070,6 +1468,10 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         }
         if formattedTimecode != timecode {
             timecode = formattedTimecode
+        }
+
+        if let reportedZoom = status.zoomFactor, abs(reportedZoom - currentZoomFactor) >= 0.02 {
+            currentZoomFactor = reportedZoom
         }
 
         let next = CameraTelemetry(
