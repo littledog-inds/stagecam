@@ -1006,11 +1006,19 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         isBatteryUpdate: Bool,
         at currentNow: MonotonicInstant
     ) {
+        let previousRecording = telemetry.recording
         let recording: RecordingState
         if !status.recordingReported {
             recording = .unknown
         } else if status.isRecording {
-            recording = .recording(elapsedSeconds: status.recordElapsedSec > 0 ? status.recordElapsedSec : nil)
+            let reportedSec = status.recordElapsedSec > 0 ? status.recordElapsedSec : nil
+            // Pocket 3 pushes elapsed time via both 0x02/0x80 (@29) and 0x00/0x99 cam_record_time,
+            // which can lag each other by 1 s. Keep displayed elapsed monotonic within one take.
+            if case .recording(let prevSec) = previousRecording, let prevSec {
+                recording = .recording(elapsedSeconds: reportedSec.map { max(prevSec, $0) } ?? prevSec)
+            } else {
+                recording = .recording(elapsedSeconds: reportedSec)
+            }
         } else {
             recording = .stopped
         }
@@ -1075,19 +1083,13 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             recordRemainingSeconds: remainSec,
             firmware: status.firmware ?? telemetry.firmware
         )
-        let previousRecording = telemetry.recording
         if next != telemetry {
             telemetry = next
         }
-        switch (previousRecording, recording) {
-        case (.recording(let oldSec), .recording(let newSec)):
-            if let oldSec, let newSec, newSec < oldSec {
-                recordingEpoch &+= 1
-            }
-        case (_, .recording):
+        // Only advance `recordingEpoch` when entering `.recording` from stopped/unknown — never
+        // on elapsed-second jitter between 0x02/0x80 and 0x00/0x99 cam_record_time pushes.
+        if !previousRecording.isConfirmedRecording && recording.isConfirmedRecording {
             recordingEpoch &+= 1
-        default:
-            break
         }
     }
 

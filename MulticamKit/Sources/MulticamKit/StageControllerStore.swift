@@ -143,6 +143,7 @@ public final class StageControllerStore {
             sessions: orderedSessions,
             busyCameraIDs: restoringCameraIDs
         )
+        SessionLogStore.shared.append("group", "startAll targets=\(result.targetCount) confirmed=\(result.confirmedCameraIDs.count) failed=\(result.failedCameraIDs.count) skipped=\(result.exclusions.count) summary=\(result.summaryText)")
         lastGroupSummary = result.summaryText
         lastGroupOutcomeSucceeded = result.isFullSuccess
         lastGroupExclusions = result.exclusions
@@ -186,11 +187,13 @@ public final class StageControllerStore {
             sessions: orderedSessions,
             busyCameraIDs: restoringCameraIDs
         ) else {
+            SessionLogStore.shared.append("group", "stopAll stale targets=\(pending.targetNames.joined(separator: ","))")
             lastGroupSummary = "Cameras changed — review tiles and tap Stop All again."
             lastGroupOutcomeSucceeded = false
             lastGroupExclusions = []
             return nil
         }
+        SessionLogStore.shared.append("group", "stopAll targets=\(result.targetCount) confirmed=\(result.confirmedCameraIDs.count) failed=\(result.failedCameraIDs.count) skipped=\(result.exclusions.count) summary=\(result.summaryText)")
         lastGroupSummary = result.summaryText
         lastGroupOutcomeSucceeded = result.isFullSuccess
         lastGroupExclusions = result.exclusions

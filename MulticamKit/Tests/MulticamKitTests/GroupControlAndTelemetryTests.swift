@@ -291,6 +291,46 @@ struct GroupControlAndTelemetryTests {
         store.disconnectCamera(camA.id)
     }
 
+    @Test("Elapsed-second jitter between 0x02/0x80 and cam_record_time never bumps recordingEpoch or blocks Stop All")
+    @MainActor
+    func elapsedTimeJitterDoesNotBlockStopAll() async {
+        let transport = GroupTestTransport()
+        transport.reachableHosts = ["192.168.8.187"]
+        transport.autoConfirmHosts = ["192.168.8.187"]
+
+        let pocket3 = KitCamera(
+            nickname: "Osmo Pocket 3",
+            family: .djiStation,
+            modelName: "Osmo Pocket 3",
+            lastKnownHost: "192.168.8.187",
+            capabilities: verifiedCapabilities
+        )
+        let store = StageControllerStore(
+            transport: transport,
+            persistence: InMemoryKitStore(ShowKit(showNetworkSSID: "SHOW", cameras: [pocket3])),
+            secrets: InMemorySecretStore(),
+            timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
+        )
+
+        await store.connectCamera(pocket3.id)
+        transport.onFrameByHost["192.168.8.187"]?(makeGroupStatusFrame(recording: true, elapsed: 14))
+        let initialEpoch = store.sessions[pocket3.id]?.recordingEpoch
+        let pending = store.prepareStopAll()
+        #expect(pending?.targetCameraIDs == [pocket3.id])
+
+        // Simulate Pocket 3 sending an out-of-phase lower elapsed second (14 -> 13 -> 0) while still recording.
+        transport.onFrameByHost["192.168.8.187"]?(makeGroupStatusFrame(recording: true, elapsed: 13))
+        transport.onFrameByHost["192.168.8.187"]?(makeGroupStatusFrame(recording: true, elapsed: 0))
+
+        #expect(store.sessions[pocket3.id]?.recordingEpoch == initialEpoch)
+        #expect(store.sessions[pocket3.id]?.telemetry.recording == .recording(elapsedSeconds: 14))
+
+        let stopped = await store.confirmStopAll(pending)
+        #expect(stopped?.confirmedCameraIDs == [pocket3.id])
+        #expect(store.sessions[pocket3.id]?.telemetry.recording == .stopped)
+        store.disconnectCamera(pocket3.id)
+    }
+
     @Test("Battery ETA updates only from 0x0D/0x02 frames, decodes voltage, and clears on teardown")
     @MainActor
     func batteryVoltageFreshETAsAndTeardownClear() async {
