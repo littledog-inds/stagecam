@@ -194,6 +194,8 @@ struct GroupControlAndTelemetryTests {
             transport: transport,
             persistence: InMemoryKitStore(ShowKit(showNetworkSSID: "Venue5G", cameras: [camA, camB, camC, camD, camUnknown, camUnverified])),
             secrets: InMemorySecretStore(),
+            takeSidecars: InMemoryShowTakeSidecarStore(),
+            locationProvider: NullLocationTaggingProvider(),
             timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
         )
 
@@ -251,6 +253,8 @@ struct GroupControlAndTelemetryTests {
             transport: transport,
             persistence: InMemoryKitStore(ShowKit(showNetworkSSID: "Venue5G", cameras: [camA, camB])),
             secrets: InMemorySecretStore(),
+            takeSidecars: InMemoryShowTakeSidecarStore(),
+            locationProvider: NullLocationTaggingProvider(),
             timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
         )
 
@@ -311,6 +315,8 @@ struct GroupControlAndTelemetryTests {
             transport: transport,
             persistence: InMemoryKitStore(ShowKit(showNetworkSSID: "SHOW", cameras: [pocket3])),
             secrets: InMemorySecretStore(),
+            takeSidecars: InMemoryShowTakeSidecarStore(),
+            locationProvider: NullLocationTaggingProvider(),
             timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
         )
 
@@ -454,6 +460,8 @@ struct GroupControlAndTelemetryTests {
             transport: transport,
             persistence: persistence,
             secrets: InMemorySecretStore(),
+            takeSidecars: InMemoryShowTakeSidecarStore(),
+            locationProvider: NullLocationTaggingProvider(),
             timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
         )
         #expect(!store.shouldKeepScreenAwake)
@@ -487,6 +495,8 @@ struct GroupControlAndTelemetryTests {
             transport: transport,
             persistence: InMemoryKitStore(ShowKit(showNetworkSSID: "SHOW", cameras: [cam])),
             secrets: InMemorySecretStore(),
+            takeSidecars: InMemoryShowTakeSidecarStore(),
+            locationProvider: NullLocationTaggingProvider(),
             timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
         )
         let session = store.sessions[cam.id]!

@@ -7,6 +7,7 @@ struct PreferencesView: View {
     let store: StageControllerStore
     let onOpenShowNetwork: () -> Void
     @Environment(\.dismiss) private var dismiss
+    @State private var showAllTakes = false
 
     private var warningBinding: Binding<Int> {
         Binding(
@@ -154,8 +155,9 @@ struct PreferencesView: View {
                 }
 
                 if !store.recentTakes.isEmpty {
-                    Section("Recent Take Sidecars") {
-                        ForEach(store.recentTakes.prefix(5)) { take in
+                    Section("Take Sidecars (\(store.recentTakes.count))") {
+                        let visibleTakes = showAllTakes ? store.recentTakes : Array(store.recentTakes.prefix(5))
+                        ForEach(visibleTakes) { take in
                             let urls = store.exportURLs(for: take)
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack {
@@ -169,10 +171,16 @@ struct PreferencesView: View {
                                         }
                                     }
                                 }
-                                Text("\(take.cameras.count) cam · \(take.markers.count) cue\(take.markers.count == 1 ? "" : "s")\(take.startLocation != nil ? " · GPS" : "")")
+                                Text("\(take.startedAtUTC.formatted(date: .abbreviated, time: .shortened)) · \(take.cameras.count) cam · \(take.markers.count) cue\(take.markers.count == 1 ? "" : "s")\(take.startLocation != nil ? " · GPS" : "")")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                             }
+                        }
+                        if store.recentTakes.count > 5 {
+                            Button(showAllTakes ? "Show Fewer Takes" : "Show All \(store.recentTakes.count) Takes") {
+                                showAllTakes.toggle()
+                            }
+                            .font(.caption.weight(.semibold))
                         }
                     }
                 }

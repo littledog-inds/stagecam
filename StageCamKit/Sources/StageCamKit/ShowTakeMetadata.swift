@@ -214,7 +214,7 @@ public enum GPXTrackExporter {
 
         var lines: [String] = [
             #"<?xml version="1.0" encoding="UTF-8"?>"#,
-            #"<gpx version="1.1" creator="StageCam" xmlns="http://www.topografix.com/GPX/1/1">"#,
+            #"<gpx version="1.1" creator="StageCam" xmlns="http://www.topografix.com/GPX/1/1" xmlns:stagecam="https://stagecam.littledog-inds.org/gpx/1">"#,
             "  <metadata>",
             "    <name>\(xmlEscape(take.displayTitle))</name>",
             "    <time>\(iso.string(from: take.startedAtUTC))</time>",
@@ -259,10 +259,10 @@ public enum GPXTrackExporter {
             if sample.speedMetersPerSecond != nil || sample.courseDegrees != nil {
                 lines.append("        <extensions>")
                 if let speed = sample.speedMetersPerSecond {
-                    lines.append(String(format: "          <speed>%.3f</speed>", speed))
+                    lines.append(String(format: "          <stagecam:speed>%.3f</stagecam:speed>", speed))
                 }
                 if let course = sample.courseDegrees {
-                    lines.append(String(format: "          <course>%.2f</course>", course))
+                    lines.append(String(format: "          <stagecam:course>%.2f</stagecam:course>", course))
                 }
                 lines.append("        </extensions>")
             }
@@ -285,7 +285,9 @@ public enum FCPXMLTakeExporter {
     public static func render(_ take: ShowTakeSidecar, fps: Int = 30) -> String {
         let safeFPS = max(1, fps)
         let frameDuration = "1/\(safeFPS)s"
-        let durationSec = max(1, Int((take.durationSeconds ?? 1).rounded(.up)))
+        let maxMarkerEnd = take.markers.map { $0.elapsedSeconds + (1.0 / Double(safeFPS)) }.max() ?? 0
+        let spanSec = max(take.durationSeconds ?? 0, maxMarkerEnd)
+        let durationSec = max(1, Int(spanSec.rounded(.up)))
         let totalFrames = durationSec * safeFPS
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime]
@@ -315,13 +317,11 @@ public enum FCPXMLTakeExporter {
         }
 
         // Emit per-camera angle metadata as connected metadata markers / notes.
+        // GPS coordinates stay strictly in show-take.json and track.gpx (never embedded in FCPXML).
         for (idx, cam) in take.cameras.enumerated() {
             var parts = [cam.angleDisplayName, cam.modelName]
             if let fw = cam.firmwareVersion { parts.append("FW \(fw)") }
             if let tc = cam.timecodeAtStart { parts.append("TC \(tc)") }
-            if take.locationTaggingEnabled, let loc = take.startLocation {
-                parts.append("GPS \(loc.iso6709String)")
-            }
             lines.append(
                 #"              <keyword start="0s" duration="\#(totalFrames)/\#(safeFPS)s" value="\#(xmlEscape("Angle \(idx + 1): \(cam.angleDisplayName)"))" note="\#(xmlEscape(parts.joined(separator: " | ")))"/>"#
             )
@@ -384,7 +384,12 @@ public final class FileShowTakeSidecarStore: ShowTakeSidecarPersistence, @unchec
 
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        encoder.dateEncodingStrategy = .iso8601
+        encoder.dateEncodingStrategy = .custom { date, enc in
+            var container = enc.singleValueContainer()
+            let fmt = ISO8601DateFormatter()
+            fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            try container.encode(fmt.string(from: date))
+        }
         let jsonURL = dir.appendingPathComponent("show-take.json")
         try encoder.encode(sanitized).write(to: jsonURL, options: [.atomic])
 
@@ -392,7 +397,8 @@ public final class FileShowTakeSidecarStore: ShowTakeSidecarPersistence, @unchec
         if let gpx = GPXTrackExporter.render(sanitized) {
             try Data(gpx.utf8).write(to: gpxURL, options: [.atomic])
         } else if FileManager.default.fileExists(atPath: gpxURL.path) {
-            try? FileManager.default.removeItem(at: gpxURL)
+            // Propagate cleanup failures so stale GPS tracks never silently survive opt-out.
+            try FileManager.default.removeItem(at: gpxURL)
         }
 
         let fcpxmlURL = dir.appendingPathComponent("take.fcpxml")
@@ -410,7 +416,21 @@ public final class FileShowTakeSidecarStore: ShowTakeSidecarPersistence, @unchec
             options: [.skipsHiddenFiles]
         )
         let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
+        decoder.dateDecodingStrategy = .custom { dec in
+            let container = try dec.singleValueContainer()
+            let str = try container.decode(String.self)
+            let fractional = ISO8601DateFormatter()
+            fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            if let date = fractional.date(from: str) {
+                return date
+            }
+            let standard = ISO8601DateFormatter()
+            standard.formatOptions = [.withInternetDateTime]
+            if let date = standard.date(from: str) {
+                return date
+            }
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Invalid ISO-8601 date: \(str)")
+        }
         var takes: [ShowTakeSidecar] = []
         for dir in dirs {
             let jsonURL = dir.appendingPathComponent("show-take.json")
@@ -425,11 +445,14 @@ public final class FileShowTakeSidecarStore: ShowTakeSidecarPersistence, @unchec
 
     public func exportURLs(for take: ShowTakeSidecar) -> [URL] {
         let dir = takeDirectory(for: take)
-        let candidates = [
+        var candidates = [
             dir.appendingPathComponent("show-take.json"),
-            dir.appendingPathComponent("track.gpx"),
             dir.appendingPathComponent("take.fcpxml"),
         ]
+        // Never export a stale track.gpx if location tagging is disabled on this take.
+        if take.locationTaggingEnabled {
+            candidates.insert(dir.appendingPathComponent("track.gpx"), at: 1)
+        }
         return candidates.filter { FileManager.default.fileExists(atPath: $0.path) }
     }
 
@@ -483,12 +506,15 @@ public final class InMemoryShowTakeSidecarStore: ShowTakeSidecarPersistence, @un
 /// creation date, cue markers summary, and opt-in ISO-6709 GPS location.
 public enum LosslessVideoMetadataInjector {
     public enum InjectionError: LocalizedError, Equatable {
+        case sameSourceAndDestination
         case cannotCreateExportSession
         case unsupportedFileType
         case exportFailed(String)
 
         public var errorDescription: String? {
             switch self {
+            case .sameSourceAndDestination:
+                "Destination must be a separate file path from the source clip."
             case .cannotCreateExportSession:
                 "Could not initialize lossless passthrough export session."
             case .unsupportedFileType:
@@ -553,6 +579,8 @@ public enum LosslessVideoMetadataInjector {
     }
 
     /// Writes a lossless passthrough copy of `sourceURL` to `destinationURL` with metadata attached.
+    /// Exports to a staging file first and atomically replaces `destinationURL` only on success so
+    /// original footage and existing exports are never lost on error.
     public static func injectLosslessly(
         sourceURL: URL,
         destinationURL: URL,
@@ -560,18 +588,38 @@ public enum LosslessVideoMetadataInjector {
         camera: TakeCameraRecord? = nil,
         fileType: AVFileType = .mov
     ) async throws {
-        let asset = AVURLAsset(url: sourceURL)
+        let canonicalSource = sourceURL.standardizedFileURL.resolvingSymlinksInPath()
+        let canonicalDest = destinationURL.standardizedFileURL.resolvingSymlinksInPath()
+        guard canonicalSource != canonicalDest else {
+            throw InjectionError.sameSourceAndDestination
+        }
+
+        let asset = AVURLAsset(url: canonicalSource)
         guard let session = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetPassthrough) else {
             throw InjectionError.cannotCreateExportSession
         }
         guard session.supportedFileTypes.contains(fileType) else {
             throw InjectionError.unsupportedFileType
         }
-        if FileManager.default.fileExists(atPath: destinationURL.path) {
-            try FileManager.default.removeItem(at: destinationURL)
+
+        let ext = destinationURL.pathExtension.isEmpty ? "mov" : destinationURL.pathExtension
+        let stagingURL = destinationURL
+            .deletingLastPathComponent()
+            .appendingPathComponent(".stagecam-remux-\(UUID().uuidString).\(ext)")
+        defer {
+            if FileManager.default.fileExists(atPath: stagingURL.path) {
+                try? FileManager.default.removeItem(at: stagingURL)
+            }
         }
+
         session.metadata = makeMetadataItems(take: take, camera: camera)
-        try await session.export(to: destinationURL, as: fileType)
+        try await session.export(to: stagingURL, as: fileType)
+
+        if FileManager.default.fileExists(atPath: destinationURL.path) {
+            _ = try FileManager.default.replaceItemAt(destinationURL, withItemAt: stagingURL)
+        } else {
+            try FileManager.default.moveItem(at: stagingURL, to: destinationURL)
+        }
     }
 }
 #endif

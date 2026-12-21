@@ -31,8 +31,11 @@ public final class NullLocationTaggingProvider: LocationTaggingProvider {
 /// unless `setEnabled(true)` is explicitly called after user opt-in.
 @MainActor
 public final class CoreLocationTaggingProvider: NSObject, LocationTaggingProvider {
+    public nonisolated static let maxFixAgeSeconds: TimeInterval = 60
+
     public private(set) var latestSample: LocationSample?
     public private(set) var isActive = false
+    public private(set) var enabledAt: Date?
     public var onSample: (@MainActor (LocationSample) -> Void)?
 
     private var manager: CLLocationManager?
@@ -45,6 +48,8 @@ public final class CoreLocationTaggingProvider: NSObject, LocationTaggingProvide
         guard enabled != isActive else { return }
         isActive = enabled
         if enabled {
+            enabledAt = Date()
+            latestSample = nil
             let mgr = manager ?? {
                 let created = CLLocationManager()
                 created.desiredAccuracy = kCLLocationAccuracyBest
@@ -61,6 +66,7 @@ public final class CoreLocationTaggingProvider: NSObject, LocationTaggingProvide
             mgr.startUpdatingLocation()
         } else {
             manager?.stopUpdatingLocation()
+            enabledAt = nil
             latestSample = nil
         }
     }
@@ -72,6 +78,9 @@ extension CoreLocationTaggingProvider: CLLocationManagerDelegate {
         didUpdateLocations locations: [CLLocation]
     ) {
         guard let last = locations.last, last.horizontalAccuracy >= 0 else { return }
+        // Reject stale cached fixes older than maxFixAgeSeconds.
+        let age = abs(Date().timeIntervalSince(last.timestamp))
+        guard age <= CoreLocationTaggingProvider.maxFixAgeSeconds else { return }
         let sample = LocationSample(
             timestampUTC: last.timestamp,
             latitude: last.coordinate.latitude,
@@ -84,6 +93,10 @@ extension CoreLocationTaggingProvider: CLLocationManagerDelegate {
         guard let sample else { return }
         Task { @MainActor [weak self] in
             guard let self, self.isActive else { return }
+            // Never accept a cached location captured before the user opted into location tagging.
+            if let consentAt = self.enabledAt, sample.timestampUTC < consentAt.addingTimeInterval(-1) {
+                return
+            }
             self.latestSample = sample
             self.onSample?(sample)
         }

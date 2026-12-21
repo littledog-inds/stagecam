@@ -38,6 +38,7 @@ public final class StageControllerStore {
     @ObservationIgnored private let takeSidecars: any ShowTakeSidecarPersistence
     @ObservationIgnored private let locationProvider: any LocationTaggingProvider
     @ObservationIgnored private let dateNow: @Sendable () -> Date
+    @ObservationIgnored private var locationEnabledAt: Date?
     @ObservationIgnored private let timing: DJIStationSession.TimingPolicy
     @ObservationIgnored private var bleScanTask: Task<Void, Never>?
 
@@ -76,6 +77,7 @@ public final class StageControllerStore {
         }
         // Strictly opt-in: never touch CoreLocation unless already explicitly enabled by the user.
         if self.kit.preferences.locationTaggingEnabled {
+            self.locationEnabledAt = self.dateNow()
             self.locationProvider.setEnabled(true)
         }
 
@@ -150,6 +152,7 @@ public final class StageControllerStore {
             return false
         }
         if previous.locationTaggingEnabled != next.locationTaggingEnabled {
+            locationEnabledAt = next.locationTaggingEnabled ? dateNow() : nil
             locationProvider.setEnabled(next.locationTaggingEnabled)
             if !next.locationTaggingEnabled, var take = activeTake {
                 // Immediately strip GPS from any in-flight take if the user disables location tagging.
@@ -166,7 +169,10 @@ public final class StageControllerStore {
                     markers: take.markers
                 )
                 activeTake = take
-                persistActiveTake()
+                guard persistActiveTake() else {
+                    // Preserve the save/cleanup error so the operator knows stale GPS files remain.
+                    return false
+                }
             }
         }
         lastError = nil
@@ -197,6 +203,7 @@ public final class StageControllerStore {
         defer { isGroupCommandInFlight = false }
         lastError = nil
 
+        let dispatchedAt = dateNow()
         let result = await GroupRecordCoordinator.startAll(
             sessions: orderedSessions,
             busyCameraIDs: restoringCameraIDs
@@ -206,7 +213,10 @@ public final class StageControllerStore {
         lastGroupOutcomeSucceeded = result.isFullSuccess
         lastGroupExclusions = result.exclusions
         if !result.confirmedCameraIDs.isEmpty {
-            beginTakeSidecar(confirmedStartIDs: Set(result.confirmedCameraIDs))
+            beginOrExtendTakeSidecar(
+                confirmedStartIDs: Set(result.confirmedCameraIDs),
+                anchoredStartUTC: dispatchedAt
+            )
         }
         return result
     }
@@ -259,24 +269,36 @@ public final class StageControllerStore {
         lastGroupOutcomeSucceeded = result.isFullSuccess
         lastGroupExclusions = result.exclusions
         if activeTake != nil {
-            finalizeActiveTake(confirmedStopIDs: Set(result.confirmedCameraIDs))
+            handleStopResultsForActiveTake(confirmedStopIDs: Set(result.confirmedCameraIDs))
         }
         return result
     }
 
-    /// Drops a live cue/chapter marker during the active take (or creates an ad-hoc take if cameras
-    /// were started individually) and atomically updates `show-take.json` + `take.fcpxml`.
+    /// Drops a live cue/chapter marker during the active take (or creates an ad-hoc take anchored to
+    /// camera-reported elapsed recording time if cameras were started individually) and atomically
+    /// updates `show-take.json` + `take.fcpxml`.
     @discardableResult
     public func addCueMarker(label: String? = nil, note: String? = nil) -> ShowCueMarker? {
         let nowDate = dateNow()
+        let rollingSessions = orderedSessions.filter { $0.telemetry.recording.isConfirmedRecording }
+        // If an earlier take's cameras all stopped individually, close it before starting a new take.
+        if activeTake != nil && rollingSessions.isEmpty {
+            let anyUnknown = orderedSessions.contains { $0.linkStatus.isConnected && $0.telemetry.recording == .unknown }
+            if !anyUnknown {
+                finalizeActiveTake()
+            }
+        }
         if activeTake == nil {
-            let rollingIDs = Set(
-                orderedSessions
-                    .filter { $0.telemetry.recording.isConfirmedRecording }
-                    .map(\.cameraID)
+            guard !rollingSessions.isEmpty else { return nil }
+            let maxElapsedSec: Int = rollingSessions.compactMap { session in
+                if case .recording(let sec) = session.telemetry.recording { return sec }
+                return nil
+            }.max() ?? 0
+            let anchoredStart = nowDate.addingTimeInterval(-Double(maxElapsedSec))
+            beginOrExtendTakeSidecar(
+                confirmedStartIDs: Set(rollingSessions.map(\.cameraID)),
+                anchoredStartUTC: anchoredStart
             )
-            guard !rollingIDs.isEmpty else { return nil }
-            beginTakeSidecar(confirmedStartIDs: rollingIDs)
         }
         guard var take = activeTake else { return nil }
         let nextIndex = take.markers.count + 1
@@ -291,12 +313,46 @@ public final class StageControllerStore {
         )
         take.markers.append(marker)
         activeTake = take
-        persistActiveTake()
+        _ = persistActiveTake()
         SessionLogStore.shared.append("marker", "added label=\(resolvedLabel) elapsed=\(String(format: "%.2fs", elapsed))")
         return marker
     }
 
-    /// Finalizes the active take sidecar (called automatically on `confirmStopAll` or manually).
+    /// Updates per-camera stop records on the active take and finalizes it ONLY when no camera is
+    /// still confirmed recording or in an unknown state.
+    private func handleStopResultsForActiveTake(confirmedStopIDs: Set<UUID>) {
+        guard var take = activeTake else { return }
+        let stopDate = dateNow()
+        for idx in take.cameras.indices {
+            let camID = take.cameras[idx].cameraID
+            if let session = sessions[camID] {
+                take.cameras[idx].timecodeAtStop = session.timecode
+                if let fw = session.telemetry.firmware {
+                    take.cameras[idx].firmwareVersion = fw
+                }
+            }
+            if confirmedStopIDs.contains(camID) || sessions[camID]?.telemetry.recording.isConfirmedStopped == true {
+                take.cameras[idx].confirmedStop = true
+                if take.cameras[idx].stoppedAtUTC == nil {
+                    take.cameras[idx].stoppedAtUTC = stopDate
+                }
+            }
+        }
+        activeTake = take
+
+        let anyStillRollingOrUnknown = orderedSessions.contains { session in
+            session.telemetry.recording.isConfirmedRecording
+                || (session.linkStatus.isConnected && session.telemetry.recording == .unknown)
+        }
+        if anyStillRollingOrUnknown {
+            // Keep take open while any camera still records or refused Stop.
+            _ = persistActiveTake()
+        } else {
+            finalizeActiveTake(confirmedStopIDs: confirmedStopIDs)
+        }
+    }
+
+    /// Finalizes the active take sidecar (called automatically when all cameras stop, or manually).
     public func finalizeActiveTake(confirmedStopIDs: Set<UUID> = []) {
         guard var take = activeTake else { return }
         let stopDate = dateNow()
@@ -311,10 +367,12 @@ public final class StageControllerStore {
             }
             if confirmedStopIDs.contains(camID) || sessions[camID]?.telemetry.recording.isConfirmedStopped == true {
                 take.cameras[idx].confirmedStop = true
-                take.cameras[idx].stoppedAtUTC = stopDate
+                if take.cameras[idx].stoppedAtUTC == nil {
+                    take.cameras[idx].stoppedAtUTC = stopDate
+                }
             }
         }
-        if kit.preferences.locationTaggingEnabled, let fix = locationProvider.latestSample {
+        if let fix = freshOptInLocationSample(at: stopDate) {
             take.appendLocation(fix)
         }
         activeTake = nil
@@ -340,13 +398,61 @@ public final class StageControllerStore {
         }
     }
 
-    private func beginTakeSidecar(confirmedStartIDs: Set<UUID>) {
-        if activeTake != nil {
-            finalizeActiveTake()
+    private func freshOptInLocationSample(at nowDate: Date) -> LocationSample? {
+        guard kit.preferences.locationTaggingEnabled,
+              let sample = locationProvider.latestSample
+        else { return nil }
+        let age = abs(nowDate.timeIntervalSince(sample.timestampUTC))
+        guard age <= 60 else { return nil }
+        if let consentAt = locationEnabledAt, sample.timestampUTC < consentAt.addingTimeInterval(-1) {
+            return nil
         }
-        let startDate = dateNow()
+        return sample
+    }
+
+    /// Starts a new take sidecar or merges newly started cameras into the active take if an earlier
+    /// camera is already rolling (e.g., partial Start All retry), preserving prior cues and timestamps.
+    private func beginOrExtendTakeSidecar(confirmedStartIDs: Set<UUID>, anchoredStartUTC: Date) {
+        if var existing = activeTake {
+            let previousCameraStillActive = existing.cameras.contains { record in
+                guard !confirmedStartIDs.contains(record.cameraID) else { return false }
+                guard let s = sessions[record.cameraID] else { return false }
+                return s.telemetry.recording.isConfirmedRecording
+                    || (s.linkStatus.isConnected && s.telemetry.recording == .unknown)
+            }
+            if previousCameraStillActive {
+                for session in orderedSessions where confirmedStartIDs.contains(session.cameraID) {
+                    if let idx = existing.cameras.firstIndex(where: { $0.cameraID == session.cameraID }) {
+                        existing.cameras[idx].confirmedStart = true
+                        existing.cameras[idx].startedAtUTC = anchoredStartUTC
+                        existing.cameras[idx].confirmedStop = false
+                        existing.cameras[idx].stoppedAtUTC = nil
+                        existing.cameras[idx].timecodeAtStart = session.timecode
+                    } else {
+                        existing.cameras.append(
+                            TakeCameraRecord(
+                                cameraID: session.cameraID,
+                                nickname: session.camera.nickname,
+                                role: session.camera.role,
+                                modelName: session.camera.modelName,
+                                firmwareVersion: session.telemetry.firmware ?? session.camera.firmwareWhenTested,
+                                timecodeAtStart: session.timecode,
+                                startedAtUTC: anchoredStartUTC,
+                                confirmedStart: true
+                            )
+                        )
+                    }
+                }
+                activeTake = existing
+                _ = persistActiveTake()
+                return
+            } else {
+                finalizeActiveTake()
+            }
+        }
+
         let optIn = kit.preferences.locationTaggingEnabled
-        let initialLocation = optIn ? locationProvider.latestSample : nil
+        let initialLocation = freshOptInLocationSample(at: anchoredStartUTC)
         let cameraRecords: [TakeCameraRecord] = orderedSessions
             .filter { confirmedStartIDs.contains($0.cameraID) || $0.telemetry.recording.isConfirmedRecording }
             .map { session in
@@ -357,13 +463,13 @@ public final class StageControllerStore {
                     modelName: session.camera.modelName,
                     firmwareVersion: session.telemetry.firmware ?? session.camera.firmwareWhenTested,
                     timecodeAtStart: session.timecode,
-                    startedAtUTC: startDate,
+                    startedAtUTC: anchoredStartUTC,
                     confirmedStart: confirmedStartIDs.contains(session.cameraID)
                 )
             }
         let take = ShowTakeSidecar(
             showTitle: kit.preferences.showTitle,
-            startedAtUTC: startDate,
+            startedAtUTC: anchoredStartUTC,
             locationTaggingEnabled: optIn,
             startLocation: initialLocation,
             locationTrack: initialLocation.map { [$0] } ?? [],
@@ -371,17 +477,21 @@ public final class StageControllerStore {
             markers: []
         )
         activeTake = take
-        persistActiveTake()
+        _ = persistActiveTake()
     }
 
     private func recordLocationSample(_ sample: LocationSample) {
         guard kit.preferences.locationTaggingEnabled, var take = activeTake else { return }
+        if let consentAt = locationEnabledAt, sample.timestampUTC < consentAt.addingTimeInterval(-1) {
+            return
+        }
         take.appendLocation(sample)
         activeTake = take
     }
 
-    private func persistActiveTake() {
-        guard let take = activeTake else { return }
+    @discardableResult
+    private func persistActiveTake() -> Bool {
+        guard let take = activeTake else { return true }
         do {
             _ = try takeSidecars.save(take)
             if let idx = recentTakes.firstIndex(where: { $0.id == take.id }) {
@@ -389,8 +499,10 @@ public final class StageControllerStore {
             } else {
                 recentTakes.insert(take, at: 0)
             }
+            return true
         } catch {
             lastError = "Failed to save active take sidecar: \(error.localizedDescription)"
+            return false
         }
     }
 

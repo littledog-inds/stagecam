@@ -197,6 +197,16 @@ struct ShowMetadataAndSidecarTests {
         #expect(exportedFiles.contains("take.fcpxml"))
         #expect(!exportedFiles.contains("track.gpx"))
 
+        // Fractional-second UTC timestamp survives JSON encode/decode round-trip cleanly.
+        let reloadedMarkerTime = saved.markers[0].timestampUTC.timeIntervalSince1970
+        #expect(abs(reloadedMarkerTime - baseDate.addingTimeInterval(42.5).timeIntervalSince1970) < 0.005)
+
+        // Active (unstopped) take FCPXML timeline must still extend past its cue marker frame!
+        var activeUnstopped = saved
+        activeUnstopped.stoppedAtUTC = nil
+        let activeFCPXML = FCPXMLTakeExporter.render(activeUnstopped, fps: 30)
+        #expect(activeFCPXML.contains(#"duration="1290/30s""#))
+
         // FCPXML escapes XML characters cleanly and carries the cue marker at 42.5s * 30 = 1275/30s.
         let fcpxml = FCPXMLTakeExporter.render(saved, fps: 30)
         #expect(fcpxml.contains("Solo &amp; Encore &lt;1&gt;"))
@@ -283,12 +293,36 @@ struct ShowMetadataAndSidecarTests {
 
         let gpx = try #require(GPXTrackExporter.render(saved))
         #expect(gpx.contains("Winter Recital &amp; Showcase"))
+        #expect(gpx.contains(#"xmlns:stagecam="https://stagecam.littledog-inds.org/gpx/1""#))
+        #expect(gpx.contains("<stagecam:speed>0.200</stagecam:speed>"))
+        #expect(gpx.contains("<stagecam:course>90.00</stagecam:course>"))
         #expect(gpx.contains("<wpt lat=\"41.8782000\" lon=\"-87.6299000\">"))
         #expect(gpx.contains("<name>Act I Finale</name>"))
         #expect(gpx.contains("<desc>Brass &amp; strings</desc>"))
         #expect(gpx.contains("<trkpt lat=\"41.8781000\" lon=\"-87.6298000\">"))
         #expect(fileStore.exportURLs(for: saved).map(\.lastPathComponent).contains("track.gpx"))
         #expect(fix1.iso6709String == "+41.878100-087.629800+181.5/")
+        // FCPXML never embeds GPS coordinates.
+        #expect(!FCPXMLTakeExporter.render(saved).contains("GPS "))
+
+        // Mid-take opt-out: start a second take with GPS enabled, verify track.gpx exists, then
+        // toggle GPS OFF mid-take and verify track.gpx is deleted and stripped from activeTake.
+        clock.now = baseDate.addingTimeInterval(200)
+        let fix3 = try #require(LocationSample(timestampUTC: clock.now, latitude: 41.88, longitude: -87.63))
+        spyLocation.latestSample = fix3
+        _ = await store.startAllEligible()
+        let activeWithGPS = try #require(store.activeTake)
+        #expect(activeWithGPS.startLocation == fix3)
+        #expect(fileStore.exportURLs(for: activeWithGPS).map(\.lastPathComponent).contains("track.gpx"))
+
+        #expect(store.updatePreferences { prefs in prefs.locationTaggingEnabled = false })
+        let activeAfterOptOut = try #require(store.activeTake)
+        #expect(activeAfterOptOut.locationTaggingEnabled == false)
+        #expect(activeAfterOptOut.startLocation == nil)
+        #expect(activeAfterOptOut.locationTrack.isEmpty)
+        #expect(!fileStore.exportURLs(for: activeAfterOptOut).map(\.lastPathComponent).contains("track.gpx"))
+        let plan2 = store.prepareStopAll()
+        _ = await store.confirmStopAll(plan2)
 
         // Legacy ShowKit JSON without showTitle/locationTaggingEnabled defaults safely to empty/false.
         let legacy = try JSONDecoder().decode(
@@ -382,6 +416,21 @@ struct ShowMetadataAndSidecarTests {
         let noGPSMeta = try await noGPSAsset.load(.commonMetadata)
         let noGPSLoc = AVMetadataItem.metadataItems(from: noGPSMeta, filteredByIdentifier: .commonIdentifierLocation)
         #expect(noGPSLoc.isEmpty)
+
+        // Same source & destination URL must be rejected cleanly without deleting source footage.
+        do {
+            try await LosslessVideoMetadataInjector.injectLosslessly(
+                sourceURL: sourceURL,
+                destinationURL: sourceURL,
+                take: takeNoGPS,
+                camera: camRecord,
+                fileType: .mov
+            )
+            Issue.record("Expected sameSourceAndDestination error")
+        } catch let error as LosslessVideoMetadataInjector.InjectionError {
+            #expect(error == .sameSourceAndDestination)
+        }
+        #expect(FileManager.default.fileExists(atPath: sourceURL.path))
     }
 
     private func writeTinyTestMovie(to url: URL) async throws {
