@@ -58,10 +58,16 @@ private final class VideoTestTransport: DJIStationTransport {
     var onFrameByHost: [String: @MainActor (Duml.Frame) -> Void] = [:]
     var replyStatusByCmdId: [UInt8: UInt8] = [0x18: 0x00, 0x42: 0x00, 0xB8: 0x00]
     var autoReplySettings = true
+    var reachableHosts: Set<String>? = nil
+    var commissionedOrder: [UUID] = []
+    var commissionedHostsByID: [UUID: String] = [:]
 
     func localStationAddress() -> String? { "192.168.8.175" }
     func discoverCandidateHosts(excluding: Set<String>) async throws -> [String] { [] }
-    func probeHost(_ host: String) async -> Bool { true }
+    func probeHost(_ host: String) async -> Bool {
+        if let reachableHosts { return reachableHosts.contains(host) }
+        return true
+    }
 
     func openDatalink(
         host: String,
@@ -100,7 +106,12 @@ private final class VideoTestTransport: DJIStationTransport {
         excludingHosts: Set<String>,
         progress: @escaping @MainActor (String) -> Void
     ) async throws -> DJICommissionResult {
-        DJICommissionResult(verifiedHost: nil, stationIdentity: Data())
+        commissionedOrder.append(camera.id)
+        let host = commissionedHostsByID[camera.id]
+        if let host {
+            reachableHosts?.insert(host)
+        }
+        return DJICommissionResult(verifiedHost: host, stationIdentity: Data("id-\(camera.name)".utf8))
     }
     func restoreAccessPoint(bleIdentifier: UUID, name: String, modelId: Int?) async -> Bool { true }
 }
@@ -355,10 +366,13 @@ struct LiveVideoAndPresetsTests {
         // Preset serialization: while applyPreset awaits its format reply, isCommandInFlight is true
         // so a second concurrent applyPreset is immediately refused (never interleaves writes).
         transport.autoReplySettings = false
+        let initialSentCount = transport.handlesByHost["192.168.8.101"]?.sentFrames.count ?? 0
         let firstPresetTask = Task { @MainActor in
             await idleSession.applyPreset(dlogPreset)
         }
-        try await Task.sleep(for: .milliseconds(30))
+        for _ in 0..<100 where (transport.handlesByHost["192.168.8.101"]?.sentFrames.count ?? 0) == initialSentCount {
+            try await Task.sleep(for: .milliseconds(5))
+        }
         #expect(idleSession.isCommandInFlight)
         let concurrentApplied = await idleSession.applyPreset(dlogPreset)
         #expect(!concurrentApplied)
@@ -445,5 +459,51 @@ struct LiveVideoAndPresetsTests {
         pocket3Session.disconnect()
         pocket4PSession.disconnect()
         nanoSession.disconnect()
+    }
+
+    @Test("Connect All connects LAN-ready cameras concurrently first and runs BLE fallback serially")
+    @MainActor
+    func connectAllTwoPhaseLANThenSerialBLE() async throws {
+        let transport = VideoTestTransport()
+        let ble1 = UUID()
+        let ble2 = UUID()
+        let camLAN = KitCamera(
+            nickname: "Pocket 4P",
+            family: .djiStation,
+            modelName: "Osmo Pocket 4 Pro",
+            bleIdentifier: ble1,
+            lastKnownHost: "192.168.8.101"
+        )
+        let camNeedsBLE = KitCamera(
+            nickname: "Pocket 3",
+            family: .djiStation,
+            modelName: "Osmo Pocket 3",
+            bleIdentifier: ble2,
+            lastKnownHost: "192.168.8.102"
+        )
+        transport.reachableHosts = ["192.168.8.101"]
+        transport.commissionedHostsByID = [ble2: "192.168.8.102"]
+
+        let secrets = InMemorySecretStore()
+        try secrets.writeSecret("showpass123", account: StageControllerStore.showPasswordAccount)
+        let store = StageControllerStore(
+            transport: transport,
+            persistence: InMemoryShowKitStore(initial: ShowKit(showNetworkSSID: "SHOW", cameras: [camLAN, camNeedsBLE])),
+            secrets: secrets,
+            timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
+        )
+
+        #expect(store.disconnectedCount == 2)
+        await store.connectAllOffline()
+
+        #expect(!store.isConnectingAll)
+        #expect(store.disconnectedCount == 0)
+        #expect(store.sessions[camLAN.id]?.linkStatus == .connected(host: "192.168.8.101"))
+        #expect(store.sessions[camNeedsBLE.id]?.linkStatus == .connected(host: "192.168.8.102"))
+        // LAN-ready camera never triggered BLE commissioning; only the offline power-cycled body did.
+        #expect(transport.commissionedOrder == [ble2])
+
+        store.sessions[camLAN.id]?.disconnect()
+        store.sessions[camNeedsBLE.id]?.disconnect()
     }
 }

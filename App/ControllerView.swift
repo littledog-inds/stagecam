@@ -355,6 +355,28 @@ struct ControllerView: View {
             Spacer()
 
             HStack(spacing: 10) {
+                if store.disconnectedCount > 0 || store.isConnectingAll {
+                    Button {
+                        Task { await store.connectAllOffline() }
+                    } label: {
+                        if store.isConnectingAll {
+                            HStack(spacing: 4) {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                Text("Connecting…")
+                                    .font(.caption2.weight(.semibold))
+                            }
+                        } else {
+                            Label("Connect All (\(store.disconnectedCount))", systemImage: "bolt.horizontal.fill")
+                                .font(.caption2.weight(.semibold).monospacedDigit())
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.blue)
+                    .controlSize(.mini)
+                    .disabled(store.isConnectingAll || store.commissioningStatus != nil)
+                    .accessibilityLabel("Connect all \(store.disconnectedCount) offline cameras")
+                }
                 if lowBatteryCount > 0 {
                     Label("\(lowBatteryCount) low batt", systemImage: "battery.25")
                         .font(.caption2.weight(.bold).monospacedDigit())

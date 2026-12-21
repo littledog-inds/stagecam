@@ -123,7 +123,14 @@ public final class DJIAppleStationTransport: DJIStationTransport {
     public init(logSubsystem: String = "com.littledoginds.stagecam") {
         let transportHost = DjiAppleTransportHost(
             logSubsystem: logSubsystem,
-            journal: { line in SessionLogStore.shared.append("dji", line) }
+            journal: { line in
+                // Drop 1 Hz heartbeat/delivery noise so connection, BLE, preset, and live-view
+                // diagnostics are never rotated out of the 256 KB rolling session.log.
+                if line.hasPrefix("flip: ") || line.hasPrefix("feed: delivery ") {
+                    return
+                }
+                SessionLogStore.shared.append("dji", line)
+            }
         )
         self.host = transportHost
         self.hostPath = LocalWiFiStationHostPath()
@@ -319,7 +326,12 @@ public final class DJIAppleStationTransport: DJIStationTransport {
                 }
             }
         }
-        defer { commission.close() }
+        var commissionOpen = true
+        defer {
+            if commissionOpen {
+                commission.close()
+            }
+        }
         let network = StationNetwork(ssid: ssid, password: password, hotspot: false)
 
         var verifiedHost: String?
@@ -342,6 +354,12 @@ public final class DJIAppleStationTransport: DJIStationTransport {
             }
         )
 
+        // Match OpenCine's MultiviewCoordinator: close the BLE commissioning link BEFORE LAN
+        // discovery so the camera's combo BT/Wi-Fi radio is free to finish DHCP and open TCP 7001.
+        commission.close()
+        commissionOpen = false
+        host.journal("multiview: BLE closed after join outcome=\(outcome) for \(camera.name); probing LAN")
+
         // OpenCine's `StationJoin` returns `.joined` directly on a normal `[0, 0]` reply without
         // invoking `verifyOnNetwork`; wait for router DHCP and verify the camera's `07/07` LAN
         // identity so we capture the exact IP for this body without failing a completed join on
@@ -349,7 +367,9 @@ public final class DJIAppleStationTransport: DJIStationTransport {
         if outcome == .joined, verifiedHost == nil {
             progress("Waiting for \(camera.name) on \(ssid)…")
             let deadline = ContinuousClock.now.advanced(by: .seconds(30))
+            var pass = 0
             while ContinuousClock.now < deadline {
+                pass += 1
                 try Task.checkCancellation()
                 do {
                     if let host = try await probeForIdentity(
@@ -363,7 +383,7 @@ public final class DJIAppleStationTransport: DJIStationTransport {
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
-                    // Transient subnet/Wi-Fi bounce: keep polling until deadline.
+                    host.journal("multiview: LAN probe pass=\(pass) error=\(error.localizedDescription)")
                 }
                 try await Task.sleep(for: .seconds(2))
             }
@@ -431,7 +451,7 @@ public final class DJIAppleStationTransport: DJIStationTransport {
         try await datalink.open(identityOnly: true)
 
         let timeoutTask = Task { @MainActor in
-            try? await Task.sleep(for: .seconds(5))
+            try? await Task.sleep(for: .seconds(8))
             waiter.finish(nil)
         }
         defer { timeoutTask.cancel() }
@@ -440,6 +460,10 @@ public final class DJIAppleStationTransport: DJIStationTransport {
             _ = datalink.send(Commands.getWifiSsid(id: 0))
         }
         try Task.checkCancellation()
+        if payload != expectedIdentity {
+            let gotDesc = payload.map { Duml.hex($0) } ?? "timeout"
+            host.journal("station: 07/07 verify mismatch/timeout got=\(gotDesc) expected=\(Duml.hex(expectedIdentity))")
+        }
         return payload == expectedIdentity
     }
 
@@ -451,13 +475,14 @@ public final class DJIAppleStationTransport: DJIStationTransport {
         excludingHosts: Set<String>
     ) async throws -> String? {
         let candidates = try await discoverCandidateHosts(excluding: excludingHosts)
-        for host in candidates {
+        host.journal("station: LAN discovery found \(candidates.count) candidate(s): \(candidates.joined(separator: ", ")) (excluded \(excludingHosts.count))")
+        for candidateHost in candidates {
             try Task.checkCancellation()
             let probeLink = DjiAppleDatalink(
                 port: UInt16(model.datalinkPort),
                 tcpPoke: model.tcpPoke,
                 pairingToken: model.pairingToken,
-                stationHost: host,
+                stationHost: candidateHost,
                 stationHotspot: false,
                 subscriptionKeys: [],
                 host: self.host,
@@ -466,11 +491,13 @@ public final class DJIAppleStationTransport: DJIStationTransport {
             defer { probeLink.close() }
             do {
                 if try await verifyIdentity(datalink: probeLink, expectedIdentity: expectedIdentity) {
-                    return host
+                    host.journal("station: verified \(model.name) at \(candidateHost)")
+                    return candidateHost
                 }
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
+                host.journal("station: probe \(candidateHost) failed: \(error.localizedDescription)")
                 continue
             }
         }

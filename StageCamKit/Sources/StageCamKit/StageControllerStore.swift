@@ -18,6 +18,7 @@ public final class StageControllerStore {
     public private(set) var commissioningStatus: String?
     public private(set) var restoringCameraIDs: Set<UUID> = []
     public private(set) var isGroupCommandInFlight = false
+    public private(set) var isConnectingAll = false
     public private(set) var lastGroupSummary: String?
     public private(set) var lastGroupOutcomeSucceeded = true
     public private(set) var lastGroupExclusions: [GroupExclusion] = []
@@ -95,6 +96,15 @@ public final class StageControllerStore {
         let startCount = GroupRecordCoordinator.makePlan(.start, context: context).targets.count
         let stopCount = GroupRecordCoordinator.makePlan(.stop, context: context).targets.count
         return (startCount: startCount, stopCount: stopCount)
+    }
+
+    /// Number of configured cameras currently offline and idle (eligible for `connectAllOffline`).
+    public var disconnectedCount: Int {
+        orderedSessions.filter {
+            !$0.linkStatus.isConnected
+                && !$0.linkStatus.isAttemptingConnection
+                && !isRestoringCamera($0.cameraID)
+        }.count
     }
 
     /// Number of connected verified cameras currently eligible for Start All.
@@ -576,6 +586,50 @@ public final class StageControllerStore {
             lastError = "Could not restore \(saved.nickname) to its own Wi-Fi AP."
         }
         return ok
+    }
+
+    /// Connects all offline cameras using a two-phase strategy:
+    /// 1. Parallel LAN fast-path (`allowBLEFallback: false`) so cameras already on the show Wi-Fi
+    ///    come online together in 1-2 seconds without contending over CoreBluetooth.
+    /// 2. Serial Bluetooth-to-Wi-Fi fallback (`allowBLEFallback: true`) one camera at a time for
+    ///    any camera that still needs commissioning after a power cycle.
+    public func connectAllOffline() async {
+        guard !isConnectingAll, commissioningStatus == nil else { return }
+        let candidates = orderedSessions.filter {
+            !$0.linkStatus.isConnected
+                && !$0.linkStatus.isAttemptingConnection
+                && !isRestoringCamera($0.cameraID)
+        }
+        guard !candidates.isEmpty else { return }
+
+        isConnectingAll = true
+        lastError = nil
+        SessionLogStore.shared.append("connectAll", "starting for \(candidates.count) offline camera(s)")
+
+        // Phase 1: parallel LAN fast-path.
+        let lanTasks: [Task<Void, Never>] = candidates.map { session in
+            Task { @MainActor in
+                await session.connect(explicitHost: nil, allowBLEFallback: false)
+            }
+        }
+        for task in lanTasks {
+            await task.value
+        }
+
+        // Phase 2: serial BLE fallback for cameras still offline with a saved Bluetooth identifier.
+        for session in candidates {
+            guard !Task.isCancelled else { break }
+            guard !session.linkStatus.isConnected,
+                  !session.linkStatus.isAttemptingConnection,
+                  !isRestoringCamera(session.cameraID),
+                  session.camera.bleIdentifier != nil
+            else { continue }
+            await session.connect(explicitHost: nil, allowBLEFallback: true)
+        }
+
+        let onlineNow = candidates.filter { $0.linkStatus.isConnected }.count
+        SessionLogStore.shared.append("connectAll", "finished \(onlineNow)/\(candidates.count) online")
+        isConnectingAll = false
     }
 
     /// Activates or pauses live HEVC/AVC previews across all ordered cameras (used by Woodstock mode),

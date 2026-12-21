@@ -273,6 +273,22 @@ struct WoodstockMosaicView: View {
 
             let eligibility = store.groupEligibility
             HStack(spacing: 10) {
+                if store.disconnectedCount > 0 || store.isConnectingAll {
+                    Button {
+                        Task { await store.connectAllOffline() }
+                        scheduleHUDAutoHide()
+                    } label: {
+                        Label(
+                            store.isConnectingAll ? "Connecting…" : "Connect All (\(store.disconnectedCount))",
+                            systemImage: "bolt.horizontal.fill"
+                        )
+                        .font(.subheadline.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.blue)
+                    .disabled(store.isConnectingAll || store.commissioningStatus != nil)
+                }
+
                 Button {
                     Task { await store.startAllEligible() }
                     scheduleHUDAutoHide()

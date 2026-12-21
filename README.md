@@ -103,7 +103,7 @@ scripts/build.sh
 scripts/test.sh
 ```
 
-`scripts/build.sh` resolves Swift packages, verifies the pinned OpenCine commit (`936570cc38416701be5669f7d33c838b574d478f`), builds Debug for the iOS Simulator, and builds an unsigned Release binary for `arm64` iOS devices. `scripts/test.sh` runs the `StageCamKit` Swift Testing suite (42 tests across 4 suites) on macOS and on the newest available iPad simulator running iOS 26 or later.
+`scripts/build.sh` resolves Swift packages, verifies the pinned OpenCine commit (`936570cc38416701be5669f7d33c838b574d478f`), builds Debug for the iOS Simulator, and builds an unsigned Release binary for `arm64` iOS devices. `scripts/test.sh` runs the `StageCamKit` Swift Testing suite (43 tests across 4 suites) on macOS and on the newest available iPad simulator running iOS 26 or later.
 
 ### Running on a physical iPad or iPhone
 
@@ -149,7 +149,7 @@ StageCamKit/             Local Swift 6 package with all camera, video preview, p
   Sources/StageCamKit/   Brand-neutral CameraSessionController seam, DJI station transport,
                          LiveVideoStreamController, GroupRecordCoordinator, BatteryDrainEstimator,
                          FirmwareCatalog, ShowKitStore, SessionLogStore, StageControllerStore
-  Tests/StageCamKitTests/ Swift Testing suites (42 tests; runs on macOS and iPad Simulator)
+  Tests/StageCamKitTests/ Swift Testing suites (43 tests; runs on macOS and iPad Simulator)
 Config/                  Shared, Debug, Release, and gitignored Local xcconfig files
 StageCam.xcodeproj/      Universal iOS/iPadOS 26 Xcode project
 scripts/                 Pin verification, build, test, screenshot, and Mudi 7 scripts

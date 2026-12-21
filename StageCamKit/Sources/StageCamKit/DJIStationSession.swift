@@ -841,7 +841,6 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
 
         didFirstPictureFormatPoke = true
         isCommandInFlight = true
-        defer { isCommandInFlight = false }
 
         let mode = controlPort.currentShootingMode ?? .video
         let kickOutcome = await sendSettingAndAwaitReply(
@@ -849,6 +848,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             expectedGeneration: myGen
         )
         guard case .accepted = kickOutcome else {
+            isCommandInFlight = false
             log("livePreview Pocket 3 first-picture poke rejected (\(kickOutcome.description))")
             return
         }
@@ -861,19 +861,24 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
               hasOpenDatalink,
               telemetry.recording.isConfirmedStopped,
               !isTestingCapabilities
-        else { return }
+        else {
+            isCommandInFlight = false
+            return
+        }
 
         let restoreOutcome = await sendSettingAndAwaitReply(
             Commands.setVideoFormat(original, shootingMode: mode),
             expectedGeneration: myGen
         )
         guard case .accepted = restoreOutcome else {
+            isCommandInFlight = false
             let msg = "\(camera.nickname) preview recovery changed format to \(kick.chipLabel) and failed to restore \(original.chipLabel) (\(restoreOutcome.description))."
             lastError = msg
             log("livePreview Pocket 3 format restore FAILED: \(msg)")
             return
         }
         try? await sleep(settleDuration)
+        isCommandInFlight = false
         guard generation == myGen, let liveHandle = datalink, !liveHandle.isClosed else { return }
         liveHandle.startLiveView(model: resolvedModel)
         log("livePreview Pocket 3 format restored (\(original.chipLabel)) + liveView re-enabled")
