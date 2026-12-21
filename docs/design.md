@@ -1,3 +1,8 @@
+<!-- Exported from the Claude Doc "Multicam control app — design"
+     (https://claude.ai/artifact/J8FzR16UdDA3rphDRP82em, revision 47, 2026-12-20).
+     That doc was the source of truth during design; from Phase 1 on, THIS FILE is.
+     Change it in a commit, alongside the code it affects. -->
+
 # Multicam control app — design
 
 Dec 20, 2026 · @Jim
@@ -41,7 +46,7 @@ One iPad controls every camera at a recital: start and stop all of them together
 | Camera support model | One driver per camera family, with a capability list per model | Lets new DJI and Insta360 models be added without changing the rest of the app |
 | Timecode | Three layers: in-camera timecode, the LTC chirp, then audio matching | The GO 3S has no timecode, so the chirp covers it |
 | AI | AI editor after the show first; live director later, with guardrails | A bad live move loses the moment; a bad edit is undone |
-| Build tools | Xcode on Jim’s Mac Studio, free Apple developer account to start | Paid account later if builds expiring every 7 days becomes a nuisance |
+| Build tools | Xcode 26 or later on Jim’s Mac Studio, paid Apple Developer Program account (since 2026-12-20); Claude Code on the Mac runs builds and tests | No 7-day expiry; capabilities such as Hotspot Configuration are available; Claude Code can run `xcodebuild` itself |
 | Process | Plan, chunk, build, adversarial review per chunk | Jim’s standard for agentic coding |
 
 ## Existing tools and what to reuse
@@ -65,7 +70,27 @@ What no existing tool does: control all four of Jim’s cameras from one screen,
 
 One iPad is the hub. The Pockets and the iPhone sit on the Mudi 7’s show network, the GO 3S hangs off the iPad by Bluetooth, and the Mac only enters after the show.
 
-*Diagram: The iPad runs the show; the Mudi 7 network carries video and Pocket control (system architecture · iPad hub, show network, cameras, audio, Mac)*
+```mermaid
+flowchart TB
+  iPad["iPad · controller app<br/>Record All, status, level meters<br/>timecode chirp; live director later"]
+  Mudi["GL.iNet Mudi 7 · show network, 5 GHz"]
+  iPhone["iPhone 18 Pro Max<br/>camera mode of the app<br/>records with timecode"]
+  P4P["Pocket 4P<br/>record, status, preview<br/>over the network"]
+  P3["Pocket 3<br/>record, status, preview<br/>over the network"]
+  GO["Insta360 GO 3S<br/>start/stop toggle only<br/>no preview, no timecode"]
+  Mics["DJI Mic transmitters<br/>performer + room mic"]
+  Zoom["Zoom recorder<br/>master audio, Zoom app"]
+  Mac["Mac Studio<br/>AI editor, after the show"]
+  iPad -- Wi-Fi --> Mudi
+  Mudi --> iPhone
+  Mudi --> P4P
+  Mudi --> P3
+  iPad -. "Bluetooth (GPS Remote)" .-> GO
+  Mics -. "Bluetooth audio" .-> P4P
+  GO -- "all clips" --> Mac
+  Zoom --> Mac
+```
+*Diagram (from the design doc): the iPad runs the show; the Mudi 7 network carries video and Pocket control. Dashed = Bluetooth, solid = Wi-Fi or file copy. X6, Action 6 and Nano (Bluetooth) sit beside the GO 3S and are not drawn.*
 
 - **Pockets:** paired once over Bluetooth, then told to join the show network; from then on control, status and preview run over Wi-Fi. OpenPocketCine’s research found that every Pocket answers at the same address on its own access point, so the shared network is what lets one iPad reach several at once.
 - **iPhone:** runs the same app in camera mode and finds the iPad on the show network.
@@ -273,14 +298,21 @@ The first show runs on existing free apps, so the proof test is a home rehearsal
 | GO 3S start/stop is a toggle with uncertain state | It can end up stopped while others record | Treat unknown as unknown; check its light; start it by hand if in doubt |
 | Two apps in Split View lose Bluetooth or Wi-Fi when one is in the background | A camera drops mid-show | Rehearsal test; fallback is starting that camera by hand |
 | Crowded Wi-Fi in the venue | Previews stutter or controls lag | Use 5 GHz on the Mudi 7, on a channel from 149 to 165: the Nano’s 5 GHz Wi-Fi only covers 5.725 to 5.850 GHz. Record never depends on preview |
-| Free Apple developer account | Custom builds expire on the phone after 7 days | Reinstall shortly before each show, or move to the paid account |
+| ~~Free Apple developer account~~ | Resolved 2026-12-20: Jim has the paid account | Development builds now last up to a year (provisioning profile) |
 | OpenCine is large and still a source candidate | Upgrades may break the custom app | Pin a tested commit; upgrade only between shows |
 
 ## Build plan
 
 The first show is filmed with existing free apps, so no custom code has to be ready in two weeks; the custom app is then built in four gated phases, starting right after the show.
 
-*Diagram: The first show uses existing apps; custom work follows in gated phases (build plan · 4 phases, each ending in a gate)*
+| Phase | When | Contents | Gate |
+|---|---|---|---|
+| **0. Show kit, no code** | now to the show | OpenPocketCine on iPad; Multicam for the GO 3S; Mudi 7 network setup; full home rehearsal | Checklist passes before the show |
+| **1. Core app** | right after the show | App built on OpenCine; catalog and gear list; all camera drivers; iPhone camera mode; Record All and chirp | One app runs all four cameras |
+| **2. AI editor (Mac)** | on the recital footage | Chirp decode, timecode; angle and audio analysis; AI cut as FCPXML; highlights, vertical cut | Jim keeps the AI cut of the recital |
+| **3. Later shows** | before the next recital | Live previews; DJI timecode jam; Zoom control research; live director | Rehearsal passes with guardrails |
+
+*Every chunk inside a phase: plan, build, adversarial review, fix; out-of-scope findings are filed as future work.*
 
 **Phase 1 chunks, in order** (each one planned, built, reviewed adversarially and fixed before the next starts):
 
@@ -310,7 +342,7 @@ Each question has a default, so work can continue if it stays open.
 | Which model powers the AI editor: Claude through the API, or on-device? | Cost, quality and privacy | Claude API with only a compact timeline and a few stills |
 | Final Cut Pro, DaVinci Resolve, or both? | Export format | Final Cut Pro (FCPXML) |
 | Contribute the GO and iPhone drivers back to OpenCine and Multicam? | Shared maintenance, public code | Keep private until it works, then decide |
-| Paid Apple developer account now or later? | Free builds expire after 7 days | Later; reinstall before each show |
+| Paid Apple developer account now or later? | Free builds expire after 7 days | Settled: paid account active since 2026-12-20 |
 
 ## Sources
 
