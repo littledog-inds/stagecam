@@ -633,7 +633,6 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         // Reserve the session across both format and color writes so Start All, concurrent presets,
         // and preview recovery cannot interleave mid-change.
         isCommandInFlight = true
-        defer { isCommandInFlight = false }
 
         let startedAt = now()
         let resolution: VideoResolution = switch preset.resolution {
@@ -658,6 +657,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             expectedGeneration: startGen
         )
         guard case .accepted = formatOutcome else {
+            isCommandInFlight = false
             let reason = formatOutcome.description
             appendLog(command: "applyPreset(format)", stage: reason, startedAt: startedAt, detail: preset.name)
             lastError = "\(camera.nickname) rejected format change (\(reason))."
@@ -670,6 +670,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
               telemetry.recording.isConfirmedStopped,
               hasOpenDatalink
         else {
+            isCommandInFlight = false
             lastError = "\(camera.nickname) state changed after format change; color profile skipped."
             return false
         }
@@ -680,12 +681,14 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             expectedGeneration: startGen
         )
         guard case .accepted = colorOutcome else {
+            isCommandInFlight = false
             let reason = colorOutcome.description
             appendLog(command: "applyPreset(color)", stage: reason, startedAt: startedAt, detail: preset.name)
             lastError = "\(camera.nickname) applied format, but color profile failed (\(reason))."
             return false
         }
 
+        isCommandInFlight = false
         lastAppliedPresetName = preset.name
         lastError = nil
         appendLog(command: "applyPreset", stage: "confirmed", startedAt: startedAt, detail: preset.summary)

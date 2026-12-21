@@ -308,9 +308,9 @@ struct LiveVideoAndPresetsTests {
         secondarySession.disconnect()
     }
 
-    @Test("Pre-roll presets await camera ACKs, respect recording guards, and live zoom obeys model capabilities")
+    @Test("Pre-roll presets await camera ACKs, serialize busy writes, and respect recording guards")
     @MainActor
-    func preRollPresetsAndLiveZoomSafety() async throws {
+    func preRollPresetsAndSerializationSafety() async throws {
         let transport = VideoTestTransport()
         let camIdle = KitCamera(nickname: "Pocket 3", family: .djiStation, modelName: "Osmo Pocket 3", lastKnownHost: "192.168.8.101")
         let camRolling = KitCamera(nickname: "Pocket 4P", family: .djiStation, modelName: "Osmo Pocket 4 Pro", lastKnownHost: "192.168.8.102")
@@ -331,7 +331,8 @@ struct LiveVideoAndPresetsTests {
 
         // Unknown recording state must block pre-roll preset.
         let dlogPreset = CameraPreset(name: "4K30 D-Log M", resolution: .p4K, frameRate: .fps30, colorMode: .dLogM)
-        #expect(!(await idleSession.applyPreset(dlogPreset)))
+        let unknownApplied = await idleSession.applyPreset(dlogPreset)
+        #expect(!unknownApplied)
 
         // Mark camIdle & camNano stopped, camRolling recording.
         transport.onFrameByHost["192.168.8.101"]?(makeVideoStatusFrame(recording: false))
@@ -346,33 +347,21 @@ struct LiveVideoAndPresetsTests {
 
         // Rejected color reply (0xE0) must fail applyPreset honestly instead of reporting applied.
         transport.replyStatusByCmdId[0x42] = 0xE0
-        #expect(!(await idleSession.applyPreset(dlogPreset)))
+        let rejectedColorApplied = await idleSession.applyPreset(dlogPreset)
+        #expect(!rejectedColorApplied)
         #expect(idleSession.lastError?.contains("color profile failed") == true)
         transport.replyStatusByCmdId[0x42] = 0x00
-
-        // Non-zoom body (Osmo Nano) refuses remote zoom cleanly without sending 0x02/0xB8.
-        #expect(nanoSession.supportedZoomStops.isEmpty)
-        #expect(!(await nanoSession.setZoom(factor: 2.0)))
-
-        // Pocket 3 at 4K caps zoom stops to [1, 2] per DJICaptureCapabilityProfile and clamps setZoom(4.0) to 2.0.
-        transport.onFrameByHost["192.168.8.101"]?(makeVideoFormatPushFrame(resolution: .p4K, frameRate: .fps30))
-        #expect(idleSession.supportedZoomStops == [1.0, 2.0])
-        #expect(await idleSession.setZoom(factor: 4.0))
-        #expect(idleSession.currentZoomFactor == 2.0)
-
-        // Pocket 3 in SlowMo disables zoom completely (menus empty + setZoom rejected).
-        transport.onFrameByHost["192.168.8.101"]?(makeVideoStatusFrame(recording: false, shootingMode: ShootingMode.slowMo.rawValue))
-        #expect(idleSession.supportedZoomStops.isEmpty)
-        #expect(!(await idleSession.setZoom(factor: 2.0)))
-        transport.onFrameByHost["192.168.8.101"]?(makeVideoStatusFrame(recording: false, shootingMode: ShootingMode.video.rawValue))
 
         // Preset serialization: while applyPreset awaits its format reply, isCommandInFlight is true
         // so a second concurrent applyPreset is immediately refused (never interleaves writes).
         transport.autoReplySettings = false
-        let firstPresetTask = Task { await idleSession.applyPreset(dlogPreset) }
+        let firstPresetTask = Task { @MainActor in
+            await idleSession.applyPreset(dlogPreset)
+        }
         try await Task.sleep(for: .milliseconds(30))
         #expect(idleSession.isCommandInFlight)
-        #expect(!(await idleSession.applyPreset(dlogPreset)))
+        let concurrentApplied = await idleSession.applyPreset(dlogPreset)
+        #expect(!concurrentApplied)
         #expect(idleSession.lastError?.contains("busy") == true)
         // Reply to pending format + color frames so firstPresetTask completes cleanly.
         transport.autoReplySettings = true
@@ -382,21 +371,9 @@ struct LiveVideoAndPresetsTests {
                 flags: 0xC0, cmdSet: 0x02, cmdId: pending.frame.cmdId, payload: [0x00]
             ))
         }
-        #expect(await firstPresetTask.value)
+        let firstPresetResult = await firstPresetTask.value
+        #expect(firstPresetResult)
         #expect(!idleSession.isCommandInFlight)
-
-        // Zoom-capable body (Pocket 4 Pro) succeeds while rolling, confirms capability on 0x00 ACK,
-        // and clamps to model zoomMax.
-        #expect(!rollingSession.supportedZoomStops.isEmpty)
-        #expect(await rollingSession.setZoom(factor: 99.0))
-        #expect(rollingSession.currentZoomFactor == CameraModel.resolve(modelId: nil, name: "Osmo Pocket 4 Pro").zoomMax)
-        #expect(rollingSession.camera.capabilities[.switchLensOrZoom] == .confirmed)
-
-        // Rejected zoom reply must not update currentZoomFactor.
-        transport.replyStatusByCmdId[0xB8] = 0xE0
-        let prevZoom = rollingSession.currentZoomFactor
-        #expect(!(await rollingSession.setZoom(factor: 1.0)))
-        #expect(rollingSession.currentZoomFactor == prevZoom)
 
         // Legacy ShowKit JSON without presets decodes default presets cleanly.
         let legacy = try JSONDecoder().decode(ShowKit.self, from: Data(#"{"showNetworkSSID":"SHOW","cameras":[]}"#.utf8))
@@ -404,6 +381,69 @@ struct LiveVideoAndPresetsTests {
 
         idleSession.disconnect()
         rollingSession.disconnect()
+        nanoSession.disconnect()
+    }
+
+    @Test("Live zoom obeys DJICaptureCapabilityProfile mode and resolution ceilings")
+    @MainActor
+    func liveZoomCapabilityProfileLimits() async {
+        let transport = VideoTestTransport()
+        let camPocket3 = KitCamera(nickname: "Pocket 3", family: .djiStation, modelName: "Osmo Pocket 3", lastKnownHost: "192.168.8.101")
+        let camPocket4P = KitCamera(nickname: "Pocket 4P", family: .djiStation, modelName: "Osmo Pocket 4 Pro", lastKnownHost: "192.168.8.102")
+        let camNano = KitCamera(nickname: "Osmo Nano", family: .djiStation, modelName: "Osmo Nano", lastKnownHost: "192.168.8.103")
+
+        let store = StageControllerStore(
+            transport: transport,
+            persistence: InMemoryShowKitStore(initial: ShowKit(showNetworkSSID: "SHOW", cameras: [camPocket3, camPocket4P, camNano])),
+            secrets: InMemorySecretStore(),
+            timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
+        )
+        let pocket3Session = store.sessions[camPocket3.id]!
+        let pocket4PSession = store.sessions[camPocket4P.id]!
+        let nanoSession = store.sessions[camNano.id]!
+        await pocket3Session.connect(explicitHost: "192.168.8.101", allowBLEFallback: false)
+        await pocket4PSession.connect(explicitHost: "192.168.8.102", allowBLEFallback: false)
+        await nanoSession.connect(explicitHost: "192.168.8.103", allowBLEFallback: false)
+
+        transport.onFrameByHost["192.168.8.101"]?(makeVideoStatusFrame(recording: false))
+        transport.onFrameByHost["192.168.8.102"]?(makeVideoStatusFrame(recording: true))
+        transport.onFrameByHost["192.168.8.103"]?(makeVideoStatusFrame(recording: false))
+
+        // Non-zoom body (Osmo Nano) refuses remote zoom cleanly without sending 0x02/0xB8.
+        #expect(nanoSession.supportedZoomStops.isEmpty)
+        let nanoZoom = await nanoSession.setZoom(factor: 2.0)
+        #expect(!nanoZoom)
+
+        // Pocket 3 at 4K caps zoom stops to [1, 2] per DJICaptureCapabilityProfile and clamps setZoom(4.0) to 2.0.
+        transport.onFrameByHost["192.168.8.101"]?(makeVideoFormatPushFrame(resolution: .p4K, frameRate: .fps30))
+        #expect(pocket3Session.supportedZoomStops == [1.0, 2.0])
+        let pocket3Zoom = await pocket3Session.setZoom(factor: 4.0)
+        #expect(pocket3Zoom)
+        #expect(pocket3Session.currentZoomFactor == 2.0)
+
+        // Pocket 3 in SlowMo disables zoom completely (menus empty + setZoom rejected).
+        transport.onFrameByHost["192.168.8.101"]?(makeVideoStatusFrame(recording: false, shootingMode: ShootingMode.slowMo.rawValue))
+        #expect(pocket3Session.supportedZoomStops.isEmpty)
+        let slowMoZoom = await pocket3Session.setZoom(factor: 2.0)
+        #expect(!slowMoZoom)
+
+        // Zoom-capable body (Pocket 4 Pro) succeeds while rolling, confirms capability on 0x00 ACK,
+        // and clamps to model zoomMax.
+        #expect(!pocket4PSession.supportedZoomStops.isEmpty)
+        let pocket4PZoom = await pocket4PSession.setZoom(factor: 99.0)
+        #expect(pocket4PZoom)
+        #expect(pocket4PSession.currentZoomFactor == CameraModel.resolve(modelId: nil, name: "Osmo Pocket 4 Pro").zoomMax)
+        #expect(pocket4PSession.camera.capabilities[.switchLensOrZoom] == .confirmed)
+
+        // Rejected zoom reply must not update currentZoomFactor.
+        transport.replyStatusByCmdId[0xB8] = 0xE0
+        let prevZoom = pocket4PSession.currentZoomFactor
+        let rejectedZoom = await pocket4PSession.setZoom(factor: 1.0)
+        #expect(!rejectedZoom)
+        #expect(pocket4PSession.currentZoomFactor == prevZoom)
+
+        pocket3Session.disconnect()
+        pocket4PSession.disconnect()
         nanoSession.disconnect()
     }
 }
