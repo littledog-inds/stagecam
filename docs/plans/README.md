@@ -14,7 +14,7 @@ Existing free apps for the first show; home rehearsal checklist in `../design.md
 | # | Chunk | Plan | Status |
 |---|---|---|---|
 | 1 | Project skeleton on a pinned OpenCine commit (+ macOS CI job running `check-pin.sh --strict`, `build.sh`, `test.sh` on PRs once `Package.resolved` is committed) | [phase1-chunk1-skeleton.md](phase1-chunk1-skeleton.md) | **Done** (`2026-12-21` — `Xcode 27.3`, iPad mini 5 + iPhone verified, Round 2 reviewed, `.github/workflows/ci.yml` added) |
-| 2 | DJI Pockets on Mudi 7 (OpenCine DJI session behind driver interface; 1 Pocket then both; station join + reconnect; minimal saved kit) | — | Not started |
+| 2 | DJI cameras on show Wi-Fi (OpenCine DJI session behind driver interface; Pocket 4P, Pocket 3, Osmo Nano, Osmo Action 6; router/SSID-agnostic BLE station join + automatic BLE re-join; Keychain credentials; Woodstock mosaic + link health + rolling `session.log`) | [phase1-chunk2-dji-pockets.md](phase1-chunk2-dji-pockets.md) | **Done** (`2026-12-21` — `30/30` tests macOS + iPad Sim, Round 1–2 + Codex `gpt-6.3-astra` High reviewed, 4-camera live hardware verified on iPad mini 5, PR #3) |
 | 3 | GO 3S Bluetooth driver (port Multicam GPS Remote peripheral code; test BLE peripheral/central concurrency alongside both Pockets; strict unknown-state rule) | — | Not started |
 | 4 | Start All / Stop All, status and recovery (`RecordPlan.make` with separate Start All & confirmed Stop All, partial-failure isolation, dark low-brightness UI, keep-awake, level meters) | — | Not started |
 | 5 | iPhone camera mode (fragmented continuous recording → remote control/reconnect + manual IP fallback → iOS 26 timecode & drift check) | — | Not started |

@@ -179,6 +179,13 @@ Show-kit plan for the first show (about two weeks out) using existing apps only.
   **OpenPocketCine Multiview** on the iPad mini 5 — removing Multicam and Split View from Phase 0.
 - Deferred the 60-minute rehearsal (3:25 AM) and pivoted to Phase 1a Chunk 1 build/test on the Mac.
 
+**2026-12-21, Phase 1a Chunk 2 live hardware log (iPad mini 5 + Pocket 4P + Pocket 3 + Osmo Nano).**
+- All 3 DJI cameras connected simultaneously to **StageCam** (`Pocket 4P 192.168.8.203`, `Pocket 3 192.168.8.187`, `Osmo Nano 192.168.8.171`).
+- `session.log` captured real wire timings: Osmo Nano `startRecording` ACK `135 ms` / confirm `715 ms`, `stopRecording` ACK `22 ms` / confirm `2054 ms`; Pocket 4 Pro `startRecording` ACK `587 ms`, `stopRecording` ACK `21 ms` / confirm `1203 ms`.
+- Caught and fixed a Pocket 4 Pro retransmit race (`300 ms` retransmit arrived 10 ms after Pocket 4 Pro started recording and replied `0xDF`, falsely rejecting the start): raised default retransmit delay to `1200 ms` and ignored late duplicate replies once `0x00` ACK lands.
+- Captured the Pocket 3 Multiview start-record timeout root signature (`docs/future-work.md` #14): after `completeRegistration()` ran while `0x00/0x8E` fired during `identityOnly`, Pocket 3 kept sending `0x02/0x80` telemetry while ignoring all outbound `pktType 0x05` commands (`0x8E` and `0x02/0x02`) until reconnect.
+- Made StageCam router- and SSID-agnostic (no hardcoded `"SHOW"` or `"Mudi 7"` in UI/defaults) and added automatic Bluetooth → Wi-Fi re-join on `Connect` when a power-cycled DJI camera drops back to AP mode. Note: DJI Pocket 3 / 4 Pro / Nano shut down BLE when fully powered off, so show practice is **Auto Power Off = Never** or USB-C power.
+
 ## Next steps (pick up here)
 
 ### Track A — Phase 0 (first recital prep, existing apps)
@@ -209,4 +216,4 @@ Show-kit plan for the first show (about two weeks out) using existing apps only.
 
 ### Open questions still to answer when convenient
 - Exact show date, venue, seating distance, and whether stage placement is allowed.
-- Which microphones and Zoom recorders you own (DJI Mic model/count, Zoom model, BTA-1).
+- DJI Mic model/count (Zoom models confirmed 2026-12-21: **Zoom H4** recorder + **Zoom Q8n-4K** video camera, both with **BTA-1** Bluetooth adapters; logged in `docs/future-work.md` #13).
