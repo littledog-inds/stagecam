@@ -1,0 +1,9 @@
+// Copy to Config/Local.xcconfig (gitignored) and fill in. Needed to run on a real iPad or iPhone.
+//
+// DEVELOPMENT_TEAM: your 10-character Team ID, from developer.apple.com > Account > Membership,
+// or Xcode > Settings > Accounts > (your Apple ID) > the team.
+// BUNDLE_ID_PREFIX: a reverse-DNS prefix you control; the app's ID becomes <prefix>.multicam.
+// Bundle IDs are unique across all Apple developers, so pick something personal.
+
+DEVELOPMENT_TEAM = ABCDE12345
+BUNDLE_ID_PREFIX = com.yourname

@@ -37,6 +37,7 @@ playground.xcworkspace
 Packages/
 
 # Local secrets / signing
+Config/Local.xcconfig
 *.p12
 *.mobileprovision
 *.cer

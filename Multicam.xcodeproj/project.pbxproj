@@ -1,0 +1,216 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		4D1C0A0000000000000000A1 /* MulticamKit in Frameworks */ = {isa = PBXBuildFile; productRef = 4D1C0A0000000000000000B1 /* MulticamKit */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		4D1C0A0000000000000000C1 /* Multicam.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Multicam.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		4D1C0A0000000000000000C2 /* Shared.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Shared.xcconfig; sourceTree = "<group>"; };
+		4D1C0A0000000000000000C3 /* Debug.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Debug.xcconfig; sourceTree = "<group>"; };
+		4D1C0A0000000000000000C4 /* Release.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Release.xcconfig; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		4D1C0A0000000000000000D1 /* App */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = App;
+			sourceTree = "<group>";
+		};
+/* End PBXFileSystemSynchronizedRootGroup section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		4D1C0A0000000000000000E1 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				4D1C0A0000000000000000A1 /* MulticamKit in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		4D1C0A0000000000000000F1 = {
+			isa = PBXGroup;
+			children = (
+				4D1C0A0000000000000000D1 /* App */,
+				4D1C0A0000000000000000F3 /* Config */,
+				4D1C0A0000000000000000F2 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		4D1C0A0000000000000000F2 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				4D1C0A0000000000000000C1 /* Multicam.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		4D1C0A0000000000000000F3 /* Config */ = {
+			isa = PBXGroup;
+			children = (
+				4D1C0A0000000000000000C2 /* Shared.xcconfig */,
+				4D1C0A0000000000000000C3 /* Debug.xcconfig */,
+				4D1C0A0000000000000000C4 /* Release.xcconfig */,
+			);
+			path = Config;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		4D1C0A000000000000000101 /* Multicam */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 4D1C0A000000000000000302 /* Build configuration list for PBXNativeTarget "Multicam" */;
+			buildPhases = (
+				4D1C0A000000000000000201 /* Sources */,
+				4D1C0A0000000000000000E1 /* Frameworks */,
+				4D1C0A000000000000000202 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				4D1C0A0000000000000000D1 /* App */,
+			);
+			name = Multicam;
+			packageProductDependencies = (
+				4D1C0A0000000000000000B1 /* MulticamKit */,
+			);
+			productName = Multicam;
+			productReference = 4D1C0A0000000000000000C1 /* Multicam.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		4D1C0A000000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 2600;
+				LastUpgradeCheck = 2600;
+				TargetAttributes = {
+					4D1C0A000000000000000101 = {
+						CreatedOnToolsVersion = 26.0;
+					};
+				};
+			};
+			buildConfigurationList = 4D1C0A000000000000000301 /* Build configuration list for PBXProject "Multicam" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = 4D1C0A0000000000000000F1;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				4D1C0A000000000000000401 /* XCLocalSwiftPackageReference "MulticamKit" */,
+			);
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 4D1C0A0000000000000000F2 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				4D1C0A000000000000000101 /* Multicam */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		4D1C0A000000000000000202 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		4D1C0A000000000000000201 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		4D1C0A000000000000000311 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 4D1C0A0000000000000000C3 /* Debug.xcconfig */;
+			buildSettings = {
+			};
+			name = Debug;
+		};
+		4D1C0A000000000000000312 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 4D1C0A0000000000000000C4 /* Release.xcconfig */;
+			buildSettings = {
+			};
+			name = Release;
+		};
+		4D1C0A000000000000000321 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+			};
+			name = Debug;
+		};
+		4D1C0A000000000000000322 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		4D1C0A000000000000000301 /* Build configuration list for PBXProject "Multicam" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				4D1C0A000000000000000311 /* Debug */,
+				4D1C0A000000000000000312 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		4D1C0A000000000000000302 /* Build configuration list for PBXNativeTarget "Multicam" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				4D1C0A000000000000000321 /* Debug */,
+				4D1C0A000000000000000322 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		4D1C0A000000000000000401 /* XCLocalSwiftPackageReference "MulticamKit" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = MulticamKit;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		4D1C0A0000000000000000B1 /* MulticamKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 4D1C0A000000000000000401 /* XCLocalSwiftPackageReference "MulticamKit" */;
+			productName = MulticamKit;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = 4D1C0A000000000000000001 /* Project object */;
+}
