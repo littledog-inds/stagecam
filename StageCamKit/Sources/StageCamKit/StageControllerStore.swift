@@ -28,11 +28,16 @@ public final class StageControllerStore {
     public private(set) var thermalLevel: PreviewThermalLevel = .current
     public private(set) var lastPresetSummary: String?
     public private(set) var lastPresetOutcomeSucceeded = true
+    public private(set) var activeTake: ShowTakeSidecar?
+    public private(set) var recentTakes: [ShowTakeSidecar] = []
     public var firmwareCatalog: FirmwareCatalog = .bundled
 
     @ObservationIgnored private let transport: any DJIStationTransport
     @ObservationIgnored private let persistence: any ShowKitPersistence
     @ObservationIgnored private let secrets: any SecretStore
+    @ObservationIgnored private let takeSidecars: any ShowTakeSidecarPersistence
+    @ObservationIgnored private let locationProvider: any LocationTaggingProvider
+    @ObservationIgnored private let dateNow: @Sendable () -> Date
     @ObservationIgnored private let timing: DJIStationSession.TimingPolicy
     @ObservationIgnored private var bleScanTask: Task<Void, Never>?
 
@@ -40,11 +45,21 @@ public final class StageControllerStore {
         transport: any DJIStationTransport,
         persistence: any ShowKitPersistence = JSONFileShowKitStore(fileURL: JSONFileShowKitStore.defaultURL()),
         secrets: any SecretStore = KeychainSecretStore(),
+        takeSidecars: any ShowTakeSidecarPersistence = FileShowTakeSidecarStore(),
+        locationProvider: (any LocationTaggingProvider)? = nil,
+        dateNow: @escaping @Sendable () -> Date = Date.init,
         timing: DJIStationSession.TimingPolicy = .init()
     ) {
         self.transport = transport
         self.persistence = persistence
         self.secrets = secrets
+        self.takeSidecars = takeSidecars
+        #if canImport(CoreLocation)
+        self.locationProvider = locationProvider ?? CoreLocationTaggingProvider()
+        #else
+        self.locationProvider = locationProvider ?? NullLocationTaggingProvider()
+        #endif
+        self.dateNow = dateNow
         self.timing = timing
         self.localStationIP = transport.localStationAddress()
 
@@ -53,6 +68,15 @@ public final class StageControllerStore {
         } catch {
             self.kit = ShowKit()
             self.lastError = "Could not load saved kit: \(error.localizedDescription)"
+        }
+
+        self.recentTakes = (try? takeSidecars.loadAll()) ?? []
+        self.locationProvider.onSample = { [weak self] sample in
+            self?.recordLocationSample(sample)
+        }
+        // Strictly opt-in: never touch CoreLocation unless already explicitly enabled by the user.
+        if self.kit.preferences.locationTaggingEnabled {
+            self.locationProvider.setEnabled(true)
         }
 
         for saved in kit.cameras where saved.family == .djiStation {
@@ -125,6 +149,26 @@ public final class StageControllerStore {
             kit.preferences = previous
             return false
         }
+        if previous.locationTaggingEnabled != next.locationTaggingEnabled {
+            locationProvider.setEnabled(next.locationTaggingEnabled)
+            if !next.locationTaggingEnabled, var take = activeTake {
+                // Immediately strip GPS from any in-flight take if the user disables location tagging.
+                take = ShowTakeSidecar(
+                    schemaVersion: take.schemaVersion,
+                    id: take.id,
+                    showTitle: take.showTitle,
+                    startedAtUTC: take.startedAtUTC,
+                    stoppedAtUTC: take.stoppedAtUTC,
+                    locationTaggingEnabled: false,
+                    startLocation: nil,
+                    locationTrack: [],
+                    cameras: take.cameras,
+                    markers: take.markers
+                )
+                activeTake = take
+                persistActiveTake()
+            }
+        }
         lastError = nil
         return true
     }
@@ -161,6 +205,9 @@ public final class StageControllerStore {
         lastGroupSummary = result.summaryText
         lastGroupOutcomeSucceeded = result.isFullSuccess
         lastGroupExclusions = result.exclusions
+        if !result.confirmedCameraIDs.isEmpty {
+            beginTakeSidecar(confirmedStartIDs: Set(result.confirmedCameraIDs))
+        }
         return result
     }
 
@@ -211,7 +258,140 @@ public final class StageControllerStore {
         lastGroupSummary = result.summaryText
         lastGroupOutcomeSucceeded = result.isFullSuccess
         lastGroupExclusions = result.exclusions
+        if activeTake != nil {
+            finalizeActiveTake(confirmedStopIDs: Set(result.confirmedCameraIDs))
+        }
         return result
+    }
+
+    /// Drops a live cue/chapter marker during the active take (or creates an ad-hoc take if cameras
+    /// were started individually) and atomically updates `show-take.json` + `take.fcpxml`.
+    @discardableResult
+    public func addCueMarker(label: String? = nil, note: String? = nil) -> ShowCueMarker? {
+        let nowDate = dateNow()
+        if activeTake == nil {
+            let rollingIDs = Set(
+                orderedSessions
+                    .filter { $0.telemetry.recording.isConfirmedRecording }
+                    .map(\.cameraID)
+            )
+            guard !rollingIDs.isEmpty else { return nil }
+            beginTakeSidecar(confirmedStartIDs: rollingIDs)
+        }
+        guard var take = activeTake else { return nil }
+        let nextIndex = take.markers.count + 1
+        let trimmedLabel = (label ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedLabel = trimmedLabel.isEmpty ? "Cue \(nextIndex)" : trimmedLabel
+        let elapsed = max(0, nowDate.timeIntervalSince(take.startedAtUTC))
+        let marker = ShowCueMarker(
+            timestampUTC: nowDate,
+            elapsedSeconds: elapsed,
+            label: resolvedLabel,
+            note: note?.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+        take.markers.append(marker)
+        activeTake = take
+        persistActiveTake()
+        SessionLogStore.shared.append("marker", "added label=\(resolvedLabel) elapsed=\(String(format: "%.2fs", elapsed))")
+        return marker
+    }
+
+    /// Finalizes the active take sidecar (called automatically on `confirmStopAll` or manually).
+    public func finalizeActiveTake(confirmedStopIDs: Set<UUID> = []) {
+        guard var take = activeTake else { return }
+        let stopDate = dateNow()
+        take.stoppedAtUTC = stopDate
+        for idx in take.cameras.indices {
+            let camID = take.cameras[idx].cameraID
+            if let session = sessions[camID] {
+                take.cameras[idx].timecodeAtStop = session.timecode
+                if let fw = session.telemetry.firmware {
+                    take.cameras[idx].firmwareVersion = fw
+                }
+            }
+            if confirmedStopIDs.contains(camID) || sessions[camID]?.telemetry.recording.isConfirmedStopped == true {
+                take.cameras[idx].confirmedStop = true
+                take.cameras[idx].stoppedAtUTC = stopDate
+            }
+        }
+        if kit.preferences.locationTaggingEnabled, let fix = locationProvider.latestSample {
+            take.appendLocation(fix)
+        }
+        activeTake = nil
+        do {
+            _ = try takeSidecars.save(take)
+            recentTakes.removeAll { $0.id == take.id }
+            recentTakes.insert(take, at: 0)
+        } catch {
+            lastError = "Failed to save take sidecar: \(error.localizedDescription)"
+        }
+    }
+
+    public func exportURLs(for take: ShowTakeSidecar) -> [URL] {
+        takeSidecars.exportURLs(for: take)
+    }
+
+    public func deleteTake(_ take: ShowTakeSidecar) {
+        do {
+            try takeSidecars.delete(take)
+            recentTakes.removeAll { $0.id == take.id }
+        } catch {
+            lastError = "Failed to delete take sidecar: \(error.localizedDescription)"
+        }
+    }
+
+    private func beginTakeSidecar(confirmedStartIDs: Set<UUID>) {
+        if activeTake != nil {
+            finalizeActiveTake()
+        }
+        let startDate = dateNow()
+        let optIn = kit.preferences.locationTaggingEnabled
+        let initialLocation = optIn ? locationProvider.latestSample : nil
+        let cameraRecords: [TakeCameraRecord] = orderedSessions
+            .filter { confirmedStartIDs.contains($0.cameraID) || $0.telemetry.recording.isConfirmedRecording }
+            .map { session in
+                TakeCameraRecord(
+                    cameraID: session.cameraID,
+                    nickname: session.camera.nickname,
+                    role: session.camera.role,
+                    modelName: session.camera.modelName,
+                    firmwareVersion: session.telemetry.firmware ?? session.camera.firmwareWhenTested,
+                    timecodeAtStart: session.timecode,
+                    startedAtUTC: startDate,
+                    confirmedStart: confirmedStartIDs.contains(session.cameraID)
+                )
+            }
+        let take = ShowTakeSidecar(
+            showTitle: kit.preferences.showTitle,
+            startedAtUTC: startDate,
+            locationTaggingEnabled: optIn,
+            startLocation: initialLocation,
+            locationTrack: initialLocation.map { [$0] } ?? [],
+            cameras: cameraRecords,
+            markers: []
+        )
+        activeTake = take
+        persistActiveTake()
+    }
+
+    private func recordLocationSample(_ sample: LocationSample) {
+        guard kit.preferences.locationTaggingEnabled, var take = activeTake else { return }
+        take.appendLocation(sample)
+        activeTake = take
+    }
+
+    private func persistActiveTake() {
+        guard let take = activeTake else { return }
+        do {
+            _ = try takeSidecars.save(take)
+            if let idx = recentTakes.firstIndex(where: { $0.id == take.id }) {
+                recentTakes[idx] = take
+            } else {
+                recentTakes.insert(take, at: 0)
+            }
+        } catch {
+            lastError = "Failed to save active take sidecar: \(error.localizedDescription)"
+        }
     }
 
     public func refreshLocalStationIP() {
