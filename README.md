@@ -4,6 +4,14 @@ StageCam (repository `multicam`) is a universal iPad and iPhone app for running 
 
 The app wraps a pinned revision of [OpenCine](https://github.com/erik-sutton95/OpenCine) inside a brand-neutral Swift 6 package (`MulticamKit`), keeping camera drivers separate from the SwiftUI interface and recording safety rules. A Mac post-production sync and local editing pipeline (100% on-device, never uploading footage to cloud APIs) is planned for Phase 2.
 
+## Screenshots
+
+| Ready (Woodstock mosaic) | All 4 cameras rolling | Preferences |
+|---|---|---|
+| ![StageCam Woodstock mosaic with four connected DJI cameras ready to record](docs/screenshots/woodstock-ready.png) | ![StageCam with all four DJI cameras actively recording](docs/screenshots/woodstock-recording.png) | ![StageCam dark auditorium Preferences sheet](docs/screenshots/preferences.png) |
+
+Captured on the iPad mini Simulator using `scripts/screenshots.sh` (a Debug-only fixture feeding real DUML telemetry frames through `StageControllerStore`).
+
 ## Current status
 
 Phase 1a is under hardware validation on an iPad mini 5 (`iPadOS 26`) with four DJI cameras.
@@ -139,8 +147,8 @@ MulticamKit/             Local Swift 6 package with all camera, group-control, a
   Tests/MulticamKitTests/ Swift Testing suites (37 tests; runs on macOS and iPad Simulator)
 Config/                  Shared, Debug, Release, and gitignored Local xcconfig files
 Multicam.xcodeproj/      Universal iOS/iPadOS 26 Xcode project (display name: StageCam)
-scripts/                 Pin verification, build, test, and Mudi 7 configuration scripts
-docs/                    Design doc, development workflow, chunk plans, and future work
+scripts/                 Pin verification, build, test, screenshot, and Mudi 7 scripts
+docs/                    Design doc, development workflow, chunk plans, screenshots, and future work
 ```
 
 `App/` stays intentionally thin so business logic, transport state machines, and group-control safety checks can be unit-tested in `MulticamKit` without UI dependencies.
@@ -153,6 +161,7 @@ docs/                    Design doc, development workflow, chunk plans, and futu
 | `scripts/build.sh` | Runs package resolution, strict pin check, Simulator Debug build, and unsigned Device Release build. |
 | `scripts/test.sh` | Runs `check-pin.sh`, macOS host `swift test`, and iPad Simulator `xcodebuild test`. |
 | `scripts/configure-mudi7.sh` | Audits or applies a 5 GHz show Wi-Fi profile on a GL.iNet Mudi 7 over SSH. |
+| `scripts/screenshots.sh` | Builds StageCam (Debug) and captures updated iPad Simulator PNGs into `docs/screenshots/`. |
 
 GitHub Actions (`.github/workflows/ci.yml`) runs `scripts/check-pin.sh --strict`, `scripts/build.sh`, and `scripts/test.sh` on `macos-26` for every pull request and push to `main`.
 

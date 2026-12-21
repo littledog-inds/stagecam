@@ -14,10 +14,15 @@ struct ControllerView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var showingNetworkSheet = false
-    @State private var showingPreferencesSheet = false
+    @State private var showingPreferencesSheet: Bool
     @State private var showingAddCameraSheet = false
     @State private var editingCamera: KitCamera?
     @State private var wireLogSession: DJIStationSession?
+
+    init(store: StageControllerStore, initiallyPresentPreferences: Bool = false) {
+        self.store = store
+        self._showingPreferencesSheet = State(initialValue: initiallyPresentPreferences)
+    }
 
     private var gridColumns: [GridItem] {
         let count = dynamicTypeSize.isAccessibilitySize ? 1 : 2
@@ -718,70 +723,99 @@ private struct WoodstockCameraTile: View {
         let fwStatus = store.firmwareStatus(for: session)
         let fwChanged = store.hasFirmwareChangedSinceTest(for: session)
 
-        return HStack(spacing: 8) {
-            if let batt = session.telemetry.batteryPercent {
-                let alert = session.telemetry.batteryAlertLevel(preferences: store.kit.preferences)
-                let battColor: Color = switch alert {
-                case .critical: .red
-                case .warning: .orange
-                case .normal: session.telemetry.isCharging == true ? .green : .secondary
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                batteryTelemetryView
+                    .fixedSize(horizontal: true, vertical: false)
+                storageTelemetryView
+                    .fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 4)
+                firmwareBadge(status: fwStatus, changedSinceTest: fwChanged)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 8) {
+                    batteryTelemetryView
+                    storageTelemetryView
+                    Spacer(minLength: 0)
                 }
-                let iconName: String = if session.telemetry.isCharging == true {
-                    "battery.100.bolt"
-                } else if batt <= 15 {
-                    "battery.25"
-                } else if batt <= 50 {
-                    "battery.50"
+                firmwareBadge(status: fwStatus, changedSinceTest: fwChanged)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var batteryTelemetryView: some View {
+        if let batt = session.telemetry.batteryPercent {
+            let alert = session.telemetry.batteryAlertLevel(preferences: store.kit.preferences)
+            let battColor: Color = switch alert {
+            case .critical: .red
+            case .warning: .orange
+            case .normal: session.telemetry.isCharging == true ? .green : .secondary
+            }
+            let iconName: String = if session.telemetry.isCharging == true {
+                "battery.100.bolt"
+            } else if batt <= 15 {
+                "battery.25"
+            } else if batt <= 50 {
+                "battery.50"
+            } else {
+                "battery.75"
+            }
+            HStack(spacing: 3) {
+                Image(systemName: iconName)
+                Text(Self.formatBatterySummary(
+                    percent: batt,
+                    milliVolts: session.telemetry.batteryMilliVolts,
+                    estimatedMinutes: session.telemetry.batteryEstimatedMinutesRemaining
+                ))
+                if alert == .critical {
+                    Text("LOW")
+                        .font(.system(size: 9, weight: .heavy))
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(Color.red.opacity(0.24), in: Capsule())
+                } else if alert == .warning {
+                    Text("LOW")
+                        .font(.system(size: 9, weight: .bold))
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(Color.orange.opacity(0.22), in: Capsule())
+                }
+            }
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(battColor)
+            .lineLimit(1)
+        }
+    }
+
+    @ViewBuilder
+    private var storageTelemetryView: some View {
+        if let free = session.telemetry.storageFreeMB {
+            let storageText = free < 1024
+                ? "\(free) MB"
+                : String(format: "%.1f GB", Double(free) / 1024.0)
+            let storageColor: Color = free < 1024 ? .red : (free < 5120 ? .orange : .secondary)
+            HStack(spacing: 3) {
+                Image(systemName: "internaldrive")
+                if let remain = session.telemetry.recordRemainingSeconds {
+                    Text("\(storageText) · \(Self.formatRemainingSeconds(remain))")
                 } else {
-                    "battery.75"
+                    Text(storageText)
                 }
-                HStack(spacing: 3) {
-                    Image(systemName: iconName)
-                    Text(Self.formatBatterySummary(
-                        percent: batt,
-                        milliVolts: session.telemetry.batteryMilliVolts,
-                        estimatedMinutes: session.telemetry.batteryEstimatedMinutesRemaining
-                    ))
-                    if alert == .critical {
-                        Text("LOW")
-                            .font(.system(size: 9, weight: .heavy))
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 1)
-                            .background(Color.red.opacity(0.24), in: Capsule())
-                    } else if alert == .warning {
-                        Text("LOW")
-                            .font(.system(size: 9, weight: .bold))
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 1)
-                            .background(Color.orange.opacity(0.22), in: Capsule())
-                    }
-                }
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(battColor)
-                .lineLimit(1)
             }
-
-            if let free = session.telemetry.storageFreeMB {
-                let storageText = free < 1024
-                    ? "\(free) MB"
-                    : String(format: "%.1f GB", Double(free) / 1024.0)
-                let storageColor: Color = free < 1024 ? .red : (free < 5120 ? .orange : .secondary)
-                HStack(spacing: 3) {
-                    Image(systemName: "internaldrive")
-                    if let remain = session.telemetry.recordRemainingSeconds {
-                        Text("\(storageText) · \(Self.formatRemainingSeconds(remain))")
-                    } else {
-                        Text(storageText)
-                    }
-                }
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(storageColor)
-                .lineLimit(1)
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(storageColor)
+            .lineLimit(1)
+        } else if let remain = session.telemetry.recordRemainingSeconds {
+            HStack(spacing: 3) {
+                Image(systemName: "internaldrive")
+                Text(Self.formatRemainingSeconds(remain))
             }
-
-            Spacer(minLength: 4)
-
-            firmwareBadge(status: fwStatus, changedSinceTest: fwChanged)
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
         }
     }
 

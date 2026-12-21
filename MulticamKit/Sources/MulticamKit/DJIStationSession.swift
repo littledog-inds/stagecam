@@ -1216,3 +1216,20 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         func setWhiteBalanceCustom(kelvin: Int, tint: Int, onStage: (@MainActor (ControlWireEvent) -> Void)?) { onStage?(.notSent) }
     }
 }
+
+#if DEBUG
+extension DJIStationSession {
+    /// Seeds realistic link, audio, and battery-ETA telemetry for automated simulator screenshots.
+    func applyDemoOverlay(
+        audioLevels: AudioChannelLevel?,
+        linkMetrics: CameraLinkMetrics,
+        estimatedBatteryMinutes: Int?
+    ) {
+        self.audioLevels = audioLevels
+        self.linkMetrics = linkMetrics
+        var updated = telemetry
+        updated.batteryEstimatedMinutesRemaining = estimatedBatteryMinutes
+        telemetry = updated
+    }
+}
+#endif
