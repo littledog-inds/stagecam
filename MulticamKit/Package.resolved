@@ -1,0 +1,14 @@
+{
+  "originHash" : "43d0d00135509e99f781855a1841f869ec81c0d1f4a093007254d13ae03cbd8b",
+  "pins" : [
+    {
+      "identity" : "opencine",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/erik-sutton95/OpenCine.git",
+      "state" : {
+        "revision" : "936570cc38416701be5669f7d33c838b574d478f"
+      }
+    }
+  ],
+  "version" : 3
+}

@@ -10,7 +10,7 @@ own it. Move an item into that chunk's plan when the chunk starts; delete it her
 | 3 | Bundle third-party LICENSE/NOTICE files into the app (a Licenses screen) before any distribution, even TestFlight. | 1-1 | Before first TestFlight |
 | 4 | App icon artwork (the AppIcon set is empty; Xcode warns). | 1-1 | Any time |
 | 5 | A `scripts/bump-opencine.sh` that updates Package.swift and OpenCinePin together, re-resolves and runs build + tests. | 1-1 | Before the first OpenCine upgrade |
-| 6 | CI build: the org workflows lint and scan but do not build. Add a macOS PR workflow (or Xcode Cloud) running `scripts/check-pin.sh --strict`, `scripts/build.sh`, and `scripts/test.sh` as soon as Chunk 1 commits `Package.resolved` (preferably as an org reusable workflow). | 1-1 / plan review | 1-1 / 1-2 (early Phase 1a) |
+| 6 | CI build: added `.github/workflows/ci.yml` (`macos-26`, `check-pin.sh --strict`, `build.sh`, `test.sh`; `actionlint` + `zizmor` clean) in Chunk 1; verify first green run on GitHub Actions once pushed (and optionally migrate to an org reusable workflow later). | 1-1 / plan review | 1-1 / 1-2 (verify on first push) |
 | 7 | Let the user override the device role (e.g. an iPhone as controller, an old iPad as a camera). | 1-1 | 1-4 or 1-5 |
 | 8 | Controller UI is dark and usable at low screen brightness (dark auditorium; don't disturb the audience), with screen auto-lock disabled (`isIdleTimerDisabled = true`) while armed/recording. Applies to every show-time screen. | design chat / plan review | 1-4 (Start/Stop All and status) |
 | 9 | Store show-network Wi-Fi credentials in Keychain, verify offline LAN / DHCP change / manual IP fallback, and confirm Mudi 7 AP/client isolation is off. | plan review | 1-2 (DJI), 1-5 (iPhone) |

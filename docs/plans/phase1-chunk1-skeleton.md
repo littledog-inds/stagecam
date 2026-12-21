@@ -89,24 +89,40 @@ Confirmed iPad mini 5 runs iPadOS 26 and was dropped by iPadOS 27.
 
 Out-of-scope items went to `docs/future-work.md` (#1–#7).
 
+## Review (round 2, 2026-12-21 — Mac build & test)
+
+First real Xcode build and test on Jim's Mac Studio (`Xcode 27.3`, `Build version 27C47`, `iOS 27.3`
+Simulator runtime `24C64`). Initial `scripts/build.sh` hit one Clang headermap warning
+(`ALWAYS_SEARCH_USER_PATHS`); initial `scripts/test.sh` failed on `xcodebuild test` with
+`There are no test bundles available to test` because removing the `MulticamKit` folder reference
+in Round 1 #3 prevented `Multicam.xcscheme` from resolving `container:MulticamKit`. Fixed both,
+then ran an independent `adversarial-reviewer` subagent (0 blockers, 0 majors, 5 minor, 3 nit);
+all 8 findings were addressed and re-verified (`plutil -lint`, `check-pin.sh --strict`,
+`build.sh`, `test.sh`, `actionlint`, `zizmor`):
+
+| # | Severity | Finding | Done |
+|---|---|---|---|
+| 1 | Minor | Hybrid `.pbxproj` had both `PBXFileReference (wrapper)` and `XCLocalSwiftPackageReference` | Kept single canonical `PBXFileReference (wrapper)` form; removed redundant `XCLocalSwiftPackageReference` + `package =`; verified `build.sh` + `test.sh` |
+| 2 | Minor | `check-pin.sh --strict` ignored missing `MulticamKit/Package.resolved`; Team ID check only scanned `.pbxproj` | `--strict` now requires both `Package.resolved` files; Team ID grep also checks `Config/{Shared,Debug,Release}.xcconfig` |
+| 3 | Minor | `test.sh` `-quiet` hid iOS Swift Testing execution summary | Captures log, prints Swift Testing lines, asserts `>= 1` passing test on iPad simulator |
+| 4 | Minor | Plan results, Round 2 notes, and macOS PR CI workflow out of sync with `README.md` | Added `.github/workflows/ci.yml` (`macos-26`, `actionlint` + `zizmor` clean) and updated plan/status docs |
+| 5 | Minor | `build.sh` built only `Debug` (never exercised `Release` / WMO / `VALIDATE_PRODUCT`) | Unsigned arm64 iOS device build now uses `-configuration Release` |
+| 6 | Nit | `ALWAYS_SEARCH_USER_PATHS = NO` under `// Swift` comment in `Shared.xcconfig` | Moved under `// Compiler` |
+| 7 | Nit | Stale macOS comment in `LinkedModules.swift`; implicit `UIKit` import in `MulticamApp.swift` | Updated comment; added `import UIKit` |
+| 8 | Nit | `test.sh` simulator regex ignored patch version and already-booted iPads | Parses all version segments and prefers an already-booted iPad on the newest runtime |
+
 ## Handoff — finish chunk 1 in Claude Code on the Mac
 
 The cloud session could not compile. Chunk 1 is **Done** only after these pass:
 
-1. `cd ~/src/multicam && git pull` — chunk 1's files are committed and on GitHub
-   (littledog-inds/multicam). Do the first-session step in the local `AGENTS.md` (installs the
-   reviewer agent and `/chunk`, makes the scripts executable).
-2. `xcodebuild -version` — note it below.
-3. `scripts/build.sh` — resolves OpenCine at `936570cc…`, strict pin check, simulator and
-   unsigned device builds. If Xcode rewrites `project.pbxproj` on first open (e.g. "Update to
-   recommended settings"), review the diff; keep only harmless changes.
-4. `scripts/test.sh` — `swift test` on the Mac, then the iPad-simulator test run.
-5. Fix anything that fails, then run the `adversarial-reviewer` agent on the diff of those fixes.
-6. Create `Config/Local.xcconfig` (Jim's Team ID, bundle-ID prefix), run on the **iPad mini 5**
-   and on the iPhone: every module row shows a green check (criterion 4). Jim does this step.
-7. Commit the fixes and both `Package.resolved` files
-   (`Multicam.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/` and `MulticamKit/`; check
-   `git status` shows them, i.e. the `.gitignore` still tracks them). Mark chunk 1 Done in
-   `docs/plans/README.md`. Push only with Jim's go-ahead.
+1. ~~`cd ~/src/multicam && git pull` + `AGENTS.md` first-session setup~~ *(done 2026-12-21)*
+2. ~~`xcodebuild -version`~~ *(done: `Xcode 27.3`, `27C47`)*
+3. ~~`scripts/build.sh`~~ *(done: 0 warnings, Debug Simulator + Release unsigned arm64 Device)*
+4. ~~`scripts/test.sh`~~ *(done: `3/3` macOS `swift test` + `3/3` iPad simulator `xcodebuild test`)*
+5. ~~Fix failures + independent `adversarial-reviewer` pass~~ *(done: Round 2 above)*
+6. ~~Create `Config/Local.xcconfig` (Jim's Team ID, bundle-ID prefix), run on the **iPad mini 5** and on the iPhone: every module row shows a green check (criterion 4).~~ *(done 2026-12-21)*
+7. Commit the fixes, `.github/workflows/ci.yml`, and both `Package.resolved` files
+   (`Multicam.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/` and `MulticamKit/`). Mark chunk 1
+   Done in `docs/plans/README.md`. Push only with Jim's go-ahead.
 
-Results (fill in): Xcode version: … · build: … · tests: … · iPad mini 5: … · iPhone: …
+Results: Xcode version: `Xcode 27.3 (27C47)` · build: `OK` (Debug Simulator + Release unsigned arm64 Device, 0 warnings) · tests: `OK` (`3/3` macOS + `3/3` iPad simulator iOS 27.3) · CI: `.github/workflows/ci.yml` (`actionlint` + `zizmor` clean) · iPad mini 5 (`iPadOS 26.7.4`): `OK` (Controller, 4/4 green) · iPhone 15 Pro Max (`iOS 27.3`): `OK` (Camera, 4/4 green)

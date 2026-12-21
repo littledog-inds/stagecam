@@ -41,7 +41,7 @@ struct SkeletonView: View {
                     }
                 }
             }
-            .navigationTitle("Multicam")
+            .navigationTitle("StageCam")
         }
         .task { modules = LinkedModules.probe() }
     }

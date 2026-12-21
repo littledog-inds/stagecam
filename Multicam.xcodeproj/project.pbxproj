@@ -15,6 +15,7 @@
 		4D1C0A0000000000000000C2 /* Shared.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Shared.xcconfig; sourceTree = "<group>"; };
 		4D1C0A0000000000000000C3 /* Debug.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Debug.xcconfig; sourceTree = "<group>"; };
 		4D1C0A0000000000000000C4 /* Release.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Release.xcconfig; sourceTree = "<group>"; };
+		4D1C0A0000000000000000C5 /* MulticamKit */ = {isa = PBXFileReference; lastKnownFileType = wrapper; path = MulticamKit; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
@@ -42,6 +43,7 @@
 			children = (
 				4D1C0A0000000000000000D1 /* App */,
 				4D1C0A0000000000000000F3 /* Config */,
+				4D1C0A0000000000000000C5 /* MulticamKit */,
 				4D1C0A0000000000000000F2 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -114,9 +116,6 @@
 			);
 			mainGroup = 4D1C0A0000000000000000F1;
 			minimizedProjectReferenceProxies = 1;
-			packageReferences = (
-				4D1C0A000000000000000401 /* XCLocalSwiftPackageReference "MulticamKit" */,
-			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 4D1C0A0000000000000000F2 /* Products */;
 			projectDirPath = "";
@@ -197,17 +196,9 @@
 		};
 /* End XCConfigurationList section */
 
-/* Begin XCLocalSwiftPackageReference section */
-		4D1C0A000000000000000401 /* XCLocalSwiftPackageReference "MulticamKit" */ = {
-			isa = XCLocalSwiftPackageReference;
-			relativePath = MulticamKit;
-		};
-/* End XCLocalSwiftPackageReference section */
-
 /* Begin XCSwiftPackageProductDependency section */
 		4D1C0A0000000000000000B1 /* MulticamKit */ = {
 			isa = XCSwiftPackageProductDependency;
-			package = 4D1C0A000000000000000401 /* XCLocalSwiftPackageReference "MulticamKit" */;
 			productName = MulticamKit;
 		};
 /* End XCSwiftPackageProductDependency section */

@@ -14,6 +14,9 @@ SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD = NO
 SWIFT_VERSION = 6.0
 SWIFT_EMIT_LOC_STRINGS = YES
 
+// Compiler
+ALWAYS_SEARCH_USER_PATHS = NO
+
 // Identity and signing. BUNDLE_ID_PREFIX and DEVELOPMENT_TEAM are overridden in Local.xcconfig.
 BUNDLE_ID_PREFIX = com.example.change-me
 PRODUCT_NAME = Multicam
@@ -25,7 +28,7 @@ DEVELOPMENT_TEAM =
 
 // Info.plist, generated
 GENERATE_INFOPLIST_FILE = YES
-INFOPLIST_KEY_CFBundleDisplayName = Multicam
+INFOPLIST_KEY_CFBundleDisplayName = StageCam
 INFOPLIST_KEY_LSApplicationCategoryType = public.app-category.photography
 INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES
 INFOPLIST_KEY_UILaunchScreen_Generation = YES

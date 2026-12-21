@@ -1,0 +1,71 @@
+name: iOS Build & Test
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - 'README.md'
+      - 'THIRD_PARTY_NOTICES.md'
+  pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - 'README.md'
+      - 'THIRD_PARTY_NOTICES.md'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-and-test:
+    name: Build & Test (Xcode / iOS Simulator)
+    runs-on: macos-26
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select newest Xcode 26+
+        shell: bash
+        run: |
+          set -euo pipefail
+          best=""
+          best_ver="0.0"
+          for app in /Applications/Xcode*.app; do
+            [[ -d "$app" ]] || continue
+            ver=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$app/Contents/Info.plist" 2>/dev/null || echo "0.0")
+            major="${ver%%.*}"
+            if [[ "$major" =~ ^[0-9]+$ ]] && (( major >= 26 )); then
+              if [[ -z "$best" ]] || [[ "$(printf '%s\n%s\n' "$best_ver" "$ver" | sort -V | tail -n 1)" == "$ver" ]]; then
+                best="$app"
+                best_ver="$ver"
+              fi
+            fi
+          done
+          if [[ -z "$best" ]]; then
+            echo "No Xcode >= 26 found under /Applications" >&2
+            ls -la /Applications >&2
+            exit 1
+          fi
+          sudo xcode-select -s "$best/Contents/Developer"
+          xcodebuild -version
+
+      - name: Verify OpenCine pin (strict)
+        shell: bash
+        run: bash scripts/check-pin.sh --strict
+
+      - name: Build Simulator and unsigned Release Device targets
+        shell: bash
+        run: bash scripts/build.sh
+
+      - name: Run MulticamKit tests (macOS host + iPad Simulator)
+        shell: bash
+        run: bash scripts/test.sh

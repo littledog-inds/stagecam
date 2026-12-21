@@ -59,7 +59,7 @@ public enum LinkedModules {
     }
 
     /// Modules that must be linked on the current platform. On iOS that includes the DJI
-    /// transport; on the macOS test host it may or may not be built, so it is not required there.
+    /// transport; on macOS it is excluded by `Package.swift`, so it is not required there.
     public static var requiredNames: [String] {
         var names = ["OpenCineCore", "OpenCineMulticam", "OpenCineDJI"]
         #if os(iOS)

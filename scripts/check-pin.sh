@@ -2,7 +2,7 @@
 # Fails unless every place that names the OpenCine revision agrees with MulticamKit/Package.swift,
 # and if a Team ID has leaked into the project file. Needs bash, sed -E and python3.
 #   scripts/check-pin.sh           # Package.resolved files are checked if present
-#   scripts/check-pin.sh --strict  # also fail if the Xcode project's Package.resolved is missing
+#   scripts/check-pin.sh --strict  # also fail if either Package.resolved file is missing
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -23,7 +23,7 @@ swift_pin=$(sed -nE 's/^ *public static let revision = "([0-9a-f]{40})"$/\1/p' \
 xcode_resolved="Multicam.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
 for f in "$xcode_resolved" MulticamKit/Package.resolved; do
   if [[ ! -f "$f" ]]; then
-    [[ $strict == 1 && "$f" == "$xcode_resolved" ]] && err "$f is missing (open the project in Xcode once, then commit it)"
+    [[ $strict == 1 ]] && err "$f is missing (run scripts/build.sh and swift test in MulticamKit/, then commit both)"
     continue
   fi
   got=$(python3 - "$f" <<'PY'
@@ -43,9 +43,11 @@ PY
 done
 
 # The Team ID belongs in Config/Local.xcconfig (gitignored). Xcode's Signing pane writes it into
-# the project file instead; catch that before it is committed.
-if grep -Eq 'DEVELOPMENT_TEAM = "?[A-Z0-9]{10}' Multicam.xcodeproj/project.pbxproj; then
-  err "project.pbxproj contains a DEVELOPMENT_TEAM; set it in Config/Local.xcconfig instead and revert the project file"
+# the project file instead; also guard tracked xcconfigs against accidental leaks.
+if grep -Eq 'DEVELOPMENT_TEAM *= *"?[A-Z0-9]{10}' \
+  Multicam.xcodeproj/project.pbxproj \
+  Config/Shared.xcconfig Config/Debug.xcconfig Config/Release.xcconfig; then
+  err "tracked project/xcconfig contains a DEVELOPMENT_TEAM; set it in Config/Local.xcconfig instead"
 fi
 
 if [[ $fail == 0 ]]; then echo "check-pin: OK (OpenCine ${pin:0:12})"; fi

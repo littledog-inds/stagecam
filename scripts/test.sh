@@ -10,20 +10,23 @@ echo "== swift test (macOS host)"
 (cd MulticamKit && swift test)
 
 echo "== xcodebuild test (iPad simulator, iOS 26 or later)"
-# Newest available iPad on an iOS runtime >= 26 (the deployment target). Names like
-# "iPad mini (A17 Pro)" contain parentheses, so parse JSON rather than the text listing.
+# Newest available iPad on an iOS runtime >= 26 (the deployment target), preferring an already-booted
+# device on that runtime. Names like "iPad mini (A17 Pro)" contain parentheses, so parse JSON.
 udid=$(xcrun simctl list devices available -j | python3 -c '
 import json, re, sys
 best = None
 for runtime, devices in json.load(sys.stdin)["devices"].items():
-    m = re.search(r"SimRuntime\.iOS-(\d+)-(\d+)", runtime)
-    if not m or int(m.group(1)) < 26:
+    m = re.search(r"SimRuntime\.iOS-([0-9]+(?:-[0-9]+)*)$", runtime)
+    if not m:
         continue
-    version = (int(m.group(1)), int(m.group(2)))
+    version = tuple(int(part) for part in m.group(1).split("-"))
+    if version[0] < 26:
+        continue
     for d in devices:
         if d.get("isAvailable") and d["name"].startswith("iPad"):
-            if best is None or version > best[0]:
-                best = (version, d["udid"])
+            rank = (version, 1 if d.get("state") == "Booted" else 0)
+            if best is None or rank > best[0]:
+                best = (rank, d["udid"])
 print(best[1] if best else "")
 ')
 if [[ -z "$udid" ]]; then
@@ -31,5 +34,16 @@ if [[ -z "$udid" ]]; then
   echo "or install an iOS simulator runtime in Xcode > Settings > Components." >&2
   exit 1
 fi
-xcodebuild -project Multicam.xcodeproj -scheme Multicam -destination "id=$udid" -quiet test
+sim_log=$(mktemp "${TMPDIR:-/tmp}/multicam-sim-test.XXXXXX")
+trap 'rm -f "$sim_log"' EXIT
+if ! xcodebuild -project Multicam.xcodeproj -scheme Multicam -destination "id=$udid" test >"$sim_log" 2>&1; then
+  tail -n 60 "$sim_log" >&2
+  exit 1
+fi
+grep -E '^(◇|✔|✘|↳|Test Suite)' "$sim_log" || true
+if ! grep -Eq 'Test run with [1-9][0-9]* tests? in [1-9][0-9]* suites? passed' "$sim_log"; then
+  echo "test.sh: expected Swift Testing summary with >= 1 passing test on iPad simulator" >&2
+  tail -n 40 "$sim_log" >&2
+  exit 1
+fi
 echo "test: OK"

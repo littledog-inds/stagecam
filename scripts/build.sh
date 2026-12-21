@@ -15,8 +15,8 @@ bash scripts/check-pin.sh --strict
 echo "== Simulator build"
 xcodebuild "${common[@]}" -configuration Debug -destination 'generic/platform=iOS Simulator' -quiet build
 
-echo "== Device build (unsigned; proves it compiles and links for arm64 iOS)"
-xcodebuild "${common[@]}" -configuration Debug -destination 'generic/platform=iOS' -quiet \
+echo "== Device build (Release, unsigned; proves arm64 iOS compiles and links with WMO/VALIDATE_PRODUCT)"
+xcodebuild "${common[@]}" -configuration Release -destination 'generic/platform=iOS' -quiet \
   CODE_SIGNING_ALLOWED=NO build
 
 echo "build: OK"

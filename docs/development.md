@@ -40,10 +40,13 @@ Don't start the next chunk until the current one passes its acceptance criteria.
   `littledog-inds/.github` (pinned by SHA): PR lifecycle gate, acceptance-criteria checkoff on
   merge, milestone sync, issue triage, secret scan, actionlint, zizmor. Don't edit them here;
   change them in the org repo.
-- From chunk 2 on, work each chunk on a branch and land it by PR, so the org gates run. Before
-  the first PR, read the reusable workflows in `littledog-inds/.github` to learn what the
-  lifecycle gate expects (issue links, labels, milestone, acceptance-criteria checklist) and
-  record it here.
+- From chunk 2 on, work each chunk on a branch and land it by PR, so the org gates run.
+  Verified `pr-ac-gate-reusable.yml` / `scripts/pr-lifecycle-ac.mjs` requirements
+  (`enforce_lifecycle: true`, `enforce_ac: false` shadow): PR body must contain a same-repo closing
+  reference (`Closes #N`, `Fixes #N`, or `Resolves #N` outside code blocks); linked issue must
+  carry `type:*`, `priority:*`, and `effort:*` labels, must not carry `triage: needed`, and must
+  belong to an open milestone (when open milestones exist); write `- [ ]` items under
+  `## Acceptance Criteria` for automated merge checkoff. Waiver label if needed: `ac: waived`.
 - Never push, open PRs or create issues without Jim's go-ahead.
 - The org `.gitignore` ignores agent files (`CLAUDE.md`, `AGENTS.md`, `.claude/`, …): keep it
   that way. Anything an agent must know goes in this file or `docs/`.
