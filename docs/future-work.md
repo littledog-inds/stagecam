@@ -15,3 +15,5 @@ own it. Move an item into that chunk's plan when the chunk starts; delete it her
 | 8 | Controller UI is dark and usable at low screen brightness (dark auditorium; don't disturb the audience), with screen auto-lock disabled (`isIdleTimerDisabled = true`) while armed/recording. Applies to every show-time screen. | design chat / plan review | 1-4 (Start/Stop All and status) |
 | 9 | Store show-network Wi-Fi credentials in Keychain, verify offline LAN / DHCP change / manual IP fallback, and confirm Mudi 7 AP/client isolation is off. | plan review | 1-2 (DJI), 1-5 (iPhone) |
 | 10 | Measure iPad mini 5 (A12, 3 GB RAM) memory, thermal state, and command latency as live previews are added one low-res stream at a time; auto-degrade previews so recording control never stalls. | plan review | Phase 3 |
+| 11 | Clear stale battery/storage/timecode display fields on disconnected tiles (or label them as last-seen with timestamp) so reconnect does not briefly flash old values to blank. | 1-2 review | 1-4 |
+| 12 | Update `THIRD_PARTY_NOTICES.md` line 21 from "Phase 1 chunk 4" to "Phase 1a chunk 3" when porting Multicam's GO 3S GPS Remote code. | 1-2 review | 1-3 |

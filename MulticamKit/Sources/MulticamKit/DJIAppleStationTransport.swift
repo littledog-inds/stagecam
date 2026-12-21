@@ -1,0 +1,389 @@
+#if os(iOS)
+import Foundation
+import OpenCineCore
+import OpenCineDJI
+import OpenCineDJIApple
+
+/// Read-only `StationHostPath` over the device's active Wi-Fi interface (`en0`).
+/// Does not call `NEHotspotConfigurationManager` because the iPad is already on the `SHOW` Wi-Fi.
+@MainActor
+private final class LocalWiFiStationHostPath: StationHostPath {
+    func address(hotspot: Bool) -> String? {
+        DjiAppleSharedWiFiPath.address(hotspot: hotspot)
+    }
+
+    func netmask(hotspot: Bool) -> String? {
+        DjiAppleSharedWiFiPath.netmask(hotspot: hotspot)
+    }
+
+    func join(_ network: StationNetwork) async throws -> String? {
+        guard let ip = address(hotspot: network.hotspot) else {
+            throw DJIStationError.noLocalStationNetwork
+        }
+        return ip
+    }
+}
+
+/// Real `DJIDatalinkHandle` over OpenCine's `DjiAppleDatalink`.
+@MainActor
+private final class DJIAppleDatalinkHandle: DJIDatalinkHandle {
+    let host: String
+    private let datalink: DjiAppleDatalink
+
+    init(host: String, datalink: DjiAppleDatalink) {
+        self.host = host
+        self.datalink = datalink
+    }
+
+    var commandOwner: DJICommandOwner { datalink.commandOwner }
+    var isFlowHealthy: Bool { datalink.isFlowHealthy }
+    var isClosed: Bool { datalink.isClosed }
+
+    @discardableResult
+    func send(_ frame: Duml.Frame) -> UInt16? {
+        let seq = datalink.send(frame)
+        return datalink.lastWriteLanded == false ? nil : seq
+    }
+
+    func send(_ frame: Duml.Frame, admission: DJICommandAdmission) -> UInt16? {
+        if case .queued(let seq) = datalink.send(frame, admission: admission) {
+            return seq
+        }
+        return nil
+    }
+
+    func keepalive() {
+        datalink.keepalive()
+    }
+
+    func close() {
+        // Hard rule: never send stop-record on disconnect/close.
+        datalink.close()
+    }
+}
+
+/// Real iOS DJI station transport built strictly on OpenCine's public `OpenCineDJIApple` APIs.
+@MainActor
+public final class DJIAppleStationTransport: DJIStationTransport {
+    private let host: DjiAppleTransportHost
+    private let hostPath: LocalWiFiStationHostPath
+    private let commissioner: DJIStationCommissioner
+    private var bleScanner: DjiAppleBluetoothLink?
+    private var scanGeneration = 0
+    private var activeScanTask: Task<Void, Never>?
+    private var activeScanContinuation: AsyncStream<DJIBLEScanEvent>.Continuation?
+    private let discovery = DjiAppleNetworkDiscovery()
+
+    public init(logSubsystem: String = "com.littledoginds.stagecam") {
+        let transportHost = DjiAppleTransportHost(logSubsystem: logSubsystem)
+        self.host = transportHost
+        self.hostPath = LocalWiFiStationHostPath()
+        self.commissioner = DJIStationCommissioner(host: transportHost, hostPath: hostPath)
+    }
+
+    public func localStationAddress() -> String? {
+        DjiAppleSharedWiFiPath.address(hotspot: false)
+    }
+
+    public func discoverCandidateHosts(excluding: Set<String>) async throws -> [String] {
+        try await discovery.candidates(excluding: excluding, hotspot: false)
+    }
+
+    public func probeHost(_ host: String) async -> Bool {
+        guard DjiAppleSharedWiFiPath.validAddress(host),
+            let local = localStationAddress()
+        else { return false }
+        return await discovery.probe(host, localAddress: local)
+    }
+
+    public func openDatalink(
+        host remoteHost: String,
+        model: CameraModel,
+        expectedIdentity: Data?,
+        onFrame: @escaping @MainActor (Duml.Frame) -> Void
+    ) async throws -> any DJIDatalinkHandle {
+        guard DjiAppleSharedWiFiPath.validAddress(remoteHost) else {
+            throw DJIStationError.invalidHost(remoteHost)
+        }
+        guard localStationAddress() != nil else {
+            throw DJIStationError.noLocalStationNetwork
+        }
+
+        let datalink = DjiAppleDatalink(
+            port: UInt16(model.datalinkPort),
+            tcpPoke: model.tcpPoke,
+            pairingToken: model.pairingToken,
+            stationHost: remoteHost,
+            stationHotspot: false,
+            subscriptionKeys: Commands.subscriptionKeys(for: model),
+            host: host,
+            stationLocalAddress: { [weak hostPath] hotspot in hostPath?.address(hotspot: hotspot) }
+        )
+
+        if let expectedIdentity, !expectedIdentity.isEmpty {
+            do {
+                let matched = try await verifyIdentity(
+                    datalink: datalink,
+                    expectedIdentity: [UInt8](expectedIdentity)
+                )
+                guard matched else {
+                    datalink.close()
+                    throw DJIStationError.identityMismatch(remoteHost)
+                }
+                // Only forward status frames to the session AFTER 07/07 identity matches.
+                datalink.onStatusFrame = onFrame
+                datalink.completeRegistration()
+            } catch {
+                datalink.close()
+                throw error
+            }
+        } else {
+            datalink.onStatusFrame = onFrame
+            do {
+                try await datalink.open(identityOnly: false)
+            } catch {
+                datalink.close()
+                throw error
+            }
+        }
+        return DJIAppleDatalinkHandle(host: remoteHost, datalink: datalink)
+    }
+
+    public func scanBLE() -> AsyncStream<DJIBLEScanEvent> {
+        stopBLEScan()
+        let link = bleScanner ?? DjiAppleBluetoothLink(allowsConcurrentCameras: true, host: host)
+        bleScanner = link
+        scanGeneration += 1
+        let myGen = scanGeneration
+
+        return AsyncStream { continuation in
+            self.activeScanContinuation = continuation
+            let task = Task { @MainActor [weak self, weak link] in
+                guard let self, let link, self.scanGeneration == myGen else {
+                    continuation.finish()
+                    return
+                }
+                let poweredOn = await link.waitUntilPoweredOn(timeout: .seconds(10))
+                guard !Task.isCancelled, self.scanGeneration == myGen else {
+                    continuation.finish()
+                    return
+                }
+                guard poweredOn else {
+                    continuation.yield(.unavailable(link.unavailableReason))
+                    continuation.finish()
+                    return
+                }
+                let source = link.scan()
+                for await sighting in source {
+                    guard !Task.isCancelled, self.scanGeneration == myGen else { break }
+                    continuation.yield(
+                        .discovered(
+                            DJIDiscoveredCamera(
+                                id: sighting.id,
+                                name: sighting.name,
+                                modelName: sighting.model.name,
+                                modelId: sighting.modelId
+                            )
+                        )
+                    )
+                }
+                continuation.finish()
+            }
+            self.activeScanTask = task
+            continuation.onTermination = { [weak self, weak link] _ in
+                task.cancel()
+                Task { @MainActor in
+                    guard let self, self.scanGeneration == myGen else { return }
+                    self.activeScanTask = nil
+                    self.activeScanContinuation = nil
+                    link?.stopScan()
+                }
+            }
+        }
+    }
+
+    public func stopBLEScan() {
+        scanGeneration += 1
+        activeScanTask?.cancel()
+        activeScanTask = nil
+        activeScanContinuation?.finish()
+        activeScanContinuation = nil
+        bleScanner?.stopScan()
+    }
+
+    public func commissionToStation(
+        camera: DJIDiscoveredCamera,
+        ssid: String,
+        password: String,
+        excludingHosts: Set<String>,
+        progress: @escaping @MainActor (String) -> Void
+    ) async throws -> DJICommissionResult {
+        stopBLEScan()
+        let model = CameraModel.resolve(modelId: camera.modelId, name: camera.name)
+        let sighting = DjiAppleSighting(
+            id: camera.id,
+            name: camera.name,
+            model: model,
+            modelId: camera.modelId
+        )
+        let commission = try await commissioner.connect(sighting, progress: progress)
+        defer { commission.close() }
+        let identity = try await commission.identity()
+        let network = StationNetwork(ssid: ssid, password: password, hotspot: false)
+
+        var verifiedHost: String?
+        let outcome = try await commission.join(
+            network,
+            identity: identity,
+            experimental: false,
+            progress: progress,
+            verifyOnNetwork: { [weak self] in
+                guard let self else { return false }
+                if let host = try await self.probeForIdentity(
+                    identity,
+                    model: model,
+                    excludingHosts: excludingHosts
+                ) {
+                    verifiedHost = host
+                    return true
+                }
+                return false
+            }
+        )
+
+        // OpenCine's `StationJoin` returns `.joined` directly on a normal `[0, 0]` reply without
+        // invoking `verifyOnNetwork`; wait for Mudi 7 DHCP and verify the camera's `07/07` LAN
+        // identity so we capture the exact IP for this body without failing a completed join on
+        // transient Wi-Fi bounces.
+        if outcome == .joined, verifiedHost == nil {
+            progress("Waiting for \(camera.name) on \(ssid)…")
+            let deadline = ContinuousClock.now.advanced(by: .seconds(30))
+            while ContinuousClock.now < deadline {
+                try Task.checkCancellation()
+                do {
+                    if let host = try await probeForIdentity(
+                        identity,
+                        model: model,
+                        excludingHosts: excludingHosts
+                    ) {
+                        verifiedHost = host
+                        break
+                    }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    // Transient subnet/Wi-Fi bounce: keep polling until deadline.
+                }
+                try await Task.sleep(for: .seconds(2))
+            }
+        }
+
+        return DJICommissionResult(verifiedHost: verifiedHost, stationIdentity: Data(identity))
+    }
+
+    public func restoreAccessPoint(bleIdentifier: UUID, name: String, modelId: Int?) async -> Bool {
+        let record = StationCameraRecord(id: bleIdentifier, name: name, modelId: modelId)
+        let result = await commissioner.restoreAccessPoint(record)
+        return result == .restored
+    }
+
+    // MARK: - Private helpers
+
+    @MainActor
+    private final class IdentityWaiter {
+        private var continuation: CheckedContinuation<[UInt8]?, Never>?
+        private var settled = false
+        private var buffered: [UInt8]?
+
+        func finish(_ payload: [UInt8]?) {
+            guard !settled else { return }
+            settled = true
+            if let continuation {
+                self.continuation = nil
+                continuation.resume(returning: payload)
+            } else {
+                buffered = payload
+            }
+        }
+
+        func wait(onStart: @MainActor () -> Void) async -> [UInt8]? {
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { cont in
+                    if settled {
+                        cont.resume(returning: buffered)
+                    } else {
+                        continuation = cont
+                        onStart()
+                    }
+                }
+            } onCancel: {
+                Task { @MainActor [weak self] in self?.finish(nil) }
+            }
+        }
+    }
+
+    /// Opens an `identityOnly` datalink, sends `07/07`, and checks whether the answering camera's
+    /// identity matches `expectedIdentity`. Does NOT forward non-`07/07` status frames and does
+    /// NOT call `completeRegistration()`.
+    private func verifyIdentity(
+        datalink: DjiAppleDatalink,
+        expectedIdentity: [UInt8]
+    ) async throws -> Bool {
+        let waiter = IdentityWaiter()
+
+        datalink.onStatusFrame = { frame in
+            if frame.cmdSet == 0x07, frame.cmdId == 0x07 {
+                waiter.finish(frame.payload)
+            }
+        }
+
+        try await datalink.open(identityOnly: true)
+
+        let timeoutTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(5))
+            waiter.finish(nil)
+        }
+        defer { timeoutTask.cancel() }
+
+        let payload = await waiter.wait {
+            _ = datalink.send(Commands.getWifiSsid(id: 0))
+        }
+        try Task.checkCancellation()
+        return payload == expectedIdentity
+    }
+
+    /// Probes subnet candidates for a camera whose LAN `07/07` identity matches `expectedIdentity`
+    /// without completing full session registration on the throwaway probe socket.
+    private func probeForIdentity(
+        _ expectedIdentity: [UInt8],
+        model: CameraModel,
+        excludingHosts: Set<String>
+    ) async throws -> String? {
+        let candidates = try await discoverCandidateHosts(excluding: excludingHosts)
+        for host in candidates {
+            try Task.checkCancellation()
+            let probeLink = DjiAppleDatalink(
+                port: UInt16(model.datalinkPort),
+                tcpPoke: model.tcpPoke,
+                pairingToken: model.pairingToken,
+                stationHost: host,
+                stationHotspot: false,
+                subscriptionKeys: [],
+                host: self.host,
+                stationLocalAddress: { [weak hostPath] hotspot in hostPath?.address(hotspot: hotspot) }
+            )
+            defer { probeLink.close() }
+            do {
+                if try await verifyIdentity(datalink: probeLink, expectedIdentity: expectedIdentity) {
+                    return host
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                continue
+            }
+        }
+        return nil
+    }
+}
+#endif

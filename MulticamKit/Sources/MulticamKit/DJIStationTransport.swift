@@ -1,0 +1,104 @@
+import Foundation
+import OpenCineCore
+import OpenCineDJI
+
+/// Platform-neutral representation of a DJI camera seen in a BLE scan.
+public struct DJIDiscoveredCamera: Equatable, Hashable, Identifiable, Sendable {
+    public let id: UUID
+    public let name: String
+    public let modelName: String
+    public let modelId: Int?
+
+    public init(id: UUID, name: String, modelName: String, modelId: Int?) {
+        self.id = id
+        self.name = name
+        self.modelName = modelName
+        self.modelId = modelId
+    }
+}
+
+/// Events yielded by a DJI BLE scan, including Bluetooth-off or permission failures.
+public enum DJIBLEScanEvent: Equatable, Sendable {
+    case discovered(DJIDiscoveredCamera)
+    case unavailable(String)
+}
+
+/// Outcome of BLE station commissioning, carrying the camera's `07/07` identity and verified IP.
+public struct DJICommissionResult: Equatable, Sendable {
+    public let verifiedHost: String?
+    public let stationIdentity: Data
+
+    public init(verifiedHost: String?, stationIdentity: Data) {
+        self.verifiedHost = verifiedHost
+        self.stationIdentity = stationIdentity
+    }
+}
+
+/// Active datalink seam for one DJI camera on the station network.
+/// Implementations must NEVER send a stop-recording command inside `close()`.
+@MainActor
+public protocol DJIDatalinkHandle: AnyObject {
+    var host: String { get }
+    var commandOwner: DJICommandOwner { get }
+    var isFlowHealthy: Bool { get }
+    var isClosed: Bool { get }
+
+    /// Sends a DUML frame on the live UDP datalink and returns the stamped `dumlSeq`, or `nil`
+    /// if the write was skipped/rejected.
+    @discardableResult
+    func send(_ frame: Duml.Frame) -> UInt16?
+    func send(_ frame: Duml.Frame, admission: DJICommandAdmission) -> UInt16?
+    func keepalive()
+    func close()
+}
+
+/// Transport seam separating platform-neutral DJI session logic from CoreBluetooth/Network on iOS.
+@MainActor
+public protocol DJIStationTransport: AnyObject {
+    func localStationAddress() -> String?
+    func discoverCandidateHosts(excluding: Set<String>) async throws -> [String]
+    func probeHost(_ host: String) async -> Bool
+
+    /// Opens a UDP datalink to `host`. When `expectedIdentity` is provided, verifies the camera's
+    /// `07/07` LAN identity before completing registration and throws `.identityMismatch` if a
+    /// different camera answered at `host`.
+    func openDatalink(
+        host: String,
+        model: CameraModel,
+        expectedIdentity: Data?,
+        onFrame: @escaping @MainActor (Duml.Frame) -> Void
+    ) async throws -> any DJIDatalinkHandle
+
+    func scanBLE() -> AsyncStream<DJIBLEScanEvent>
+    func stopBLEScan()
+
+    func commissionToStation(
+        camera: DJIDiscoveredCamera,
+        ssid: String,
+        password: String,
+        excludingHosts: Set<String>,
+        progress: @escaping @MainActor (String) -> Void
+    ) async throws -> DJICommissionResult
+
+    func restoreAccessPoint(bleIdentifier: UUID, name: String, modelId: Int?) async -> Bool
+}
+
+public enum DJIStationError: Error, Equatable, LocalizedError {
+    case noLocalStationNetwork
+    case invalidHost(String)
+    case cameraNotFoundOnNetwork
+    case identityMismatch(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .noLocalStationNetwork:
+            "This device has no Wi-Fi IPv4 address on the show network."
+        case .invalidHost(let host):
+            "Invalid IPv4 host address: \(host)"
+        case .cameraNotFoundOnNetwork:
+            "Camera did not answer on the show network."
+        case .identityMismatch(let host):
+            "A different DJI camera answered at \(host)."
+        }
+    }
+}

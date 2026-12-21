@@ -36,6 +36,8 @@ INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES
 // Space-separated lists (a comma or colon list becomes one invalid value).
 INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
 INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription = StageCam uses Bluetooth to discover DJI cameras and join them to your show Wi-Fi network.
+INFOPLIST_KEY_NSLocalNetworkUsageDescription = StageCam connects to your cameras over your local show Wi-Fi network.
 
 // Assets
 ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon

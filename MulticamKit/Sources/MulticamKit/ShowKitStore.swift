@@ -1,0 +1,174 @@
+import Foundation
+import Security
+
+/// Persistence seam for the minimal show kit (non-secret data only; Wi-Fi passwords stay in Keychain).
+public protocol ShowKitPersistence: Sendable {
+    func load() throws -> ShowKit
+    func save(_ kit: ShowKit) throws
+}
+
+/// JSON file store writing atomically inside Application Support.
+public struct JSONFileShowKitStore: ShowKitPersistence {
+    public let fileURL: URL
+
+    public init(fileURL: URL) {
+        self.fileURL = fileURL
+    }
+
+    public static func defaultURL() -> URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        return base
+            .appendingPathComponent("StageCam", isDirectory: true)
+            .appendingPathComponent("show-kit.json")
+    }
+
+    public func load() throws -> ShowKit {
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+            return ShowKit()
+        }
+        let data = try Data(contentsOf: fileURL)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try decoder.decode(ShowKit.self, from: data)
+    }
+
+    public func save(_ kit: ShowKit) throws {
+        let parent = fileURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(kit)
+        try data.write(to: fileURL, options: .atomic)
+    }
+}
+
+/// Thread-safe in-memory store for unit tests.
+public final class InMemoryShowKitStore: ShowKitPersistence, @unchecked Sendable {
+    private let lock = NSLock()
+    private var kit: ShowKit
+
+    public init(initial: ShowKit = ShowKit()) {
+        self.kit = initial
+    }
+
+    public func load() throws -> ShowKit {
+        lock.withLock { kit }
+    }
+
+    public func save(_ kit: ShowKit) throws {
+        lock.withLock { self.kit = kit }
+    }
+}
+
+/// Secret storage seam for show-network Wi-Fi passwords (Keychain on device, in-memory in tests).
+public protocol SecretStore: Sendable {
+    func readSecret(account: String) throws -> String?
+    func writeSecret(_ secret: String, account: String) throws
+    func deleteSecret(account: String) throws
+}
+
+public enum SecretStoreError: Error, Equatable, LocalizedError {
+    case osStatus(OSStatus)
+    case invalidEncoding
+
+    public var errorDescription: String? {
+        switch self {
+        case .osStatus(let status): "Keychain error (\(status))"
+        case .invalidEncoding: "Stored secret could not be decoded as UTF-8."
+        }
+    }
+}
+
+/// Keychain-backed secret store (`AfterFirstUnlockThisDeviceOnly`, never backed up to another device).
+public struct KeychainSecretStore: SecretStore {
+    public let service: String
+
+    public init(service: String = "com.littledoginds.stagecam.secrets") {
+        self.service = service
+    }
+
+    public func readSecret(account: String) throws -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        if status == errSecItemNotFound {
+            return nil
+        }
+        guard status == errSecSuccess else {
+            throw SecretStoreError.osStatus(status)
+        }
+        guard let data = item as? Data, let value = String(data: data, encoding: .utf8) else {
+            throw SecretStoreError.invalidEncoding
+        }
+        return value
+    }
+
+    public func writeSecret(_ secret: String, account: String) throws {
+        let data = Data(secret.utf8)
+        let baseQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        let attributes: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        let updateStatus = SecItemUpdate(baseQuery as CFDictionary, attributes as CFDictionary)
+        if updateStatus == errSecSuccess {
+            return
+        }
+        if updateStatus != errSecItemNotFound {
+            throw SecretStoreError.osStatus(updateStatus)
+        }
+        var addQuery = baseQuery
+        addQuery[kSecValueData as String] = data
+        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+        guard addStatus == errSecSuccess else {
+            throw SecretStoreError.osStatus(addStatus)
+        }
+    }
+
+    public func deleteSecret(account: String) throws {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        let status = SecItemDelete(query as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw SecretStoreError.osStatus(status)
+        }
+    }
+}
+
+/// Thread-safe in-memory secret store for unit tests.
+public final class InMemorySecretStore: SecretStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var secrets: [String: String] = [:]
+
+    public init(initial: [String: String] = [:]) {
+        self.secrets = initial
+    }
+
+    public func readSecret(account: String) throws -> String? {
+        lock.withLock { secrets[account] }
+    }
+
+    public func writeSecret(_ secret: String, account: String) throws {
+        lock.withLock { secrets[account] = secret }
+    }
+
+    public func deleteSecret(account: String) throws {
+        lock.withLock { _ = secrets.removeValue(forKey: account) }
+    }
+}

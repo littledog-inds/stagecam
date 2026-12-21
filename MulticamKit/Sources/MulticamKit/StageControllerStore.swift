@@ -1,0 +1,382 @@
+import Foundation
+import Observation
+
+/// Top-level `@MainActor` controller coordinating the minimal saved kit, Keychain-backed `SHOW`
+/// credentials, BLE discovery/station commissioning, manual IP fallback, and active DJI sessions.
+@MainActor
+@Observable
+public final class StageControllerStore {
+    public static let showPasswordAccount = "show-network-password"
+
+    public private(set) var kit: ShowKit
+    public private(set) var localStationIP: String?
+    public private(set) var sessions: [UUID: DJIStationSession] = [:]
+    public private(set) var discoveredCameras: [DJIDiscoveredCamera] = []
+    public private(set) var isScanningBLE = false
+    public private(set) var commissioningStatus: String?
+    public private(set) var lastError: String?
+
+    @ObservationIgnored private let transport: any DJIStationTransport
+    @ObservationIgnored private let persistence: any ShowKitPersistence
+    @ObservationIgnored private let secrets: any SecretStore
+    @ObservationIgnored private let timing: DJIStationSession.TimingPolicy
+    @ObservationIgnored private var bleScanTask: Task<Void, Never>?
+
+    public init(
+        transport: any DJIStationTransport,
+        persistence: any ShowKitPersistence = JSONFileShowKitStore(fileURL: JSONFileShowKitStore.defaultURL()),
+        secrets: any SecretStore = KeychainSecretStore(),
+        timing: DJIStationSession.TimingPolicy = .init()
+    ) {
+        self.transport = transport
+        self.persistence = persistence
+        self.secrets = secrets
+        self.timing = timing
+        self.localStationIP = transport.localStationAddress()
+
+        do {
+            self.kit = try persistence.load()
+        } catch {
+            self.kit = ShowKit()
+            self.lastError = "Could not load saved kit: \(error.localizedDescription)"
+        }
+
+        for saved in kit.cameras where saved.family == .djiStation {
+            sessions[saved.id] = makeSession(for: saved)
+        }
+    }
+
+    public var isCommissioning: Bool {
+        commissioningStatus != nil
+    }
+
+    public var orderedSessions: [DJIStationSession] {
+        kit.cameras.compactMap { sessions[$0.id] }
+    }
+
+    public func refreshLocalStationIP() {
+        let current = transport.localStationAddress()
+        if current != localStationIP {
+            localStationIP = current
+        }
+    }
+
+    /// Reads the stored `SHOW` Wi-Fi password from Keychain, propagating Keychain errors instead of
+    /// silently collapsing them to an empty string.
+    public func loadShowNetworkPassword() throws -> String? {
+        try secrets.readSecret(account: Self.showPasswordAccount)
+    }
+
+    /// Saves `ssid` to the kit JSON and updates the Keychain password when `password` is non-nil.
+    /// Passing `password: nil` leaves any existing Keychain entry untouched.
+    @discardableResult
+    public func saveShowNetwork(ssid: String, password: String?) -> Bool {
+        let trimmed = ssid.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            lastError = "Show network SSID cannot be empty."
+            return false
+        }
+        var nextKit = kit
+        nextKit.showNetworkSSID = trimmed
+        do {
+            // Write Keychain first so a Keychain failure never leaves show-kit.json diverged.
+            if let password {
+                if password.isEmpty {
+                    try secrets.deleteSecret(account: Self.showPasswordAccount)
+                } else {
+                    try secrets.writeSecret(password, account: Self.showPasswordAccount)
+                }
+            }
+            try persistence.save(nextKit)
+            kit = nextKit
+            lastError = nil
+            return true
+        } catch {
+            lastError = "Failed to save show network settings: \(error.localizedDescription)"
+            return false
+        }
+    }
+
+    public func startBLEScan() {
+        stopBLEScan()
+        discoveredCameras.removeAll()
+        lastError = nil
+        isScanningBLE = true
+        let stream = transport.scanBLE()
+        bleScanTask = Task { [weak self] in
+            for await event in stream {
+                guard let self, !Task.isCancelled else { break }
+                switch event {
+                case .discovered(let found):
+                    if let idx = self.discoveredCameras.firstIndex(where: { $0.id == found.id }) {
+                        self.discoveredCameras[idx] = found
+                    } else {
+                        self.discoveredCameras.append(found)
+                    }
+                case .unavailable(let reason):
+                    self.lastError = reason
+                }
+            }
+            self?.isScanningBLE = false
+        }
+    }
+
+    public func stopBLEScan() {
+        bleScanTask?.cancel()
+        bleScanTask = nil
+        transport.stopBLEScan()
+        isScanningBLE = false
+    }
+
+    /// Commissions a discovered DJI camera onto the `SHOW` network over BLE, verifies its `07/07`
+    /// LAN identity on the subnet (excluding sibling hosts), saves/upserts it in the kit, and
+    /// connects its datalink.
+    @discardableResult
+    public func addCameraByCommissioning(
+        _ discovered: DJIDiscoveredCamera,
+        nickname: String,
+        role: String
+    ) async -> KitCamera? {
+        guard commissioningStatus == nil else {
+            lastError = "A camera is already being joined to \(kit.showNetworkSSID)."
+            return nil
+        }
+
+        stopBLEScan()
+        lastError = nil
+        commissioningStatus = "Connecting to \(discovered.name) over Bluetooth…"
+        defer { commissioningStatus = nil }
+
+        let ssid = kit.showNetworkSSID
+        let password: String
+        do {
+            password = try loadShowNetworkPassword() ?? ""
+        } catch {
+            lastError = "Could not read show network password from Keychain: \(error.localizedDescription)"
+            return nil
+        }
+
+        let existingMatch = kit.cameras.first(where: { $0.bleIdentifier == discovered.id })
+        let excludedHosts = claimedHosts(excludingCameraID: existingMatch?.id)
+
+        do {
+            let result = try await transport.commissionToStation(
+                camera: discovered,
+                ssid: ssid,
+                password: password,
+                excludingHosts: excludedHosts,
+                progress: { [weak self] step in
+                    self?.commissioningStatus = step
+                }
+            )
+
+            let cleanName = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanRole = role.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            var saved: KitCamera
+            if var existing = existingMatch {
+                if !cleanName.isEmpty { existing.nickname = cleanName }
+                if !cleanRole.isEmpty { existing.role = cleanRole }
+                existing.modelName = discovered.modelName
+                existing.modelId = discovered.modelId ?? existing.modelId
+                existing.bleAdvertisedName = discovered.name
+                existing.stationIdentity = result.stationIdentity
+                existing.lastKnownHost = result.verifiedHost ?? existing.lastKnownHost
+                existing.capabilities[.discover] = .confirmed
+                existing.capabilities[.pair] = .confirmed
+                if result.verifiedHost != nil {
+                    existing.capabilities[.joinShowNetwork] = .confirmed
+                }
+                saved = existing
+            } else {
+                saved = KitCamera(
+                    nickname: cleanName.isEmpty ? discovered.modelName : cleanName,
+                    role: cleanRole,
+                    family: .djiStation,
+                    modelName: discovered.modelName,
+                    modelId: discovered.modelId,
+                    bleIdentifier: discovered.id,
+                    bleAdvertisedName: discovered.name,
+                    stationIdentity: result.stationIdentity,
+                    lastKnownHost: result.verifiedHost,
+                    capabilities: [
+                        .discover: .confirmed,
+                        .pair: .confirmed,
+                        .joinShowNetwork: result.verifiedHost != nil ? .confirmed : .unknown,
+                    ]
+                )
+            }
+
+            upsertCamera(saved, replaceSession: existingMatch != nil)
+            if let session = sessions[saved.id] {
+                await session.connect(explicitHost: result.verifiedHost)
+            }
+            return kit.cameras.first(where: { $0.id == saved.id }) ?? saved
+        } catch {
+            lastError = error.localizedDescription
+            return nil
+        }
+    }
+
+    /// Manual IP fallback when a camera is already on `SHOW` or subnet discovery is unavailable.
+    @discardableResult
+    public func addCameraByManualIP(
+        host: String,
+        nickname: String,
+        role: String,
+        modelName: String = "Osmo Pocket 4 Pro"
+    ) async -> KitCamera? {
+        guard commissioningStatus == nil else { return nil }
+        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Self.isValidIPv4(trimmedHost) else {
+            lastError = DJIStationError.invalidHost(trimmedHost).localizedDescription
+            return nil
+        }
+        stopBLEScan()
+        lastError = nil
+        commissioningStatus = "Connecting to \(trimmedHost)…"
+        defer { commissioningStatus = nil }
+
+        let cleanName = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanRole = role.trimmingCharacters(in: .whitespacesAndNewlines)
+        let existingMatch = kit.cameras.first(where: { $0.lastKnownHost == trimmedHost })
+
+        let saved: KitCamera
+        if var existing = existingMatch {
+            if !cleanName.isEmpty { existing.nickname = cleanName }
+            if !cleanRole.isEmpty { existing.role = cleanRole }
+            existing.modelName = modelName
+            saved = existing
+        } else {
+            saved = KitCamera(
+                nickname: cleanName.isEmpty ? modelName : cleanName,
+                role: cleanRole,
+                family: .djiStation,
+                modelName: modelName,
+                lastKnownHost: trimmedHost,
+                capabilities: [:]
+            )
+        }
+        upsertCamera(saved, replaceSession: existingMatch != nil)
+        if let session = sessions[saved.id] {
+            await session.connect(explicitHost: trimmedHost)
+        }
+        return kit.cameras.first(where: { $0.id == saved.id }) ?? saved
+    }
+
+    public func connectCamera(_ id: UUID) async {
+        await sessions[id]?.connect()
+    }
+
+    public func disconnectCamera(_ id: UUID) {
+        sessions[id]?.disconnect()
+    }
+
+    /// Removes a camera from the kit without stopping any active recording; optionally restores its
+    /// own Wi-Fi access point over BLE so DJI Mimo continues to work afterwards.
+    public func removeCamera(_ id: UUID, restoreAccessPoint: Bool = false) async {
+        let saved = kit.cameras.first(where: { $0.id == id })
+        sessions[id]?.disconnect()
+        sessions.removeValue(forKey: id)
+        kit.cameras.removeAll { $0.id == id }
+        persistKit()
+
+        if restoreAccessPoint, let saved, let bleID = saved.bleIdentifier {
+            let restored = await transport.restoreAccessPoint(
+                bleIdentifier: bleID,
+                name: saved.bleAdvertisedName ?? saved.modelName,
+                modelId: saved.modelId
+            )
+            if !restored {
+                lastError = "Removed \(saved.nickname), but could not restore its Wi-Fi AP over Bluetooth."
+            }
+        }
+    }
+
+    @discardableResult
+    public func restoreAccessPoint(for id: UUID) async -> Bool {
+        guard let saved = kit.cameras.first(where: { $0.id == id }),
+            let bleID = saved.bleIdentifier
+        else {
+            lastError = "Camera has no saved Bluetooth identifier for AP restore."
+            return false
+        }
+        sessions[id]?.disconnect()
+        let ok = await transport.restoreAccessPoint(
+            bleIdentifier: bleID,
+            name: saved.bleAdvertisedName ?? saved.modelName,
+            modelId: saved.modelId
+        )
+        if !ok {
+            lastError = "Could not restore \(saved.nickname) to its own Wi-Fi AP."
+        }
+        return ok
+    }
+
+    // MARK: - Private helpers
+
+    private func upsertCamera(_ saved: KitCamera, replaceSession: Bool) {
+        if let idx = kit.cameras.firstIndex(where: { $0.id == saved.id }) {
+            kit.cameras[idx] = saved
+        } else {
+            kit.cameras.append(saved)
+        }
+        if replaceSession {
+            sessions[saved.id]?.disconnect()
+            sessions[saved.id] = makeSession(for: saved)
+        } else if sessions[saved.id] == nil {
+            sessions[saved.id] = makeSession(for: saved)
+        }
+        persistKit()
+    }
+
+    private func makeSession(for saved: KitCamera) -> DJIStationSession {
+        DJIStationSession(
+            camera: saved,
+            transport: transport,
+            claimedHosts: { [weak self] in self?.claimedHosts(excludingCameraID: saved.id) ?? [] },
+            onCameraUpdated: { [weak self] updated in
+                guard let self else { return }
+                if let idx = self.kit.cameras.firstIndex(where: { $0.id == updated.id }) {
+                    self.kit.cameras[idx] = updated
+                    self.persistKit()
+                }
+            },
+            timing: timing
+        )
+    }
+
+    private func claimedHosts(excludingCameraID excludedID: UUID? = nil) -> Set<String> {
+        var hosts = Set<String>()
+        for (id, session) in sessions where id != excludedID {
+            if case .connected(let host) = session.linkStatus {
+                hosts.insert(host)
+            }
+        }
+        return hosts
+    }
+
+    private func persistKit() {
+        do {
+            try persistence.save(kit)
+        } catch {
+            lastError = "Failed to save kit: \(error.localizedDescription)"
+        }
+    }
+
+    /// Strict dotted-quad IPv4 check matching `inet_pton` (ASCII digits only, no signs or leading zeros).
+    public static func isValidIPv4(_ value: String) -> Bool {
+        let parts = value.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return false }
+        var octets: [Int] = []
+        octets.reserveCapacity(4)
+        for part in parts {
+            guard !part.isEmpty, part.count <= 3 else { return false }
+            guard part.allSatisfy({ $0 >= "0" && $0 <= "9" }) else { return false }
+            if part.count > 1, part.first == "0" { return false }
+            guard let num = Int(part), (0...255).contains(num) else { return false }
+            octets.append(num)
+        }
+        return octets[0] > 0 && octets[0] < 224 && octets[0] != 127
+    }
+}
