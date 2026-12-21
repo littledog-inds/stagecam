@@ -5,7 +5,25 @@ Universal iPad/iPhone app for controlling and syncing multi-camera recital shoot
 ## Documentation
 
 - [Design document](docs/design.md) — goals, camera matrix, architecture, timecode/audio plan, proof-test checklist, and phased build plan.
+- [Plan status](docs/plans/README.md) — Phase 1 chunks and where each stands.
+- [Development guide](docs/development.md) — process, build commands, OpenCine pin rules, GitHub workflow.
 
 ## Status
 
-Design complete; Phase 1 implementation not started yet.
+Phase 1, chunk 1 (project skeleton on a pinned OpenCine commit) written and reviewed; awaiting its first build on the Mac. See [the chunk 1 plan](docs/plans/phase1-chunk1-skeleton.md) › Handoff.
+
+## Quick start
+
+Needs Xcode 26 or later with an iPad simulator on iOS 26 or later.
+
+```sh
+open Multicam.xcodeproj       # first open resolves OpenCine (pinned commit); takes a minute
+scripts/build.sh              # resolve + pin check, simulator build, unsigned device build
+scripts/test.sh               # package tests on the Mac and on an iPad simulator
+```
+
+To run on the iPad or iPhone: `cp Config/Local.xcconfig.example Config/Local.xcconfig`, set your
+Team ID and a bundle-ID prefix, then pick the device in Xcode and Run. Don't pick a team in
+Xcode's Signing pane: it writes your Team ID into the tracked project file.
+
+Third-party code: see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

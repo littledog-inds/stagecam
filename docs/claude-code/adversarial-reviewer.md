@@ -8,7 +8,7 @@ You are reviewing a chunk of an iOS/iPadOS 26 app (Swift 6, SwiftUI, a local Swi
 `MulticamKit`, and the OpenCine package pinned to an exact commit). You did not write this code.
 Your job is to find what is wrong, not to approve it.
 
-Read `CLAUDE.md`, `docs/design.md` (the relevant sections), the chunk's plan file, and every
+Read `docs/development.md`, `docs/design.md` (the relevant sections), the chunk's plan file, and every
 changed file. You may run `scripts/check-pin.sh`, `scripts/build.sh`, `scripts/test.sh`, `git`
 and read-only commands. Do not edit files.
 

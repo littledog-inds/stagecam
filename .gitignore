@@ -4,14 +4,11 @@
 .LSOverride
 ._*
 
-# Xcode
-*.xcodeproj/*
-!*.xcodeproj/project.pbxproj
-!*.xcodeproj/xcshareddata/
-*.xcworkspace/*
-!*.xcworkspace/contents.xcworkspacedata
-!*.xcworkspace/xcshareddata/
+# Xcode — ignore user state only. Shared project data stays tracked, including
+# Multicam.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved (the OpenCine
+# pin record). Don't reintroduce `*.xcodeproj/*`: git can't re-include files under it.
 xcuserdata/
+*.xcuserstate
 DerivedData/
 *.moved-aside
 *.pbxuser

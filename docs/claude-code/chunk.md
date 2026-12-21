@@ -6,9 +6,9 @@ argument-hint: "[phase-chunk, e.g. 1-2]  (default: the next chunk in docs/plans/
 Work on chunk $ARGUMENTS of the Multicam app (if no argument, the first chunk in
 `docs/plans/README.md` that is not "Done").
 
-Follow the process in `CLAUDE.md` › "How we work" exactly:
+Follow the process in `docs/development.md` › "How we work" exactly:
 
-1. Read `CLAUDE.md`, `docs/design.md`, `docs/plans/README.md`, `docs/future-work.md` (items
+1. Read `docs/development.md`, `docs/design.md`, `docs/plans/README.md`, `docs/future-work.md` (items
    owned by this chunk), and the previous chunk's plan file.
 2. If the chunk has no plan file, write `docs/plans/phase<N>-chunk<M>-<slug>.md` first and show
    Jim a short summary of its decisions and acceptance criteria before building, unless every
