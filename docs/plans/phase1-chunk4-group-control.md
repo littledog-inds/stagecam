@@ -78,3 +78,12 @@ Found **16 concrete findings** (2 blockers, 10 majors, 4 minors) — **all 16 fi
 - **Firmware catalog & drift (Majors & Minors):** Returned `.unlisted(reported:)` instead of `.current` for models missing from the catalog or non-strict formats (like `-beta` or mismatched segment counts); preserved `firmwareWhenTested` on failed capability retests; displayed `"· Re-test"` drift warnings independently of catalog status.
 - **Observation & tests (Minors):** Added `admissionRevision` on `DJIStationSession` and unified `groupEligibility` single-context evaluation on `StageControllerStore`; expanded unit tests to cover unverified, connected-unknown, take-change Stop All rejection, dialog-dismissal capture, `0x0D/0x02` voltage + ETA freshness, unlisted/beta firmware, and failed-retest baseline preservation (`35/35` tests passing).
 
+### Live hardware verification & Round 2 review (2026-12-21 — iPad mini 5 + 4 DJI cameras + Codex `gpt-6.3-astra` High)
+- **Pocket 3 elapsed-second jitter fix (`d7fffb5`):** Live testing caught Pocket 3 emitting `0x02/0x80` and `0x00/0x99` elapsed times out of phase (`14 → 13 → 0`), falsely bumping `recordingEpoch` and blocking Stop All. Fixed so `recordingEpoch` advances only on non-recording → `.recording` transitions and displayed elapsed stays monotonic within a take (`36/36` tests).
+- **Automatic BLE `0x07/0x48 00` AP-reset recovery:** Live testing showed a DJI camera stuck in a stale station-mode session ignores BLE `0x07/0x07` identity probes (12.2 s timeout) until `0x07/0x48 00` (`restoreAccessPoint`) resets its Wi-Fi chip. Added automatic model-agnostic `0x07/0x48 00` reset + retry in `DJIAppleStationTransport.commissionToStation`.
+- **Codex `gpt-6.3-astra` High review of transport recovery & `README.md` (5 findings, all fixed):**
+  - Protected active/recording sessions in `StageControllerStore.addCameraByCommissioning` from being re-commissioned over BLE (regression test added; `37/37` tests).
+  - Added a single bounded retry on `restoreAccessPoint` after a 2 s BLE teardown settle to avoid `CBError 7` races if iOS takes > 1 s to close the first BLE link.
+  - Corrected `README.md` Stop All partial-failure semantics, iPad-only controller role, and router client-isolation requirement.
+- **4-camera hardware sign-off:** Verified live on Jim's iPad mini 5 with Pocket 4 Pro, Pocket 3, Osmo Nano, and Osmo Action 6 — Pocket 3 auto-recovered via `0x07/0x48 00`, and both **Start All (4)** and **Stop All (4)** succeeded across all 4 cameras.
+

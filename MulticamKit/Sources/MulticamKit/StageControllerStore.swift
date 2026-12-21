@@ -317,6 +317,16 @@ public final class StageControllerStore {
             lastError = "\(existingMatch.nickname) is currently restoring its Wi-Fi AP."
             return nil
         }
+        if let existingMatch, let existingSession = sessions[existingMatch.id] {
+            if existingSession.telemetry.recording.isConfirmedRecording {
+                lastError = "\(existingMatch.nickname) is currently recording. Stop recording before re-joining it over Bluetooth."
+                return nil
+            }
+            if existingSession.linkStatus.isConnected || existingSession.linkStatus.isAttemptingConnection {
+                lastError = "\(existingMatch.nickname) is already connected on \(kit.showNetworkSSID)."
+                return nil
+            }
+        }
         let excludedHosts = claimedHosts(excludingCameraID: existingMatch?.id)
 
         do {

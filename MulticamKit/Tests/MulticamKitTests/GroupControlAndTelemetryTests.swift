@@ -45,6 +45,7 @@ private final class GroupTestTransport: DJIStationTransport {
     var onFrameByHost: [String: @MainActor (Duml.Frame) -> Void] = [:]
     var autoConfirmHosts: Set<String> = []
     var refuseStartHosts: Set<String> = []
+    var commissionCallCount = 0
 
     func localStationAddress() -> String? { localIP }
     func discoverCandidateHosts(excluding: Set<String>) async throws -> [String] { [] }
@@ -96,7 +97,8 @@ private final class GroupTestTransport: DJIStationTransport {
         excludingHosts: Set<String>,
         progress: @escaping @MainActor (String) -> Void
     ) async throws -> DJICommissionResult {
-        DJICommissionResult(verifiedHost: nil, stationIdentity: Data())
+        commissionCallCount += 1
+        return DJICommissionResult(verifiedHost: nil, stationIdentity: Data())
     }
     func restoreAccessPoint(bleIdentifier: UUID, name: String, modelId: Int?) async -> Bool { true }
 }
@@ -463,5 +465,55 @@ struct GroupControlAndTelemetryTests {
         #expect(!store.updatePreferences { $0.lowBatteryWarningPercent = 45 })
         #expect(store.kit.preferences.lowBatteryWarningPercent == 30)
         #expect(store.lastError?.contains("Simulated save failure") == true)
+    }
+
+    @Test("BLE commissioning refuses cameras that are already connected or recording")
+    @MainActor
+    func commissioningProtectsActiveAndRecordingCameras() async {
+        let bleID = UUID()
+        let cam = KitCamera(
+            nickname: "Pocket 3",
+            family: .djiStation,
+            modelName: "Osmo Pocket 3",
+            bleIdentifier: bleID,
+            lastKnownHost: "192.168.8.10",
+            capabilities: verifiedCapabilities
+        )
+        let transport = GroupTestTransport()
+        transport.reachableHosts = ["192.168.8.10"]
+        transport.autoConfirmHosts = ["192.168.8.10"]
+
+        let store = StageControllerStore(
+            transport: transport,
+            persistence: InMemoryKitStore(ShowKit(showNetworkSSID: "SHOW", cameras: [cam])),
+            secrets: InMemorySecretStore(),
+            timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
+        )
+        let session = store.sessions[cam.id]!
+        await session.connect()
+        transport.onFrameByHost["192.168.8.10"]?(makeGroupStatusFrame(recording: false))
+
+        let sighted = DJIDiscoveredCamera(
+            id: bleID,
+            name: "OsmoPocket3-ABC",
+            modelName: "Osmo Pocket 3",
+            modelId: 0x0020
+        )
+
+        // Connected idle camera must not be re-commissioned (could trigger AP reset).
+        let connectedOutcome = await store.addCameraByCommissioning(sighted, nickname: "Pocket 3", role: "Wide")
+        #expect(connectedOutcome == nil)
+        #expect(transport.commissionCallCount == 0)
+        #expect(store.lastError?.contains("already connected") == true)
+
+        // Recording camera must also be protected with an explicit stop-first message.
+        _ = await session.startRecording()
+        #expect(session.telemetry.recording.isConfirmedRecording)
+        let recordingOutcome = await store.addCameraByCommissioning(sighted, nickname: "Pocket 3", role: "Wide")
+        #expect(recordingOutcome == nil)
+        #expect(transport.commissionCallCount == 0)
+        #expect(store.lastError?.contains("currently recording") == true)
+
+        session.disconnect()
     }
 }

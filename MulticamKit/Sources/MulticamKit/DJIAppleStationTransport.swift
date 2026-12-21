@@ -238,9 +238,51 @@ public final class DJIAppleStationTransport: DJIStationTransport {
             model: model,
             modelId: camera.modelId
         )
-        let commission = try await commissioner.connect(sighting, progress: progress)
+        let commission: any StationCommission
+        let identity: [UInt8]
+        do {
+            let first = try await commissioner.connect(sighting, progress: progress)
+            do {
+                identity = try await first.identity()
+                commission = first
+            } catch {
+                first.close()
+                guard let failure = error as? MultiviewFailure, failure == .timeout else {
+                    throw error
+                }
+                // A camera stuck in a stale station-mode session (observed on Pocket 3) ignores
+                // 07/07 over BLE until 07/48 00 resets its Wi-Fi chip back to AP mode.
+                // `first.close()` begins BLE teardown asynchronously; if iOS takes >1 s to finish
+                // disconnecting, the first restore attempt can fail (CBError 7), so retry once.
+                try Task.checkCancellation()
+                progress("Resetting camera Wi-Fi mode over Bluetooth…")
+                host.journal("multiview: 07/07 timed out on \(camera.name); sending 07/48 00 AP reset before retry")
+                try await Task.sleep(for: .seconds(1.5))
+                try Task.checkCancellation()
+                let record = StationCameraRecord(id: camera.id, name: camera.name, modelId: camera.modelId)
+                var resetResult = await commissioner.restoreAccessPoint(record)
+                if resetResult != .restored {
+                    try Task.checkCancellation()
+                    host.journal("multiview: first 07/48 00 reset did not succeed on \(camera.name); waiting for BLE teardown and retrying once")
+                    try await Task.sleep(for: .seconds(2))
+                    try Task.checkCancellation()
+                    resetResult = await commissioner.restoreAccessPoint(record)
+                }
+                guard resetResult == .restored else { throw error }
+                try await Task.sleep(for: .seconds(3))
+                try Task.checkCancellation()
+                progress("Retrying Bluetooth Wi-Fi join…")
+                let retry = try await commissioner.connect(sighting, progress: progress)
+                do {
+                    identity = try await retry.identity()
+                    commission = retry
+                } catch {
+                    retry.close()
+                    throw error
+                }
+            }
+        }
         defer { commission.close() }
-        let identity = try await commission.identity()
         let network = StationNetwork(ssid: ssid, password: password, hotspot: false)
 
         var verifiedHost: String?

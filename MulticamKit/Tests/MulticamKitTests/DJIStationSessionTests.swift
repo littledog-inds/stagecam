@@ -714,7 +714,9 @@ struct DJIStationSessionTests {
         #expect(saved.camera.bleAdvertisedName == "OsmoPocket3-9876")
         #expect(saved.camera.stationIdentity == Data([0x11, 0x22]))
 
-        // Re-commissioning the same BLE peripheral must upsert, not duplicate.
+        // Disconnect first (active sessions are protected from accidental BLE re-commissioning),
+        // then verify re-commissioning the same BLE peripheral upserts rather than duplicating.
+        store.sessions[saved.camera.id]?.disconnect()
         let recom = try #require(await store.addCameraByCommissioning(discovered, nickname: "Wide Updated", role: "Wide"))
         #expect(recom.camera.id == saved.camera.id)
         #expect(store.kit.cameras.count == 1)
