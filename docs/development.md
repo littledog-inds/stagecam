@@ -100,8 +100,10 @@ multicam engine. It is pinned to an exact commit in **one place**: `openCineRevi
 ## Hard rules from the design
 
 - The app **never sends stop when a link is lost**; cameras keep recording if the iPad drops.
+- **Separate Start All and Stop All:** do not use OpenCine's `RecordAll` toggle helper directly (it stops if any camera is recording and can block on unknown state). Use `RecordPlan.make`, require confirmation/hold for Stop All, skip cameras already in the target state, and isolate unknown/failed cameras.
 - **Unknown state stays unknown.** Especially the GO 3S start/stop toggle: never send a second
   toggle when unsure; show "unknown", not "stopped".
+- **Keep show devices awake & recordings crash-safe:** disable screen auto-lock while armed/recording; write fragmented QuickTime movies (`movieFragmentInterval`) on iPhone camera mode.
 - A camera capability is offered only once the add-a-camera test confirmed it on a real unit;
   models are "experimental" until then. The app reads capabilities, never model names.
 - Live director (later) may never stop a recording; one camera stays locked wide.
@@ -109,6 +111,7 @@ multicam engine. It is pinned to an exact commit in **one place**: `openCineRevi
   (Multicam app) keeps its copyright header. The Insta360 SDK is private: never commit it.
 - The LTC encoder on iOS is written for this app (no static libltc: LGPL). libltc is fine
   dynamically linked on the Mac side.
+- Recital footage contains minors: Phase 2b AI analysis runs 100% locally on the M4 Max Mac Studio; never upload footage or still frames to a cloud API.
 
 Controller UI must be dark and readable at low brightness (used in a dark auditorium).
 

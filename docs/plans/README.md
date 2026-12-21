@@ -9,22 +9,27 @@ fix → file out-of-scope work. A chunk is **Done** only when its acceptance cri
 Existing free apps for the first show; home rehearsal checklist in `../design.md` ›
 "Proof-test checklist". Not tracked here.
 
-## Phase 1 — Core app
+## Phase 1a — Core 4-camera app (hardware feasibility first)
 
 | # | Chunk | Plan | Status |
 |---|---|---|---|
-| 1 | Project skeleton on a pinned OpenCine commit | [phase1-chunk1-skeleton.md](phase1-chunk1-skeleton.md) | **Written and reviewed (round 1); awaiting first build on the Mac** — see the plan's "Handoff" |
-| 2 | Catalog and gear list | — | Not started |
-| 3 | DJI driver (OpenCine DJI session behind the driver interface; Mudi 7 show-network setup) | — | Not started |
-| 4 | Bluetooth drivers (port Multicam's GO 3S GPS Remote, X6, Action 6 code; strict unknown-state rule) | — | Not started |
-| 5 | iPhone camera mode (recording with time-of-day timecode; found by the iPad on the show network) | — | Not started |
-| 6 | Record All and status (OpenCine multicam engine across all drivers; per-camera results; level meters) | — | Not started |
-| 7 | Chirp and pre-show check (LTC generator; kit checklist) | — | Not started |
-| 8 | Home rehearsal: full kit for a recital's length (phase gate) | — | Not started |
+| 1 | Project skeleton on a pinned OpenCine commit (+ macOS CI job running `check-pin.sh --strict`, `build.sh`, `test.sh` on PRs once `Package.resolved` is committed) | [phase1-chunk1-skeleton.md](phase1-chunk1-skeleton.md) | **Written and reviewed (round 1); awaiting first build on the Mac** — see the plan's "Handoff" |
+| 2 | DJI Pockets on Mudi 7 (OpenCine DJI session behind driver interface; 1 Pocket then both; station join + reconnect; minimal saved kit) | — | Not started |
+| 3 | GO 3S Bluetooth driver (port Multicam GPS Remote peripheral code; test BLE peripheral/central concurrency alongside both Pockets; strict unknown-state rule) | — | Not started |
+| 4 | Start All / Stop All, status and recovery (`RecordPlan.make` with separate Start All & confirmed Stop All, partial-failure isolation, dark low-brightness UI, keep-awake, level meters) | — | Not started |
+| 5 | iPhone camera mode (fragmented continuous recording → remote control/reconnect + manual IP fallback → iOS 26 timecode & drift check) | — | Not started |
+| 6 | Chirp and pre-show check (custom iOS LTC generator informed by Phase 0 `libltc` decode + FCP audio sync; no clap slate at venue; kit checklist) | — | Not started |
+| 7 | Home rehearsals: **two** consecutive full-length 4-camera runs with deliberate controller disconnects and restarts (Phase 1a gate) | — | Not started |
 
-Gate: one app runs all four cameras.
+Gate: one app runs the 4 recital cameras (Pocket 4P, Pocket 3, GO 3S, iPhone 18 Pro Max) through two consecutive full-length rehearsals with deliberate disconnects.
+
+## Phase 1b — Extra cameras and full inventory (after Phase 1a gate)
+
+| # | Chunk | Plan | Status |
+|---|---|---|---|
+| 8 | Extra BLE cameras (Action 6, Nano, X6 ported and hardware-qualified independently) | — | Not started |
+| 9 | Full catalog and gear inventory (data-driven catalog, owned units, accessory links, firmware watch) | — | Not started |
 
 ## Later phases
 
-Phase 2 AI editor (Mac) and Phase 3 later shows: see `../design.md`. Plan them when Phase 1's
-gate passes.
+Phase 2a (deterministic Mac sync & FCPXML multicam export — start experimenting on Phase 0 footage), Phase 2b (100% local AI editor on M4 Max Mac Studio), and Phase 3 (live previews with A12 degradation, DJI timecode jam, Zoom research, live director): see `../design.md`.

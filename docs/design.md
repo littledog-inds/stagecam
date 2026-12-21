@@ -17,7 +17,7 @@ One iPad controls every camera at a recital: start and stop all of them together
 
 - OpenPocketCine on the iPad runs both Pockets with group record over the Mudi 7 network
 - Multicam starts and stops the GO 3S; the iPhone records in its own Camera app
-- A timecode chirp or clap before the first piece and after the bows, for syncing
+- A timecode chirp before the first piece and after the bows (plus native audio matching in Final Cut Pro; no clap slate at a live venue)
 - Every camera can be started by hand if an app fails
 
 **After the first show:**
@@ -104,7 +104,7 @@ Each camera family gets one driver that reports what a given model can do; the r
 
 **Jim’s cameras**
 
-| Camera | Driver source | How the iPad reaches it | Record all | Status shown | Live preview | Timecode | Confidence |
+| Camera | Driver source | How the iPad reaches it | Start/Stop all | Status shown | Live preview | Timecode | Confidence |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | Pocket 4P | OpenCine DJI | Bluetooth pairing, then joins the show network; control over the network | Yes | Recording, battery, storage, timecode | Yes | Camera reports it; app cannot set it yet | High: OpenPocketCine’s primary test camera |
 | Pocket 3 | OpenCine DJI | Same as Pocket 4P | Yes | Recording, battery, storage, timecode | Yes | Camera reports it; app cannot set it yet | Medium: works, but OpenPocketCine says its firmware matrix still needs testing |
@@ -112,14 +112,29 @@ Each camera family gets one driver that reports what a given model can do; the r
 | Osmo Nano | Multicam DJI Bluetooth by default; OpenCine DJI for previews | Bluetooth (can wake it from sleep); optionally joins the show network | Yes | Recording, battery, internal free space | Only on the show network | OpenCine marks Nano timecode unsupported; chirp | High: hardware-tested in Multicam and supported by OpenPocketCine |
 | X6 | Multicam direct Bluetooth (MIT), ported; Insta360 SDK if approved | Bluetooth, the iPad connects to the camera | Yes (explicit start and stop) | Recording and elapsed time, battery, internal and SD storage | No | Not confirmed for X6; chirp | Medium-low: built from a community capture on X6 firmware 1.1.7; Multicam has not tested it on a camera |
 | GO 3S | Multicam GPS Remote (MIT), ported | Camera connects to the iPad over Bluetooth as if to an Insta360 GPS Remote | Yes (a start/stop toggle) | Recording inferred from timer packets; can show unknown | No | None; chirp only | Low: experimental, not hardware-tested by Multicam |
-| iPhone 18 Pro Max | New code (this project) | Same app in camera mode, on the show network | Yes | Everything | Yes | Set from the clock (iOS 26 timecode API) | High: Apple APIs |
+| iPhone 18 Pro Max | New code (this project) | Same app in camera mode, on the show network | Yes | Everything | Yes | System-clock timecode via iOS 26 API (not genlocked across devices) | Medium: Apple APIs, unproven end-to-end integration |
 
-**GO 3S details that shape the design** (from Multicam’s camera-support notes):
+**GO 3S details that shape the design** (from Multicam’s camera-support notes and Insta360 specs):
 
-- The camera must have Insta360 GPS Remote selected in its Bluetooth remote settings, and the controlling app must stay open.
-- Start and stop use the same shutter toggle, so the app must never send a second toggle when it is unsure of the state; an unknown state is shown as unknown, not as stopped.
+- The camera must have Insta360 GPS Remote selected in its Bluetooth remote settings, and the controlling app must stay foregrounded and awake (`isIdleTimerDisabled = true`, because iOS restricts background peripheral advertising).
+- Start and stop use the same shutter toggle, so the app must never send a second toggle when it is unsure of the state; an unknown state is shown as unknown, not as stopped, and allows manual control.
+- **Thermal & battery limit:** Insta360’s overheating tests rate a standalone GO 3S at **~29 minutes** at 4K30 in still air (25 °C) versus **~110 minutes** docked in the Action Pod. For a full recital, plan on keeping it in the Action Pod, using a lower format, or recording per piece.
+- **BLE role concurrency:** the iPad acts as a CoreBluetooth **peripheral** for the GO 3S while acting as a **central** for DJI BLE pairing and other BLE cameras (X6, Action 6, Nano), alongside Wi-Fi control. This combination must be hardware-tested early.
 - No battery, storage, settings, preview or media transfer through this route.
 - The official Insta360 SDK lists the GO 3S, but it is a private download that Insta360 must approve, and Multicam keeps GO models on GPS Remote even in SDK builds. Applying for the SDK is an open question.
+
+**Group record control rules (Start All / Stop All):**
+
+- **Do not use OpenCine’s default `RecordAll` toggle helper directly:** in pinned OpenCine (`RecordAll.swift`), `RecordAll` selects **Stop** if *any* requested camera is already recording, and its strict policy can block the whole group if one camera’s state is unknown.
+- Build on OpenCine’s lower-level `RecordPlan.make` API with **separate Start All and Stop All buttons** (Stop All guarded by a confirmation or hold gesture).
+- Skip cameras already in the target state, isolate unknown or failed cameras so they never block healthy cameras, surface partial failures clearly, and never auto-retry an uncertain toggle.
+
+**Show-night resilience and networking (iPad, iPhone, Mudi 7):**
+
+- **Keep awake:** disable screen auto-lock (`isIdleTimerDisabled = true`) on both controller (iPad) and camera (iPhone) while armed or recording; plan a power bank for the iPad mini 5.
+- **iPhone camera mode:** record fragmented QuickTime files (`movieFragmentInterval`, e.g. 10 s) so a crash, thermal shutdown, or dead battery never corrupts an unfinalized take; handle interruptions (calls, alarms, low storage), keep recording across controller disconnects/restarts, and report true state on reconnect.
+- **Mudi 7 show network:** disable AP/client isolation, test offline (no internet), tolerate DHCP address changes, keep a manual IP or QR fallback if Bonjour fails, and store show-network Wi-Fi credentials in Keychain.
+- **iPad mini 5 (A12, 3 GB RAM):** start with status tiles only; add live previews one low-resolution stream at a time in Phase 3 with automatic preview degradation so recording control always stays responsive.
 
 **X6 details that shape the design:**
 
@@ -197,12 +212,13 @@ Every clip ends up with matching time-of-day timecode in the Final Cut Pro expor
 | 2. LTC chirp | The iPad plays 2 seconds of LTC timecode audio before the first piece and after the bows; the Mac app decodes it from each clip’s audio and stamps that clip | All four cameras, including the GO 3S | Playback before the show; decoding after it |
 | 3. Audio matching | Lines clips up by their sound, as Final Cut Pro’s multicam sync does | Everything with a microphone | Always available as the last resort |
 
-**Chirp design**
+**Chirp design and acoustic realities**
 
 - **Encoder on the iPad:** a small LTC generator written for this app (biphase-mark audio, frame rate set to match the cameras). Writing it avoids statically linking the LGPL-licensed libltc into an iOS app.
 - **Decoder on the Mac:** [libltc](https://x42.github.io/libltc/) (LGPL 3+), linked dynamically, reads the chirp from each clip.
-- **Start and end chirps:** two known points per clip let the editor measure and correct drift. DJI rates the Pocket 4’s built-in timecode at under one frame of drift over 8 hours, so drift mainly matters for cameras that only have the chirp.
-- **Loudness and distance:** a camera near the stage may sit 10 to 20 m from the iPad, in a reverberant hall. Whether its microphone records a decodable chirp is a rehearsal test; a small Bluetooth speaker near the stage is the fallback.
+- **Start and end chirps:** two known points per continuous recording let the editor measure and correct drift. DJI rates the Pocket 4’s built-in timecode at under one frame of drift over 8 hours, so drift mainly matters for cameras that only have the chirp.
+- **Acoustic and file-split limits:** sound travels at ~343 m/s, so 10–20 m from iPad to stage adds 29–58 ms (~1–2 frames at 30 fps) before reverb, camera AGC/noise reduction, or Bluetooth speaker latency. **Audible does not mean decodable by libltc.** Cameras that split long takes (e.g. Pocket 3 at ~16 GB) also produce intermediate files with no chirp at either end.
+- **Validation first:** during Phase 0 rehearsal, test actual `libltc` decoding of a test chirp alongside Final Cut Pro native audio matching (no clap slate at a live venue) at start, middle and end (including across file splits), and verify whether linking a DJI Mic transmitter replaces or preserves the camera’s built-in mic track.
 - **Etiquette:** the chirp is a short buzz, so it plays only while nobody is performing.
 
 **Timecode jam for DJI, later:** OpenCine already has a multicam timecode-jam engine that writes one start time to every ready camera and checks each camera’s running timecode. It needs a DJI target that can set timecode, which requires capturing the command DJI Mimo sends.
@@ -229,7 +245,7 @@ The finished video should use one good microphone near the performer as its soun
 
 1. **Performer mic:** a transmitter on or near the instrument or music stand, linked directly to the Pocket 4P, with internal 32-bit float recording on. That internal file becomes the master track in the edit, safe from wireless dropouts and clipping.
 2. **Room mic:** a second transmitter near the front row for audience reaction and applause, linked to the Pocket 4P as its second channel or to the Pocket 3.
-3. **Every camera keeps its own microphone recording too,** for the chirp and for audio matching. The GO 3S only ever has its built-in microphone.
+3. **Every camera keeps its own microphone recording too** (verify on hardware whether linking a DJI wireless transmitter replaces the Pocket’s internal mic track unless dual-track/internal backup is configured), for the chirp and for audio matching. The GO 3S only ever has its built-in microphone.
 
 **In the app**
 
@@ -261,7 +277,7 @@ The AI editor comes first because it works on footage after the fact, where a ba
 4. **Export:** an FCPXML file that opens in Final Cut Pro as a multicam clip with every angle kept, plus the AI’s cut as angle switches Jim can change.
 5. **Extras:** a 60-second highlight reel, a vertical version for family, and title cards from the program.
 
-**Cost and privacy:** the heavy analysis runs on the Mac, so only a small timeline and a handful of stills go to the model. Whether that model is Claude through the API or an on-device model is an open question.
+**Cost and privacy:** runs **100% locally on the M4 Max Mac Studio** (Apple Vision/SoundAnalysis + a local VLM/LLM on the Mac Studio). Recital footage contains minors, so video and still frames never leave the machine.
 
 ### Live director (iPad, before later shows)
 
@@ -278,17 +294,17 @@ The first show runs on existing free apps, so the proof test is a home rehearsal
 - **iPad:** OpenPocketCine (TestFlight) in Multiview on the Mudi 7’s network, controlling the Pocket 4P and Pocket 3 with group record. Jim’s iPad mini 5 meets both apps’ iOS 17 minimum; the rehearsal checks whether its A12 chip keeps up with several live previews at once.
 - **GO 3S:** the Multicam app, which also runs the X6, the Action 6 and the Nano, on the iPad in Split View beside OpenPocketCine, or the GO’s own button if Split View fails. Its Action Pod works within about 5 m.
 - **iPhone:** the Camera app, started by hand.
-- **Sync:** any LTC timecode app, or a loud clap, played before the first piece and after the bows.
+- **Sync:** an LTC timecode chirp played before the first piece and after the bows, backed by Final Cut Pro audio matching (no clap slate at a live venue).
 
 ### Proof-test checklist
 
-- [ ] Both Pockets join the Mudi 7 network from OpenPocketCine and show live previews together
+- [ ] Both Pockets join the Mudi 7 network (client isolation off, no internet required) from OpenPocketCine and show live previews together
 - [ ] Group record starts and stops both Pockets; check each camera body, not just the app
 - [ ] Multicam pairs the GO 3S through GPS Remote and starts and stops it reliably 10 times in a row
 - [ ] OpenPocketCine and Multicam both stay connected while side by side in Split View
-- [ ] A 60-minute run: batteries, heat, storage and connection drops on every camera
-- [ ] The chirp or clap is audible on every camera’s audio from the planned seat
-- [ ] Final Cut Pro syncs all four angles automatically from audio
+- [ ] A 60-minute run: batteries, heat (especially GO 3S standalone vs Action Pod), storage, file splits and connection drops on every camera
+- [ ] Check whether linking a DJI Mic transmitter replaces the Pocket’s internal audio track
+- [ ] Measured sync test: play a test LTC chirp before and after; verify actual `libltc` decoding and Final Cut Pro multicam audio alignment at start, middle and end across all four angles (including across split files)
 
 ### Risks
 
@@ -307,23 +323,29 @@ The first show is filmed with existing free apps, so no custom code has to be re
 
 | Phase | When | Contents | Gate |
 |---|---|---|---|
-| **0. Show kit, no code** | now to the show | OpenPocketCine on iPad; Multicam for the GO 3S; Mudi 7 network setup; full home rehearsal | Checklist passes before the show |
-| **1. Core app** | right after the show | App built on OpenCine; catalog and gear list; all camera drivers; iPhone camera mode; Record All and chirp | One app runs all four cameras |
-| **2. AI editor (Mac)** | on the recital footage | Chirp decode, timecode; angle and audio analysis; AI cut as FCPXML; highlights, vertical cut | Jim keeps the AI cut of the recital |
-| **3. Later shows** | before the next recital | Live previews; DJI timecode jam; Zoom control research; live director | Rehearsal passes with guardrails |
+| **0. Show kit, no code** | now to the show | OpenPocketCine on iPad; Multicam for the GO 3S; Mudi 7 network setup; full home rehearsal; start Mac sync/FCPXML experiment on rehearsal clips | Checklist passes before the show |
+| **1a. Core 4-camera app** | right after the show | App built on OpenCine; DJI Pockets, GO 3S and iPhone drivers; separate Start All / Stop All and recovery; LTC chirp & pre-show checklist | One app runs the 4 recital cameras (Pocket 4P, Pocket 3, GO 3S, iPhone) through **two** consecutive full-length rehearsals with deliberate disconnects |
+| **1b. Extra cameras & inventory** | after Phase 1a gate | Action 6, Nano and X6 BLE drivers (each qualified independently); full data-driven catalog, owned units, accessory links and firmware watch | Extra cameras qualified per driver; inventory and firmware watch working |
+| **2a. Sync & FCPXML (Mac)** | starting with Phase 0 footage | Measured sync (chirp decode + audio matching), drift across file splits, deterministic FCPXML multicam export | Final Cut Pro imports an editable 4-angle multicam timeline synced to master audio at start, middle and end |
+| **2b. AI editor (Mac)** | on synced recital footage | 100% local on M4 Max Mac Studio: Vision/SoundAnalysis + local VLM/LLM cut list with guardrails; highlights, vertical cut | Editable AI angle switches added to the FCPXML timeline that Jim keeps after review |
+| **3. Later shows** | before the next recital | Live previews (one low-res stream at a time with degradation on A12); DJI timecode jam; Zoom control research; live director | Rehearsal passes with guardrails |
 
 *Every chunk inside a phase: plan, build, adversarial review, fix; out-of-scope findings are filed as future work.*
 
-**Phase 1 chunks, in order** (each one planned, built, reviewed adversarially and fixed before the next starts):
+**Phase 1a chunks, in order** (hardware feasibility first for the 4 recital cameras; each planned, built, reviewed adversarially and fixed before the next starts):
 
-1. **Project skeleton:** an Xcode app that depends on a pinned OpenCine commit and builds for iPhone and iPad.
-2. **Catalog and gear list:** the model catalog as a data file, owned units, links between units, show kits.
-3. **DJI driver:** OpenCine’s DJI session wrapped behind the app’s driver interface, plus show-network setup on the Mudi 7.
-4. **Bluetooth drivers:** Multicam’s Bluetooth code ported (MIT) for the GO 3S (GPS Remote), the X6 (direct protocol) and the Action 6 (DJI R SDK protocol), with the unknown-state rule kept strict.
-5. **iPhone camera mode:** recording with time-of-day timecode, found by the iPad on the show network.
-6. **Record All and status:** OpenCine’s multicam engine across all four drivers, with per-camera results and level meters.
-7. **Chirp and pre-show check:** the LTC generator and the kit checklist.
-8. **Home rehearsal:** the full kit for the length of a recital; the phase gate.
+1. **Project skeleton:** an Xcode app that depends on a pinned OpenCine commit and builds for iPhone and iPad, plus an early macOS CI job running `scripts/check-pin.sh --strict`, `scripts/build.sh`, and `scripts/test.sh` on PRs once `Package.resolved` is committed.
+2. **DJI Pockets on Mudi 7:** OpenCine’s DJI session wrapped behind the driver interface, station-mode join on Mudi 7 (one Pocket, then both), reconnect recovery, and a minimal single-kit config (no full catalog yet).
+3. **GO 3S Bluetooth driver:** Multicam’s GPS Remote peripheral code ported (MIT), tested concurrently with both Pockets on the iPad mini 5, enforcing the strict unknown-state rule and foreground/awake behavior.
+4. **Start All / Stop All, status and recovery:** OpenCine’s `RecordPlan.make` (not `RecordAll`’s toggle default) with separate Start All and confirmed Stop All, partial-failure isolation, dark low-brightness UI, keep-awake, disconnect recovery, and Pocket level meters.
+5. **iPhone camera mode:** split into three verified steps — continuous fragmented recording (`movieFragmentInterval`, thermal/interruption handling), remote control & reconnect over Mudi 7 (with manual IP fallback), and iOS 26 time-of-day timecode + drift check in FCP.
+6. **Chirp and pre-show check:** custom iOS LTC chirp generator (shaped by Phase 0 `libltc` decode and FCP audio-sync results; no clap slate at a live venue) plus the pre-show kit checklist.
+7. **Home rehearsals (Phase 1a gate):** **two** consecutive full-length runs of the 4-camera kit including deliberate controller disconnects, kills, and restarts.
+
+**Phase 1b chunks** (after Phase 1a passes its gate):
+
+- **Extra BLE cameras:** port Action 6, Nano, and X6 drivers as independent sub-tasks.
+- **Full catalog and gear inventory:** expand the minimal kit into the data-driven catalog, owned units, accessory links, and firmware watch.
 
 **Effort:** the app reuses most of the hard camera code, so the bulk of the new work is the GO and iPhone drivers, the inventory, the chirp, and the review passes on each chunk.
 
@@ -339,7 +361,7 @@ Each question has a default, so work can continue if it stays open.
 | Which iPad will be the controller? | Screen size for four tiles plus previews | Settled: Jim’s iPad mini 5 |
 | One shared recording format for all cameras? | Cleaner multicam edit | 4K at 30 fps everywhere |
 | Apply for the Insta360 SDK? | Could give the GO 3S better control than GPS Remote, if Insta360 approves | Not now; revisit after the first show |
-| Which model powers the AI editor: Claude through the API, or on-device? | Cost, quality and privacy | Claude API with only a compact timeline and a few stills |
+| Which model powers the AI editor: local on-device, or cloud API? | Cost, quality and privacy (footage contains minors) | Settled: 100% local on M4 Max Mac Studio (Vision/SoundAnalysis + local VLM/LLM) |
 | Final Cut Pro, DaVinci Resolve, or both? | Export format | Final Cut Pro (FCPXML) |
 | Contribute the GO and iPhone drivers back to OpenCine and Multicam? | Shared maintenance, public code | Keep private until it works, then decide |
 | Paid Apple developer account now or later? | Free builds expire after 7 days | Settled: paid account active since 2026-12-20 |
