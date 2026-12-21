@@ -23,6 +23,10 @@ public final class StageControllerStore {
     public private(set) var lastGroupExclusions: [GroupExclusion] = []
     public private(set) var pendingStopAllPlan: PendingGroupStopPlan?
     public private(set) var lastError: String?
+    public private(set) var isWoodstockPreviewActive = false
+    public private(set) var thermalLevel: PreviewThermalLevel = .current
+    public private(set) var lastPresetSummary: String?
+    public private(set) var lastPresetOutcomeSucceeded = true
     public var firmwareCatalog: FirmwareCatalog = .bundled
 
     @ObservationIgnored private let transport: any DJIStationTransport
@@ -572,6 +576,126 @@ public final class StageControllerStore {
             lastError = "Could not restore \(saved.nickname) to its own Wi-Fi AP."
         }
         return ok
+    }
+
+    /// Activates or pauses live HEVC/AVC previews across all ordered cameras (used by Woodstock mode),
+    /// applying A12 thermal policies without ever affecting recording or control links.
+    public func setWoodstockPreviewActive(_ active: Bool) {
+        isWoodstockPreviewActive = active
+        if active {
+            thermalLevel = .current
+        }
+        let ordered = orderedSessions
+        for (index, session) in ordered.enumerated() {
+            let policy = PreviewThermalPolicy.policy(for: thermalLevel, paneIndex: index)
+            session.applyPreviewPolicy(policy)
+            session.setLivePreviewActive(active)
+        }
+    }
+
+    /// Applies an updated thermal tier across all sessions' live preview controllers.
+    public func applyThermalLevel(_ level: PreviewThermalLevel) {
+        thermalLevel = level
+        let ordered = orderedSessions
+        for (index, session) in ordered.enumerated() {
+            let policy = PreviewThermalPolicy.policy(for: level, paneIndex: index)
+            session.applyPreviewPolicy(policy)
+        }
+    }
+
+    /// Pushes a pre-roll camera preset concurrently to every connected, confirmed-stopped, idle
+    /// camera and waits for camera ACK replies. Cameras that are recording, busy, offline, or in
+    /// unknown state are skipped safely.
+    @discardableResult
+    public func applyPresetToAllIdle(_ preset: CameraPreset) async -> PresetBatchResult {
+        var eligible: [DJIStationSession] = []
+        var skipped: [String] = []
+        for session in orderedSessions {
+            guard session.linkStatus.isConnected else {
+                skipped.append("\(session.camera.nickname): offline")
+                continue
+            }
+            guard !session.isCommandInFlight && !session.isTestingCapabilities && !isRestoringCamera(session.cameraID) else {
+                skipped.append("\(session.camera.nickname): busy")
+                continue
+            }
+            guard session.telemetry.recording.isConfirmedStopped else {
+                let reason = session.telemetry.recording.isConfirmedRecording ? "recording" : "state unknown"
+                skipped.append("\(session.camera.nickname): \(reason)")
+                continue
+            }
+            eligible.append(session)
+        }
+
+        let tasks = eligible.map { session in
+            Task { @MainActor in
+                let ok = await session.applyPreset(preset)
+                return (session.camera.nickname, ok, session.lastError)
+            }
+        }
+        var applied: [String] = []
+        for task in tasks {
+            let (name, ok, error) = await task.value
+            if ok {
+                applied.append(name)
+            } else {
+                skipped.append("\(name): \(error ?? "rejected")")
+            }
+        }
+
+        let result = PresetBatchResult(
+            presetName: preset.name,
+            appliedCameraNames: applied,
+            skippedReasons: skipped
+        )
+        lastPresetSummary = result.summary
+        lastPresetOutcomeSucceeded = result.skippedReasons.isEmpty && !result.appliedCameraNames.isEmpty
+        SessionLogStore.shared.append("preset", result.summary)
+        return result
+    }
+
+    public func dismissPresetSummary() {
+        lastPresetSummary = nil
+        lastPresetOutcomeSucceeded = true
+    }
+
+    @discardableResult
+    public func savePreset(_ preset: CameraPreset) -> Bool {
+        let trimmed = preset.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            lastError = "Preset name cannot be empty."
+            return false
+        }
+        var updated = preset
+        updated.name = trimmed
+        let previous = kit.presets
+        if let idx = kit.presets.firstIndex(where: { $0.id == updated.id }) {
+            kit.presets[idx] = updated
+        } else {
+            kit.presets.append(updated)
+        }
+        if !persistKit() {
+            kit.presets = previous
+            return false
+        }
+        lastError = nil
+        return true
+    }
+
+    @discardableResult
+    public func deletePreset(_ id: UUID) -> Bool {
+        guard kit.presets.count > 1 else {
+            lastError = "Keep at least one camera preset."
+            return false
+        }
+        let previous = kit.presets
+        kit.presets.removeAll { $0.id == id }
+        if !persistKit() {
+            kit.presets = previous
+            return false
+        }
+        lastError = nil
+        return true
     }
 
     // MARK: - Private helpers

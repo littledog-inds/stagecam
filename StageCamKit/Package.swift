@@ -26,6 +26,8 @@ let package = Package(
             name: "StageCamKit",
             dependencies: [
                 .product(name: "OpenCineCore", package: "OpenCine"),
+                .product(name: "OpenCineMedia", package: "OpenCine"),
+                .product(name: "OpenCineCameraVocabulary", package: "OpenCine"),
                 .product(name: "OpenCineMulticam", package: "OpenCine"),
                 .product(name: "OpenCineDJI", package: "OpenCine"),
                 // Bluetooth / Wi-Fi / datalink transport; only meaningful on iOS.

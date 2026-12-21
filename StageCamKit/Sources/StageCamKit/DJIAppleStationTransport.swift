@@ -67,7 +67,44 @@ private final class DJIAppleDatalinkHandle: DJIDatalinkHandle {
 
     func close() {
         // Hard rule: never send stop-record on disconnect/close.
+        datalink.onAccessUnit = nil
+        datalink.onVideoDiscontinuity = nil
         datalink.close()
+    }
+
+    func startLiveView(model: CameraModel) {
+        guard !datalink.isClosed else { return }
+        if model.usesNanoLiveViewGate {
+            _ = datalink.send(Commands.nanoLiveViewGate(start: true))
+        }
+        if model.sendsLiveViewPrepare {
+            _ = datalink.send(Commands.liveViewPrepare())
+        }
+        datalink.startLiveView(receiver: model.liveViewEnableReceiver)
+    }
+
+    func recoverStalledLiveView(model: CameraModel) {
+        guard !datalink.isClosed else { return }
+        // Pocket 4 Pro can stop video after ~10 s while telemetry continues until registration renews.
+        datalink.reRegister()
+        startLiveView(model: model)
+    }
+
+    func stopLiveView(model: CameraModel) {
+        datalink.onAccessUnit = nil
+        datalink.onVideoDiscontinuity = nil
+        guard !datalink.isClosed else { return }
+        if model.usesNanoLiveViewGate {
+            _ = datalink.send(Commands.nanoLiveViewGate(start: false))
+        }
+    }
+
+    func setVideoCallbacks(
+        onAccessUnit: (@MainActor ([UInt8]) -> Void)?,
+        onDiscontinuity: (@MainActor () -> Void)?
+    ) {
+        datalink.onAccessUnit = onAccessUnit
+        datalink.onVideoDiscontinuity = onDiscontinuity
     }
 }
 
