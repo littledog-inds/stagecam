@@ -156,6 +156,8 @@ public enum ScreenshotDemoBootstrap {
             transport: transport,
             persistence: DemoKitPersistence(kit),
             secrets: secrets,
+            takeSidecars: InMemoryShowTakeSidecarStore(),
+            locationProvider: NullLocationTaggingProvider(),
             timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
         )
 

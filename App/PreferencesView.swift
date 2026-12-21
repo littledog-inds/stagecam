@@ -7,6 +7,7 @@ struct PreferencesView: View {
     let store: StageControllerStore
     let onOpenShowNetwork: () -> Void
     @Environment(\.dismiss) private var dismiss
+    @State private var showAllTakes = false
 
     private var warningBinding: Binding<Int> {
         Binding(
@@ -58,6 +59,28 @@ struct PreferencesView: View {
             set: { newValue in
                 _ = store.updatePreferences { prefs in
                     prefs.woodstockAsymmetricLayout = newValue
+                }
+            }
+        )
+    }
+
+    private var showTitleBinding: Binding<String> {
+        Binding(
+            get: { store.kit.preferences.showTitle },
+            set: { newValue in
+                _ = store.updatePreferences { prefs in
+                    prefs.showTitle = newValue
+                }
+            }
+        )
+    }
+
+    private var locationTaggingBinding: Binding<Bool> {
+        Binding(
+            get: { store.kit.preferences.locationTaggingEnabled },
+            set: { newValue in
+                _ = store.updatePreferences { prefs in
+                    prefs.locationTaggingEnabled = newValue
                 }
             }
         )
@@ -119,6 +142,47 @@ struct PreferencesView: View {
                     Text("Auditorium Display")
                 } footer: {
                     Text("Keep Screen Awake prevents auto-lock whenever at least one camera is connected or recording. Asymmetric Mosaic frames 3–4 cameras in editorial split-screen proportions.")
+                }
+
+                Section {
+                    TextField("Show Title (optional)", text: showTitleBinding)
+                        .autocorrectionDisabled()
+                    Toggle("Tag Takes with GPS Location", isOn: locationTaggingBinding)
+                } header: {
+                    Text("Show Metadata & Location")
+                } footer: {
+                    Text("Off by default. When enabled, StageCam requests When In Use location and writes local coordinates to show-take.json and track.gpx sidecars for lossless tagging and Final Cut Pro export. Data never leaves your device.")
+                }
+
+                if !store.recentTakes.isEmpty {
+                    Section("Take Sidecars (\(store.recentTakes.count))") {
+                        let visibleTakes = showAllTakes ? store.recentTakes : Array(store.recentTakes.prefix(5))
+                        ForEach(visibleTakes) { take in
+                            let urls = store.exportURLs(for: take)
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text(take.displayTitle)
+                                        .font(.subheadline.weight(.semibold))
+                                    Spacer()
+                                    if !urls.isEmpty {
+                                        ShareLink(items: urls) {
+                                            Label("Export", systemImage: "square.and.arrow.up")
+                                                .font(.caption.weight(.semibold))
+                                        }
+                                    }
+                                }
+                                Text("\(take.startedAtUTC.formatted(date: .abbreviated, time: .shortened)) · \(take.cameras.count) cam · \(take.markers.count) cue\(take.markers.count == 1 ? "" : "s")\(take.startLocation != nil ? " · GPS" : "")")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        if store.recentTakes.count > 5 {
+                            Button(showAllTakes ? "Show Fewer Takes" : "Show All \(store.recentTakes.count) Takes") {
+                                showAllTakes.toggle()
+                            }
+                            .font(.caption.weight(.semibold))
+                        }
+                    }
                 }
 
                 Section("Diagnostics & Firmware") {

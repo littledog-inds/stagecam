@@ -304,6 +304,34 @@ struct ControllerView: View {
             .tint(Color(white: 0.24))
             .disabled(store.isGroupCommandInFlight || stopCount == 0)
             .accessibilityLabel("Stop recording on \(stopCount) rolling cameras")
+
+            if recordingCount > 0 || store.activeTake != nil {
+                Menu {
+                    Button { _ = store.addCueMarker(label: "Cue") } label: {
+                        Label("Drop Cue Marker", systemImage: "bookmark.fill")
+                    }
+                    Button { _ = store.addCueMarker(label: "Solo") } label: {
+                        Label("Mark Solo", systemImage: "music.mic")
+                    }
+                    Button { _ = store.addCueMarker(label: "Highlight") } label: {
+                        Label("Mark Highlight", systemImage: "star.fill")
+                    }
+                    Button { _ = store.addCueMarker(label: "Retake") } label: {
+                        Label("Mark Retake", systemImage: "arrow.counterclockwise")
+                    }
+                } label: {
+                    let count = store.activeTake?.markers.count ?? 0
+                    Label(count > 0 ? "Mark (\(count))" : "Mark", systemImage: "bookmark.fill")
+                        .font(.subheadline.weight(.semibold).monospacedDigit())
+                        .frame(minHeight: 48)
+                        .padding(.horizontal, 6)
+                } primaryAction: {
+                    _ = store.addCueMarker()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Color.blue.opacity(0.85))
+                .accessibilityLabel("Drop live cue marker")
+            }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)

@@ -77,6 +77,35 @@ private final class DJIAppleDatalinkHandle: DJIDatalinkHandle {
         if model.usesNanoLiveViewGate {
             _ = datalink.send(Commands.nanoLiveViewGate(start: true))
         }
+        if model.isPocket3 {
+            // Physically confirmed Pocket 3 direct live-view startup (Kaze POCKET3_DUML_PROTOCOL §12):
+            // 01/01 START paired with 09/A8, then 01/01 IDLE (never the forbidden playback-stop payload).
+            let start0101 = Duml.Frame(
+                sender: Duml.senderApp,
+                receiver: Duml.rxCamera,
+                seq: 0,
+                flags: Duml.flagNotify,
+                cmdSet: 0x01,
+                cmdId: 0x01,
+                payload: [0x01, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x05, 0x01]
+            )
+            let idle0101 = Duml.Frame(
+                sender: Duml.senderApp,
+                receiver: Duml.rxCamera,
+                seq: 0,
+                flags: Duml.flagNotify,
+                cmdSet: 0x01,
+                cmdId: 0x01,
+                payload: [0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x01]
+            )
+            _ = datalink.send(Commands.liveViewPrepare())
+            _ = datalink.send(start0101)
+            datalink.startLiveView(receiver: model.liveViewEnableReceiver)
+            _ = datalink.send(start0101)
+            datalink.startLiveView(receiver: model.liveViewEnableReceiver)
+            _ = datalink.send(idle0101)
+            return
+        }
         if model.sendsLiveViewPrepare {
             _ = datalink.send(Commands.liveViewPrepare())
         }
@@ -86,7 +115,11 @@ private final class DJIAppleDatalinkHandle: DJIDatalinkHandle {
     func recoverStalledLiveView(model: CameraModel) {
         guard !datalink.isClosed else { return }
         // Pocket 4 Pro can stop video after ~10 s while telemetry continues until registration renews.
-        datalink.reRegister()
+        // Never call reRegister() on Pocket 3 — repeated 00/81 + 00/88 re-registrations wedge
+        // Pocket 3's DUML command channel and cause 02/02 Stop Recording timeouts.
+        if !model.isPocket3 {
+            datalink.reRegister()
+        }
         startLiveView(model: model)
     }
 

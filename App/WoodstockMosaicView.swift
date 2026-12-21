@@ -311,6 +311,20 @@ struct WoodstockMosaicView: View {
                 .tint(.white)
                 .disabled(eligibility.stopCount == 0 || store.isGroupCommandInFlight)
 
+                if recordingCount > 0 || store.activeTake != nil {
+                    Button {
+                        _ = store.addCueMarker()
+                        scheduleHUDAutoHide()
+                    } label: {
+                        let count = store.activeTake?.markers.count ?? 0
+                        Label(count > 0 ? "Mark (\(count))" : "Mark", systemImage: "bookmark.fill")
+                            .font(.subheadline.weight(.semibold).monospacedDigit())
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.blue)
+                    .accessibilityLabel("Drop live cue marker")
+                }
+
                 Menu {
                     ForEach(store.kit.presets) { preset in
                         Button {

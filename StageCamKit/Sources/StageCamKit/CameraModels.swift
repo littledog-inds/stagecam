@@ -176,19 +176,27 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
     public var lowBatteryHapticEnabled: Bool
     public var keepScreenAwake: Bool
     public var woodstockAsymmetricLayout: Bool
+    public var showTitle: String
+    /// Strictly opt-in (default `false`). When `false`, CoreLocation is never requested and zero
+    /// GPS coordinates are written to sidecars or exported media.
+    public var locationTaggingEnabled: Bool
 
     public init(
         lowBatteryWarningPercent: Int = 25,
         lowBatteryCriticalPercent: Int = 15,
         lowBatteryHapticEnabled: Bool = true,
         keepScreenAwake: Bool = true,
-        woodstockAsymmetricLayout: Bool = true
+        woodstockAsymmetricLayout: Bool = true,
+        showTitle: String = "",
+        locationTaggingEnabled: Bool = false
     ) {
         self.lowBatteryWarningPercent = lowBatteryWarningPercent
         self.lowBatteryCriticalPercent = lowBatteryCriticalPercent
         self.lowBatteryHapticEnabled = lowBatteryHapticEnabled
         self.keepScreenAwake = keepScreenAwake
         self.woodstockAsymmetricLayout = woodstockAsymmetricLayout
+        self.showTitle = showTitle
+        self.locationTaggingEnabled = locationTaggingEnabled
         self.normalize()
     }
 
@@ -196,6 +204,7 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
     public mutating func normalize() {
         lowBatteryWarningPercent = min(max(lowBatteryWarningPercent, 10), 50)
         lowBatteryCriticalPercent = min(max(lowBatteryCriticalPercent, 5), lowBatteryWarningPercent - 5)
+        showTitle = String(showTitle.trimmingCharacters(in: .newlines).prefix(120))
     }
 
     public func normalized() -> ControllerPreferences {
@@ -210,6 +219,8 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
         case lowBatteryHapticEnabled
         case keepScreenAwake
         case woodstockAsymmetricLayout
+        case showTitle
+        case locationTaggingEnabled
     }
 
     public init(from decoder: any Decoder) throws {
@@ -219,12 +230,16 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
         let haptic = try c.decodeIfPresent(Bool.self, forKey: .lowBatteryHapticEnabled) ?? true
         let awake = try c.decodeIfPresent(Bool.self, forKey: .keepScreenAwake) ?? true
         let asymmetric = try c.decodeIfPresent(Bool.self, forKey: .woodstockAsymmetricLayout) ?? true
+        let title = try c.decodeIfPresent(String.self, forKey: .showTitle) ?? ""
+        let locTagging = try c.decodeIfPresent(Bool.self, forKey: .locationTaggingEnabled) ?? false
         self.init(
             lowBatteryWarningPercent: warn,
             lowBatteryCriticalPercent: crit,
             lowBatteryHapticEnabled: haptic,
             keepScreenAwake: awake,
-            woodstockAsymmetricLayout: asymmetric
+            woodstockAsymmetricLayout: asymmetric,
+            showTitle: title,
+            locationTaggingEnabled: locTagging
         )
     }
 }

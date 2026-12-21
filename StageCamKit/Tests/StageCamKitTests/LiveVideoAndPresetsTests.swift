@@ -238,6 +238,8 @@ struct LiveVideoAndPresetsTests {
             transport: transport,
             persistence: InMemoryShowKitStore(initial: ShowKit(showNetworkSSID: "SHOW", cameras: [camHero, camSecondary, camOffline])),
             secrets: InMemorySecretStore(),
+            takeSidecars: InMemoryShowTakeSidecarStore(),
+            locationProvider: NullLocationTaggingProvider(),
             timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
         )
         let heroSession = store.sessions[camHero.id]!
@@ -331,6 +333,8 @@ struct LiveVideoAndPresetsTests {
             transport: transport,
             persistence: InMemoryShowKitStore(initial: ShowKit(showNetworkSSID: "SHOW", cameras: [camIdle, camRolling, camNano])),
             secrets: InMemorySecretStore(),
+            takeSidecars: InMemoryShowTakeSidecarStore(),
+            locationProvider: NullLocationTaggingProvider(),
             timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
         )
         let idleSession = store.sessions[camIdle.id]!
@@ -410,6 +414,8 @@ struct LiveVideoAndPresetsTests {
             transport: transport,
             persistence: InMemoryShowKitStore(initial: ShowKit(showNetworkSSID: "SHOW", cameras: [camPocket3, camPocket4P, camNano])),
             secrets: InMemorySecretStore(),
+            takeSidecars: InMemoryShowTakeSidecarStore(),
+            locationProvider: NullLocationTaggingProvider(),
             timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
         )
         let pocket3Session = store.sessions[camPocket3.id]!
@@ -490,6 +496,8 @@ struct LiveVideoAndPresetsTests {
             transport: transport,
             persistence: InMemoryShowKitStore(initial: ShowKit(showNetworkSSID: "SHOW", cameras: [camLAN, camNeedsBLE])),
             secrets: secrets,
+            takeSidecars: InMemoryShowTakeSidecarStore(),
+            locationProvider: NullLocationTaggingProvider(),
             timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
         )
 

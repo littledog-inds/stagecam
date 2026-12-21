@@ -698,6 +698,8 @@ struct DJIStationSessionTests {
             transport: transport,
             persistence: persistence,
             secrets: secrets,
+            takeSidecars: InMemoryShowTakeSidecarStore(),
+            locationProvider: NullLocationTaggingProvider(),
             timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
         )
         #expect(store.saveShowNetwork(ssid: "SHOW", password: "super-secret-passphrase"))
@@ -744,6 +746,8 @@ struct DJIStationSessionTests {
             transport: transport,
             persistence: persistence,
             secrets: secrets,
+            takeSidecars: InMemoryShowTakeSidecarStore(),
+            locationProvider: NullLocationTaggingProvider(),
             timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
         )
         #expect(recovered.kit.cameras.isEmpty)
@@ -765,6 +769,8 @@ struct DJIStationSessionTests {
             transport: transport,
             persistence: InMemoryShowKitStore(),
             secrets: InMemorySecretStore(),
+            takeSidecars: InMemoryShowTakeSidecarStore(),
+            locationProvider: NullLocationTaggingProvider(),
             timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
         )
         store.startBLEScan()
@@ -940,6 +946,8 @@ struct DJIStationSessionTests {
             transport: transport,
             persistence: InMemoryShowKitStore(),
             secrets: secrets,
+            takeSidecars: InMemoryShowTakeSidecarStore(),
+            locationProvider: NullLocationTaggingProvider(),
             timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
         )
 
@@ -1163,6 +1171,8 @@ struct DJIStationSessionTests {
             transport: transport,
             persistence: persistence,
             secrets: secrets,
+            takeSidecars: InMemoryShowTakeSidecarStore(),
+            locationProvider: NullLocationTaggingProvider(),
             timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
         )
         #expect(store.saveShowNetwork(ssid: "Venue5G", password: ""))
@@ -1319,6 +1329,8 @@ struct DJIStationSessionTests {
             transport: transport,
             persistence: persistence,
             secrets: InMemorySecretStore(),
+            takeSidecars: InMemoryShowTakeSidecarStore(),
+            locationProvider: NullLocationTaggingProvider(),
             timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
         )
 

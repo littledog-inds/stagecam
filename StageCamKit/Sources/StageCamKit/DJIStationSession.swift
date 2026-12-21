@@ -105,6 +105,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     @ObservationIgnored private var lastBatteryFrameAt: MonotonicInstant?
     @ObservationIgnored private var lastObservedAdmissionFingerprint: AdmissionFingerprint?
     @ObservationIgnored private var lastLiveViewEnableAt: MonotonicInstant?
+    @ObservationIgnored private var liveViewRecoveryAttempts = 0
+    @ObservationIgnored private var loggedFirstLiveAU = false
     @ObservationIgnored private var didFirstPictureFormatPoke = false
     @ObservationIgnored private var awaitingSettingKeys: Set<PendingSettingKey> = []
     @ObservationIgnored private var receivedSettingReplies: [PendingSettingKey: CameraReply] = [:]
@@ -565,10 +567,12 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             wireLivePreview(on: handle, generation: generation)
         } else {
             lastLiveViewEnableAt = nil
+            liveViewRecoveryAttempts = 0
+            loggedFirstLiveAU = false
             didFirstPictureFormatPoke = false
             handle.stopLiveView(model: resolvedModel)
             liveVideo.onFirstPictureRendered = nil
-        liveVideo.deactivate()
+            liveVideo.deactivate()
             log("livePreview stopped")
         }
     }
@@ -585,9 +589,13 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     }
 
     private func wireLivePreview(on handle: any DJIDatalinkHandle, generation myGen: Int) {
+        liveViewRecoveryAttempts = 0
+        loggedFirstLiveAU = false
         liveVideo.activate()
         liveVideo.onFirstPictureRendered = { [weak self] in
             guard let self, self.generation == myGen else { return }
+            self.liveViewRecoveryAttempts = 0
+            self.log("livePreview firstPicture rendered codec=\(self.liveVideo.codecLabel ?? "unknown")")
             if self.camera.capabilities[.livePreview] != .confirmed {
                 self.camera.capabilities[.livePreview] = .confirmed
                 self.onCameraUpdated(self.camera)
@@ -598,7 +606,11 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                 guard let self, self.generation == myGen, self.isLivePreviewRequested else { return }
                 let nowInstant = self.now()
                 self.receivedBytesSinceLastTick += annexB.count
-                _ = self.liveVideo.ingestAccessUnit(annexB, at: nowInstant)
+                let accepted = self.liveVideo.ingestAccessUnit(annexB, at: nowInstant)
+                if !self.loggedFirstLiveAU {
+                    self.loggedFirstLiveAU = true
+                    self.log("livePreview firstAU bytes=\(annexB.count) accepted=\(accepted) codec=\(self.liveVideo.codecLabel ?? "detecting")")
+                }
             },
             onDiscontinuity: { [weak self] in
                 guard let self, self.generation == myGen else { return }
@@ -998,17 +1010,23 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                     self.log("0x02/0x80 recording telemetry stale -> UNKNOWN (no stop sent)")
                 }
                 self.sampleLinkMetrics(handle: handle)
+                // Hard safety rule: NEVER blast live-view stall recovery / reRegister while a
+                // camera is actively recording (observed wedging Pocket 3's 0x02/0x02 stop channel
+                // when repeated every 8 s), and bound recovery attempts to <= 2 per preview session.
                 if self.isLivePreviewRequested,
                    self.activeRecordAttempt == nil,
                    !self.isCommandInFlight,
                    !self.isTestingCapabilities,
+                   !self.telemetry.recording.isConfirmedRecording,
+                   self.liveViewRecoveryAttempts < 2,
                    self.liveVideo.markStalledIfNeeded(now: currentNow)
                 {
                     let canRecover = self.lastLiveViewEnableAt.map { (currentNow - $0) >= .seconds(8) } ?? true
                     if canRecover {
+                        self.liveViewRecoveryAttempts += 1
                         self.lastLiveViewEnableAt = currentNow
                         handle.recoverStalledLiveView(model: self.resolvedModel)
-                        self.log("livePreview stall recovery (reRegister + enable) sent")
+                        self.log("livePreview stall recovery attempt \(self.liveViewRecoveryAttempts)/2 sent")
                         if self.resolvedModel.needsFirstPictureFormatPoke && !self.liveVideo.hasRenderedPicture {
                             await self.runPocket3FirstPicturePokeIfSafe(generation: myGen)
                         }
@@ -1091,6 +1109,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         batteryDrainEstimator.reset()
         lastBatteryFrameAt = nil
         lastLiveViewEnableAt = nil
+        liveViewRecoveryAttempts = 0
+        loggedFirstLiveAU = false
         didFirstPictureFormatPoke = false
         awaitingSettingKeys.removeAll()
         receivedSettingReplies.removeAll()
