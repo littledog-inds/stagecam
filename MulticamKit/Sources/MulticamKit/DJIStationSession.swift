@@ -482,8 +482,23 @@ public final class DJIStationSession: CameraSessionController {
             return mapReceiptStage(receipt.stage, command: label, startedAt: startedAt)
         }
 
-        if let final = await adapter.outcome(of: receipt.operation) {
-            return mapReceiptStage(final.stage, command: label, startedAt: startedAt)
+        // Poll `adapter.receipt(of:)` instead of cancelling OpenCine's `adapter.outcome(of:)`
+        // `withTaskCancellationHandler`, which hits a Swift 6.2 runtime `swift_task_dealloc` crash
+        // on macOS 26 / iPadOS 26 when cancelled mid-flight.
+        let op = receipt.operation
+        while !Task.isCancelled {
+            if let current = adapter.receipt(of: op), current.isFinished {
+                return mapReceiptStage(current.stage, command: label, startedAt: startedAt)
+            }
+            do {
+                try await Task.sleep(for: .milliseconds(10))
+            } catch {
+                break
+            }
+        }
+
+        if let current = adapter.receipt(of: op) {
+            return mapReceiptStage(current.stage, command: label, startedAt: startedAt)
         }
         appendLog(command: label, stage: "outcomeUnknown", startedAt: startedAt, detail: "no outcome")
         return .outcomeUnknown
