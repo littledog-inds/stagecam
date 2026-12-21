@@ -59,7 +59,7 @@ Conversations (claude.ai, Jim's account):
   a dedicated controller.
 - **Mac:** Mac Studio (M4 Max) with Xcode; paid Apple Developer Program account since
   2026-12-20.
-- **Show network:** GL.iNet Mudi 7 travel router, 5 GHz on channels 149–165.
+- **Show network:** GL.iNet Mudi 7 travel router (`192.168.8.1`), SSID **`SHOW`** (5 GHz only, channel 149, 80 MHz `802.11ax`, pure `WPA2-Personal`, `random_bssid` off, AP/LAN isolation off, `br-lan` multicast snooping off, 12h DHCP leases). Re-apply or verify anytime with `scripts/configure-mudi7.sh` (`--verify`, `--keep-key`, or interactive passphrase; no passwords stored in git).
 - **Cameras on hand** (a subset per show): DJI Osmo Pocket 3, Osmo Pocket 4P, Osmo Action 6,
   Osmo Nano; Insta360 GO 3S, X6; iPhone 18 Pro Max. GO 3S has its Action Pod.
 - Still unknown: which mics and Zoom recorders Jim owns (design › Open questions).
