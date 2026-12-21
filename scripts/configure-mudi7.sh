@@ -100,6 +100,8 @@ check wireless.wifi5g.sae 0
 check wireless.wifi5g.isolate 0
 check wireless.wifi5g.hidden 0
 check wireless.wifi5g.random_bssid 0
+check wireless.wifi5g.ieee80211k 0
+check wireless.wifi5g.bss_transition 0
 factory=$(uci -q get wireless.wifi5g.factory_macaddr || echo "")
 if [ -n "$factory" ]; then
   check wireless.wifi5g.macaddr "$factory"
@@ -146,6 +148,8 @@ uci set wireless.wifi5g.sae='0'
 uci set wireless.wifi5g.isolate='0'
 uci set wireless.wifi5g.hidden='0'
 uci set wireless.wifi5g.random_bssid='0'
+uci set wireless.wifi5g.ieee80211k='0'
+uci set wireless.wifi5g.bss_transition='0'
 factory=$(uci -q get wireless.wifi5g.factory_macaddr || true)
 if [ -n "$factory" ]; then
   uci set wireless.wifi5g.macaddr="$factory"

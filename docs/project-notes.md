@@ -59,7 +59,7 @@ Conversations (claude.ai, Jim's account):
   a dedicated controller.
 - **Mac:** Mac Studio (M4 Max) with Xcode; paid Apple Developer Program account since
   2026-12-20.
-- **Show network:** GL.iNet Mudi 7 travel router (`192.168.8.1`), SSID **`SHOW`** (5 GHz only, channel 149, 80 MHz `802.11ax`, pure `WPA2-Personal`, `random_bssid` off, AP/LAN isolation off, `br-lan` multicast snooping off, 12h DHCP leases). Re-apply or verify anytime with `scripts/configure-mudi7.sh` (`--verify`, `--keep-key`, or interactive passphrase; no passwords stored in git).
+- **Show network:** GL.iNet Mudi 7 travel router (`192.168.8.1`), SSID **`SHOW`** (5 GHz only, channel 149, 80 MHz `802.11ax`, pure `WPA2-Personal`, `random_bssid` off, **802.11k/v fast roaming off** (`ieee80211k=0`, `bss_transition=0`), AP/LAN isolation off, `br-lan` multicast snooping off, 12h DHCP leases). Re-apply or verify anytime with `scripts/configure-mudi7.sh` (`--verify`, `--keep-key`, or interactive passphrase; no passwords stored in git).
 - **Cameras on hand** (a subset per show): DJI Osmo Pocket 3, Osmo Pocket 4P, Osmo Action 6,
   Osmo Nano; Insta360 GO 3S, X6; iPhone 18 Pro Max. GO 3S has its Action Pod.
 - Still unknown: which mics and Zoom recorders Jim owns (design › Open questions).
@@ -78,7 +78,9 @@ Not app requirements, but they matter on the night and some become pre-show chec
   battery on a full-length run; it's the smallest.
 - **Long takes:** the Pocket 3 splits files at about 16 GB with no loss; several clips is normal.
 - **Audio:** one source for the whole video (the closest camera or the mic), not switching.
-- **Only one controller per camera:** fully close DJI Mimo and the Insta360 app.
+- **Only one controller per camera:** fully close DJI Mimo and the Insta360 app on *every* nearby phone/iPad.
+- **Pocket 4P stuck BLE / station-mode recovery:** if Pocket 4P stops advertising on Bluetooth and neither a normal power-cycle nor *Settings → Wireless Connection → Reset Connection* restores it, **hold the physical Record button on the Pocket 4P for 10 seconds** for a deeper reboot.
+- **Mudi 7 802.11k/v fast roaming must stay OFF (`ieee80211k=0`, `bss_transition=0`):** leaving them enabled caused Pocket 3 live preview to flicker and constantly reconnect in Multiview even with 0 Wi-Fi `tx failed`. Turning both off immediately stabilized dual Pocket 4P + Pocket 3 previews on the iPad mini 5.
 - **Backup start/stop:** a DJI Mic 2 or Mic Mini 2S link button can start and stop recording on
   a Pocket 4-series camera it is connected to.
 - **External timecode option:** the Pocket 4P accepts a Tentacle Sync E mkII; the Pocket 3 via a
@@ -124,3 +126,78 @@ Show-kit plan for the first show (about two weeks out) using existing apps only.
 - Unresolved from the chat: Jim asked whether Claude could use "Rex". Claude found no tool,
   connector or plugin by that name, and Jim didn't say what it is. If it's a tool he uses, note
   it here.
+
+**2026-12-20, plan review & Phase 0 Mudi 7 / Pocket hardware diagnostics.**
+- Ran an independent plan review + Codex (`gpt-6.3-astra`) review; revised Phase 1 into Phase 1a
+  (4-camera hardware-first core, 2 consecutive fault-injected rehearsals, early macOS PR CI) and
+  Phase 1b (Action 6/Nano/X6 + full gear catalog), split Phase 2 into 2a (Sync + FCPXML) and 2b
+  (100% local AI editor on M4 Max Mac Studio), removed clap-slate assumptions, and replaced
+  OpenCine's `RecordAll` `.strict`/stop-if-any toggle with explicit Start All & confirmed Stop All
+  on `RecordPlan.make(..., policy: .eligibleSubset)`.
+- Configured and verified the Mudi 7 `SHOW` 5 GHz profile (`scripts/configure-mudi7.sh`, 25/25
+  live UCI/bridge checks passing). Confirmed via SSH that GL.iNet 4.9+ Main Network has AP
+  isolation off (`isolate=0`) and `br-lan` multicast snooping off (`0`), and that 5 GHz and 6 GHz
+  cannot run simultaneously on the Mudi 7 chipset.
+- Installed OpenPocketCine TestFlight (`https://testflight.apple.com/join/1tmt3aEB`) on the iPad
+  mini 5 and tested **Pocket 4P + Pocket 3 over `SHOW`** (accessed via top-right Multiview grid
+  icon, since tapping a camera on *Your cameras* defaults to single-camera AP mode):
+  - Confirmed peer-to-peer LAN works (`Mac 192.168.8.167` ↔ `iPad 192.168.8.175`, 0% loss).
+  - Pocket 4P (`192.168.8.203`, 600 Mbps 802.11ax) and Pocket 3 (`192.168.8.187`, 433 Mbps
+    802.11ac) both joined `SHOW` and stayed connected with `0 tx failed`.
+  - **Pocket 4P BLE recovery:** Pocket 4P disappeared from Bluetooth after an interrupted handoff;
+    normal restart and *Wireless Connection → Reset Connection* did not recover it, but **holding
+    the Pocket 4P physical Record button for 10 seconds** forced a deeper reboot and immediately
+    restored BLE discovery. (OpenPocketCine's *"Turn off DJI Frame Tap"* prompt is just its 20s
+    scan-timeout reminder about DJI's physical remote accessory.)
+  - **Pocket 3 preview stability:** Initially Pocket 3's preview flickered and constantly
+    reconnected (and earlier dropped twice after 30s waiting on DHCP before succeeding on attempt
+    3), even while `logread` showed `0 tx failed`. Disabling **802.11k/v (`ieee80211k=0`,
+    `bss_transition=0`)** on `SHOW` immediately fixed Pocket 3—both Pocket 4P and Pocket 3
+    streamed smoothly side-by-side on the iPad mini 5 (A12) with no flicker or disconnects.
+  - **Recording findings (both cameras on latest firmware as of 2026-12-20):** Physical record on
+    both Pockets updates OpenPocketCine live; starting and stopping **Pocket 4P alone** (and via
+    its Multiview `…` menu, confirmed by the red preview border) works cleanly; starting and
+    stopping **Pocket 3 alone** works; **Multiview Stop stops both Pockets simultaneously**.
+    However, inside Multiview with both cameras, tapping `…` → Record on **Pocket 3** is
+    **intermittent**: one attempt printed `"Waiting for camera confirmation"` then timed out with
+    `"No confirmation · check camera"` (pinned OpenCine `RecordAll.swift`
+    `.timedOut`/`.outcomeUnknown`) with the **Pocket 3 body staying stopped**, while two follow-up
+    tests succeeded (`2/3`). Even with stable previews, the **bottom Multiview Record button
+    consistently does not start recording** (though it reliably stops both cameras simultaneously
+    once recording is initiated from the camera bodies or individual tile/preview windows;
+    OpenPocketCine uses `RecordAll.policy = .strict`). Validates our Phase 1a design to use
+    `RecordPlan.make(.start, policy: .eligibleSubset)` without gating on live video, and flags
+    Pocket 3's intermittent station-mode Multiview start-record confirmation for investigation in
+    Chunk 2 (explicit DJI start commands can also offer safe retry, unlike GO 3S's toggle).
+
+## Next steps (pick up here)
+
+### Track A — Phase 0 (first recital prep, existing apps)
+1. **GO 3S + Split View test:** install/open *Multicam: Action Cam Remote* on the iPad mini 5,
+   force-close the Insta360 app on all devices, pair GO 3S via *Settings → Bluetooth Remote →
+   Insta360 GPS Remote*, test 10 consecutive start/stop cycles watching the physical camera light,
+   and confirm Split View coexistence alongside OpenPocketCine on `SHOW`.
+2. **60-minute home rehearsal:** test batteries, heat (especially GO 3S standalone ~29 min vs
+   Action Pod ~110 min), storage, ~16 GB file splits, whether linking a DJI Mic transmitter replaces
+   the Pocket's internal mic track, and measured `libltc` chirp decode + Final Cut Pro multicam
+   sync at start, middle, and end (start Phase 2a Mac sync/FCPXML experiments on these clips).
+3. **OpenPocketCine Multiview workaround:** start Pocket 4P and Pocket 3 via each tile's `…` menu
+   (or camera bodies); Multiview's bottom button stops both together. Keep `scripts/configure-mudi7.sh
+   --verify` handy to confirm `SHOW` settings before the show.
+
+### Track B — Phase 1a (our custom app, Chunk 1 Mac handoff)
+1. Point `xcode-select` to Xcode (`sudo xcode-select -s /Applications/Xcode.app/Contents/Developer`;
+   currently set to `/Library/Developer/CommandLineTools`).
+2. Run the first-session setup from `AGENTS.md` (install `.claude/agents/adversarial-reviewer.md`,
+   `.claude/commands/chunk.md`, `chmod +x scripts/*.sh`).
+3. Record `xcodebuild -version` in `docs/plans/phase1-chunk1-skeleton.md`, then run
+   `scripts/build.sh` and `scripts/test.sh`; fix any issues and run `adversarial-reviewer`.
+4. Create `Config/Local.xcconfig` (Team ID + bundle-ID prefix), verify the skeleton app on the
+   iPad mini 5 and iPhone, commit both `Package.resolved` files, add the early macOS PR CI job,
+   and mark Chunk 1 Done in `docs/plans/README.md`.
+5. Start **Chunk 2 (DJI Pockets on `SHOW`)** on a branch/PR and inspect pinned OpenCine's Pocket 3
+   start-record confirmation path to see why Multiview start timed out intermittently.
+
+### Open questions still to answer when convenient
+- Exact show date, venue, seating distance, and whether stage placement is allowed.
+- Which microphones and Zoom recorders you own (DJI Mic model/count, Zoom model, BTA-1).

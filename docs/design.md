@@ -298,8 +298,8 @@ The first show runs on existing free apps, so the proof test is a home rehearsal
 
 ### Proof-test checklist
 
-- [ ] Both Pockets join the Mudi 7 network (client isolation off, no internet required) from OpenPocketCine and show live previews together
-- [ ] Group record starts and stops both Pockets; check each camera body, not just the app
+- [x] Both Pockets join the Mudi 7 network (client isolation off, 802.11k/v off, no internet required) from OpenPocketCine and show live previews together *(verified 2026-12-20 on iPad mini 5 after disabling `ieee80211k`/`bss_transition` on `SHOW`)*
+- [ ] Group record starts and stops both Pockets; check each camera body, not just the app *(2026-12-20: Pocket 4P starts/stops cleanly alone and via Multiview `…` menu; Pocket 3 Multiview `…` → Record was intermittent — 1 timeout with `"No confirmation · check camera"` and body stopped, followed by 2/2 successes; bottom Multiview button consistently stops both simultaneously once rolling, but does not start recording—workaround for Phase 0 is starting per-tile or on-body; investigate in Phase 1a Chunk 2)*
 - [ ] Multicam pairs the GO 3S through GPS Remote and starts and stops it reliably 10 times in a row
 - [ ] OpenPocketCine and Multicam both stay connected while side by side in Split View
 - [ ] A 60-minute run: batteries, heat (especially GO 3S standalone vs Action Pod), storage, file splits and connection drops on every camera
