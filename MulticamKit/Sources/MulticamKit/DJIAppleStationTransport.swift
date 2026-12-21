@@ -52,6 +52,15 @@ private final class DJIAppleDatalinkHandle: DJIDatalinkHandle {
         return nil
     }
 
+    func metricsSnapshot() -> DJIDatalinkMetrics {
+        let ingress = datalink.incidentIngress
+        return DJIDatalinkMetrics(
+            receivedDatagrams: ingress.receivedDatagrams,
+            receiveErrors: ingress.receiveErrors,
+            lastDatagramAge: ingress.lastDatagramAge
+        )
+    }
+
     func keepalive() {
         datalink.keepalive()
     }
@@ -75,7 +84,10 @@ public final class DJIAppleStationTransport: DJIStationTransport {
     private let discovery = DjiAppleNetworkDiscovery()
 
     public init(logSubsystem: String = "com.littledoginds.stagecam") {
-        let transportHost = DjiAppleTransportHost(logSubsystem: logSubsystem)
+        let transportHost = DjiAppleTransportHost(
+            logSubsystem: logSubsystem,
+            journal: { line in SessionLogStore.shared.append("dji", line) }
+        )
         self.host = transportHost
         self.hostPath = LocalWiFiStationHostPath()
         self.commissioner = DJIStationCommissioner(host: transportHost, hostPath: hostPath)

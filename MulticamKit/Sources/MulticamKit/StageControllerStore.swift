@@ -128,6 +128,12 @@ public final class StageControllerStore {
         isScanningBLE = false
     }
 
+    /// Result of adding a camera, separating kit save from immediate LAN connection outcome.
+    public struct AddCameraOutcome: Equatable, Sendable {
+        public let camera: KitCamera
+        public let connected: Bool
+    }
+
     /// Commissions a discovered DJI camera onto the `SHOW` network over BLE, verifies its `07/07`
     /// LAN identity on the subnet (excluding sibling hosts), saves/upserts it in the kit, and
     /// connects its datalink.
@@ -136,7 +142,7 @@ public final class StageControllerStore {
         _ discovered: DJIDiscoveredCamera,
         nickname: String,
         role: String
-    ) async -> KitCamera? {
+    ) async -> AddCameraOutcome? {
         guard commissioningStatus == nil else {
             lastError = "A camera is already being joined to \(kit.showNetworkSSID)."
             return nil
@@ -210,8 +216,14 @@ public final class StageControllerStore {
             upsertCamera(saved, replaceSession: existingMatch != nil)
             if let session = sessions[saved.id] {
                 await session.connect(explicitHost: result.verifiedHost)
+                let connected = session.linkStatus.isConnected
+                if !connected, let err = session.lastError {
+                    lastError = err
+                }
+                let finalCamera = kit.cameras.first(where: { $0.id == saved.id }) ?? saved
+                return AddCameraOutcome(camera: finalCamera, connected: connected)
             }
-            return kit.cameras.first(where: { $0.id == saved.id }) ?? saved
+            return AddCameraOutcome(camera: saved, connected: false)
         } catch {
             lastError = error.localizedDescription
             return nil
@@ -225,7 +237,7 @@ public final class StageControllerStore {
         nickname: String,
         role: String,
         modelName: String = "Osmo Pocket 4 Pro"
-    ) async -> KitCamera? {
+    ) async -> AddCameraOutcome? {
         guard commissioningStatus == nil else { return nil }
         let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard Self.isValidIPv4(trimmedHost) else {
@@ -260,8 +272,48 @@ public final class StageControllerStore {
         upsertCamera(saved, replaceSession: existingMatch != nil)
         if let session = sessions[saved.id] {
             await session.connect(explicitHost: trimmedHost)
+            let connected = session.linkStatus.isConnected
+            if !connected, let err = session.lastError {
+                lastError = err
+            }
+            let finalCamera = kit.cameras.first(where: { $0.id == saved.id }) ?? saved
+            return AddCameraOutcome(camera: finalCamera, connected: connected)
         }
-        return kit.cameras.first(where: { $0.id == saved.id }) ?? saved
+        return AddCameraOutcome(camera: saved, connected: false)
+    }
+
+    /// Edits an existing camera's nickname, role, and optional manual IP without re-commissioning.
+    @discardableResult
+    public func updateCamera(
+        _ id: UUID,
+        nickname: String,
+        role: String,
+        host: String?
+    ) -> Bool {
+        guard let idx = kit.cameras.firstIndex(where: { $0.id == id }) else { return false }
+        var updated = kit.cameras[idx]
+        let cleanName = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanName.isEmpty {
+            updated.nickname = cleanName
+        }
+        updated.role = role.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let host {
+            let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                updated.lastKnownHost = nil
+            } else {
+                guard Self.isValidIPv4(trimmed) else {
+                    lastError = DJIStationError.invalidHost(trimmed).localizedDescription
+                    return false
+                }
+                updated.lastKnownHost = trimmed
+            }
+        }
+        kit.cameras[idx] = updated
+        sessions[id]?.applyMetadataUpdate(updated)
+        persistKit()
+        lastError = nil
+        return true
     }
 
     public func connectCamera(_ id: UUID) async {
@@ -272,25 +324,31 @@ public final class StageControllerStore {
         sessions[id]?.disconnect()
     }
 
-    /// Removes a camera from the kit without stopping any active recording; optionally restores its
-    /// own Wi-Fi access point over BLE so DJI Mimo continues to work afterwards.
-    public func removeCamera(_ id: UUID, restoreAccessPoint: Bool = false) async {
-        let saved = kit.cameras.first(where: { $0.id == id })
+    /// Removes a camera from the kit without stopping any active recording.
+    /// When `restoreAccessPoint` is `true`, runs BLE AP restoration first and retains the camera
+    /// if restoration fails so the operator keeps its Bluetooth identifier to retry or remove anyway.
+    @discardableResult
+    public func removeCamera(_ id: UUID, restoreAccessPoint: Bool = false) async -> Bool {
+        guard let saved = kit.cameras.first(where: { $0.id == id }) else { return false }
         sessions[id]?.disconnect()
-        sessions.removeValue(forKey: id)
-        kit.cameras.removeAll { $0.id == id }
-        persistKit()
 
-        if restoreAccessPoint, let saved, let bleID = saved.bleIdentifier {
+        if restoreAccessPoint, let bleID = saved.bleIdentifier {
             let restored = await transport.restoreAccessPoint(
                 bleIdentifier: bleID,
                 name: saved.bleAdvertisedName ?? saved.modelName,
                 modelId: saved.modelId
             )
             if !restored {
-                lastError = "Removed \(saved.nickname), but could not restore its Wi-Fi AP over Bluetooth."
+                lastError = "Could not restore \(saved.nickname)'s Wi-Fi AP over Bluetooth. Camera was kept so you can retry or remove without AP restore."
+                return false
             }
         }
+
+        sessions.removeValue(forKey: id)
+        kit.cameras.removeAll { $0.id == id }
+        persistKit()
+        lastError = nil
+        return true
     }
 
     @discardableResult

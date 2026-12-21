@@ -13,6 +13,7 @@ private final class FakeDatalinkHandle: DJIDatalinkHandle {
     var nextSeq: UInt16 = 0xA001
     var sentFrames: [(seq: UInt16, frame: Duml.Frame)] = []
     var keepaliveCount = 0
+    var metrics = DJIDatalinkMetrics(receivedDatagrams: 10, receiveErrors: 0, lastDatagramAge: 0.2)
     var onSend: ((UInt16, Duml.Frame) -> Void)?
 
     init(host: String) {
@@ -32,6 +33,10 @@ private final class FakeDatalinkHandle: DJIDatalinkHandle {
     func send(_ frame: Duml.Frame, admission: DJICommandAdmission) -> UInt16? {
         guard admission.admits(commandOwner) else { return nil }
         return send(frame)
+    }
+
+    func metricsSnapshot() -> DJIDatalinkMetrics {
+        metrics
     }
 
     func keepalive() {
@@ -57,6 +62,7 @@ private final class FakeDJIStationTransport: DJIStationTransport {
     var lastOnFrame: (@MainActor (Duml.Frame) -> Void)?
     var onOpen: ((FakeDatalinkHandle, @escaping @MainActor (Duml.Frame) -> Void) -> Void)?
     var restoredAPCalls: [(UUID, String, Int?)] = []
+    var restoreAPSucceeds = true
     var commissionResult = DJICommissionResult(verifiedHost: "192.168.8.203", stationIdentity: Data([0xAA, 0xBB]))
     var bleEvents: [DJIBLEScanEvent] = []
     var discoverCallsExcluding: [Set<String>] = []
@@ -123,7 +129,7 @@ private final class FakeDJIStationTransport: DJIStationTransport {
 
     func restoreAccessPoint(bleIdentifier: UUID, name: String, modelId: Int?) async -> Bool {
         restoredAPCalls.append((bleIdentifier, name, modelId))
-        return true
+        return restoreAPSucceeds
     }
 }
 
@@ -219,7 +225,7 @@ private func makeRecordReplyFrame(seq: UInt16, code: UInt8, flags: UInt8 = Duml.
     )
 }
 
-@Suite("DJI Station Session")
+@Suite("DJI Station Session", .serialized)
 struct DJIStationSessionTests {
     @Test("Unknown recording state stays unknown until camera reports and resets on disconnect")
     @MainActor
@@ -483,6 +489,7 @@ struct DJIStationSessionTests {
             family: .djiStation,
             modelName: "Osmo Pocket 3",
             modelId: 0x0020,
+            stationIdentity: Data([0x33]),
             lastKnownHost: "192.168.8.187"
         )
         let session = DJIStationSession(
@@ -681,22 +688,31 @@ struct DJIStationSessionTests {
             modelId: nil
         )
         let saved = try #require(await store.addCameraByCommissioning(discovered, nickname: "Wide", role: "Wide"))
-        #expect(saved.bleAdvertisedName == "OsmoPocket3-9876")
-        #expect(saved.stationIdentity == Data([0x11, 0x22]))
+        #expect(saved.connected)
+        #expect(saved.camera.bleAdvertisedName == "OsmoPocket3-9876")
+        #expect(saved.camera.stationIdentity == Data([0x11, 0x22]))
 
         // Re-commissioning the same BLE peripheral must upsert, not duplicate.
         let recom = try #require(await store.addCameraByCommissioning(discovered, nickname: "Wide Updated", role: "Wide"))
-        #expect(recom.id == saved.id)
+        #expect(recom.camera.id == saved.camera.id)
         #expect(store.kit.cameras.count == 1)
 
         // Password never appears in JSON.
         let rawJSON = try String(contentsOf: fileURL, encoding: .utf8)
         #expect(!rawJSON.contains("super-secret-passphrase"))
 
-        // Remove with AP restore must pass BLE advertised name (not user nickname "Wide Updated").
-        await store.removeCamera(saved.id, restoreAccessPoint: true)
+        // If Restore AP fails, Remove & Restore AP must retain the camera so BLE ID isn't lost.
+        transport.restoreAPSucceeds = false
+        let failedRemove = await store.removeCamera(saved.camera.id, restoreAccessPoint: true)
+        #expect(!failedRemove)
+        #expect(store.kit.cameras.count == 1)
+
+        // Once Restore AP succeeds, camera is removed and BLE advertised name was passed (not nickname).
+        transport.restoreAPSucceeds = true
+        let okRemove = await store.removeCamera(saved.camera.id, restoreAccessPoint: true)
+        #expect(okRemove)
         #expect(store.kit.cameras.isEmpty)
-        #expect(transport.restoredAPCalls.first?.1 == "OsmoPocket3-9876")
+        #expect(transport.restoredAPCalls.last?.1 == "OsmoPocket3-9876")
 
         // Corrupt JSON file must recover gracefully instead of crashing.
         try Data("{corrupt".utf8).write(to: fileURL)
@@ -776,8 +792,10 @@ struct DJIStationSessionTests {
         let firstOutcome = await cancelledTask.value
         #expect(firstOutcome == .outcomeUnknown)
         #expect(!session.isCommandInFlight)
+        #expect(session.telemetry.recording == .unknown)
 
-        // Next command must NOT be rejected as .busy.
+        // Once a fresh 0x02/0x80 status arrives, the next command must NOT be rejected as .busy.
+        transport.lastOnFrame?(makeStatus0280Frame(recording: false))
         let secondOutcome = await session.startRecording()
         #expect(secondOutcome == .confirmed)
         session.disconnect()
@@ -817,16 +835,19 @@ struct DJIStationSessionTests {
         await session.connect()
         transport.lastOnFrame?(makeStatus0280Frame(recording: false))
 
-        // 1. No ACK at all -> wireTimeout expires.
+        // 1. No ACK at all -> wireTimeout expires -> recording becomes .unknown with warning.
         let noAckOutcome = await session.startRecording()
         #expect(noAckOutcome == .timedOut || noAckOutcome == .outcomeUnknown)
-        #expect(session.telemetry.recording == .stopped)
+        #expect(session.telemetry.recording == .unknown)
+        #expect(session.commandStatusMessage?.contains("UNKNOWN") == true)
 
-        // 2. ACK arrives, but 0x02/0x80 never flips -> readbackTimeout expires.
+        // 2. Restore stopped state; ACK arrives, but 0x02/0x80 never flips -> readbackTimeout expires.
+        transport.lastOnFrame?(makeStatus0280Frame(recording: false))
         ackOnly = true
         let noReadbackOutcome = await session.startRecording()
         #expect(noReadbackOutcome == .timedOut || noReadbackOutcome == .outcomeUnknown)
         #expect(session.commandLog.contains(where: { $0.stage == "acknowledged" }))
+        #expect(session.telemetry.recording == .unknown)
         session.disconnect()
     }
 
@@ -905,9 +926,81 @@ struct DJIStationSessionTests {
 
         let first = try #require(await store.addCameraByManualIP(host: "192.168.8.203", nickname: "Cam A", role: "Wide"))
         let second = try #require(await store.addCameraByManualIP(host: "192.168.8.203", nickname: "Cam A Updated", role: "Close"))
-        #expect(first.id == second.id)
+        #expect(first.camera.id == second.camera.id)
         #expect(store.kit.cameras.count == 1)
         #expect(store.kit.cameras.first?.nickname == "Cam A Updated")
-        store.disconnectCamera(first.id)
+        #expect(store.updateCamera(first.camera.id, nickname: "Renamed", role: "Overhead", host: "192.168.8.204"))
+        #expect(store.kit.cameras.first?.role == "Overhead")
+        #expect(store.kit.cameras.first?.lastKnownHost == "192.168.8.204")
+        store.disconnectCamera(first.camera.id)
+    }
+
+    @Test("Identity-free manual IP camera never falls back to blind subnet discovery")
+    @MainActor
+    func manualIPNeverBlindlyDiscoversAnotherCamera() async {
+        let transport = FakeDJIStationTransport()
+        transport.reachableHosts = ["192.168.8.211"]
+        transport.discoveredHosts = ["192.168.8.211"]
+
+        let camera = KitCamera(
+            nickname: "Manual Cam",
+            family: .djiStation,
+            modelName: "Osmo Pocket 4 Pro",
+            stationIdentity: nil,
+            lastKnownHost: "192.168.8.203"
+        )
+        let session = DJIStationSession(
+            camera: camera,
+            transport: transport,
+            timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
+        )
+
+        await session.connect()
+        #expect(session.linkStatus == .disconnected)
+        #expect(transport.discoverCallsExcluding.isEmpty)
+    }
+
+    @Test("Recording status expires to UNKNOWN independently of gimbal heartbeats without sending stop")
+    @MainActor
+    func recordingStatusExpiresIndependentlyOfGimbalHeartbeats() async {
+        let clock = ManualClock()
+        let transport = FakeDJIStationTransport()
+        transport.reachableHosts = ["192.168.8.203"]
+        let camera = KitCamera(
+            nickname: "Pocket 4P",
+            family: .djiStation,
+            modelName: "Osmo Pocket 4 Pro",
+            modelId: 0x0022,
+            lastKnownHost: "192.168.8.203"
+        )
+        let session = DJIStationSession(
+            camera: camera,
+            transport: transport,
+            timing: .init(
+                retransmitDelay: .zero,
+                keepaliveInterval: .milliseconds(10),
+                staleLinkTimeout: .seconds(5)
+            ),
+            now: { clock.now() }
+        )
+
+        await session.connect()
+        transport.lastOnFrame?(makeStatus0280Frame(recording: true, elapsedSeconds: 12))
+        #expect(session.telemetry.recording == .recording(elapsedSeconds: 12))
+
+        // Advance clock past staleLinkTimeout, while keeping the link alive with gimbal heartbeats.
+        clock.advance(milliseconds: 6_000)
+        transport.lastOnFrame?(makeGimbalHeartbeatFrame())
+
+        for _ in 0..<30 where session.telemetry.recording != .unknown {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(session.telemetry.recording == .unknown)
+        #expect(session.linkStatus == .connected(host: "192.168.8.203"))
+        let stopFrames = transport.lastOpenedHandle?.sentFrames.filter {
+            $0.frame.cmdSet == 0x02 && $0.frame.cmdId == 0x02 && $0.frame.payload == [0x00]
+        } ?? []
+        #expect(stopFrames.isEmpty)
+        session.disconnect()
     }
 }

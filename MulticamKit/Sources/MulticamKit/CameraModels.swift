@@ -60,6 +60,65 @@ public enum CameraLinkStatus: Equatable, Hashable, Sendable {
         if case .connected = self { return true }
         return false
     }
+
+    public var isAttemptingConnection: Bool {
+        switch self {
+        case .connecting, .reconnecting: true
+        case .disconnected, .connected: false
+        }
+    }
+}
+
+/// Live Wi-Fi / datalink health tier for a camera.
+public enum LinkHealth: String, Equatable, Hashable, Sendable {
+    case offline
+    case degraded
+    case fair
+    case good
+}
+
+/// Sampled 1 Hz Wi-Fi link health and throughput metrics for one camera.
+public struct CameraLinkMetrics: Equatable, Hashable, Sendable {
+    public var health: LinkHealth
+    public var datagramsPerSecond: Int
+    public var bytesPerSecond: Int
+    public var lastCommandRTTMs: Int?
+    public var receiveErrors: Int
+
+    public static let offline = CameraLinkMetrics(
+        health: .offline,
+        datagramsPerSecond: 0,
+        bytesPerSecond: 0,
+        lastCommandRTTMs: nil,
+        receiveErrors: 0
+    )
+
+    public init(
+        health: LinkHealth,
+        datagramsPerSecond: Int,
+        bytesPerSecond: Int,
+        lastCommandRTTMs: Int? = nil,
+        receiveErrors: Int = 0
+    ) {
+        self.health = health
+        self.datagramsPerSecond = datagramsPerSecond
+        self.bytesPerSecond = bytesPerSecond
+        self.lastCommandRTTMs = lastCommandRTTMs
+        self.receiveErrors = receiveErrors
+    }
+
+    /// Compact speed readout (`KB/s` for control/telemetry, `Mbps` when video traffic flows).
+    public var formattedRate: String {
+        if bytesPerSecond >= 125_000 {
+            let mbps = (Double(bytesPerSecond) * 8.0) / 1_000_000.0
+            return String(format: "%.1f Mbps", mbps)
+        }
+        if bytesPerSecond > 0 {
+            let kbps = Double(bytesPerSecond) / 1024.0
+            return kbps >= 10 ? String(format: "%.0f KB/s", kbps) : String(format: "%.1f KB/s", kbps)
+        }
+        return datagramsPerSecond > 0 ? "\(datagramsPerSecond) pkt/s" : "0 KB/s"
+    }
 }
 
 /// Live audio levels reported by a camera in dBFS (nil channels mean unreported, not silence).
@@ -74,14 +133,14 @@ public struct AudioChannelLevel: Equatable, Hashable, Sendable {
 }
 
 /// Camera-reported telemetry snapshot. Unreported values remain `nil` or `.unknown`.
-/// Contains only display values so high-frequency attitude/audio heartbeats do not trigger UI redraws.
+/// High-frequency `timecode` and `audioLevels` are isolated on the session so frame-rate updates
+/// do not invalidate recording controls on the iPad mini 5 (A12).
 public struct CameraTelemetry: Equatable, Hashable, Sendable {
     public var recording: RecordingState
     public var batteryPercent: Int?
     public var isCharging: Bool?
     public var storageFreeMB: Int?
     public var storageTotalMB: Int?
-    public var timecode: String?
     public var firmware: String?
 
     public init(
@@ -90,7 +149,6 @@ public struct CameraTelemetry: Equatable, Hashable, Sendable {
         isCharging: Bool? = nil,
         storageFreeMB: Int? = nil,
         storageTotalMB: Int? = nil,
-        timecode: String? = nil,
         firmware: String? = nil
     ) {
         self.recording = recording
@@ -98,7 +156,6 @@ public struct CameraTelemetry: Equatable, Hashable, Sendable {
         self.isCharging = isCharging
         self.storageFreeMB = storageFreeMB
         self.storageTotalMB = storageTotalMB
-        self.timecode = timecode
         self.firmware = firmware
     }
 }
@@ -216,6 +273,7 @@ public protocol CameraSessionController: AnyObject {
     var camera: KitCamera { get }
     var linkStatus: CameraLinkStatus { get }
     var telemetry: CameraTelemetry { get }
+    var linkMetrics: CameraLinkMetrics { get }
     var lastError: String? { get }
     var isCommandInFlight: Bool { get }
 

@@ -10,10 +10,13 @@ import OpenCineDJI
 /// Hard safety guarantees:
 /// - Never sends `recordStop` on link loss, disconnect, reconnect, or close.
 /// - Unknown recording state stays `.unknown` (never coerced to `.stopped`).
+/// - Recording status (`0x02/0x80`) expires independently of gimbal heartbeats (`0x04/0x05`).
 /// - Explicit `startRecording()` and `stopRecording()` commands (never toggle).
 @MainActor
 @Observable
-public final class DJIStationSession: CameraSessionController {
+public final class DJIStationSession: CameraSessionController, Identifiable {
+    nonisolated public let cameraID: UUID
+    nonisolated public var id: UUID { cameraID }
     public struct TimingPolicy: Equatable, Sendable {
         public var readbackTimeout: Duration
         public var wireTimeout: Duration
@@ -42,12 +45,16 @@ public final class DJIStationSession: CameraSessionController {
         }
     }
 
-    public let cameraID: UUID
     public private(set) var camera: KitCamera
     public private(set) var linkStatus: CameraLinkStatus = .disconnected
     public private(set) var telemetry: CameraTelemetry = CameraTelemetry()
+    /// Isolated from `telemetry` so frame-rate updates do not re-render recording controls on A12.
+    public private(set) var timecode: String?
     /// Isolated from `telemetry` so 10-30 Hz audio pushes do not re-render cards without meters.
     public private(set) var audioLevels: AudioChannelLevel?
+    /// Sampled once per second: Wi-Fi link health tier, throughput, and last command ACK RTT.
+    public private(set) var linkMetrics: CameraLinkMetrics = .offline
+    public private(set) var commandStatusMessage: String?
     public private(set) var lastError: String?
     public private(set) var commandLog: [CommandTimingEntry] = []
     public private(set) var isCommandInFlight = false
@@ -60,6 +67,7 @@ public final class DJIStationSession: CameraSessionController {
     @ObservationIgnored private let now: @Sendable () -> MonotonicInstant
     @ObservationIgnored private let dateNow: @Sendable () -> Date
     @ObservationIgnored private let sleep: @Sendable (Duration) async throws -> Void
+    @ObservationIgnored private let logStore: SessionLogStore?
 
     @ObservationIgnored private var datalink: (any DJIDatalinkHandle)?
     @ObservationIgnored private var controlPort: PortBridge!
@@ -69,8 +77,14 @@ public final class DJIStationSession: CameraSessionController {
     @ObservationIgnored private var retransmitTask: Task<Void, Never>?
     @ObservationIgnored private var intentionallyDisconnected = false
     @ObservationIgnored private var lastFrameReceivedAt: MonotonicInstant?
+    @ObservationIgnored private var lastRecordingStatusAt: MonotonicInstant?
     @ObservationIgnored private var activeRecordAttempt: ActiveRecordAttempt?
     @ObservationIgnored private var generation = 0
+
+    // 1 Hz throughput & latency sampling state (not observed directly).
+    @ObservationIgnored private var lastMetricDatagrams = 0
+    @ObservationIgnored private var receivedBytesSinceLastTick = 0
+    @ObservationIgnored private var lastCommandRTTMs: Int?
 
     private struct ActiveRecordAttempt {
         let id: UUID
@@ -92,7 +106,8 @@ public final class DJIStationSession: CameraSessionController {
         timing: TimingPolicy = TimingPolicy(),
         now: @escaping @Sendable () -> MonotonicInstant = MonotonicInstant.now,
         dateNow: @escaping @Sendable () -> Date = Date.init,
-        sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+        sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+        logStore: SessionLogStore? = SessionLogStore.shared
     ) {
         self.cameraID = camera.id
         self.camera = camera
@@ -103,6 +118,7 @@ public final class DJIStationSession: CameraSessionController {
         self.now = now
         self.dateNow = dateNow
         self.sleep = sleep
+        self.logStore = logStore
 
         let bridge = PortBridge(session: self)
         self.controlPort = bridge
@@ -110,6 +126,11 @@ public final class DJIStationSession: CameraSessionController {
         sessionAdapter.readbackTimeout = timing.readbackTimeout
         sessionAdapter.wireTimeout = timing.wireTimeout
         self.adapter = sessionAdapter
+    }
+
+    /// Updates editable metadata (nickname, role, host) in place without resetting an active link.
+    public func applyMetadataUpdate(_ updated: KitCamera) {
+        camera = updated
     }
 
     /// Resolved DJI `CameraModel` for OpenCine wire framing/decoding.
@@ -121,12 +142,14 @@ public final class DJIStationSession: CameraSessionController {
     }
 
     /// Connects to the camera over the `SHOW` station network, trying `explicitHost` / `lastKnownHost`
-    /// first (when unclaimed by a sibling), then probing the subnet if DHCP changed its IP.
+    /// first (when unclaimed by a sibling). Identity-verified cameras fall back to subnet discovery
+    /// on DHCP IP change; identity-free manual-IP cameras stay restricted to their configured host.
     public func connect(explicitHost: String? = nil) async {
         reconnectTask?.cancel()
         reconnectTask = nil
         intentionallyDisconnected = false
         lastError = nil
+        commandStatusMessage = nil
         generation += 1
         let myGen = generation
 
@@ -134,6 +157,7 @@ public final class DJIStationSession: CameraSessionController {
         linkStatus = .connecting(phase: "Looking for camera on show network")
         controlPort.link = .connecting(.negotiating)
         adapter.linkDidChange()
+        log("connect start preferred=\(explicitHost ?? camera.lastKnownHost ?? "none") hasIdentity=\(camera.stationIdentity != nil)")
 
         do {
             let (host, handle) = try await openVerifiedDatalink(
@@ -161,11 +185,11 @@ public final class DJIStationSession: CameraSessionController {
             linkStatus = .disconnected
             controlPort.link = .notLinked
             adapter.linkDidChange()
+            log("connect failed: \(error.localizedDescription)")
         }
     }
 
-    /// Disconnects the local datalink without ever sending a stop-recording command.
-    /// Cameras keep recording if the iPad disconnects or closes.
+    /// Disconnects the local datalink (or cancels an active reconnect) without ever sending stop.
     public func disconnect() {
         intentionallyDisconnected = true
         generation += 1
@@ -175,6 +199,7 @@ public final class DJIStationSession: CameraSessionController {
         linkStatus = .disconnected
         controlPort.link = .notLinked
         adapter.linkDidChange()
+        log("disconnect (local only; no stop sent)")
     }
 
     /// Explicitly starts recording via OpenCine's `DJICameraSessionAdapter` (never toggles).
@@ -190,8 +215,8 @@ public final class DJIStationSession: CameraSessionController {
     }
 
     /// Runs a short add-a-camera verification test (start → hold → stop) and updates
-    /// evidence-based capabilities on `camera`. Refuses unless the camera is confirmed stopped so
-    /// an active recording can never be interrupted.
+    /// evidence-based capabilities on `camera`. Bound to the starting connection generation so a
+    /// mid-test drop/reconnect never issues a surprise Stop on a replacement link.
     @discardableResult
     public func runCapabilityTest() async -> Bool {
         guard linkStatus.isConnected else {
@@ -207,6 +232,7 @@ public final class DJIStationSession: CameraSessionController {
             return false
         }
 
+        let testGeneration = generation
         isTestingCapabilities = true
         defer { isTestingCapabilities = false }
 
@@ -217,8 +243,12 @@ public final class DJIStationSession: CameraSessionController {
             do {
                 try await sleep(timing.capabilityTestHold)
             } catch {
-                // Cancellation: do not send an unexpected stop behind the user's back.
                 lastError = "3 s test cancelled; check camera recording state."
+                return false
+            }
+            // Codex P1: if connection changed or dropped during hold, never send Stop on a new link.
+            guard generation == testGeneration, linkStatus.isConnected else {
+                lastError = "Connection changed during 3 s test; check camera body."
                 return false
             }
         }
@@ -246,7 +276,7 @@ public final class DJIStationSession: CameraSessionController {
 
         camera.capabilities[.battery] = telemetry.batteryPercent != nil ? .confirmed : .unknown
         camera.capabilities[.storage] = telemetry.storageFreeMB != nil ? .confirmed : .unknown
-        camera.capabilities[.readTimecode] = telemetry.timecode != nil ? .confirmed : .unknown
+        camera.capabilities[.readTimecode] = timecode != nil ? .confirmed : .unknown
         camera.firmwareWhenTested = telemetry.firmware ?? camera.firmwareWhenTested
         camera.lastTestedAt = dateNow()
         onCameraUpdated(camera)
@@ -262,6 +292,7 @@ public final class DJIStationSession: CameraSessionController {
         teardownDatalink(resetRecordingToUnknown: true)
         controlPort.link = .recovering
         adapter.linkDidChange()
+        log("scheduleReconnect reason=\(reason)")
 
         let delays = timing.reconnectDelays
         var expectedGen = generation
@@ -304,6 +335,7 @@ public final class DJIStationSession: CameraSessionController {
                     return
                 } catch {
                     self.lastError = error.localizedDescription
+                    self.log("reconnect attempt \(attempt)/\(delays.count) failed: \(error.localizedDescription)")
                 }
             }
 
@@ -311,6 +343,7 @@ public final class DJIStationSession: CameraSessionController {
             self.linkStatus = .disconnected
             self.controlPort.link = .notLinked
             self.adapter.linkDidChange()
+            self.log("reconnect exhausted -> disconnected")
         }
     }
 
@@ -318,14 +351,27 @@ public final class DJIStationSession: CameraSessionController {
 
     private func adoptDatalink(_ handle: any DJIDatalinkHandle, host: String, generation myGen: Int) {
         datalink = handle
-        lastFrameReceivedAt = now()
+        let currentNow = now()
+        lastFrameReceivedAt = currentNow
+        lastRecordingStatusAt = nil
+        lastMetricDatagrams = handle.metricsSnapshot().receivedDatagrams
+        receivedBytesSinceLastTick = 0
         lastError = nil
+        commandStatusMessage = nil
         linkStatus = .connected(host: host)
+        linkMetrics = CameraLinkMetrics(
+            health: .good,
+            datagramsPerSecond: 0,
+            bytesPerSecond: 0,
+            lastCommandRTTMs: lastCommandRTTMs,
+            receiveErrors: 0
+        )
         controlPort.link = .ready
         controlPort.connectedCameraID = camera.id.uuidString
         controlPort.connectedModel = resolvedModel
         adapter.sessionDidChange()
         adapter.linkDidChange()
+        log("connected host=\(host)")
 
         if camera.lastKnownHost != host || camera.capabilities[.joinShowNetwork] != .confirmed {
             camera.lastKnownHost = host
@@ -336,9 +382,9 @@ public final class DJIStationSession: CameraSessionController {
         startKeepaliveLoop(generation: myGen)
     }
 
-    /// Resolves and opens a verified datalink. Tries `preferred` directly first (avoiding an
-    /// unnecessary full `/24` sweep and preserving manual IP fallback on large subnets), falling
-    /// back to subnet discovery only if `preferred` is absent, claimed, unreachable, or fails open.
+    /// Resolves and opens a verified datalink. Tries `preferred` directly first. Only falls back to
+    /// subnet discovery when `camera.stationIdentity` is known so an identity-free manual-IP camera
+    /// can never accidentally hijack another DJI body on the subnet.
     private func openVerifiedDatalink(
         preferred: String?,
         generation myGen: Int
@@ -372,6 +418,11 @@ public final class DJIStationSession: CameraSessionController {
             }
         }
 
+        // Codex P1: without a verified 07/07 stationIdentity, never guess another host on the LAN.
+        guard let identity = camera.stationIdentity, !identity.isEmpty else {
+            throw lastOpenError ?? DJIStationError.cameraNotFoundOnNetwork
+        }
+
         var discoveryExcluded = excluded
         if let triedPreferred {
             discoveryExcluded.insert(triedPreferred)
@@ -387,7 +438,7 @@ public final class DJIStationSession: CameraSessionController {
                 let handle = try await transport.openDatalink(
                     host: host,
                     model: resolvedModel,
-                    expectedIdentity: camera.stationIdentity
+                    expectedIdentity: identity
                 ) { [weak self] frame in
                     self?.handleInboundFrame(frame, generation: myGen)
                 }
@@ -421,14 +472,66 @@ public final class DJIStationSession: CameraSessionController {
                     self.scheduleReconnect(reason: "Datalink unhealthy")
                     return
                 }
+                let currentNow = self.now()
                 if let last = self.lastFrameReceivedAt,
-                    (self.now() - last) >= self.timing.staleLinkTimeout
+                    (currentNow - last) >= self.timing.staleLinkTimeout
                 {
                     self.scheduleReconnect(reason: "Camera status timed out")
                     return
                 }
+                // Codex P1: expire 0x02/0x80 recording state independently of gimbal heartbeats.
+                if let lastRec = self.lastRecordingStatusAt,
+                    (currentNow - lastRec) >= self.timing.staleLinkTimeout,
+                    self.telemetry.recording != .unknown
+                {
+                    self.controlPort.rawStatus.recordingReported = false
+                    var updated = self.telemetry
+                    updated.recording = .unknown
+                    self.telemetry = updated
+                    self.commandStatusMessage = "Recording status stale — check camera"
+                    self.adapter.sessionDidChange()
+                    self.log("0x02/0x80 recording telemetry stale -> UNKNOWN (no stop sent)")
+                }
+                self.sampleLinkMetrics(handle: handle)
                 handle.keepalive()
             }
+        }
+    }
+
+    private func sampleLinkMetrics(handle: any DJIDatalinkHandle) {
+        let raw = handle.metricsSnapshot()
+        let deltaDatagrams = max(0, raw.receivedDatagrams - lastMetricDatagrams)
+        lastMetricDatagrams = raw.receivedDatagrams
+
+        let intervalSeconds = max(
+            0.1,
+            Double(timing.keepaliveInterval.components.seconds)
+                + (Double(timing.keepaliveInterval.components.attoseconds) / 1e18)
+        )
+        let pktPerSec = Int((Double(deltaDatagrams) / intervalSeconds).rounded())
+        let bytesPerSec = Int((Double(receivedBytesSinceLastTick) / intervalSeconds).rounded())
+        receivedBytesSinceLastTick = 0
+
+        let health: LinkHealth
+        if !handle.isFlowHealthy || handle.isClosed {
+            health = .degraded
+        } else if let age = raw.lastDatagramAge, age >= 4.0 {
+            health = .degraded
+        } else if (raw.lastDatagramAge ?? 0) >= 2.0 || raw.receiveErrors > 0 {
+            health = .fair
+        } else {
+            health = .good
+        }
+
+        let next = CameraLinkMetrics(
+            health: health,
+            datagramsPerSecond: pktPerSec,
+            bytesPerSecond: bytesPerSec,
+            lastCommandRTTMs: lastCommandRTTMs,
+            receiveErrors: raw.receiveErrors
+        )
+        if next != linkMetrics {
+            linkMetrics = next
         }
     }
 
@@ -438,12 +541,17 @@ public final class DJIStationSession: CameraSessionController {
         retransmitTask?.cancel()
         retransmitTask = nil
         activeRecordAttempt = nil
+        lastRecordingStatusAt = nil
+        receivedBytesSinceLastTick = 0
         if let handle = datalink {
             datalink = nil
             // Hard rule: close() never sends recordStop.
             handle.close()
         }
         controlPort.rawStatus = CameraStatus()
+        if linkMetrics != .offline {
+            linkMetrics = .offline
+        }
         if resetRecordingToUnknown {
             var updated = telemetry
             updated.recording = .unknown
@@ -469,6 +577,7 @@ public final class DJIStationSession: CameraSessionController {
         }
 
         isCommandInFlight = true
+        commandStatusMessage = start ? "Starting…" : "Stopping…"
         defer {
             isCommandInFlight = false
             activeRecordAttempt = nil
@@ -479,16 +588,15 @@ public final class DJIStationSession: CameraSessionController {
         let intent: CameraCommandIntent = start ? .startRecording : .stopRecording
         let receipt = adapter.request(intent)
         if receipt.isFinished {
-            return mapReceiptStage(receipt.stage, command: label, startedAt: startedAt)
+            return finishOutcome(mapReceiptStage(receipt.stage, command: label, startedAt: startedAt), start: start)
         }
 
         // Poll `adapter.receipt(of:)` instead of cancelling OpenCine's `adapter.outcome(of:)`
-        // `withTaskCancellationHandler`, which hits a Swift 6.2 runtime `swift_task_dealloc` crash
-        // on macOS 26 / iPadOS 26 when cancelled mid-flight.
+        // `withTaskCancellationHandler` (avoids a Swift 6.2 runtime task-dealloc crash on iOS/macOS 26).
         let op = receipt.operation
         while !Task.isCancelled {
             if let current = adapter.receipt(of: op), current.isFinished {
-                return mapReceiptStage(current.stage, command: label, startedAt: startedAt)
+                return finishOutcome(mapReceiptStage(current.stage, command: label, startedAt: startedAt), start: start)
             }
             do {
                 try await Task.sleep(for: .milliseconds(10))
@@ -498,10 +606,31 @@ public final class DJIStationSession: CameraSessionController {
         }
 
         if let current = adapter.receipt(of: op) {
-            return mapReceiptStage(current.stage, command: label, startedAt: startedAt)
+            return finishOutcome(mapReceiptStage(current.stage, command: label, startedAt: startedAt), start: start)
         }
         appendLog(command: label, stage: "outcomeUnknown", startedAt: startedAt, detail: "no outcome")
-        return .outcomeUnknown
+        return finishOutcome(.outcomeUnknown, start: start)
+    }
+
+    private func finishOutcome(_ outcome: CameraCommandOutcome, start: Bool) -> CameraCommandOutcome {
+        let verb = start ? "Start" : "Stop"
+        switch outcome {
+        case .confirmed:
+            commandStatusMessage = nil
+        case .refused(let reason):
+            commandStatusMessage = "\(verb) refused (\(reason))"
+        case .notSent(let reason):
+            commandStatusMessage = "\(verb) not sent (\(reason))"
+        case .timedOut, .outcomeUnknown, .acceptedUnconfirmed:
+            // Codex P1: never leave stale green STOPPED after an unconfirmed command.
+            controlPort.rawStatus.recordingReported = false
+            var updated = telemetry
+            updated.recording = .unknown
+            telemetry = updated
+            commandStatusMessage = "UNKNOWN — Check camera body"
+            adapter.sessionDidChange()
+        }
+        return outcome
     }
 
     fileprivate func dispatchRecordFrame(
@@ -567,7 +696,6 @@ public final class DJIStationSession: CameraSessionController {
         onStage?(.sent)
     }
 
-    /// Mirrors OpenCine `DjiAppleControlExchange`'s single 300 ms UDP retransmit if no ACK arrives.
     private func scheduleSingleRetransmit(attemptID: UUID, generation myGen: Int) {
         retransmitTask?.cancel()
         retransmitTask = nil
@@ -611,7 +739,9 @@ public final class DJIStationSession: CameraSessionController {
 
     private func handleInboundFrame(_ frame: Duml.Frame, generation myGen: Int) {
         guard generation == myGen, datalink != nil else { return }
-        lastFrameReceivedAt = now()
+        let currentNow = now()
+        lastFrameReceivedAt = currentNow
+        receivedBytesSinceLastTick += frame.payload.count + 13
 
         // Match only genuine command replies for the in-flight record command's opcode and sequence.
         if frame.cmdSet == 0x02,
@@ -624,6 +754,8 @@ public final class DJIStationSession: CameraSessionController {
             retransmitTask = nil
             let reply = CameraReply.parse(frame.payload)
             let label = attempt.targetRecording ? "startRecording" : "stopRecording"
+            let rtt = elapsedMilliseconds(since: attempt.startedAt)
+            lastCommandRTTMs = rtt
             if reply.isSuccess {
                 attempt.acknowledged = true
                 activeRecordAttempt = attempt
@@ -647,6 +779,14 @@ public final class DJIStationSession: CameraSessionController {
         }
 
         if CameraStatusDecoder.apply(frame, to: &controlPort.rawStatus, model: resolvedModel) {
+            if frame.cmdSet == 0x02 && frame.cmdId == 0x80 && controlPort.rawStatus.recordingReported {
+                lastRecordingStatusAt = currentNow
+                if commandStatusMessage?.hasPrefix("Recording status stale") == true
+                    || commandStatusMessage?.hasPrefix("UNKNOWN") == true
+                {
+                    commandStatusMessage = nil
+                }
+            }
             // Skip display telemetry diffing on 20-50 Hz pure gimbal attitude heartbeats.
             if !(frame.cmdSet == 0x04 && frame.cmdId == 0x05) {
                 syncTelemetry(from: controlPort.rawStatus)
@@ -667,8 +807,7 @@ public final class DJIStationSession: CameraSessionController {
                 activeRecordAttempt = nil
                 attempt.onStage?(.confirmed)
             }
-            // Important: use `sessionDidChange()` for telemetry updates; `linkDidChange()` aborts
-            // every in-flight operation in OpenCine's `DJICameraSessionAdapter`.
+            // Use `sessionDidChange()` for telemetry updates (`linkDidChange()` aborts in-flight ops).
             adapter.sessionDidChange()
         }
     }
@@ -709,6 +848,9 @@ public final class DJIStationSession: CameraSessionController {
             let sep = tc.dropFrame == true ? ";" : ":"
             return String(format: "%02d:%02d:%02d%@%02d", tc.hours, tc.minutes, tc.seconds, sep, tc.frames)
         }
+        if formattedTimecode != timecode {
+            timecode = formattedTimecode
+        }
 
         let next = CameraTelemetry(
             recording: recording,
@@ -716,10 +858,8 @@ public final class DJIStationSession: CameraSessionController {
             isCharging: status.chargingReading,
             storageFreeMB: storageFree,
             storageTotalMB: storageTotal,
-            timecode: formattedTimecode,
             firmware: status.firmware ?? telemetry.firmware
         )
-        // Avoid firing @Observable updates when display state is unchanged.
         if next != telemetry {
             telemetry = next
         }
@@ -766,21 +906,26 @@ public final class DJIStationSession: CameraSessionController {
         }
     }
 
+    private func elapsedMilliseconds(since startedAt: MonotonicInstant) -> Int {
+        let elapsed = now() - startedAt
+        let ms = Int((Double(elapsed.components.seconds) * 1000.0)
+            + (Double(elapsed.components.attoseconds) / 1e15))
+        return max(0, ms)
+    }
+
     private func appendLog(
         command: String,
         stage: String,
         startedAt: MonotonicInstant,
         detail: String? = nil
     ) {
-        let elapsed = now() - startedAt
-        let ms = Int((Double(elapsed.components.seconds) * 1000.0)
-            + (Double(elapsed.components.attoseconds) / 1e15))
+        let ms = elapsedMilliseconds(since: startedAt)
         commandLog.insert(
             CommandTimingEntry(
                 timestamp: dateNow(),
                 command: command,
                 stage: stage,
-                elapsedMilliseconds: max(0, ms),
+                elapsedMilliseconds: ms,
                 detail: detail
             ),
             at: 0
@@ -788,6 +933,11 @@ public final class DJIStationSession: CameraSessionController {
         if commandLog.count > 40 {
             commandLog.removeLast(commandLog.count - 40)
         }
+        log("[\(ms)ms] \(command) -> \(stage) \(detail ?? "")")
+    }
+
+    private func log(_ message: String) {
+        logStore?.append("cam:\(camera.nickname)", message)
     }
 
     // MARK: - OpenCine DJIControlPort bridge

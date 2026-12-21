@@ -34,6 +34,19 @@ public struct DJICommissionResult: Equatable, Sendable {
     }
 }
 
+/// Raw datalink ingress counters for computing live Wi-Fi health and throughput.
+public struct DJIDatalinkMetrics: Equatable, Sendable {
+    public var receivedDatagrams: Int
+    public var receiveErrors: Int
+    public var lastDatagramAge: TimeInterval?
+
+    public init(receivedDatagrams: Int = 0, receiveErrors: Int = 0, lastDatagramAge: TimeInterval? = nil) {
+        self.receivedDatagrams = receivedDatagrams
+        self.receiveErrors = receiveErrors
+        self.lastDatagramAge = lastDatagramAge
+    }
+}
+
 /// Active datalink seam for one DJI camera on the station network.
 /// Implementations must NEVER send a stop-recording command inside `close()`.
 @MainActor
@@ -43,11 +56,10 @@ public protocol DJIDatalinkHandle: AnyObject {
     var isFlowHealthy: Bool { get }
     var isClosed: Bool { get }
 
-    /// Sends a DUML frame on the live UDP datalink and returns the stamped `dumlSeq`, or `nil`
-    /// if the write was skipped/rejected.
     @discardableResult
     func send(_ frame: Duml.Frame) -> UInt16?
     func send(_ frame: Duml.Frame, admission: DJICommandAdmission) -> UInt16?
+    func metricsSnapshot() -> DJIDatalinkMetrics
     func keepalive()
     func close()
 }
@@ -59,9 +71,6 @@ public protocol DJIStationTransport: AnyObject {
     func discoverCandidateHosts(excluding: Set<String>) async throws -> [String]
     func probeHost(_ host: String) async -> Bool
 
-    /// Opens a UDP datalink to `host`. When `expectedIdentity` is provided, verifies the camera's
-    /// `07/07` LAN identity before completing registration and throws `.identityMismatch` if a
-    /// different camera answered at `host`.
     func openDatalink(
         host: String,
         model: CameraModel,
