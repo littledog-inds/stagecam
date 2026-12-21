@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a Security Vulnerability (Private Advisory)
+    url: https://github.com/littledog-inds/stagecam/security/advisories/new
+    about: Privately disclose security vulnerabilities through GitHub Security Advisories (never open a public issue).
+  - name: Security Policy (SECURITY.md)
+    url: https://github.com/littledog-inds/stagecam/blob/main/SECURITY.md
+    about: Review supported versions, security scope, and responsible disclosure guidelines.
+  - name: Questions, Rigs & Router Profiles (GitHub Discussions)
+    url: https://github.com/littledog-inds/stagecam/discussions
+    about: Share camera setups, router configs, and multi-camera workflow questions.

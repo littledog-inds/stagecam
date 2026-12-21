@@ -1,0 +1,21 @@
+name: Link check
+
+on:
+  schedule:
+    - cron: '47 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  link-check:
+    uses: littledog-inds/.github/.github/workflows/link-check-reusable.yml@a5f29e7260aec6c11c5e598e0774c9f6d20d9e6f # main
+    with:
+      args: --config .lychee.toml --no-progress README.md CHANGELOG.md CONTRIBUTING.md PRIVACY.md ROADMAP.md SECURITY.md THIRD_PARTY_NOTICES.md 'docs/**/*.md'
+      fail: true
+      job_summary: true

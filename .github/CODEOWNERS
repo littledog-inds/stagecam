@@ -1,0 +1,11 @@
+# Default code owner for StageCam
+* @ariel-ookla-ride
+
+# High-trust supply-chain, signing, and dependency boundaries
+/.github/ @ariel-ookla-ride
+/.githooks/ @ariel-ookla-ride
+/Config/ @ariel-ookla-ride
+/scripts/ @ariel-ookla-ride
+/StageCamKit/Package.swift @ariel-ookla-ride
+/StageCamKit/Package.resolved @ariel-ookla-ride
+/StageCam.xcodeproj/ @ariel-ookla-ride

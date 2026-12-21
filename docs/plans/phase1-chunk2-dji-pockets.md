@@ -93,7 +93,7 @@ Config/Shared.xcconfig            Add INFOPLIST_KEY_NSBluetoothAlwaysUsageDescri
 5. Dark, low-brightness `ControllerView` on iPad supports configuring `SHOW` credentials, adding a DJI camera via BLE station join or manual IP, running explicit per-camera Start / Stop / Reconnect / Restore AP, and viewing live telemetry + command timing diagnostics.
 6. `scripts/check-pin.sh --strict`, `scripts/build.sh` (Debug Simulator + Release unsigned Device), and `scripts/test.sh` (macOS + iPad Simulator) all pass with zero warnings.
 7. Independent adversarial review completed and all in-scope findings fixed.
-8. Hardware verification (on Jim's iPad mini 5 + Mudi 7 `SHOW`): 1 Pocket → both Pockets (+ Osmo Nano) join/reconnect on `SHOW`, show telemetry, start/stop cleanly on physical camera bodies, and keep recording when the iPad disconnects.
+8. Hardware verification (on iPad mini 5 + 5 GHz show Wi-Fi): 1 Pocket → both Pockets (+ Osmo Nano) join/reconnect on show Wi-Fi, show telemetry, start/stop cleanly on physical camera bodies, and keep recording when the iPad disconnects.
 
 ## Out of scope (later chunks)
 

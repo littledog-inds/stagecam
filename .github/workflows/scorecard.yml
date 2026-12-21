@@ -1,0 +1,20 @@
+name: OpenSSF Scorecard
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '29 5 * * 1'
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  scorecard:
+    permissions:
+      contents: read
+      security-events: write
+    uses: littledog-inds/.github/.github/workflows/scorecard-reusable.yml@a5f29e7260aec6c11c5e598e0774c9f6d20d9e6f # main

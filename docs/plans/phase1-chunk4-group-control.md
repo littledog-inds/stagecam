@@ -10,7 +10,7 @@ Turn StageCam's verified 4-camera DJI foundation (Chunk 2) into a real show-time
 2. **Per-camera battery alerts, remaining record time, and drain-rate ETA** — surface camera `0x02/0x80` remaining record time (`recordRemainingSec`), voltage, observed battery drain-rate ETA (`%/min`), and configurable low-battery warning/critical alerts (visual + one-shot haptic).
 3. **Live firmware version & Current/Downlevel check** — send DJI DUML `GetVersion` (`0x00/0x00`) on datalink adopt, compare against a bundled per-model catalog (`FirmwareCatalog`), and flag if firmware changed since the camera's last 3 s capability test.
 4. **Preferences screen & keep-awake** — centralize Show Wi-Fi settings, battery alert thresholds & haptics, screen keep-awake (`isIdleTimerDisabled`), Woodstock layout mode (asymmetric editorial vs. symmetric 2×2), and `session.log` export.
-5. **Isolated stereo audio meters & Woodstock mosaic polish** — A12-safe isolated `AudioMeterBar` + asymmetric Woodstock split-screen layout matching Jim's editorial reference frames.
+5. **Isolated stereo audio meters & Woodstock mosaic polish** — A12-safe isolated `AudioMeterBar` + asymmetric Woodstock split-screen layout.
 
 ## Decisions
 
@@ -22,7 +22,7 @@ Turn StageCam's verified 4-camera DJI foundation (Chunk 2) into a real show-time
 | Battery ETA | Pure monotonic `BatteryDrainEstimator` requiring ≥ 2% drop over ≥ 60 s while discharging; `nil` while charging or insufficient data | Honest evidence-only estimate; never invents fake minutes right after connect. |
 | Low-battery alerts | Configurable warning (default 25%) and critical (default 15%) thresholds, suppressed while charging, one-shot haptic per threshold crossing per camera | Dark-auditorium-safe alerts without spamming haptics every telemetry tick. |
 | Firmware query & catalog | Send `0x00/0x00` `GetVersion` on `adoptDatalink`; compare dot-separated numeric versions against bundled `FirmwareCatalog` + compare against `camera.firmwareWhenTested` | Works 100% offline on venue show Wi-Fi; flags surprise firmware changes before a show. |
-| Preferences persistence | Stored inside `ShowKit.preferences` (`ControllerPreferences`) with custom `Decodable` defaults | Backwards-compatible with existing `show-kit.json` files on Jim's iPad (zero migration failure). |
+| Preferences persistence | Stored inside `ShowKit.preferences` (`ControllerPreferences`) with custom `Decodable` defaults | Backwards-compatible with existing `show-kit.json` files on device (zero migration failure). |
 
 ## Layout
 
@@ -66,7 +66,7 @@ MulticamKit/Tests/MulticamKitTests/
 4. `PreferencesView` consolidates Show Wi-Fi, battery warning/critical thresholds & haptics, keep-awake (`isIdleTimerDisabled`), Woodstock layout mode, and `session.log` export.
 5. `ControllerView` provides separate global Start All / confirmed Stop All bar, partial-failure summary, isolated `AudioMeterBar`, and asymmetric Woodstock mosaic layout.
 6. `scripts/check-pin.sh --strict`, `scripts/build.sh`, and `scripts/test.sh` pass with zero warnings and comprehensive unit tests.
-7. Independent adversarial review (Codex `gpt-6.3-astra` High) completed with all in-scope findings fixed, and live 4-camera Start All / Stop All verified on Jim's iPad mini 5.
+7. Independent adversarial review (Codex `gpt-6.3-astra` High) completed with all in-scope findings fixed, and live 4-camera Start All / Stop All verified on iPad mini 5.
 
 ## Review
 
@@ -85,5 +85,5 @@ Found **16 concrete findings** (2 blockers, 10 majors, 4 minors) — **all 16 fi
   - Protected active/recording sessions in `StageControllerStore.addCameraByCommissioning` from being re-commissioned over BLE (regression test added; `37/37` tests).
   - Added a single bounded retry on `restoreAccessPoint` after a 2 s BLE teardown settle to avoid `CBError 7` races if iOS takes > 1 s to close the first BLE link.
   - Corrected `README.md` Stop All partial-failure semantics, iPad-only controller role, and router client-isolation requirement.
-- **4-camera hardware sign-off:** Verified live on Jim's iPad mini 5 with Pocket 4 Pro, Pocket 3, Osmo Nano, and Osmo Action 6 — Pocket 3 auto-recovered via `0x07/0x48 00`, and both **Start All (4)** and **Stop All (4)** succeeded across all 4 cameras.
+- **4-camera hardware sign-off:** Verified live on iPad mini 5 with Pocket 4 Pro, Pocket 3, Osmo Nano, and Osmo Action 6 — Pocket 3 auto-recovered via `0x07/0x48 00`, and both **Start All (4)** and **Stop All (4)** succeeded across all 4 cameras.
 

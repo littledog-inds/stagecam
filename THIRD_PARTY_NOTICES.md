@@ -1,23 +1,31 @@
 # Third-party notices
 
-This app is private and not distributed. If it is ever distributed (TestFlight, App Store, or a
-build given to someone else), the licenses and NOTICE files below must ship inside the app, as
-Apache 2.0 section 4 and the MIT license require. Tracked in docs/future-work.md.
+StageCam is licensed under the MIT License (see [LICENSE](LICENSE)). Any binary distribution
+(TestFlight, App Store, or builds shared outside personal development devices) must ship the
+upstream licenses and NOTICE files listed below inside the app bundle, as Apache License 2.0
+section 4 and the MIT License require.
 
 ## OpenCine (linked as a Swift package)
 
 - Source: https://github.com/erik-sutton95/OpenCine
-- Pinned revision: `936570cc38416701be5669f7d33c838b574d478f` (see MulticamKit/Package.swift)
+- Pinned revision: `936570cc38416701be5669f7d33c838b574d478f` (see `StageCamKit/Package.swift`)
 - License: Apache License 2.0
 - Copyright 2026 Erik Sutton and OpenCine contributors
-- Its LICENSE, NOTICE and THIRD-PARTY-NOTICES.md are in the resolved package checkout
+- Upstream `LICENSE`, `NOTICE`, and `THIRD-PARTY-NOTICES.md` live in the resolved SwiftPM checkout
   (Xcode: Package Dependencies > OpenCine).
 
-Products linked: OpenCineCore, OpenCineMulticam, OpenCineDJI, OpenCineDJIApple (and their
-internal dependencies OpenCineMedia, OpenCineMotion, OpenCineCameraVocabulary).
+Linked products: `OpenCineCore`, `OpenCineMulticam`, `OpenCineDJI`, `OpenCineDJIApple` (plus their
+transitive dependencies `OpenCineMedia`, `OpenCineMotion`, and `OpenCineCameraVocabulary`).
 
-## Planned (not yet in the code)
+## Planned upstream references (not yet ported)
 
-- Multicam: Action Cam Remote (https://github.com/dstrat28/action-multicam-remote), MIT: the
-  GO 3S GPS Remote, X6 and DJI Action Bluetooth code is to be ported in Phase 1 chunk 4. Keep
-  its copyright line and license text with the ported files.
+- Multicam: Action Cam Remote (https://github.com/dstrat28/action-multicam-remote), MIT License:
+  planned reference for Insta360 GO 3S GPS Remote and additional Bluetooth camera drivers in
+  Phase 1a Chunk 3 and Phase 1b Chunk 8. Keep its copyright header and license notice with any
+  ported files.
+
+## Trademarks and non-affiliation
+
+StageCam is an independent open-source project and is not affiliated with, endorsed by, or
+sponsored by DJI, Insta360, Zoom, GL.iNet, or Apple. All product names, camera model names, and
+trademarks belong to their respective owners and are used solely to identify compatible hardware.

@@ -1,0 +1,30 @@
+name: Security Alerts Monitor
+
+on:
+  schedule:
+    - cron: '37 6 * * 1'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    # Always run from main: this job holds issues: write and an optional PAT.
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      issues: write
+      security-events: read
+      vulnerability-alerts: read
+    uses: littledog-inds/.github/.github/workflows/security-alerts-monitor-reusable.yml@a5f29e7260aec6c11c5e598e0774c9f6d20d9e6f # main
+    with:
+      helper_ref: 'a5f29e7260aec6c11c5e598e0774c9f6d20d9e6f'
+      default_branch: 'main'
+      issue_labels: 'type: chore,priority: P1,area: app'
+      issue_assignees: 'ariel-ookla-ride'
+    secrets:
+      SECURITY_ALERTS_TOKEN: ${{ secrets.SECURITY_ALERTS_TOKEN }}
