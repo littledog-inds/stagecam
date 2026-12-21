@@ -617,7 +617,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     @discardableResult
     public func applyPreset(_ preset: CameraPreset) async -> Bool {
         let startGen = generation
-        guard let handle = datalink, !handle.isClosed, handle.isFlowHealthy else {
+        guard hasHealthyDatalink else {
             lastError = "\(camera.nickname) is not connected."
             return false
         }
@@ -655,7 +655,6 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         )
         let formatOutcome = await sendSettingAndAwaitReply(
             formatFrame,
-            handle: handle,
             expectedGeneration: startGen
         )
         guard case .accepted = formatOutcome else {
@@ -669,7 +668,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         guard generation == startGen,
               !isTestingCapabilities,
               telemetry.recording.isConfirmedStopped,
-              !handle.isClosed
+              hasOpenDatalink
         else {
             lastError = "\(camera.nickname) state changed after format change; color profile skipped."
             return false
@@ -678,7 +677,6 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         let colorFrame = Commands.setColorMode(color, model: resolvedModel)
         let colorOutcome = await sendSettingAndAwaitReply(
             colorFrame,
-            handle: handle,
             expectedGeneration: startGen
         )
         guard case .accepted = colorOutcome else {
@@ -704,7 +702,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             lastError = "\(camera.nickname) does not allow remote zoom in its current mode."
             return false
         }
-        guard let handle = datalink, !handle.isClosed, handle.isFlowHealthy else {
+        guard hasHealthyDatalink else {
             lastError = "\(camera.nickname) is not connected."
             return false
         }
@@ -714,7 +712,6 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         let frame = Commands.setZoom(factor: clamped)
         let outcome = await sendSettingAndAwaitReply(
             frame,
-            handle: handle,
             expectedGeneration: startGen
         )
         guard case .accepted = outcome else {
@@ -737,6 +734,16 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         return true
     }
 
+    private var hasOpenDatalink: Bool {
+        guard let handle = datalink else { return false }
+        return !handle.isClosed
+    }
+
+    private var hasHealthyDatalink: Bool {
+        guard let handle = datalink else { return false }
+        return !handle.isClosed && handle.isFlowHealthy
+    }
+
     private enum SettingReplyOutcome {
         case accepted
         case refused(String)
@@ -755,40 +762,47 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
 
     private func sendSettingAndAwaitReply(
         _ frame: Duml.Frame,
-        handle: any DJIDatalinkHandle,
         expectedGeneration: Int,
         timeout: Duration = .seconds(2)
     ) async -> SettingReplyOutcome {
-        guard let seq = handle.send(frame) else { return .notSent }
+        guard generation == expectedGeneration,
+              let seq = datalink?.send(frame)
+        else { return .notSent }
+
         let key = PendingSettingKey(cmdId: frame.cmdId, seq: seq)
         awaitingSettingKeys.insert(key)
-        defer {
-            awaitingSettingKeys.remove(key)
-            receivedSettingReplies.removeValue(forKey: key)
-        }
         let deadline = now() + timeout
+        var result: SettingReplyOutcome = .timedOut
         while !Task.isCancelled {
-            guard generation == expectedGeneration, datalink != nil else { return .notSent }
+            guard generation == expectedGeneration, datalink != nil else {
+                result = .notSent
+                break
+            }
             if let reply = receivedSettingReplies.removeValue(forKey: key) {
-                return reply.isSuccess ? .accepted : .refused(reply.message)
+                result = reply.isSuccess ? .accepted : .refused(reply.message)
+                break
             }
             if now() >= deadline {
-                return .timedOut
+                result = .timedOut
+                break
             }
             do {
                 try await Task.sleep(for: .milliseconds(10))
             } catch {
-                return .timedOut
+                result = .timedOut
+                break
             }
         }
-        return .timedOut
+        awaitingSettingKeys.remove(key)
+        receivedSettingReplies.removeValue(forKey: key)
+        return result
     }
 
     /// Pocket 3 first-picture recovery: temporarily switches to an advertised alternate format and
     /// restores the camera's known recording format when no rendered picture has arrived yet.
     /// Holds `isCommandInFlight` across the entire cycle so Start All / presets cannot run while
     /// the camera is temporarily on the kick format, and refuses if the original format is unknown.
-    private func runPocket3FirstPicturePokeIfSafe(handle: any DJIDatalinkHandle, generation myGen: Int) async {
+    private func runPocket3FirstPicturePokeIfSafe(generation myGen: Int) async {
         guard resolvedModel.needsFirstPictureFormatPoke,
               !didFirstPictureFormatPoke,
               !liveVideo.hasRenderedPicture,
@@ -796,7 +810,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
               !isCommandInFlight,
               !isTestingCapabilities,
               generation == myGen,
-              !handle.isClosed
+              hasOpenDatalink
         else { return }
 
         // Require a known reported recording format so opening Woodstock can never silently
@@ -829,7 +843,6 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         let mode = controlPort.currentShootingMode ?? .video
         let kickOutcome = await sendSettingAndAwaitReply(
             Commands.setVideoFormat(kick, shootingMode: mode),
-            handle: handle,
             expectedGeneration: myGen
         )
         guard case .accepted = kickOutcome else {
@@ -842,14 +855,13 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         try? await sleep(settleDuration)
 
         guard generation == myGen,
-              !handle.isClosed,
+              hasOpenDatalink,
               telemetry.recording.isConfirmedStopped,
               !isTestingCapabilities
         else { return }
 
         let restoreOutcome = await sendSettingAndAwaitReply(
             Commands.setVideoFormat(original, shootingMode: mode),
-            handle: handle,
             expectedGeneration: myGen
         )
         guard case .accepted = restoreOutcome else {
@@ -859,8 +871,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             return
         }
         try? await sleep(settleDuration)
-        guard generation == myGen, !handle.isClosed else { return }
-        handle.startLiveView(model: resolvedModel)
+        guard generation == myGen, let liveHandle = datalink, !liveHandle.isClosed else { return }
+        liveHandle.startLiveView(model: resolvedModel)
         log("livePreview Pocket 3 format restored (\(original.chipLabel)) + liveView re-enabled")
     }
 
@@ -988,7 +1000,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                         handle.recoverStalledLiveView(model: self.resolvedModel)
                         self.log("livePreview stall recovery (reRegister + enable) sent")
                         if self.resolvedModel.needsFirstPictureFormatPoke && !self.liveVideo.hasRenderedPicture {
-                            await self.runPocket3FirstPicturePokeIfSafe(handle: handle, generation: myGen)
+                            await self.runPocket3FirstPicturePokeIfSafe(generation: myGen)
                         }
                     }
                 }

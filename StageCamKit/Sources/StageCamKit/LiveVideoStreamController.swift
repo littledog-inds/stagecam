@@ -207,24 +207,41 @@ public final class LiveVideoStreamController {
     @ObservationIgnored private var didNotifyFirstPicture = false
 
     #if canImport(AVFoundation) && canImport(CoreMedia)
-    @ObservationIgnored public let displayLayer: AVSampleBufferDisplayLayer = {
-        let layer = AVSampleBufferDisplayLayer()
-        layer.videoGravity = .resizeAspectFill
-        return layer
-    }()
+    @ObservationIgnored private var _displayLayer: AVSampleBufferDisplayLayer?
+    /// Lazily created `AVSampleBufferDisplayLayer` so cameras that never open Woodstock preview
+    /// (and non-preview unit tests) do not allocate CoreAnimation/AVFoundation decode layers.
+    public var displayLayer: AVSampleBufferDisplayLayer {
+        ensureDisplayLayer()
+    }
     @ObservationIgnored private var formatDescription: CMVideoFormatDescription?
     @ObservationIgnored private var activeParameterSets: LiveVideoFrameParser.ParameterSets?
     @ObservationIgnored nonisolated(unsafe) private var notificationTokens: [NSObjectProtocol] = []
     #endif
 
-    public init() {
+    public init() {}
+
+    deinit {
         #if canImport(AVFoundation) && canImport(CoreMedia)
+        for token in notificationTokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+        #endif
+    }
+
+    #if canImport(AVFoundation) && canImport(CoreMedia)
+    private func ensureDisplayLayer() -> AVSampleBufferDisplayLayer {
+        if let existing = _displayLayer {
+            return existing
+        }
+        let layer = AVSampleBufferDisplayLayer()
+        layer.videoGravity = .resizeAspectFill
+        _displayLayer = layer
         let center = NotificationCenter.default
         var tokens: [NSObjectProtocol] = []
         if #available(macOS 14.4, iOS 17.4, *) {
             let readyToken = center.addObserver(
                 forName: .AVSampleBufferDisplayLayerReadyForDisplayDidChange,
-                object: displayLayer,
+                object: layer,
                 queue: .main
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
@@ -235,7 +252,7 @@ public final class LiveVideoStreamController {
         }
         let failedToken = center.addObserver(
             forName: .AVSampleBufferDisplayLayerFailedToDecode,
-            object: displayLayer,
+            object: layer,
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
@@ -244,16 +261,9 @@ public final class LiveVideoStreamController {
         }
         tokens.append(failedToken)
         notificationTokens = tokens
-        #endif
+        return layer
     }
-
-    deinit {
-        #if canImport(AVFoundation) && canImport(CoreMedia)
-        for token in notificationTokens {
-            NotificationCenter.default.removeObserver(token)
-        }
-        #endif
-    }
+    #endif
 
     public func activate() {
         active = true
@@ -280,7 +290,7 @@ public final class LiveVideoStreamController {
         #if canImport(AVFoundation) && canImport(CoreMedia)
         formatDescription = nil
         activeParameterSets = nil
-        displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: true)
+        _displayLayer?.sampleBufferRenderer.flush(removingDisplayedImage: true)
         #endif
     }
 
@@ -294,7 +304,7 @@ public final class LiveVideoStreamController {
                 state = .pausedForThermal
             }
             #if canImport(AVFoundation) && canImport(CoreMedia)
-            displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: false)
+            _displayLayer?.sampleBufferRenderer.flush(removingDisplayedImage: false)
             #endif
         } else if active && state == .pausedForThermal {
             parser.resetForDiscontinuity()
@@ -311,7 +321,7 @@ public final class LiveVideoStreamController {
     public func noteDiscontinuity() {
         parser.resetForDiscontinuity()
         #if canImport(AVFoundation) && canImport(CoreMedia)
-        displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: false)
+        _displayLayer?.sampleBufferRenderer.flush(removingDisplayedImage: false)
         #endif
         if active && policy.decodeEnabled {
             state = .waitingForKeyframe
@@ -343,7 +353,7 @@ public final class LiveVideoStreamController {
         decodedFrames = 0
         droppedFrames += 1
         #if canImport(AVFoundation) && canImport(CoreMedia)
-        displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: false)
+        _displayLayer?.sampleBufferRenderer.flush(removingDisplayedImage: false)
         #endif
         if active && policy.decodeEnabled {
             state = .stalled
