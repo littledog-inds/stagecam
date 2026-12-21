@@ -1,9 +1,9 @@
-import MulticamKit
+import StageCamKit
 import SwiftUI
 import UIKit
 
 @main
-struct MulticamApp: App {
+struct StageCamApp: App {
     private let role: DeviceRole
     @State private var controllerStore: StageControllerStore?
     #if DEBUG

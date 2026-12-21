@@ -1,5 +1,5 @@
 import Testing
-@testable import MulticamKit
+@testable import StageCamKit
 
 @Suite("Skeleton")
 struct SkeletonTests {

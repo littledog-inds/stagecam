@@ -47,12 +47,12 @@ fi
 echo "== Building Debug app for simulator ($udid)"
 trap 'xcrun simctl status_bar "$udid" clear >/dev/null 2>&1 || true' EXIT
 
-xcodebuild -project Multicam.xcodeproj -scheme Multicam -configuration Debug \
+xcodebuild -project StageCam.xcodeproj -scheme StageCam -configuration Debug \
   -destination "id=$udid" -quiet build
 
-target_build_dir=$(xcodebuild -project Multicam.xcodeproj -scheme Multicam -configuration Debug \
+target_build_dir=$(xcodebuild -project StageCam.xcodeproj -scheme StageCam -configuration Debug \
   -destination "id=$udid" -showBuildSettings | awk -F ' = ' '/ TARGET_BUILD_DIR = / { print $2; exit }')
-app_path="$target_build_dir/Multicam.app"
+app_path="$target_build_dir/StageCam.app"
 bundle_id=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$app_path/Info.plist")
 
 echo "== Booting simulator and installing $bundle_id"

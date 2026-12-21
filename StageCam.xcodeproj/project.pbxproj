@@ -7,15 +7,15 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
-		4D1C0A0000000000000000A1 /* MulticamKit in Frameworks */ = {isa = PBXBuildFile; productRef = 4D1C0A0000000000000000B1 /* MulticamKit */; };
+		4D1C0A0000000000000000A1 /* StageCamKit in Frameworks */ = {isa = PBXBuildFile; productRef = 4D1C0A0000000000000000B1 /* StageCamKit */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
-		4D1C0A0000000000000000C1 /* Multicam.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Multicam.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		4D1C0A0000000000000000C1 /* StageCam.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = StageCam.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		4D1C0A0000000000000000C2 /* Shared.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Shared.xcconfig; sourceTree = "<group>"; };
 		4D1C0A0000000000000000C3 /* Debug.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Debug.xcconfig; sourceTree = "<group>"; };
 		4D1C0A0000000000000000C4 /* Release.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Release.xcconfig; sourceTree = "<group>"; };
-		4D1C0A0000000000000000C5 /* MulticamKit */ = {isa = PBXFileReference; lastKnownFileType = wrapper; path = MulticamKit; sourceTree = "<group>"; };
+		4D1C0A0000000000000000C5 /* StageCamKit */ = {isa = PBXFileReference; lastKnownFileType = wrapper; path = StageCamKit; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
@@ -31,7 +31,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				4D1C0A0000000000000000A1 /* MulticamKit in Frameworks */,
+				4D1C0A0000000000000000A1 /* StageCamKit in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -43,7 +43,7 @@
 			children = (
 				4D1C0A0000000000000000D1 /* App */,
 				4D1C0A0000000000000000F3 /* Config */,
-				4D1C0A0000000000000000C5 /* MulticamKit */,
+				4D1C0A0000000000000000C5 /* StageCamKit */,
 				4D1C0A0000000000000000F2 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -51,7 +51,7 @@
 		4D1C0A0000000000000000F2 /* Products */ = {
 			isa = PBXGroup;
 			children = (
-				4D1C0A0000000000000000C1 /* Multicam.app */,
+				4D1C0A0000000000000000C1 /* StageCam.app */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -69,9 +69,9 @@
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
-		4D1C0A000000000000000101 /* Multicam */ = {
+		4D1C0A000000000000000101 /* StageCam */ = {
 			isa = PBXNativeTarget;
-			buildConfigurationList = 4D1C0A000000000000000302 /* Build configuration list for PBXNativeTarget "Multicam" */;
+			buildConfigurationList = 4D1C0A000000000000000302 /* Build configuration list for PBXNativeTarget "StageCam" */;
 			buildPhases = (
 				4D1C0A000000000000000201 /* Sources */,
 				4D1C0A0000000000000000E1 /* Frameworks */,
@@ -84,12 +84,12 @@
 			fileSystemSynchronizedGroups = (
 				4D1C0A0000000000000000D1 /* App */,
 			);
-			name = Multicam;
+			name = StageCam;
 			packageProductDependencies = (
-				4D1C0A0000000000000000B1 /* MulticamKit */,
+				4D1C0A0000000000000000B1 /* StageCamKit */,
 			);
-			productName = Multicam;
-			productReference = 4D1C0A0000000000000000C1 /* Multicam.app */;
+			productName = StageCam;
+			productReference = 4D1C0A0000000000000000C1 /* StageCam.app */;
 			productType = "com.apple.product-type.application";
 		};
 /* End PBXNativeTarget section */
@@ -107,7 +107,7 @@
 					};
 				};
 			};
-			buildConfigurationList = 4D1C0A000000000000000301 /* Build configuration list for PBXProject "Multicam" */;
+			buildConfigurationList = 4D1C0A000000000000000301 /* Build configuration list for PBXProject "StageCam" */;
 			developmentRegion = en;
 			hasScannedForEncodings = 0;
 			knownRegions = (
@@ -121,7 +121,7 @@
 			projectDirPath = "";
 			projectRoot = "";
 			targets = (
-				4D1C0A000000000000000101 /* Multicam */,
+				4D1C0A000000000000000101 /* StageCam */,
 			);
 		};
 /* End PBXProject section */
@@ -176,7 +176,7 @@
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
-		4D1C0A000000000000000301 /* Build configuration list for PBXProject "Multicam" */ = {
+		4D1C0A000000000000000301 /* Build configuration list for PBXProject "StageCam" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
 				4D1C0A000000000000000311 /* Debug */,
@@ -185,7 +185,7 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};
-		4D1C0A000000000000000302 /* Build configuration list for PBXNativeTarget "Multicam" */ = {
+		4D1C0A000000000000000302 /* Build configuration list for PBXNativeTarget "StageCam" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
 				4D1C0A000000000000000321 /* Debug */,
@@ -197,9 +197,9 @@
 /* End XCConfigurationList section */
 
 /* Begin XCSwiftPackageProductDependency section */
-		4D1C0A0000000000000000B1 /* MulticamKit */ = {
+		4D1C0A0000000000000000B1 /* StageCamKit */ = {
 			isa = XCSwiftPackageProductDependency;
-			productName = MulticamKit;
+			productName = StageCamKit;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

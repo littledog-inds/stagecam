@@ -1,8 +1,8 @@
 # StageCam
 
-StageCam (repository `multicam`) is a universal iPad and iPhone app for running multi-camera recital shoots from a single iPad. It controls multiple DJI cameras over a dedicated 5 GHz Wi-Fi network, handles Bluetooth Wi-Fi onboarding and re-join after power cycles, and tracks battery health, firmware versions, link speed, and recording state in a dark auditorium interface.
+StageCam is a universal iPad and iPhone app for controlling multiple cameras from different vendors on one screen. Setting up, configuring, and monitoring three or four cameras while switching between separate vendor apps breaks down during live shoots. StageCam brings Bluetooth Wi-Fi onboarding, battery and firmware telemetry, simultaneous multi-angle layout, and coordinated recording into one dark-auditorium interface.
 
-The app wraps a pinned revision of [OpenCine](https://github.com/erik-sutton95/OpenCine) inside a brand-neutral Swift 6 package (`MulticamKit`), keeping camera drivers separate from the SwiftUI interface and recording safety rules. A Mac post-production sync and local editing pipeline (100% on-device, never uploading footage to cloud APIs) is planned for Phase 2.
+The app wraps a pinned revision of [OpenCine](https://github.com/erik-sutton95/OpenCine) inside a brand-neutral Swift 6 package (`StageCamKit`), keeping camera drivers separate from the SwiftUI interface and recording safety rules so DJI, Insta360, iPhone, and future camera drivers share the same controls. A Mac post-production sync and local editing pipeline (100% on-device, never uploading footage to cloud APIs) is planned for Phase 2.
 
 ## Screenshots
 
@@ -72,7 +72,7 @@ StageCam writes structured connection, group-control, and recovery events to a r
 
 ## Safety guarantees
 
-StageCam enforces five rules across `MulticamKit` and `App`:
+StageCam enforces five rules across `StageCamKit` and `App`:
 
 1. Never stop recording on disconnect. Wi-Fi drops, app backgrounding, controller crashes, and relaunches leave every rolling camera recording locally to its card.
 2. Unknown state stays unknown. If StageCam loses contact with a camera, it marks the recording state as unknown instead of guessing idle or recording.
@@ -92,13 +92,13 @@ StageCam enforces five rules across `MulticamKit` and `App`:
 Clone the repository and run the full build and test suite on your Mac:
 
 ```sh
-git clone https://github.com/littledog-inds/multicam.git
-cd multicam
+git clone https://github.com/littledog-inds/stagecam.git
+cd stagecam
 scripts/build.sh
 scripts/test.sh
 ```
 
-`scripts/build.sh` resolves Swift packages, verifies the pinned OpenCine commit (`936570cc38416701be5669f7d33c838b574d478f`), builds Debug for the iOS Simulator, and builds an unsigned Release binary for `arm64` iOS devices. `scripts/test.sh` runs the `MulticamKit` Swift Testing suite (37 tests across 3 suites) on macOS and on the newest available iPad simulator running iOS 26 or later.
+`scripts/build.sh` resolves Swift packages, verifies the pinned OpenCine commit (`936570cc38416701be5669f7d33c838b574d478f`), builds Debug for the iOS Simulator, and builds an unsigned Release binary for `arm64` iOS devices. `scripts/test.sh` runs the `StageCamKit` Swift Testing suite (37 tests across 3 suites) on macOS and on the newest available iPad simulator running iOS 26 or later.
 
 ### Running on a physical iPad or iPhone
 
@@ -115,9 +115,9 @@ DEVELOPMENT_TEAM = ABCDE12345
 BUNDLE_ID_PREFIX = com.yourname
 ```
 
-3. Open `Multicam.xcodeproj`, choose your iPad or iPhone target, and click Run.
+3. Open `StageCam.xcodeproj`, choose your iPad or iPhone target, and click Run.
 
-Do not pick a team in Xcode's Signing & Capabilities pane. That writes your Team ID directly into `Multicam.xcodeproj/project.pbxproj`, and `scripts/check-pin.sh` will reject the build until you revert it.
+Do not pick a team in Xcode's Signing & Capabilities pane. That writes your Team ID directly into `StageCam.xcodeproj/project.pbxproj`, and `scripts/check-pin.sh` will reject the build until you revert it.
 
 ### Optional GL.iNet Mudi 7 router setup
 
@@ -139,25 +139,25 @@ The script never stores passwords on disk or passes them on the command line.
 ## Repository layout
 
 ```text
-App/                     Thin SwiftUI shell (ControllerView, PreferencesView, MulticamApp)
-MulticamKit/             Local Swift 6 package with all camera, group-control, and store logic
-  Sources/MulticamKit/   Brand-neutral CameraSessionController seam, DJI station transport,
+App/                     Thin SwiftUI shell (ControllerView, PreferencesView, StageCamApp)
+StageCamKit/             Local Swift 6 package with all camera, group-control, and store logic
+  Sources/StageCamKit/   Brand-neutral CameraSessionController seam, DJI station transport,
                          GroupRecordCoordinator, BatteryDrainEstimator, FirmwareCatalog,
                          ShowKitStore, SessionLogStore, StageControllerStore
-  Tests/MulticamKitTests/ Swift Testing suites (37 tests; runs on macOS and iPad Simulator)
+  Tests/StageCamKitTests/ Swift Testing suites (37 tests; runs on macOS and iPad Simulator)
 Config/                  Shared, Debug, Release, and gitignored Local xcconfig files
-Multicam.xcodeproj/      Universal iOS/iPadOS 26 Xcode project (display name: StageCam)
+StageCam.xcodeproj/      Universal iOS/iPadOS 26 Xcode project
 scripts/                 Pin verification, build, test, screenshot, and Mudi 7 scripts
 docs/                    Design doc, development workflow, chunk plans, screenshots, and future work
 ```
 
-`App/` stays intentionally thin so business logic, transport state machines, and group-control safety checks can be unit-tested in `MulticamKit` without UI dependencies.
+`App/` stays intentionally thin so business logic, transport state machines, and group-control safety checks can be unit-tested in `StageCamKit` without UI dependencies.
 
 ## Scripts and CI
 
 | Command | Purpose |
 |---|---|
-| `scripts/check-pin.sh --strict` | Verifies that `MulticamKit/Package.swift`, `OpenCinePin.swift`, and both `Package.resolved` files agree on the exact OpenCine commit, and checks that no Team ID leaked into `project.pbxproj`. |
+| `scripts/check-pin.sh --strict` | Verifies that `StageCamKit/Package.swift`, `OpenCinePin.swift`, and both `Package.resolved` files agree on the exact OpenCine commit, and checks that no Team ID leaked into `project.pbxproj`. |
 | `scripts/build.sh` | Runs package resolution, strict pin check, Simulator Debug build, and unsigned Device Release build. |
 | `scripts/test.sh` | Runs `check-pin.sh`, macOS host `swift test`, and iPad Simulator `xcodebuild test`. |
 | `scripts/configure-mudi7.sh` | Audits or applies a 5 GHz show Wi-Fi profile on a GL.iNet Mudi 7 over SSH. |

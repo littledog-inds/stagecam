@@ -1,4 +1,4 @@
-import MulticamKit
+import StageCamKit
 import SwiftUI
 #if canImport(UIKit)
 import UIKit

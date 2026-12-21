@@ -5,7 +5,7 @@
 ._*
 
 # Xcode — ignore user state only. Shared project data stays tracked, including
-# Multicam.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved (the OpenCine
+# StageCam.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved (the OpenCine
 # pin record). Don't reintroduce `*.xcodeproj/*`: git can't re-include files under it.
 xcuserdata/
 *.xcuserstate

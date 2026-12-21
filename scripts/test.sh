@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs MulticamKit's tests on the Mac host (swift test) and on an iPad simulator (xcodebuild test).
+# Runs StageCamKit's tests on the Mac host (swift test) and on an iPad simulator (xcodebuild test).
 #   scripts/test.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.."
 bash scripts/check-pin.sh
 
 echo "== swift test (macOS host)"
-(cd MulticamKit && swift test)
+(cd StageCamKit && swift test)
 
 echo "== xcodebuild test (iPad simulator, iOS 26 or later)"
 # Newest available iPad on an iOS runtime >= 26 (the deployment target), preferring an already-booted
@@ -34,9 +34,9 @@ if [[ -z "$udid" ]]; then
   echo "or install an iOS simulator runtime in Xcode > Settings > Components." >&2
   exit 1
 fi
-sim_log=$(mktemp "${TMPDIR:-/tmp}/multicam-sim-test.XXXXXX")
+sim_log=$(mktemp "${TMPDIR:-/tmp}/stagecam-sim-test.XXXXXX")
 trap 'rm -f "$sim_log"' EXIT
-if ! xcodebuild -project Multicam.xcodeproj -scheme Multicam -destination "id=$udid" test >"$sim_log" 2>&1; then
+if ! xcodebuild -project StageCam.xcodeproj -scheme StageCam -destination "id=$udid" test >"$sim_log" 2>&1; then
   tail -n 60 "$sim_log" >&2
   exit 1
 fi
