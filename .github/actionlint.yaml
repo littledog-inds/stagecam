@@ -1,0 +1,6 @@
+# actionlint does not yet know this GITHUB_TOKEN permission scope. Keep the
+# ignore scoped to the single file and message that needs it.
+paths:
+  .github/workflows/security-alerts-monitor.yml:
+    ignore:
+      - 'unknown permission scope "vulnerability-alerts"'

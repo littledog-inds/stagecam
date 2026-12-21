@@ -167,16 +167,24 @@ GitHub Actions (`.github/workflows/ci.yml`) runs `scripts/check-pin.sh --strict`
 
 ## Documentation
 
+- [Roadmap](ROADMAP.md): milestone plan from `v0.1.0` through Phase 2 post-production.
+- [Changelog](CHANGELOG.md): versioned release notes and upgrade highlights.
+- [Contributing](CONTRIBUTING.md): local setup, safety rules, and pull request checklist.
+- [Security policy](SECURITY.md): private vulnerability reporting and credential boundaries.
+- [Privacy](PRIVACY.md): local-only data storage, Keychain policy, and how to wipe app data.
+- [Code of Conduct](CODE_OF_CONDUCT.md): community participation standards.
 - [Design document](docs/design.md): architecture, camera matrix, timecode and audio plan, proof-test checklist, and phased roadmap.
 - [Development guide](docs/development.md): chunk workflow, OpenCine pin policy, build commands, and GitHub conventions.
 - [Build plan status](docs/plans/README.md): phase gates and links to individual chunk plans.
-- [Project notes](docs/project-notes.md): show requirements, hardware inventory, and live test logs.
+- [Project notes](docs/project-notes.md): hardware notes, router tips, and live test logs.
 - [Future work](docs/future-work.md): tracked backlog items outside the current chunk.
 - [Reference repositories](docs/reference-repos.md): upstream projects studied for camera protocols.
-- [Third-party notices](THIRD_PARTY_NOTICES.md): upstream license and attribution notes.
+- [Third-party notices](THIRD_PARTY_NOTICES.md): upstream license, attribution, and trademark notes.
 
-## Licensing and third-party code
+## License and third-party code
 
-This repository is private and currently has no distribution license. StageCam links [OpenCine](https://github.com/erik-sutton95/OpenCine) (Apache License 2.0) at pinned commit `936570cc38416701be5669f7d33c838b574d478f`. If StageCam is ever distributed outside personal devices, the Apache 2.0 license and NOTICE files listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) must ship inside the app bundle.
+StageCam is released under the [MIT License](LICENSE). It links [OpenCine](https://github.com/erik-sutton95/OpenCine) (Apache License 2.0) at pinned commit `936570cc38416701be5669f7d33c838b574d478f`; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for attribution requirements when distributing binaries.
+
+StageCam is an independent open-source project and is not affiliated with, endorsed by, or sponsored by DJI, Insta360, Zoom, GL.iNet, or Apple. All product names and trademarks belong to their respective owners.
 
 Last reviewed: 2026-12-21

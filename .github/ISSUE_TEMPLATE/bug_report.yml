@@ -1,0 +1,75 @@
+name: Bug report
+description: Report a crash, camera connection problem, or unexpected behavior in StageCam
+title: "bug: "
+labels: ["type: bug"]
+
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug in **StageCam**!
+        - **Never paste Wi-Fi passwords, Apple Team IDs, or private credentials.**
+        - For security vulnerabilities, report privately via [GitHub Security Advisories](https://github.com/littledog-inds/stagecam/security/advisories/new) instead of opening a public issue.
+
+  - type: input
+    id: stagecam-version
+    attributes:
+      label: StageCam version or commit SHA
+      placeholder: e.g. 0.1.0 or commit SHA
+    validations:
+      required: true
+
+  - type: input
+    id: device-os
+    attributes:
+      label: Controller device and iPadOS / iOS version
+      placeholder: e.g. iPad mini 5 (iPadOS 26.7)
+    validations:
+      required: true
+
+  - type: input
+    id: cameras
+    attributes:
+      label: Camera model(s) and firmware version(s)
+      description: List the camera models involved and the firmware shown on each tile (if connected).
+      placeholder: e.g. DJI Osmo Pocket 3 (01.06.10.04), Osmo Action 6 (01.06.01.37)
+    validations:
+      required: true
+
+  - type: input
+    id: network
+    attributes:
+      label: Show Wi-Fi router and band/channel (if applicable)
+      placeholder: e.g. GL.iNet Mudi 7, 5 GHz channel 149, WPA2, client isolation off
+    validations:
+      required: false
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce & expected vs. actual behavior
+      placeholder: |
+        1. ...
+        2. Expected: ...
+        3. Actual: ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: session-log
+    attributes:
+      label: Relevant session.log excerpt (optional)
+      description: Export `session.log` from Preferences > Share session.log and paste the relevant lines. Double-check that no private info is included.
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: safety-check
+    attributes:
+      label: Pre-submission check
+      options:
+        - label: I confirmed this report does not contain Wi-Fi passwords, Apple Team IDs, or private credentials.
+          required: true
+        - label: I confirmed this is not a security vulnerability (security issues go to Security Advisories).
+          required: true

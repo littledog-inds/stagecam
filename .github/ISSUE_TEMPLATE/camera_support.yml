@@ -1,0 +1,54 @@
+name: Camera compatibility request
+description: Request support for a new camera brand/model or report hardware test results
+title: "driver: "
+labels: ["type: feature", "area: drivers"]
+
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form to request a new camera model/brand or share real-hardware test results for an existing driver.
+
+  - type: input
+    id: camera-model
+    attributes:
+      label: Camera brand and exact model
+      placeholder: e.g. Insta360 GO 3S, DJI Osmo Action 5 Pro, Zoom Q8n-4K (BTA-1)
+    validations:
+      required: true
+
+  - type: input
+    id: firmware
+    attributes:
+      label: Firmware version
+      placeholder: e.g. 1.3.20
+    validations:
+      required: false
+
+  - type: dropdown
+    id: transport
+    attributes:
+      label: Wireless control transport
+      options:
+        - Wi-Fi station mode + Bluetooth onboarding
+        - Bluetooth Low Energy (BLE) only
+        - Wi-Fi AP mode only
+        - Unknown / needs research
+    validations:
+      required: true
+
+  - type: textarea
+    id: protocols
+    attributes:
+      label: Known open-source protocols or references (optional)
+      description: Links to open-source repos, protocol docs, or BLE GATT captures (never attach proprietary/NDA vendor SDKs).
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: hardware-testing
+    attributes:
+      label: Hardware testing
+      options:
+        - label: I own this camera and can help test development builds on real hardware.
+          required: false

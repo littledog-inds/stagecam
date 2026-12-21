@@ -1,0 +1,21 @@
+name: Dependency Review
+
+on:
+  pull_request:
+  merge_group:
+    types: [checks_requested]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  review:
+    permissions:
+      contents: read
+    uses: littledog-inds/.github/.github/workflows/dependency-review-reusable.yml@a5f29e7260aec6c11c5e598e0774c9f6d20d9e6f # main
+    with:
+      fail_on_severity: moderate
+      forbid_runtime_deps: false

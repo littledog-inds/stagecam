@@ -1,0 +1,29 @@
+changelog:
+  exclude:
+    labels:
+      - ignore-for-release
+      - 'outcome: duplicate'
+      - 'outcome: negative result'
+      - 'outcome: wontfix'
+    authors:
+      - dependabot[bot]
+      - renovate[bot]
+  categories:
+    - title: Features & Enhancements
+      labels:
+        - 'type: feature'
+    - title: Bug Fixes
+      labels:
+        - 'type: bug'
+    - title: Camera Drivers & Protocols
+      labels:
+        - 'area: drivers'
+    - title: Documentation
+      labels:
+        - 'type: docs'
+    - title: Maintenance & Tooling
+      labels:
+        - 'type: chore'
+    - title: Other Changes
+      labels:
+        - '*'

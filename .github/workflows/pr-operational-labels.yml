@@ -1,0 +1,48 @@
+name: PR Operational Labels
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
+  # Fork PRs have a read-only pull_request token; SHA-pinned reusable helper never checks out PR code.
+  pull_request_target: # zizmor: ignore[dangerous-triggers] fork labels only; SHA-pinned reusable helper never checks out PR code
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
+  workflow_run: # zizmor: ignore[dangerous-triggers] uses event metadata only; never consumes artifacts or head code
+    workflows: [iOS Build & Test, CodeQL, Dependency Review]
+    types: [completed]
+  push:
+    branches: [main]
+  schedule:
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  sync:
+    if: >-
+      (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+      (github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.full_name != github.repository) &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'dynamic')
+    concurrency:
+      group: >-
+        label-sync-${{ format('{0}:{1}:{2}',
+          github.event.pull_request.head.repo.id || github.event.workflow_run.head_repository.id || format('run-{0}', github.run_id),
+          github.event.pull_request.head.ref || github.event.workflow_run.head_branch,
+          github.event.pull_request.base.ref || github.event.workflow_run.pull_requests[0].base.ref || 'main') }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      checks: read
+      statuses: read
+      security-events: read
+      pull-requests: write
+    uses: littledog-inds/.github/.github/workflows/pr-operational-labels-reusable.yml@a5f29e7260aec6c11c5e598e0774c9f6d20d9e6f # main
+    with:
+      helper_ref: 'a5f29e7260aec6c11c5e598e0774c9f6d20d9e6f'
+      pr_number: ${{ format('{0}', github.event.pull_request.number || github.event.workflow_run.pull_requests[0].number || '') }}
+      head_sha: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.pull_requests[0].number == null && github.event.workflow_run.head_sha || '' }}
+      mode: ${{ github.event_name == 'push' && 'push' || ((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'sweep' || 'pr') }}
+      base_branch: 'main'

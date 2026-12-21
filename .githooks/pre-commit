@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# StageCam pre-commit hook:
+# 1. Enforces OpenCine SHA pin + zero tracked DEVELOPMENT_TEAM leaks (scripts/check-pin.sh --strict)
+# 2. Blocks accidentally staged private configs (Config/Local.xcconfig, AGENTS.md, CLAUDE.md, .claude/)
+# 3. Runs gitleaks against staged changes when gitleaks is installed (set SKIP_GITLEAKS=1 to bypass)
+set -euo pipefail
+
+repo_root=$(git rev-parse --show-toplevel)
+cd "$repo_root"
+
+# Guard against private local configs and agentic context files
+forbidden=$(git diff --cached --name-only | grep -E '^(Config/Local\.xcconfig|AGENTS\.md|CLAUDE\.md|\.claude/|memory-bank/|docs/superpowers/)' || true)
+if [[ -n "$forbidden" ]]; then
+  echo "[pre-commit] Refusing to commit local-only / private files:" >&2
+  echo "$forbidden" >&2
+  exit 1
+fi
+
+# Enforce OpenCine commit pin and signing hygiene
+bash scripts/check-pin.sh --strict
+
+# Scan staged diff for secrets when gitleaks is available
+if [[ "${SKIP_GITLEAKS:-0}" == "1" ]]; then
+  echo "[pre-commit] Skipping gitleaks (SKIP_GITLEAKS=1)."
+  exit 0
+fi
+
+if command -v gitleaks >/dev/null 2>&1; then
+  gitleaks protect --staged --redact --config .gitleaks.toml
+fi

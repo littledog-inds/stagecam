@@ -1,0 +1,58 @@
+name: Daily Milestone Rebalancer
+
+on:
+  schedule:
+    - cron: '17 9 * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Run mode (proposal opens/updates rolling issue; apply mutates milestones)
+        type: choice
+        options:
+          - proposal
+          - apply
+        default: proposal
+      dry_run:
+        description: Read-only dry run (no GitHub mutations)
+        type: boolean
+        default: false
+  issue_comment: # zizmor: ignore[dangerous-triggers] only trusted maintainer can run /apply-milestones; never checks out PR code
+    types: [created]
+
+permissions: {}
+
+concurrency:
+  group: milestone-rebalance-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  rebalance:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'schedule' ||
+       github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'issue_comment' &&
+        github.event.issue.pull_request == null &&
+        (github.event.comment.author_association == 'OWNER' ||
+         github.event.comment.author_association == 'MEMBER' ||
+         (github.event.comment.user.login == 'ariel-ookla-ride' &&
+          github.event.comment.user.id == 42082417)) &&
+        (github.event.comment.body == '/apply-milestones' ||
+         startsWith(github.event.comment.body, '/apply-milestones '))))
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+      models: read
+    uses: littledog-inds/.github/.github/workflows/milestone-rebalance-reusable.yml@a5f29e7260aec6c11c5e598e0774c9f6d20d9e6f # main
+    with:
+      helper_ref: 'a5f29e7260aec6c11c5e598e0774c9f6d20d9e6f'
+      mode: ${{ github.event_name == 'issue_comment' && 'apply-comment' || (github.event_name == 'workflow_dispatch' && inputs.mode || '') }}
+      dry_run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
+      issue_number: ${{ github.event_name == 'issue_comment' && format('{0}', github.event.issue.number) || '' }}
+      comment_id: ${{ github.event_name == 'issue_comment' && format('{0}', github.event.comment.id) || '' }}
+      budget_path: '.github/milestone-budget.json'
+      apply_enabled: ${{ vars.MILESTONE_REBALANCE_APPLY == 'true' }}
+      default_branch: 'main'
+    secrets:
+      anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}

@@ -1,0 +1,44 @@
+name: Feature request
+description: Suggest a UI improvement, multi-camera workflow, sync tool, or post-production feature
+title: "feat: "
+labels: ["type: feature"]
+
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Controller UI / Woodstock mosaic
+        - Camera drivers & onboarding
+        - Group recording & safety
+        - Timecode / sync
+        - Post-production / FCPXML
+        - Documentation
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or live-shoot workflow
+      description: What part of setting up or running a multi-camera shoot is difficult today?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: How should StageCam handle this?
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context (optional)
+      description: Camera models, router setup, or links to reference tools.
+    validations:
+      required: false

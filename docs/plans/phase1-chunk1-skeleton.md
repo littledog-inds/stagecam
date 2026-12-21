@@ -1,11 +1,11 @@
 # Phase 1 · Chunk 1 — Project skeleton on a pinned OpenCine commit
 
-Design doc: https://claude.ai/artifact/J8FzR16UdDA3rphDRP82em ("Build plan" → Phase 1, chunk 1).
+Design doc: `../design.md` ("Build plan" → Phase 1, chunk 1).
 
 ## Goal
 
 An Xcode app that depends on a pinned OpenCine commit and builds for iPhone and iPad, targeting
-iPadOS/iOS 26 so it runs on Jim's iPad mini (5th gen, A12; iPadOS 26 is its last release).
+iPadOS/iOS 26 so it runs on the reference iPad mini (5th gen, A12; iPadOS 26 is its last release).
 
 Nothing in this chunk talks to a camera. It proves the foundation every later chunk stands on:
 the toolchain, the deployment target, the signing setup and the OpenCine pin.
@@ -18,10 +18,10 @@ the toolchain, the deployment target, the signing setup and the OpenCine pin.
 | How it is pinned | SwiftPM `.package(url:revision:)` in a local package, plus the committed `Package.resolved` | A revision pin cannot float. One source of truth: `MulticamKit/Package.swift`. `scripts/check-pin.sh` fails if the Swift constant or a resolved file disagrees. |
 | Project shape | Thin app target in `Multicam.xcodeproj` + local Swift package `MulticamKit` holding all app logic | Logic in the package is testable headless with `swift test` on the Mac, and keeps the `.pbxproj` small (synchronized folder, one product dependency) so it rarely conflicts. |
 | OpenCine products linked now | OpenCineCore, OpenCineMulticam, OpenCineDJI, OpenCineDJIApple (iOS only) | The four the design doc builds on (DJI driver + multicam engine). Linking them now surfaces any build or deployment-target problem in chunk 1, not chunk 3. UI, streaming, Frame.io, Nikon and Insta360 Luna products are not linked. |
-| Deployment target | iOS/iPadOS 26.0 | Jim's request; iPad mini 5 maximum. OpenCine's own minimum is iOS 17, so no conflict. |
+| Deployment target | iOS/iPadOS 26.0 | Matches iPad mini 5 maximum OS. OpenCine's own minimum is iOS 17, so no conflict. |
 | Devices | Universal: `TARGETED_DEVICE_FAMILY = 1,2` | Design doc: one app, controller on iPad, camera mode on iPhone. Mac Catalyst / Designed-for-iPad / visionOS off. |
 | Language | Swift 6 language mode for our code | Strict concurrency from day one; OpenCine's targets set their own modes. |
-| Signing | Automatic; Team ID and bundle-ID prefix in a gitignored `Config/Local.xcconfig` | Jim now has the paid developer account. Keeps his Team ID out of the repo. |
+| Signing | Automatic; Team ID and bundle-ID prefix in a gitignored `Config/Local.xcconfig` | Keeps personal Team IDs out of the repository while supporting paid developer signing. |
 | Tests | Swift Testing in `MulticamKitTests` | Runs from Xcode's scheme and from `swift test`. |
 
 ## What the app shows
@@ -53,10 +53,9 @@ THIRD_PARTY_NOTICES.md       OpenCine Apache 2.0 attribution
 3. `MulticamKitTests` pass (Xcode Test, or `swift test` in `MulticamKit/`).
 4. The app launches on an iPad (mini 5 when connected) and an iPhone and shows the
    placeholder with every linked module marked OK.
-5. No Team ID, Apple ID, email address or other secret in tracked files. (The docs name Jim and
-   his gear; fine while the repo is private. Replace with role words before any public remote.)
+5. No Team ID, Apple ID, email address or other secret in tracked files.
 
-Criteria 2–4 need Xcode on the Mac Studio; the cloud session that wrote this chunk had no Xcode
+Criteria 2–4 need Xcode on macOS; the cloud session that wrote this chunk had no Xcode
 or Swift toolchain.
 
 ## Out of scope (later chunks)
@@ -91,7 +90,7 @@ Out-of-scope items went to `docs/future-work.md` (#1–#7).
 
 ## Review (round 2, 2026-12-21 — Mac build & test)
 
-First real Xcode build and test on Jim's Mac Studio (`Xcode 27.3`, `Build version 27C47`, `iOS 27.3`
+First real Xcode build and test on Apple Silicon macOS (`Xcode 27.3`, `Build version 27C47`, `iOS 27.3`
 Simulator runtime `24C64`). Initial `scripts/build.sh` hit one Clang headermap warning
 (`ALWAYS_SEARCH_USER_PATHS`); initial `scripts/test.sh` failed on `xcodebuild test` with
 `There are no test bundles available to test` because removing the `MulticamKit` folder reference
@@ -120,9 +119,9 @@ The cloud session could not compile. Chunk 1 is **Done** only after these pass:
 3. ~~`scripts/build.sh`~~ *(done: 0 warnings, Debug Simulator + Release unsigned arm64 Device)*
 4. ~~`scripts/test.sh`~~ *(done: `3/3` macOS `swift test` + `3/3` iPad simulator `xcodebuild test`)*
 5. ~~Fix failures + independent `adversarial-reviewer` pass~~ *(done: Round 2 above)*
-6. ~~Create `Config/Local.xcconfig` (Jim's Team ID, bundle-ID prefix), run on the **iPad mini 5** and on the iPhone: every module row shows a green check (criterion 4).~~ *(done 2026-12-21)*
+6. ~~Create `Config/Local.xcconfig` (Team ID, bundle-ID prefix), run on the **iPad mini 5** and on the iPhone: every module row shows a green check (criterion 4).~~ *(done 2026-12-21)*
 7. Commit the fixes, `.github/workflows/ci.yml`, and both `Package.resolved` files
    (`Multicam.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/` and `MulticamKit/`). Mark chunk 1
-   Done in `docs/plans/README.md`. Push only with Jim's go-ahead.
+   Done in `docs/plans/README.md`.
 
 Results: Xcode version: `Xcode 27.3 (27C47)` · build: `OK` (Debug Simulator + Release unsigned arm64 Device, 0 warnings) · tests: `OK` (`3/3` macOS + `3/3` iPad simulator iOS 27.3) · CI: `.github/workflows/ci.yml` (`actionlint` + `zizmor` clean) · iPad mini 5 (`iPadOS 26.7.4`): `OK` (Controller, 4/4 green) · iPhone 15 Pro Max (`iOS 27.3`): `OK` (Camera, 4/4 green)

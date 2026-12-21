@@ -4,7 +4,7 @@ Phases and gates: `../design.md` › "Build plan". Each chunk: plan → build �
 fix → file out-of-scope work. A chunk is **Done** only when its acceptance criteria are verified
 (built and tested on the Mac, and on hardware where the criteria say so).
 
-## Phase 0 — Show kit, no code (Jim)
+## Phase 0 — Show kit, no code (pre-app baseline)
 
 Existing free apps for the first show; home rehearsal checklist in `../design.md` ›
 "Proof-test checklist". Not tracked here.
