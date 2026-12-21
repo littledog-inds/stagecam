@@ -148,7 +148,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         timing: TimingPolicy = TimingPolicy(),
         now: @escaping @Sendable () -> MonotonicInstant = MonotonicInstant.now,
         dateNow: @escaping @Sendable () -> Date = Date.init,
-        sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+        // Use OpenCineCore's named `hostSleep(for:)` instead of a closure-literal default to avoid
+        // Swift 6.2 cross-module async context size mismatch (swiftlang/swift#92017).
+        sleep: @escaping @Sendable (Duration) async throws -> Void = hostSleep(for:),
         logStore: SessionLogStore? = SessionLogStore.shared
     ) {
         self.cameraID = camera.id

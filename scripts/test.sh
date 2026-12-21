@@ -7,21 +7,7 @@ cd "$(dirname "$0")/.."
 bash scripts/check-pin.sh
 
 echo "== swift test (macOS host)"
-# Build tests once, then run each Swift Testing suite serially to avoid a Swift 6.2 (Xcode 26.6)
-# runtime `swift_task_dealloc` crash when multiple @MainActor suites interleave concurrently.
-(
-  cd StageCamKit
-  swift build --build-tests
-  suites=$(swift test list --skip-build | awk -F'/' 'NF >= 2 { print $1 }' | sort -u)
-  if [[ -z "$suites" ]]; then
-    echo "test.sh: no Swift Testing suites discovered" >&2
-    exit 1
-  fi
-  while IFS= read -r suite; do
-    echo "   -> $suite"
-    swift test --skip-build --filter "^${suite}/"
-  done <<< "$suites"
-)
+(cd StageCamKit && swift test)
 
 echo "== xcodebuild test (iPad simulator, iOS 26 or later)"
 # Newest available iPad on an iOS runtime >= 26 (the deployment target), preferring an already-booted
