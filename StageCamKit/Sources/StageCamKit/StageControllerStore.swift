@@ -28,11 +28,14 @@ public final class StageControllerStore {
     public private(set) var pendingStopAllPlan: PendingGroupStopPlan?
     public private(set) var lastError: String?
     public private(set) var isWoodstockPreviewActive = false
+    public private(set) var woodstockSoloCameraID: UUID?
     public private(set) var thermalLevel: PreviewThermalLevel = .current
     public private(set) var lastPresetSummary: String?
     public private(set) var lastPresetOutcomeSucceeded = true
     public private(set) var activeTake: ShowTakeSidecar?
     private var activeTakeGlobalOverrideAtStart = false
+    private var activeTakeHasKnownRecordingStart = false
+    private var activeTakeParticipantTokens: [UUID: (sessionID: ObjectIdentifier, recordingEpoch: UInt64, confirmedStopCount: UInt64)] = [:]
     public private(set) var recentTakes: [ShowTakeSidecar] = []
     public var cameraCatalog: CameraCatalog = .bundled
     public var firmwareCatalog: FirmwareCatalog = .bundled
@@ -209,6 +212,17 @@ public final class StageControllerStore {
 
     public var orderedSessions: [DJIStationSession] {
         kit.cameras.compactMap { sessions[$0.id] }
+    }
+
+    /// Sessions ordered for the full-screen Woodstock mosaic (index 0 = 62% hero top-left box),
+    /// applying persisted `kit.woodstockPaneOrder` reconciled against active cameras.
+    public var woodstockOrderedSessions: [DJIStationSession] {
+        let baseIDs = orderedSessions.map(\.cameraID)
+        let resolvedIDs = WoodstockPaneOrdering.resolvedOrder(
+            savedOrder: kit.woodstockPaneOrder,
+            availableIDs: baseIDs
+        )
+        return resolvedIDs.compactMap { sessions[$0] }
     }
 
     /// Keeps the iPad display awake whenever enabled in Preferences and at least one camera is
@@ -511,6 +525,7 @@ public final class StageControllerStore {
         await mediaOffload.cancelAndDrainForRecording()
 
         let dispatchedAt = dateNow()
+        let stopCountsAtDispatch = sessions.mapValues(\.confirmedStopCount)
         let result = await GroupRecordCoordinator.startAll(
             sessions: orderedSessions,
             busyCameraIDs: restoringCameraIDs
@@ -522,7 +537,9 @@ public final class StageControllerStore {
         if !result.confirmedCameraIDs.isEmpty {
             beginOrExtendTakeSidecar(
                 confirmedStartIDs: Set(result.confirmedCameraIDs),
-                anchoredStartUTC: dispatchedAt
+                anchoredStartUTC: dispatchedAt,
+                hasKnownRecordingStart: true,
+                stopCountsAtDispatch: stopCountsAtDispatch
             )
         }
         return result
@@ -597,14 +614,16 @@ public final class StageControllerStore {
         }
         if activeTake == nil {
             guard !rollingSessions.isEmpty else { return nil }
-            let maxElapsedSec: Int = rollingSessions.compactMap { session in
+            let reportedElapsed: [Int] = rollingSessions.compactMap { session in
                 if case .recording(let sec) = session.telemetry.recording { return sec }
                 return nil
-            }.max() ?? 0
+            }
+            let maxElapsedSec = reportedElapsed.max() ?? 0
             let anchoredStart = nowDate.addingTimeInterval(-Double(maxElapsedSec))
             beginOrExtendTakeSidecar(
                 confirmedStartIDs: Set(rollingSessions.map(\.cameraID)),
-                anchoredStartUTC: anchoredStart
+                anchoredStartUTC: anchoredStart,
+                hasKnownRecordingStart: !reportedElapsed.isEmpty
             )
         }
         guard var take = activeTake else { return nil }
@@ -663,6 +682,8 @@ public final class StageControllerStore {
     public func finalizeActiveTake(confirmedStopIDs: Set<UUID> = []) {
         guard var take = activeTake else { return }
         activeTakeGlobalOverrideAtStart = false
+        activeTakeHasKnownRecordingStart = false
+        activeTakeParticipantTokens.removeAll()
         let stopDate = dateNow()
         take.stoppedAtUTC = stopDate
         for idx in take.cameras.indices {
@@ -720,7 +741,12 @@ public final class StageControllerStore {
 
     /// Starts a new take sidecar or merges newly started cameras into the active take if an earlier
     /// camera is already rolling (e.g., partial Start All retry), preserving prior cues and timestamps.
-    private func beginOrExtendTakeSidecar(confirmedStartIDs: Set<UUID>, anchoredStartUTC: Date) {
+    private func beginOrExtendTakeSidecar(
+        confirmedStartIDs: Set<UUID>,
+        anchoredStartUTC: Date,
+        hasKnownRecordingStart: Bool = true,
+        stopCountsAtDispatch: [UUID: UInt64] = [:]
+    ) {
         if var existing = activeTake {
             let previousCameraStillActive = existing.cameras.contains { record in
                 guard !confirmedStartIDs.contains(record.cameraID) else { return false }
@@ -729,7 +755,22 @@ public final class StageControllerStore {
                     || (s.linkStatus.isConnected && s.telemetry.recording == .unknown)
             }
             if previousCameraStillActive {
+                let existingTimerValid = currentTakeStartUTCForActiveRecording != nil
+                if !existingTimerValid {
+                    activeTakeHasKnownRecordingStart = false
+                    activeTakeParticipantTokens.removeAll()
+                }
                 for session in orderedSessions where confirmedStartIDs.contains(session.cameraID) {
+                    if existingTimerValid {
+                        let expectedStops = stopCountsAtDispatch[session.cameraID] ?? session.confirmedStopCount
+                        if session.telemetry.recording.isConfirmedRecording && session.confirmedStopCount == expectedStops {
+                            activeTakeParticipantTokens[session.cameraID] = (
+                                sessionID: ObjectIdentifier(session),
+                                recordingEpoch: session.recordingEpoch,
+                                confirmedStopCount: expectedStops
+                            )
+                        }
+                    }
                     if let idx = existing.cameras.firstIndex(where: { $0.cameraID == session.cameraID }) {
                         existing.cameras[idx].confirmedStart = true
                         existing.cameras[idx].startedAtUTC = anchoredStartUTC
@@ -780,8 +821,22 @@ public final class StageControllerStore {
         let optIn = kit.preferences.locationTaggingEnabled
         let initialLocation = freshOptInLocationSample(at: anchoredStartUTC)
         activeTakeGlobalOverrideAtStart = kit.preferences.allowMixedFrameRates
-        let cameraRecords: [TakeCameraRecord] = orderedSessions
-            .filter { confirmedStartIDs.contains($0.cameraID) || $0.telemetry.recording.isConfirmedRecording }
+        activeTakeHasKnownRecordingStart = hasKnownRecordingStart
+        activeTakeParticipantTokens.removeAll()
+        let participatingSessions = orderedSessions.filter {
+            confirmedStartIDs.contains($0.cameraID) || $0.telemetry.recording.isConfirmedRecording
+        }
+        for session in participatingSessions {
+            let expectedStops = stopCountsAtDispatch[session.cameraID] ?? session.confirmedStopCount
+            if session.telemetry.recording.isConfirmedRecording && session.confirmedStopCount == expectedStops {
+                activeTakeParticipantTokens[session.cameraID] = (
+                    sessionID: ObjectIdentifier(session),
+                    recordingEpoch: session.recordingEpoch,
+                    confirmedStopCount: expectedStops
+                )
+            }
+        }
+        let cameraRecords: [TakeCameraRecord] = participatingSessions
             .map { session in
                 TakeCameraRecord(
                     cameraID: session.cameraID,
@@ -1227,12 +1282,21 @@ public final class StageControllerStore {
         // Disconnect again in case anything raced before removal.
         sessions[id]?.disconnect()
         let previousCameras = kit.cameras
+        let previousPaneOrder = kit.woodstockPaneOrder
         kit.cameras.removeAll { $0.id == id }
+        kit.woodstockPaneOrder.removeAll { $0 == id }
         guard persistKit() else {
             kit.cameras = previousCameras
+            kit.woodstockPaneOrder = previousPaneOrder
             return false
         }
+        if woodstockSoloCameraID == id {
+            woodstockSoloCameraID = nil
+        }
         sessions.removeValue(forKey: id)
+        if isWoodstockPreviewActive {
+            refreshWoodstockPreviewPolicies()
+        }
         lastError = nil
         return true
     }
@@ -1322,27 +1386,111 @@ public final class StageControllerStore {
         isWoodstockPreviewActive = active
         if active {
             thermalLevel = .current
+        } else {
+            woodstockSoloCameraID = nil
         }
-        let ordered = orderedSessions
-        for (index, session) in ordered.enumerated() {
-            let policy = PreviewThermalPolicy.policy(
-                for: thermalLevel,
-                paneIndex: index,
-                continuousDecode: session.usesContinuousWarmPreview
-            )
-            session.applyPreviewPolicy(policy)
+        refreshWoodstockPreviewPolicies()
+        for session in woodstockOrderedSessions {
             session.setLivePreviewActive(active)
         }
+    }
+
+    /// Sets or clears the currently soloed Woodstock camera so thermal throttling prioritizes it
+    /// as the hero feed without ever interrupting recording or datalinks.
+    public func setWoodstockSoloCamera(_ cameraID: UUID?) {
+        if let cameraID, sessions[cameraID] != nil {
+            woodstockSoloCameraID = cameraID
+        } else {
+            woodstockSoloCameraID = nil
+        }
+        if isWoodstockPreviewActive {
+            refreshWoodstockPreviewPolicies()
+        }
+    }
+
+    /// Swaps two camera panes in Woodstock mosaic order and persists `woodstockPaneOrder` into
+    /// `ShowKit`. Rolls back on persistence failure and never affects recording.
+    @discardableResult
+    public func swapWoodstockPanes(_ sourceID: UUID, with targetID: UUID) -> Bool {
+        let availableIDs = kit.cameras.map(\.id)
+        let currentOrder = WoodstockPaneOrdering.resolvedOrder(
+            savedOrder: kit.woodstockPaneOrder,
+            availableIDs: availableIDs
+        )
+        let nextOrder = WoodstockPaneOrdering.swapping(
+            sourceID,
+            with: targetID,
+            in: currentOrder,
+            availableIDs: availableIDs
+        )
+        guard nextOrder != currentOrder else { return false }
+
+        let previousOrder = kit.woodstockPaneOrder
+        kit.woodstockPaneOrder = nextOrder
+        guard persistKit() else {
+            kit.woodstockPaneOrder = previousOrder
+            return false
+        }
+        if isWoodstockPreviewActive {
+            refreshWoodstockPreviewPolicies()
+        }
+        let sourceName = sessions[sourceID]?.camera.nickname ?? sourceID.uuidString
+        let targetName = sessions[targetID]?.camera.nickname ?? targetID.uuidString
+        SessionLogStore.shared.append("woodstock", "swapped panes \(sourceName) <-> \(targetName)")
+        lastError = nil
+        return true
+    }
+
+    /// Returns `activeTake?.startedAtUTC` only when the take has a known recording start time AND
+    /// at least one participating camera has remained continuously confirmed recording in its
+    /// original `(recordingEpoch, confirmedStopCount)`. Excludes cue-anchored takes with unknown
+    /// elapsed time, individual stop+restarts, and unverified offline restarts while allowing
+    /// monotonic 1 Hz progression during brief telemetry pauses.
+    public var currentTakeStartUTCForActiveRecording: Date? {
+        guard let take = activeTake, activeTakeHasKnownRecordingStart else { return nil }
+        let hasUnbrokenParticipant = activeTakeParticipantTokens.contains { cameraID, token in
+            guard let session = sessions[cameraID] else { return false }
+            return ObjectIdentifier(session) == token.sessionID
+                && session.telemetry.recording.isConfirmedRecording
+                && session.recordingEpoch == token.recordingEpoch
+                && session.confirmedStopCount == token.confirmedStopCount
+        }
+        return hasUnbrokenParticipant ? take.startedAtUTC : nil
+    }
+
+    /// Routes a live zoom change for one camera through its session, strictly clamped to
+    /// `DJICaptureCapabilityProfile` zoom stops. Safe while recording; returns `false` without
+    /// transmitting on non-zoom bodies or restricted shooting modes.
+    @discardableResult
+    public func setZoom(for cameraID: UUID, factor: Double) async -> Bool {
+        guard let session = sessions[cameraID] else { return false }
+        guard let clamped = WoodstockZoomGestureMath.clampedFactor(
+            factor,
+            supportedStops: session.supportedZoomStops
+        ) else {
+            return false
+        }
+        return await session.setZoom(factor: clamped)
     }
 
     /// Applies an updated thermal tier across all sessions' live preview controllers.
     public func applyThermalLevel(_ level: PreviewThermalLevel) {
         thermalLevel = level
-        let ordered = orderedSessions
+        refreshWoodstockPreviewPolicies()
+    }
+
+    private func refreshWoodstockPreviewPolicies() {
+        let ordered = woodstockOrderedSessions
         for (index, session) in ordered.enumerated() {
+            let effectiveIndex: Int
+            if let soloID = woodstockSoloCameraID {
+                effectiveIndex = (session.cameraID == soloID) ? 0 : (index + 1)
+            } else {
+                effectiveIndex = index
+            }
             let policy = PreviewThermalPolicy.policy(
-                for: level,
-                paneIndex: index,
+                for: thermalLevel,
+                paneIndex: effectiveIndex,
                 continuousDecode: session.usesContinuousWarmPreview
             )
             session.applyPreviewPolicy(policy)
@@ -1593,6 +1741,7 @@ public final class StageControllerStore {
             kit.cameras.append(saved)
         }
         if replaceSession {
+            activeTakeParticipantTokens.removeValue(forKey: saved.id)
             sessions[saved.id]?.disconnect()
             sessions[saved.id] = makeSession(for: saved)
         } else if sessions[saved.id] == nil {

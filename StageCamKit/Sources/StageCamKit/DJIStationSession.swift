@@ -76,6 +76,10 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     public private(set) var connectionGeneration: UInt64 = 0
     /// Monotonic token bumped each time the camera enters a new recording take.
     public private(set) var recordingEpoch: UInt64 = 0
+    /// Monotonic counter bumped whenever telemetry confirms a transition into `.stopped`.
+    /// Does not increment across temporary `.unknown` telemetry gaps, allowing take sidecars and
+    /// the corner REC timer to distinguish genuine stops from brief Wi-Fi hiccups.
+    public private(set) var confirmedStopCount: UInt64 = 0
     /// Monotonic token bumped whenever admission-relevant state (mode/recording/link/capabilities) changes.
     public private(set) var admissionRevision: UInt64 = 0
 
@@ -2272,6 +2276,11 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         // on elapsed-second jitter between 0x02/0x80 and 0x00/0x99 cam_record_time pushes.
         if !previousRecording.isConfirmedRecording && recording.isConfirmedRecording {
             recordingEpoch &+= 1
+        }
+        // Track genuine confirmed stops separately so temporary `.unknown` telemetry gaps never
+        // split an active take sidecar or invalidate its corner REC timer.
+        if !previousRecording.isConfirmedStopped && recording.isConfirmedStopped {
+            confirmedStopCount &+= 1
         }
         let bucketChanged =
             previousRecording.isConfirmedRecording != recording.isConfirmedRecording
