@@ -570,9 +570,12 @@ struct ZoomBTA1DriverTests {
         )
 
         await session.connect()
-        // Wait briefly for initial handshake/statusPoll task, then clear baseline log.
-        try? await Task.sleep(for: .milliseconds(20))
+        // Wait deterministically for the async connect handshake/statusPoll task to finish before clearing baseline log.
         let handle = try #require(transport.handlesByID[bleID])
+        for _ in 0..<400 where !handle.writtenCommands.contains(.statusPoll) {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(handle.writtenCommands.contains(.statusPoll))
         handle.writtenFrames.removeAll()
 
         // While `.unknown`, BOTH startRecording and stopRecording MUST refuse with ZERO BLE writes.
@@ -914,9 +917,13 @@ struct ZoomBTA1DriverTests {
         // zoomUnknown receives NO status frame -> stays `.unknown`.
         zoomTransport.pushStatus(to: zoomRefuseID, ZoomBTA1RecorderStatus(recording: .stopped, mediaState: .ready))
 
-        // Wait briefly for initial handshake tasks to settle before clearing logs.
-        try? await Task.sleep(for: .milliseconds(20))
-        for handle in zoomTransport.allCreatedHandles {
+        // Wait deterministically for every connected Zoom session's async handshake/statusPoll task to settle before clearing logs.
+        let connectedHandles = zoomTransport.allCreatedHandles
+        for _ in 0..<400 where !connectedHandles.allSatisfy({ $0.writtenCommands.contains(.statusPoll) }) {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(connectedHandles.allSatisfy { $0.writtenCommands.contains(.statusPoll) })
+        for handle in connectedHandles {
             handle.writtenFrames.removeAll()
         }
 
