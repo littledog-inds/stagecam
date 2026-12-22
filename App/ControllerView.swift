@@ -81,6 +81,7 @@ struct ControllerView: View {
                 Color.black.ignoresSafeArea()
                 VStack(spacing: 8) {
                     compactTopBar
+                    frameRateAuditBanner
                     if let status = store.commissioningStatus {
                         statusBanner(status, tint: .blue)
                     }
@@ -424,6 +425,26 @@ struct ControllerView: View {
                         .font(.caption2.weight(.bold).monospacedDigit())
                         .foregroundStyle(.orange)
                 }
+                let audit = store.frameRateAudit
+                if audit.isWarning {
+                    Label("FPS Mismatch", systemImage: "film.stack")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.orange)
+                } else if audit.isInfoNotice {
+                    Label(audit.harmonicBadgeLabel, systemImage: "film.stack")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.teal)
+                } else if audit.isOverrideActive {
+                    Button {
+                        _ = store.resetAllMixedFrameRateOverrides()
+                    } label: {
+                        Label("Mixed FPS (Override)", systemImage: "film.stack")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Mixed frame rate override active. Tap to reset override.")
+                }
                 Label("\(connectedCount)/\(store.orderedSessions.count) online", systemImage: "antenna.radiowaves.left.and.right")
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
@@ -437,6 +458,61 @@ struct ControllerView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(Color(white: 0.09), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    @ViewBuilder
+    private var frameRateAuditBanner: some View {
+        let audit = store.frameRateAudit
+        if audit.isWarning || audit.isInfoNotice {
+            let isWarning = audit.isWarning
+            let tint: Color = isWarning ? .orange : .teal
+            let headline = isWarning
+                ? "Frame rate mismatch across connected cameras"
+                : "Mixed harmonic frame rates (slow-motion B-cam?)"
+            let suggestedFPS = audit.suggestedAlignmentFPS ?? .fps30
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Image(systemName: isWarning ? "exclamationmark.triangle.fill" : "info.circle.fill")
+                        .foregroundStyle(tint)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(headline)
+                            .font(.caption.weight(.semibold))
+                        Text(audit.breakdownSummary)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                    Spacer(minLength: 6)
+                }
+                HStack(spacing: 8) {
+                    Button {
+                        Task { _ = await store.alignIdleCamerasToFrameRate(suggestedFPS) }
+                    } label: {
+                        Label("Align All Idle (\(suggestedFPS.label))", systemImage: "slider.horizontal.3")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(tint.opacity(0.85))
+                    .controlSize(.mini)
+                    .disabled(store.isGroupCommandInFlight)
+
+                    Button {
+                        _ = store.setGlobalMixedFrameRateOverride(true)
+                    } label: {
+                        Text("Allow Intentional Override")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+            }
+            .padding(9)
+            .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .strokeBorder(tint.opacity(0.35), lineWidth: 1)
+            )
+        }
     }
 
     private func statusBanner(_ text: String, tint: Color) -> some View {
@@ -542,12 +618,20 @@ private struct WoodstockCameraTile: View {
         VStack(alignment: .leading, spacing: 10) {
             // Header: Brand badge + Name/Role + overflow menu
             HStack(alignment: .center, spacing: 8) {
-                CameraBrandBadge(family: session.camera.family)
+                CameraBrandBadge(family: session.camera.family, modelName: session.camera.modelName)
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 5) {
                         Text(session.camera.nickname)
                             .font(.subheadline.weight(.semibold))
                             .lineLimit(1)
+                        if let fpsLabel = session.telemetry.formattedFrameRate {
+                            Text(session.camera.allowMixedFrameRateOverride ? "\(fpsLabel) OVR" : fpsLabel)
+                                .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(Color.white.opacity(0.10), in: Capsule())
+                                .foregroundStyle(.secondary)
+                        }
                         if !session.camera.isHardwareVerified {
                             Button {
                                 Task { await session.runCapabilityTest() }
@@ -1150,31 +1234,112 @@ private struct AudioMeterBar: View {
 
 private struct CameraBrandBadge: View {
     let family: CameraFamily
+    let modelName: String
+
+    private enum FormFactor {
+        case pocketGimbal
+        case actionBox
+        case nanoPill
+        case spherical360
+        case phone
+    }
+
+    private var formFactor: FormFactor {
+        let lower = modelName.lowercased()
+        switch family {
+        case .djiStation, .djiBluetooth:
+            if lower.contains("action") { return .actionBox }
+            if lower.contains("nano") { return .nanoPill }
+            return .pocketGimbal
+        case .insta360GPSRemote, .insta360Bluetooth:
+            return .spherical360
+        case .iPhoneCamera:
+            return .phone
+        }
+    }
 
     var body: some View {
-        let (label, icon, tint): (String, String, Color) = switch family {
+        let (label, tint): (String, Color) = switch family {
         case .djiStation, .djiBluetooth:
-            ("DJI", "video.fill", .cyan)
+            ("DJI", .cyan)
         case .insta360GPSRemote, .insta360Bluetooth:
-            ("360", "camera.aperture", .yellow)
+            ("360", .yellow)
         case .iPhoneCamera:
-            ("iOS", "iphone", .mint)
+            ("iOS", .mint)
         }
-        return VStack(spacing: 1) {
-            Image(systemName: icon)
-                .font(.caption2.weight(.semibold))
+        return VStack(spacing: 2) {
+            CameraFormFactorGlyph(formFactor: formFactor)
+                .frame(width: 16, height: 14)
             Text(label)
-                .font(.system(size: 9, weight: .heavy, design: .rounded))
-                .tracking(0.5)
+                .font(.system(size: 8.5, weight: .black, design: .rounded))
+                .tracking(0.6)
         }
         .foregroundStyle(tint)
-        .frame(width: 36, height: 36)
+        .frame(width: 38, height: 38)
         .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
         .overlay(
             RoundedRectangle(cornerRadius: 8)
-                .strokeBorder(tint.opacity(0.35), lineWidth: 1)
+                .strokeBorder(tint.opacity(0.38), lineWidth: 1)
         )
-        .accessibilityLabel("\(label) camera")
+        .accessibilityLabel("\(label) \(modelName)")
+    }
+
+    private struct CameraFormFactorGlyph: View {
+        let formFactor: FormFactor
+
+        var body: some View {
+            switch formFactor {
+            case .pocketGimbal:
+                // Original miniature handheld gimbal camera silhouette (head + neck + grip).
+                VStack(spacing: 1) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 2.5)
+                            .strokeBorder(lineWidth: 1.4)
+                            .frame(width: 10, height: 6)
+                        Circle()
+                            .frame(width: 3, height: 3)
+                    }
+                    RoundedRectangle(cornerRadius: 1.5)
+                        .frame(width: 5, height: 6.5)
+                }
+            case .actionBox:
+                // Original compact action-cam body silhouette with offset lens ring.
+                ZStack {
+                    RoundedRectangle(cornerRadius: 3)
+                        .strokeBorder(lineWidth: 1.4)
+                        .frame(width: 15, height: 11)
+                    HStack(spacing: 2) {
+                        Circle()
+                            .strokeBorder(lineWidth: 1.4)
+                            .frame(width: 6, height: 6)
+                        RoundedRectangle(cornerRadius: 1)
+                            .frame(width: 3.5, height: 4.5)
+                    }
+                }
+            case .nanoPill:
+                // Original compact thumb-camera pill silhouette with center lens.
+                ZStack {
+                    Capsule()
+                        .strokeBorder(lineWidth: 1.4)
+                        .frame(width: 15, height: 9)
+                    Circle()
+                        .frame(width: 4, height: 4)
+                }
+            case .spherical360:
+                // Original vertical dual-lens 360 camera silhouette.
+                ZStack {
+                    RoundedRectangle(cornerRadius: 3)
+                        .strokeBorder(lineWidth: 1.4)
+                        .frame(width: 9, height: 14)
+                    Circle()
+                        .frame(width: 4, height: 4)
+                        .offset(y: -2.5)
+                }
+            case .phone:
+                Image(systemName: "iphone")
+                    .font(.caption.weight(.semibold))
+            }
+        }
     }
 }
 
@@ -1438,6 +1603,7 @@ private struct EditCameraSheet: View {
     @State private var customRole = ""
     @State private var host = ""
     @State private var initialHost = ""
+    @State private var allowMixedFPSOverride = false
 
     private var resolvedRole: String {
         selectedRole == "Custom…" ? customRole : selectedRole
@@ -1456,6 +1622,13 @@ private struct EditCameraSheet: View {
                     }
                     TextField("Last Known IP (optional)", text: $host)
                         .keyboardType(.decimalPad)
+                }
+                Section {
+                    Toggle("Allow Different Frame Rate (Slow-Mo B-Cam)", isOn: $allowMixedFPSOverride)
+                } header: {
+                    Text("Frame Rate Override")
+                } footer: {
+                    Text("Suppresses pre-roll FPS mismatch warnings for this camera (for example, keeping a 60p slow-motion B-cam alongside 30p cameras) and records the override in show-take.json.")
                 }
                 if let error = store.lastError {
                     Section {
@@ -1476,7 +1649,8 @@ private struct EditCameraSheet: View {
                             camera.id,
                             nickname: nickname,
                             role: resolvedRole,
-                            host: hostUpdate
+                            host: hostUpdate,
+                            allowMixedFrameRateOverride: allowMixedFPSOverride
                         ) {
                             dismiss()
                         }
@@ -1488,6 +1662,7 @@ private struct EditCameraSheet: View {
                 let currentHost = camera.lastKnownHost ?? ""
                 host = currentHost
                 initialHost = currentHost
+                allowMixedFPSOverride = camera.allowMixedFrameRateOverride
                 if recitalRolePresets.contains(camera.role) && camera.role != "Custom…" {
                     selectedRole = camera.role
                 } else if camera.role.isEmpty {

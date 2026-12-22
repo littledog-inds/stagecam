@@ -82,6 +82,8 @@ public struct TakeCameraRecord: Codable, Equatable, Hashable, Identifiable, Send
     public var role: String
     public var modelName: String
     public var firmwareVersion: String?
+    public var frameRate: Double?
+    public var mixedFrameRateOverride: Bool
     public var timecodeAtStart: String?
     public var timecodeAtStop: String?
     public var startedAtUTC: Date?
@@ -95,6 +97,8 @@ public struct TakeCameraRecord: Codable, Equatable, Hashable, Identifiable, Send
         role: String,
         modelName: String,
         firmwareVersion: String? = nil,
+        frameRate: Double? = nil,
+        mixedFrameRateOverride: Bool = false,
         timecodeAtStart: String? = nil,
         timecodeAtStop: String? = nil,
         startedAtUTC: Date? = nil,
@@ -107,12 +111,38 @@ public struct TakeCameraRecord: Codable, Equatable, Hashable, Identifiable, Send
         self.role = role
         self.modelName = modelName
         self.firmwareVersion = firmwareVersion
+        self.frameRate = frameRate
+        self.mixedFrameRateOverride = mixedFrameRateOverride
         self.timecodeAtStart = timecodeAtStart
         self.timecodeAtStop = timecodeAtStop
         self.startedAtUTC = startedAtUTC
         self.stoppedAtUTC = stoppedAtUTC
         self.confirmedStart = confirmedStart
         self.confirmedStop = confirmedStop
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case cameraID, nickname, role, modelName, firmwareVersion
+        case frameRate, mixedFrameRateOverride
+        case timecodeAtStart, timecodeAtStop, startedAtUTC, stoppedAtUTC
+        case confirmedStart, confirmedStop
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.cameraID = try c.decode(UUID.self, forKey: .cameraID)
+        self.nickname = try c.decode(String.self, forKey: .nickname)
+        self.role = try c.decodeIfPresent(String.self, forKey: .role) ?? ""
+        self.modelName = try c.decode(String.self, forKey: .modelName)
+        self.firmwareVersion = try c.decodeIfPresent(String.self, forKey: .firmwareVersion)
+        self.frameRate = try c.decodeIfPresent(Double.self, forKey: .frameRate)
+        self.mixedFrameRateOverride = try c.decodeIfPresent(Bool.self, forKey: .mixedFrameRateOverride) ?? false
+        self.timecodeAtStart = try c.decodeIfPresent(String.self, forKey: .timecodeAtStart)
+        self.timecodeAtStop = try c.decodeIfPresent(String.self, forKey: .timecodeAtStop)
+        self.startedAtUTC = try c.decodeIfPresent(Date.self, forKey: .startedAtUTC)
+        self.stoppedAtUTC = try c.decodeIfPresent(Date.self, forKey: .stoppedAtUTC)
+        self.confirmedStart = try c.decodeIfPresent(Bool.self, forKey: .confirmedStart) ?? false
+        self.confirmedStop = try c.decodeIfPresent(Bool.self, forKey: .confirmedStop) ?? false
     }
 
     public var angleDisplayName: String {
@@ -137,6 +167,10 @@ public struct ShowTakeSidecar: Codable, Equatable, Identifiable, Sendable {
     public var locationTrack: [LocationSample]
     public var cameras: [TakeCameraRecord]
     public var markers: [ShowCueMarker]
+    /// Pre-roll frame rate audit tag (`aligned`, `harmonicMultiple`, `mismatch`, `overridden`, `insufficientData`).
+    public var frameRateAuditStatus: String?
+    /// True when the operator explicitly enabled a global or per-camera mixed frame-rate override for this take.
+    public var mixedFrameRateOverrideActive: Bool
 
     public init(
         schemaVersion: Int = ShowTakeSidecar.currentSchemaVersion,
@@ -148,7 +182,9 @@ public struct ShowTakeSidecar: Codable, Equatable, Identifiable, Sendable {
         startLocation: LocationSample? = nil,
         locationTrack: [LocationSample] = [],
         cameras: [TakeCameraRecord] = [],
-        markers: [ShowCueMarker] = []
+        markers: [ShowCueMarker] = [],
+        frameRateAuditStatus: String? = nil,
+        mixedFrameRateOverrideActive: Bool = false
     ) {
         self.schemaVersion = schemaVersion
         self.id = id
@@ -166,6 +202,44 @@ public struct ShowTakeSidecar: Codable, Equatable, Identifiable, Sendable {
         }
         self.cameras = cameras
         self.markers = markers
+        self.frameRateAuditStatus = frameRateAuditStatus
+        self.mixedFrameRateOverrideActive = mixedFrameRateOverrideActive
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion, id, showTitle, startedAtUTC, stoppedAtUTC
+        case locationTaggingEnabled, startLocation, locationTrack
+        case cameras, markers, frameRateAuditStatus, mixedFrameRateOverrideActive
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? Self.currentSchemaVersion
+        let id = try c.decode(UUID.self, forKey: .id)
+        let showTitle = try c.decodeIfPresent(String.self, forKey: .showTitle) ?? ""
+        let startedAtUTC = try c.decode(Date.self, forKey: .startedAtUTC)
+        let stoppedAtUTC = try c.decodeIfPresent(Date.self, forKey: .stoppedAtUTC)
+        let locationTaggingEnabled = try c.decodeIfPresent(Bool.self, forKey: .locationTaggingEnabled) ?? false
+        let startLocation = try c.decodeIfPresent(LocationSample.self, forKey: .startLocation)
+        let locationTrack = try c.decodeIfPresent([LocationSample].self, forKey: .locationTrack) ?? []
+        let cameras = try c.decodeIfPresent([TakeCameraRecord].self, forKey: .cameras) ?? []
+        let markers = try c.decodeIfPresent([ShowCueMarker].self, forKey: .markers) ?? []
+        let frameRateAuditStatus = try c.decodeIfPresent(String.self, forKey: .frameRateAuditStatus)
+        let mixedFrameRateOverrideActive = try c.decodeIfPresent(Bool.self, forKey: .mixedFrameRateOverrideActive) ?? false
+        self.init(
+            schemaVersion: schemaVersion,
+            id: id,
+            showTitle: showTitle,
+            startedAtUTC: startedAtUTC,
+            stoppedAtUTC: stoppedAtUTC,
+            locationTaggingEnabled: locationTaggingEnabled,
+            startLocation: startLocation,
+            locationTrack: locationTrack,
+            cameras: cameras,
+            markers: markers,
+            frameRateAuditStatus: frameRateAuditStatus,
+            mixedFrameRateOverrideActive: mixedFrameRateOverrideActive
+        )
     }
 
     /// Appends a location sample ONLY when `locationTaggingEnabled` is `true`.
@@ -377,7 +451,9 @@ public final class FileShowTakeSidecarStore: ShowTakeSidecarPersistence, @unchec
             startLocation: take.startLocation,
             locationTrack: take.locationTrack,
             cameras: take.cameras,
-            markers: take.markers
+            markers: take.markers,
+            frameRateAuditStatus: take.frameRateAuditStatus,
+            mixedFrameRateOverrideActive: take.mixedFrameRateOverrideActive
         )
         let dir = takeDirectory(for: sanitized)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -483,7 +559,9 @@ public final class InMemoryShowTakeSidecarStore: ShowTakeSidecarPersistence, @un
             startLocation: take.startLocation,
             locationTrack: take.locationTrack,
             cameras: take.cameras,
-            markers: take.markers
+            markers: take.markers,
+            frameRateAuditStatus: take.frameRateAuditStatus,
+            mixedFrameRateOverrideActive: take.mixedFrameRateOverrideActive
         )
         lock.withLock { storage[sanitized.id] = sanitized }
         return URL(fileURLWithPath: "/memory/\(sanitized.folderName)/show-take.json")

@@ -709,6 +709,88 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         return true
     }
 
+    /// Changes ONLY the recording frame rate (`0x02/0x18`) while preserving the camera's current
+    /// reported resolution and leaving color profile (`0x02/0x42`) untouched. Strictly blocked
+    /// unless confirmed stopped and current resolution is known.
+    @discardableResult
+    public func setFrameRate(_ targetFPS: PresetFrameRate) async -> Bool {
+        let startGen = generation
+        guard hasHealthyDatalink else {
+            lastError = "\(camera.nickname) is not connected."
+            return false
+        }
+        guard !isCommandInFlight, !isTestingCapabilities else {
+            lastError = "\(camera.nickname) is busy with another command."
+            return false
+        }
+        guard telemetry.recording.isConfirmedStopped else {
+            lastError = "Stop \(camera.nickname) before changing frame rate."
+            return false
+        }
+        guard let currentResolution = controlPort.rawStatus.videoFormat?.resolution
+                ?? controlPort.rawStatus.videoResolution
+        else {
+            lastError = "\(camera.nickname) current resolution is unknown; cannot change FPS safely."
+            return false
+        }
+        guard let wireFPS = VideoFrameRate.fromFps(targetFPS.rawValue) else {
+            lastError = "Unsupported target frame rate \(targetFPS.label)."
+            return false
+        }
+        let mode = controlPort.currentShootingMode ?? .video
+        let targetFormat = VideoFormat(resolution: currentResolution, frameRate: wireFPS)
+        let profile = resolvedModel.captureProfile ?? DJICaptureCapabilityProfile.make(for: resolvedModel)
+        let advertisedFormats = controlPort.rawStatus.availableVideoFormats
+        if !advertisedFormats.isEmpty {
+            guard advertisedFormats.contains(targetFormat) else {
+                lastError = "\(camera.nickname) does not support \(currentResolution.label) \(targetFPS.label) in its current mode."
+                return false
+            }
+        } else if let fallbackFormats = profile.videoFormatFallbacks[mode] {
+            guard fallbackFormats.contains(targetFormat) else {
+                lastError = "\(camera.nickname) does not support \(currentResolution.label) \(targetFPS.label) in its current mode."
+                return false
+            }
+        } else if mode == .slowMo || mode == .timeLapse {
+            lastError = "Switch \(camera.nickname) to Video mode before aligning to \(targetFPS.label)."
+            return false
+        }
+
+        isCommandInFlight = true
+        defer { isCommandInFlight = false }
+
+        let startedAt = now()
+        let formatFrame = Commands.setVideoFormat(
+            resolution: currentResolution,
+            frameRate: wireFPS,
+            shootingMode: mode
+        )
+        let outcome = await sendSettingAndAwaitReply(formatFrame, expectedGeneration: startGen)
+        guard case .accepted = outcome else {
+            let reason = outcome.description
+            appendLog(command: "setFrameRate", stage: reason, startedAt: startedAt, detail: targetFPS.label)
+            lastError = "\(camera.nickname) rejected \(targetFPS.label) change (\(reason))."
+            return false
+        }
+        lastError = nil
+        // Clear stale pre-alignment FPS until the camera pushes a confirming `cam_video_param_v2`
+        // report, preventing an immediate Start All from recording the old rate in show-take.json.
+        if let currentFPS = telemetry.frameRate,
+           abs(currentFPS - Double(targetFPS.rawValue)) > FrameRateAudit.matchTolerance
+        {
+            var cleared = telemetry
+            cleared.frameRate = nil
+            telemetry = cleared
+        }
+        appendLog(
+            command: "setFrameRate",
+            stage: "confirmed",
+            startedAt: startedAt,
+            detail: "\(currentResolution.label) \(targetFPS.label)"
+        )
+        return true
+    }
+
     /// Sends a live zoom factor (`0x02/0xB8`) on zoom-capable bodies and confirms the camera reply
     /// before marking zoom supported or updating the displayed stop. Safe while recording or stopped.
     @discardableResult
@@ -1494,6 +1576,17 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             currentZoomFactor = reportedZoom
         }
 
+        let reportedFrameRate: Double?
+        if let vf = status.videoFormat {
+            // An explicit videoFormat with an unrecognized FPS index clears any stale FPS instead of
+            // falling back to an older `status.fps` or `telemetry.frameRate`.
+            reportedFrameRate = vf.frameRate.fps > 0 ? Double(vf.frameRate.fps) : nil
+        } else if status.fps > 0 {
+            reportedFrameRate = Double(status.fps)
+        } else {
+            reportedFrameRate = nil
+        }
+
         let next = CameraTelemetry(
             recording: recording,
             batteryPercent: battery,
@@ -1503,7 +1596,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             storageFreeMB: storageFree,
             storageTotalMB: storageTotal,
             recordRemainingSeconds: remainSec,
-            firmware: status.firmware ?? telemetry.firmware
+            firmware: status.firmware ?? telemetry.firmware,
+            frameRate: reportedFrameRate
         )
         if next != telemetry {
             telemetry = next
