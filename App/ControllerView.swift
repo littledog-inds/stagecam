@@ -6,6 +6,23 @@ import UIKit
 
 private let recitalRolePresets = ["Wide", "Close-up", "Stage / Piano", "Handheld", "Overhead", "Custom…"]
 
+/// Dark-auditorium broadcast palette tuned for low-glare night vision.
+private enum AuditoriumPalette {
+    static let cardSurface = Color(white: 0.085)
+    static let crimsonTally = Color(red: 0.72, green: 0.11, blue: 0.14)
+    static let crimsonBorder = Color(red: 0.62, green: 0.11, blue: 0.14)
+    static let crimsonFillTint = Color(red: 0.56, green: 0.06, blue: 0.09).opacity(0.11)
+    static let crimsonBadge = Color(red: 0.86, green: 0.22, blue: 0.24)
+    static let crimsonTransportTint = Color(red: 0.54, green: 0.11, blue: 0.13)
+    static let amberTally = Color(red: 0.86, green: 0.56, blue: 0.12)
+    static let slateTally = Color(red: 0.36, green: 0.42, blue: 0.49)
+    static let offlineTally = Color(white: 0.22)
+    static let timerText = Color(white: 0.96)
+    static let pillSurface = Color.white.opacity(0.08)
+    static let zoomPillSurface = Color.cyan.opacity(0.14)
+    static let zoomPillBorder = Color.cyan.opacity(0.32)
+}
+
 /// Dark, low-brightness Woodstock-style split-screen mosaic controller for iPad mini 5.
 /// Shows all camera angles simultaneously in framed boxes without scrolling.
 struct ControllerView: View {
@@ -26,6 +43,7 @@ struct ControllerView: View {
     @State private var inspectorSession: DJIStationSession?
     @State private var wireLogTarget: WireLogTarget?
     @State private var lastAlertedBatteryLevels: [UUID: BatteryAlertLevel] = [:]
+    @State private var mosaicViewportSize: CGSize = .zero
     private let demoMode: Bool
 
     init(
@@ -44,15 +62,22 @@ struct ControllerView: View {
         self.demoMode = demoMode
     }
 
+    private var isCompactWidth: Bool {
+        horizontalSizeClass == .compact
+    }
+
+    private var gridColumnCount: Int {
+        (dynamicTypeSize.isAccessibilitySize || isCompactWidth || store.kit.preferences.controlsLayout == .list) ? 1 : 2
+    }
+
     private var gridColumns: [GridItem] {
-        let count = (dynamicTypeSize.isAccessibilitySize || store.kit.preferences.controlsLayout == .list) ? 1 : 2
-        return Array(repeating: GridItem(.flexible(), spacing: 6), count: count)
+        Array(repeating: GridItem(.flexible(), spacing: 8), count: gridColumnCount)
     }
 
     private var useAsymmetricMosaic: Bool {
         store.kit.preferences.controlsLayout == .asymmetric
             && !dynamicTypeSize.isAccessibilitySize
-            && horizontalSizeClass != .compact
+            && !isCompactWidth
             && store.allOrderedSessions.count >= 3
     }
 
@@ -124,6 +149,9 @@ struct ControllerView: View {
                 Color.black.ignoresSafeArea()
                 VStack(spacing: 8) {
                     compactTopBar
+                    if isCompactWidth {
+                        compactUtilityBar
+                    }
                     if let subnetWarning = store.showSubnetAudit.warningMessage(showSSID: store.kit.showNetworkSSID) {
                         statusBanner(subnetWarning, tint: .orange)
                     }
@@ -160,25 +188,13 @@ struct ControllerView: View {
                             if useAsymmetricMosaic {
                                 asymmetricWoodstockMosaic
                             } else {
-                                LazyVGrid(columns: gridColumns, spacing: 6) {
-                                    ForEach(store.allOrderedSessions, id: \.cameraID) { managed in
-                                        WoodstockManagedCameraTile(
-                                            store: store,
-                                            managed: managed,
-                                            onInspectDJI: { inspectorSession = $0 },
-                                            isDimmed: isDimmed,
-                                            onEdit: { editingCamera = managed.camera },
-                                            onShowWireLog: {
-                                                wireLogTarget = WireLogTarget(
-                                                    id: managed.cameraID,
-                                                    nickname: managed.camera.nickname,
-                                                    entries: managed.commandLog
-                                                )
-                                            }
-                                        )
-                                    }
-                                }
+                                standardControlsGrid
                             }
+                        }
+                        .onGeometryChange(for: CGSize.self) { proxy in
+                            proxy.size
+                        } action: { newSize in
+                            mosaicViewportSize = newSize
                         }
 
                         globalTransportBar
@@ -190,16 +206,7 @@ struct ControllerView: View {
             .navigationTitle("StageCam")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        showingNetworkSheet = true
-                    } label: {
-                        Label(displayNetworkName, systemImage: store.localStationIP != nil ? "wifi" : "wifi.slash")
-                    }
-                }
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    trailingToolbarButtons
-                }
+                controllerToolbar
             }
             .fullScreenCover(isPresented: $showingWoodstockMosaic) {
                 WoodstockMosaicView(store: store, demoMode: demoMode)
@@ -297,72 +304,6 @@ struct ControllerView: View {
         return "Stop recording on \(count) camera\(count == 1 ? "" : "s")?"
     }
 
-    @ViewBuilder
-    private var trailingToolbarButtons: some View {
-        Button {
-            showingWoodstockMosaic = true
-        } label: {
-            Label("Woodstock", systemImage: "rectangle.split.2x2.fill")
-        }
-        .disabled(store.allOrderedSessions.isEmpty)
-        .accessibilityLabel("Open pure-video Woodstock mosaic")
-
-        Menu {
-            ForEach(store.kit.presets) { preset in
-                Button {
-                    Task { _ = await store.applyPresetToAllIdle(preset) }
-                } label: {
-                    Text("\(preset.name) (\(preset.summary))")
-                }
-            }
-        } label: {
-            Label("Presets", systemImage: "slider.horizontal.3")
-        }
-        .disabled(store.allOrderedSessions.isEmpty || store.isGroupCommandInFlight)
-        .accessibilityLabel("Apply pre-roll camera preset")
-
-        Button {
-            Task { _ = await store.applyAuditoriumStealthMode() }
-        } label: {
-            Label("Stealth", systemImage: "moon.fill")
-        }
-        .disabled(store.orderedSessions.isEmpty || store.isApplyingStealthMode || store.isGroupCommandInFlight)
-        .accessibilityLabel("Apply Auditorium Stealth Mode to all idle DJI cameras")
-
-        Button {
-            showingLiveDirectorSheet = true
-        } label: {
-            Label("Director", systemImage: "clock.arrow.2.circlepath")
-        }
-        .disabled(store.orderedSessions.isEmpty)
-        .accessibilityLabel("Open Pre-Roll Timecode Jam and Live Director")
-
-        Button {
-            showingMediaOffloadSheet = true
-        } label: {
-            Label("Clips", systemImage: "tray.and.arrow.down")
-        }
-        .disabled(store.orderedSessions.isEmpty)
-        .accessibilityLabel("Wireless clip and proxy offload")
-
-        Button {
-            showingPreferencesSheet = true
-        } label: {
-            Label("Preferences", systemImage: "gearshape")
-        }
-        Button {
-            showingAboutSheet = true
-        } label: {
-            Label("About StageCam", systemImage: "info.circle")
-        }
-        .accessibilityLabel("About StageCam")
-        Button {
-            showingAddCameraSheet = true
-        } label: {
-            Label("Add Camera", systemImage: "plus")
-        }
-    }
-
     private var stopAllDialogMessage: String {
         guard let plan = store.pendingStopAllPlan else { return "" }
         var lines: [String] = ["Will stop: \(plan.targetNames.joined(separator: ", "))."]
@@ -373,22 +314,353 @@ struct ControllerView: View {
         return lines.joined(separator: " ")
     }
 
-    /// Woodstock-style asymmetric split-screen rows: wide hero + narrow B-cam alternating per row
-    /// with razor-thin black hairline dividers on pure black. Uses a custom SwiftUI `Layout` so each
-    /// row measures both tiles at their assigned widths and adopts the taller natural height.
+    @ToolbarContentBuilder
+    private var controllerToolbar: some ToolbarContent {
+        ToolbarItem(placement: .topBarLeading) {
+            Button {
+                showingNetworkSheet = true
+            } label: {
+                Label(displayNetworkName, systemImage: store.localStationIP != nil ? "wifi" : "wifi.slash")
+                    .frame(minWidth: 44, minHeight: 44)
+            }
+            .accessibilityLabel("Show Wi-Fi settings: \(displayNetworkName)")
+        }
+
+        if isCompactWidth {
+            ToolbarItem(placement: .principal) {
+                woodstockModePillButton
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    showingAddCameraSheet = true
+                } label: {
+                    Label("Add Camera", systemImage: "plus")
+                        .frame(minWidth: 44, minHeight: 44)
+                }
+                .accessibilityLabel("Add Camera")
+            }
+        } else {
+            ToolbarSpacer(.fixed, placement: .topBarLeading)
+
+            ToolbarItem(placement: .topBarLeading) {
+                controlsWoodstockSegmentedSwitcher
+            }
+
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Menu {
+                    ForEach(store.kit.presets) { preset in
+                        Button {
+                            Task { _ = await store.applyPresetToAllIdle(preset) }
+                        } label: {
+                            Text("\(preset.name) (\(preset.summary))")
+                        }
+                    }
+                } label: {
+                    Label("Presets", systemImage: "slider.horizontal.3")
+                        .frame(minWidth: 44, minHeight: 44)
+                }
+                .disabled(store.allOrderedSessions.isEmpty || store.isGroupCommandInFlight)
+                .accessibilityLabel("Apply pre-roll camera preset")
+
+                Button {
+                    Task { _ = await store.applyAuditoriumStealthMode() }
+                } label: {
+                    Label("Stealth", systemImage: "moon.fill")
+                        .frame(minWidth: 44, minHeight: 44)
+                }
+                .disabled(store.orderedSessions.isEmpty || store.isApplyingStealthMode || store.isGroupCommandInFlight)
+                .accessibilityLabel("Apply Auditorium Stealth Mode to all idle DJI cameras")
+
+                Button {
+                    showingLiveDirectorSheet = true
+                } label: {
+                    Label("Director", systemImage: "clock.arrow.2.circlepath")
+                        .frame(minWidth: 44, minHeight: 44)
+                }
+                .disabled(store.orderedSessions.isEmpty)
+                .accessibilityLabel("Open Pre-Roll Timecode Jam and Live Director")
+
+                Button {
+                    showingMediaOffloadSheet = true
+                } label: {
+                    Label("Clips", systemImage: "tray.and.arrow.down")
+                        .frame(minWidth: 44, minHeight: 44)
+                }
+                .disabled(store.orderedSessions.isEmpty)
+                .accessibilityLabel("Wireless clip and proxy offload")
+            }
+
+            ToolbarSpacer(.fixed, placement: .topBarTrailing)
+
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    showingPreferencesSheet = true
+                } label: {
+                    Label("Preferences", systemImage: "gearshape")
+                        .frame(minWidth: 44, minHeight: 44)
+                }
+                .accessibilityLabel("Preferences")
+
+                Button {
+                    showingAboutSheet = true
+                } label: {
+                    Label("About StageCam", systemImage: "info.circle")
+                        .frame(minWidth: 44, minHeight: 44)
+                }
+                .accessibilityLabel("About StageCam")
+            }
+
+            ToolbarSpacer(.fixed, placement: .topBarTrailing)
+
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    showingAddCameraSheet = true
+                } label: {
+                    Label("Add Camera", systemImage: "plus")
+                        .frame(minWidth: 44, minHeight: 44)
+                }
+                .accessibilityLabel("Add Camera")
+            }
+        }
+    }
+
+    private var standardControlsGrid: some View {
+        let sessions = store.allOrderedSessions
+        let rowCount = (sessions.count + gridColumnCount - 1) / gridColumnCount
+        let compactVertical = ControlsAsymmetricLayoutPolicy.usesCompactVerticalDensity(
+            viewportHeight: Double(mosaicViewportSize.height),
+            rowCount: rowCount,
+            isAccessibilitySize: dynamicTypeSize.isAccessibilitySize
+        )
+        let minRowHeight = CGFloat(
+            ControlsAsymmetricLayoutPolicy.targetRowMinHeight(
+                viewportHeight: Double(mosaicViewportSize.height),
+                rowCount: rowCount,
+                rowSpacing: 8,
+                isAccessibilitySize: dynamicTypeSize.isAccessibilitySize
+            )
+        )
+        return LazyVGrid(columns: gridColumns, spacing: 8) {
+            ForEach(sessions, id: \.cameraID) { managed in
+                WoodstockManagedCameraTile(
+                    store: store,
+                    managed: managed,
+                    compactVertical: compactVertical,
+                    onInspectDJI: { inspectorSession = $0 },
+                    isDimmed: isDimmed,
+                    onEdit: { editingCamera = managed.camera },
+                    onShowWireLog: {
+                        wireLogTarget = WireLogTarget(
+                            id: managed.cameraID,
+                            nickname: managed.camera.nickname,
+                            entries: managed.commandLog
+                        )
+                    }
+                )
+                .frame(minHeight: minRowHeight > 0 ? minRowHeight : nil)
+            }
+        }
+    }
+
+    /// Unmistakable segmented Controls | Woodstock mode switcher for regular-width iPad bars.
+    private var controlsWoodstockSegmentedSwitcher: some View {
+        HStack(spacing: 2) {
+            HStack(spacing: 5) {
+                Image(systemName: "slider.horizontal.below.rectangle")
+                    .font(.caption.weight(.semibold))
+                Text("Controls")
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 10)
+            .frame(minHeight: 34)
+            .background(Color.white.opacity(0.16), in: Capsule())
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("Controls view, active")
+            .accessibilityAddTraits(.isSelected)
+
+            Button {
+                showingWoodstockMosaic = true
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "rectangle.split.2x2.fill")
+                        .font(.caption.weight(.semibold))
+                    Text("Woodstock")
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(store.allOrderedSessions.isEmpty ? Color.white.opacity(0.32) : Color.white.opacity(0.86))
+                .padding(.horizontal, 10)
+                .frame(minHeight: 34)
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(store.allOrderedSessions.isEmpty)
+            .accessibilityLabel("Open pure-video Woodstock mosaic")
+        }
+        .padding(3)
+        .frame(minHeight: 44)
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    /// Compact labeled Woodstock pill button for iPhone widths so the mode action never truncates.
+    private var woodstockModePillButton: some View {
+        Button {
+            showingWoodstockMosaic = true
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "rectangle.split.2x2.fill")
+                    .font(.caption.weight(.semibold))
+                Text("Woodstock")
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(store.allOrderedSessions.isEmpty ? Color.white.opacity(0.35) : .white)
+            .padding(.horizontal, 12)
+            .frame(minHeight: 34)
+            .background(Color.white.opacity(0.12), in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.75)
+            )
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(store.allOrderedSessions.isEmpty)
+        .fixedSize(horizontal: true, vertical: false)
+        .accessibilityLabel("Open pure-video Woodstock mosaic")
+    }
+
+    /// Compact-width secondary bar keeping Presets, Stealth, Director, Clips, Preferences, and About
+    /// cleanly separated with >= 44 pt hit targets and zero navigation-bar truncation on iPhone widths.
+    private var compactUtilityBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                Menu {
+                    ForEach(store.kit.presets) { preset in
+                        Button {
+                            Task { _ = await store.applyPresetToAllIdle(preset) }
+                        } label: {
+                            Text("\(preset.name) (\(preset.summary))")
+                        }
+                    }
+                } label: {
+                    compactUtilityChip(title: "Presets", systemImage: "slider.horizontal.3")
+                }
+                .disabled(store.allOrderedSessions.isEmpty || store.isGroupCommandInFlight)
+                .accessibilityLabel("Apply pre-roll camera preset")
+
+                Button {
+                    Task { _ = await store.applyAuditoriumStealthMode() }
+                } label: {
+                    compactUtilityChip(title: "Stealth", systemImage: "moon.fill")
+                }
+                .buttonStyle(.plain)
+                .disabled(store.orderedSessions.isEmpty || store.isApplyingStealthMode || store.isGroupCommandInFlight)
+                .opacity(store.orderedSessions.isEmpty ? 0.45 : 1)
+                .accessibilityLabel("Apply Auditorium Stealth Mode to all idle DJI cameras")
+
+                Button {
+                    showingLiveDirectorSheet = true
+                } label: {
+                    compactUtilityChip(title: "Director", systemImage: "clock.arrow.2.circlepath")
+                }
+                .buttonStyle(.plain)
+                .disabled(store.orderedSessions.isEmpty)
+                .opacity(store.orderedSessions.isEmpty ? 0.45 : 1)
+                .accessibilityLabel("Open Pre-Roll Timecode Jam and Live Director")
+
+                Button {
+                    showingMediaOffloadSheet = true
+                } label: {
+                    compactUtilityChip(title: "Clips", systemImage: "tray.and.arrow.down")
+                }
+                .buttonStyle(.plain)
+                .disabled(store.orderedSessions.isEmpty)
+                .opacity(store.orderedSessions.isEmpty ? 0.45 : 1)
+                .accessibilityLabel("Wireless clip and proxy offload")
+
+                Button {
+                    showingPreferencesSheet = true
+                } label: {
+                    compactUtilityChip(title: "Prefs", systemImage: "gearshape")
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Preferences")
+
+                Button {
+                    showingAboutSheet = true
+                } label: {
+                    compactUtilityChip(title: "About", systemImage: "info.circle")
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("About StageCam")
+            }
+        }
+    }
+
+    private func compactUtilityChip(title: String, systemImage: String) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: systemImage)
+                .font(.caption2.weight(.semibold))
+            Text(title)
+                .font(.caption2.weight(.semibold))
+                .lineLimit(1)
+        }
+        .foregroundStyle(.white.opacity(0.9))
+        .padding(.horizontal, 10)
+        .frame(minHeight: 44)
+        .background(Color(white: 0.11), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.75)
+        )
+        .contentShape(Rectangle())
+    }
+
+    /// Balanced 55/45 split-screen rows for Controls mode (vs 62/38 in pure-video Woodstock),
+    /// matching row heights and filling portrait iPad viewports without wasted vertical void.
     private var asymmetricWoodstockMosaic: some View {
         let sessions = store.allOrderedSessions
         let rows: [[ManagedCameraSession]] = stride(from: 0, to: sessions.count, by: 2).map { start in
             Array(sessions[start..<min(start + 2, sessions.count)])
         }
-        return VStack(spacing: 4) {
+        let rowSpacing: CGFloat = 8
+        let containerWidth = Double(mosaicViewportSize.width > 0 ? mosaicViewportSize.width : 740)
+        let compactVertical = ControlsAsymmetricLayoutPolicy.usesCompactVerticalDensity(
+            viewportHeight: Double(mosaicViewportSize.height),
+            rowCount: rows.count,
+            isAccessibilitySize: dynamicTypeSize.isAccessibilitySize
+        )
+        let minRowHeight = CGFloat(
+            ControlsAsymmetricLayoutPolicy.targetRowMinHeight(
+                viewportHeight: Double(mosaicViewportSize.height),
+                rowCount: rows.count,
+                rowSpacing: Double(rowSpacing),
+                isAccessibilitySize: dynamicTypeSize.isAccessibilitySize
+            )
+        )
+        return VStack(spacing: rowSpacing) {
             ForEach(Array(rows.enumerated()), id: \.offset) { rowIndex, row in
                 if row.count == 2 {
-                    let leftFraction: CGFloat = rowIndex.isMultiple(of: 2) ? 0.58 : 0.42
-                    AsymmetricWoodstockRowLayout(leftFraction: leftFraction, spacing: 4) {
+                    let leftFraction = CGFloat(
+                        ControlsAsymmetricLayoutPolicy.leftColumnFraction(
+                            rowIndex: rowIndex,
+                            availableWidth: containerWidth,
+                            asymmetricEnabled: store.kit.preferences.controlsLayout == .asymmetric
+                        )
+                    )
+                    AsymmetricWoodstockRowLayout(
+                        leftFraction: leftFraction,
+                        spacing: rowSpacing,
+                        minRowHeight: minRowHeight
+                    ) {
                         WoodstockManagedCameraTile(
                             store: store,
                             managed: row[0],
+                            compactVertical: compactVertical,
                             onInspectDJI: { inspectorSession = $0 },
                             isDimmed: isDimmed,
                             onEdit: { editingCamera = row[0].camera },
@@ -403,6 +675,7 @@ struct ControllerView: View {
                         WoodstockManagedCameraTile(
                             store: store,
                             managed: row[1],
+                            compactVertical: compactVertical,
                             onInspectDJI: { inspectorSession = $0 },
                             isDimmed: isDimmed,
                             onEdit: { editingCamera = row[1].camera },
@@ -419,6 +692,7 @@ struct ControllerView: View {
                     WoodstockManagedCameraTile(
                         store: store,
                         managed: solo,
+                        compactVertical: compactVertical,
                         onInspectDJI: { inspectorSession = $0 },
                         isDimmed: isDimmed,
                         onEdit: { editingCamera = solo.camera },
@@ -430,6 +704,7 @@ struct ControllerView: View {
                             )
                         }
                     )
+                    .frame(minHeight: minRowHeight > 0 ? minRowHeight : nil)
                 }
             }
         }
@@ -463,7 +738,7 @@ struct ControllerView: View {
                     .frame(maxWidth: .infinity, minHeight: 48)
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(isDimmed ? Color(red: 0.36, green: 0.10, blue: 0.10) : Color(red: 0.62, green: 0.12, blue: 0.12))
+                .tint(isDimmed ? Color(red: 0.36, green: 0.10, blue: 0.10) : AuditoriumPalette.crimsonTransportTint)
                 .disabled(store.isGroupCommandInFlight || startCount == 0)
                 .accessibilityLabel("Start recording on \(startCount) eligible cameras")
 
@@ -487,7 +762,7 @@ struct ControllerView: View {
             RoundedRectangle(cornerRadius: 12)
                 .strokeBorder(
                     recordingCount > 0
-                        ? (isDimmed ? Color(red: 0.65, green: 0.16, blue: 0.16).opacity(0.45) : Color.red.opacity(0.45))
+                        ? (isDimmed ? AuditoriumPalette.crimsonBorder.opacity(0.45) : AuditoriumPalette.crimsonBorder.opacity(0.75))
                         : Color.white.opacity(0.10),
                     lineWidth: 1
                 )
@@ -643,7 +918,7 @@ struct ControllerView: View {
                 if recordingCount > 0 {
                     Label("\(recordingCount) REC", systemImage: "record.circle.fill")
                         .font(.caption.weight(.bold).monospacedDigit())
-                        .foregroundStyle(isDimmed ? Color(red: 0.82, green: 0.24, blue: 0.24) : .red)
+                        .foregroundStyle(isDimmed ? AuditoriumPalette.crimsonBadge.opacity(0.78) : AuditoriumPalette.crimsonBadge)
                 }
             }
         }
@@ -732,15 +1007,18 @@ struct ControllerView: View {
     }
 }
 
-/// Proportional two-column SwiftUI `Layout` for asymmetric Woodstock rows. Measures each tile at
-/// its assigned width and gives the row the taller natural height so tiles never clip or overlap.
+/// Proportional two-column SwiftUI `Layout` for balanced Controls rows. Measures each tile at
+/// its assigned width and gives the row the taller natural height (or `minRowHeight`) so tiles
+/// never clip, overlap, or leave ragged bottom edges.
 private struct AsymmetricWoodstockRowLayout: Layout {
     let leftFraction: CGFloat
     let spacing: CGFloat
+    var minRowHeight: CGFloat = 0
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         guard subviews.count == 2 else {
-            return subviews.first?.sizeThatFits(proposal) ?? .zero
+            let solo = subviews.first?.sizeThatFits(proposal) ?? .zero
+            return CGSize(width: solo.width, height: max(minRowHeight, solo.height))
         }
         let totalWidth = proposal.width ?? 600
         let usable = max(0, totalWidth - spacing)
@@ -748,7 +1026,7 @@ private struct AsymmetricWoodstockRowLayout: Layout {
         let rightWidth = max(0, usable - leftWidth)
         let leftSize = subviews[0].sizeThatFits(ProposedViewSize(width: leftWidth, height: nil))
         let rightSize = subviews[1].sizeThatFits(ProposedViewSize(width: rightWidth, height: nil))
-        return CGSize(width: totalWidth, height: max(leftSize.height, rightSize.height))
+        return CGSize(width: totalWidth, height: max(minRowHeight, max(leftSize.height, rightSize.height)))
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
@@ -780,6 +1058,7 @@ private struct WireLogTarget: Identifiable {
 private struct WoodstockManagedCameraTile: View {
     let store: StageControllerStore
     let managed: ManagedCameraSession
+    var compactVertical: Bool = false
     let onInspectDJI: (DJIStationSession) -> Void
     let isDimmed: Bool
     let onEdit: () -> Void
@@ -791,6 +1070,7 @@ private struct WoodstockManagedCameraTile: View {
             WoodstockCameraTile(
                 store: store,
                 session: session,
+                compactVertical: compactVertical,
                 onInspect: { onInspectDJI(session) },
                 isDimmed: isDimmed,
                 onEdit: onEdit,
@@ -800,6 +1080,7 @@ private struct WoodstockManagedCameraTile: View {
             WoodstockPhoneCameraTile(
                 store: store,
                 session: session,
+                compactVertical: compactVertical,
                 isDimmed: isDimmed,
                 onEdit: onEdit,
                 onShowWireLog: onShowWireLog
@@ -814,6 +1095,7 @@ private struct WoodstockManagedCameraTile: View {
 private struct WoodstockPhoneCameraTile: View {
     let store: StageControllerStore
     let session: PhoneCameraSession
+    var compactVertical: Bool = false
     let isDimmed: Bool
     let onEdit: () -> Void
     let onShowWireLog: () -> Void
@@ -833,6 +1115,23 @@ private struct WoodstockPhoneCameraTile: View {
             : .normal
     }
 
+    private var tallyTone: ControlsTallyTone {
+        ControlsTallyTone.resolve(
+            linkStatus: session.linkStatus,
+            recording: session.telemetry.recording
+        )
+    }
+
+    private var tallyAccentColor: Color {
+        let base: Color = switch tallyTone {
+        case .recording: AuditoriumPalette.crimsonTally
+        case .unknown: AuditoriumPalette.amberTally
+        case .stopped: AuditoriumPalette.slateTally
+        case .offline: AuditoriumPalette.offlineTally
+        }
+        return isDimmed ? base.opacity(0.65) : base
+    }
+
     private var showWifiRow: Bool {
         if !isDimmed { return true }
         guard session.linkStatus.isConnected else { return true }
@@ -850,175 +1149,72 @@ private struct WoodstockPhoneCameraTile: View {
     }
 
     private var frameBorderColor: Color {
-        if isRecording {
-            return isDimmed ? Color(red: 0.72, green: 0.18, blue: 0.18) : .red
+        switch tallyTone {
+        case .recording:
+            return isDimmed ? AuditoriumPalette.crimsonBorder.opacity(0.75) : AuditoriumPalette.crimsonBorder
+        case .offline:
+            return Color.white.opacity(0.08)
+        case .unknown:
+            return AuditoriumPalette.amberTally.opacity(0.65)
+        case .stopped:
+            if batteryAlert == .critical { return Color.orange.opacity(0.65) }
+            return Color.white.opacity(isDimmed ? 0.08 : 0.14)
         }
-        if !session.linkStatus.isConnected { return Color.white.opacity(0.10) }
-        if batteryAlert == .critical { return .orange }
-        if session.telemetry.recording == .unknown { return .orange.opacity(0.7) }
-        return Color.white.opacity(isDimmed ? 0.08 : 0.18)
+    }
+
+    private var frameBorderWidth: CGFloat {
+        switch tallyTone {
+        case .recording: 1.5
+        case .unknown: 1.25
+        case .stopped: batteryAlert == .critical ? 1.25 : 1
+        case .offline: 1
+        }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .center, spacing: 8) {
-                CameraBrandBadge(family: .iPhoneCamera, modelName: session.camera.modelName, dimmed: isDimmed)
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 5) {
-                        Text(session.camera.nickname)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(isDimmed ? Color(white: 0.78) : .primary)
-                            .lineLimit(1)
-                        if !isDimmed, let lens = session.activeLens {
-                            Text(lens.shortLabel)
-                                .font(.system(size: 10, weight: .bold).monospacedDigit())
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 2)
-                                .background(Color.mint.opacity(0.18), in: Capsule())
-                                .foregroundStyle(.mint)
-                        }
-                        if !isDimmed, let fpsLabel = session.telemetry.formattedFrameRate {
-                            Text(session.camera.allowMixedFrameRateOverride ? "\(fpsLabel) OVR" : fpsLabel)
-                                .font(.system(size: 10, weight: .semibold).monospacedDigit())
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 2)
-                                .background(Color.white.opacity(0.10), in: Capsule())
-                                .foregroundStyle(.secondary)
-                        }
-                        if !session.camera.isHardwareVerified {
-                            Button {
-                                Task { await session.runCapabilityTest() }
-                            } label: {
-                                Text(session.isTestingCapabilities ? "Testing…" : "Unverified")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Color.orange.opacity(0.22), in: Capsule())
-                                    .foregroundStyle(.orange)
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(!session.linkStatus.isConnected || !isStopped || isBusy)
-                        }
-                    }
-                    if !subtitleText.isEmpty {
-                        Text(subtitleText)
-                            .font(.caption2)
-                            .foregroundStyle(isDimmed ? Color(white: 0.42) : .secondary)
-                            .lineLimit(1)
-                    }
+        HStack(spacing: 0) {
+            Rectangle()
+                .fill(tallyAccentColor)
+                .frame(width: 4)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: compactVertical ? 6 : 12) {
+                phoneTileHeader
+
+                Rectangle()
+                    .fill(Color.white.opacity(0.07))
+                    .frame(height: 1)
+
+                phoneTelemetryBox
+
+                if let message = session.commandStatusMessage ?? session.lastError {
+                    Text(message)
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .lineLimit(compactVertical ? 1 : 2)
                 }
-                Spacer(minLength: 4)
-                Menu {
-                    Button { onEdit() } label: {
-                        Label("Edit Name / Role / IP", systemImage: "pencil")
-                    }
-                    Button {
-                        session.setInlinePreviewEnabled(!session.isInlinePreviewEnabled)
-                    } label: {
-                        Label(
-                            session.isInlinePreviewEnabled ? "Hide Live Preview" : "Show Live Preview",
-                            systemImage: session.isInlinePreviewEnabled ? "video.slash" : "video.fill"
-                        )
-                    }
-                    .disabled(!session.linkStatus.isConnected)
-                    Button {
-                        if !session.isInlinePreviewEnabled {
-                            session.setInlinePreviewEnabled(true)
-                        }
-                        showingSinglePreviewSheet = true
-                    } label: {
-                        Label("Open Large Preview", systemImage: "arrow.up.left.and.arrow.down.right")
-                    }
-                    .disabled(!session.linkStatus.isConnected)
-                    if session.availableLenses.count > 1 {
-                        Menu {
-                            ForEach(session.availableLenses) { descriptor in
-                                Button {
-                                    Task { _ = await session.selectLens(descriptor.lens) }
-                                } label: {
-                                    if session.activeLens == descriptor.lens {
-                                        Label("\(descriptor.displayLabel) \(descriptor.lens.displayName)", systemImage: "checkmark")
-                                    } else {
-                                        Text("\(descriptor.displayLabel) \(descriptor.lens.displayName)")
-                                    }
-                                }
-                            }
-                        } label: {
-                            Label("Select Lens", systemImage: "camera.aperture")
-                        }
-                        .disabled(!session.linkStatus.isConnected || !isStopped || isBusy)
-                    }
-                    if session.shotRecallCapability.isSupported {
-                        Button {
-                            showingPhoneShotRecallSheet = true
-                        } label: {
-                            Label("Shot Recall Presets", systemImage: "scope")
-                        }
-                    }
-                    Menu {
-                        ForEach(store.kit.presets) { preset in
-                            Button {
-                                Task { _ = await session.applyPreset(preset) }
-                            } label: {
-                                Text("\(preset.name) (\(preset.resolution.label) · \(preset.frameRate.label))")
-                            }
-                        }
-                    } label: {
-                        Label("Format Preset", systemImage: "slider.horizontal.3")
-                    }
-                    .disabled(!session.linkStatus.isConnected || !isStopped || isBusy)
 
-                    Button {
-                        Task { await session.runCapabilityTest() }
-                    } label: {
-                        Label("Run 3 s Capability Test", systemImage: "checkmark.seal")
-                    }
-                    .disabled(!session.linkStatus.isConnected || !isStopped || isBusy)
+                Spacer(minLength: 0)
 
-                    Button { onShowWireLog() } label: {
-                        Label("Wire Log (\(session.commandLog.count))", systemImage: "list.bullet.rectangle")
-                    }
-
-                    Divider()
-
-                    if session.linkStatus.isConnected || session.linkStatus.isAttemptingConnection {
-                        Button { store.disconnectCamera(session.cameraID) } label: {
-                            Label("Disconnect (Keeps Recording)", systemImage: "bolt.slash")
-                        }
-                    } else {
-                        Button { Task { await store.connectCamera(session.cameraID) } } label: {
-                            Label("Connect", systemImage: "bolt.fill")
-                        }
-                    }
-
-                    Button(role: .destructive) { confirmRemove = true } label: {
-                        Label("Remove from Kit", systemImage: "trash")
-                    }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                        .font(.title3)
-                        .foregroundStyle(.secondary)
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
+                phonePrimaryControlRow
             }
-
-            phoneTelemetryBox
-
-            if let message = session.commandStatusMessage ?? session.lastError {
-                Text(message)
-                    .font(.caption2)
-                    .foregroundStyle(.orange)
-                    .lineLimit(2)
-            }
-
-            phonePrimaryControlRow
+            .padding(.leading, 12)
+            .padding(.trailing, 12)
+            .padding(.vertical, compactVertical ? 8 : 14)
         }
-        .padding(12)
-        .background(Color(white: isDimmed ? 0.05 : 0.09), in: RoundedRectangle(cornerRadius: 14))
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background {
+            ZStack {
+                isDimmed ? Color(white: 0.05) : AuditoriumPalette.cardSurface
+                if isRecording {
+                    AuditoriumPalette.crimsonFillTint
+                }
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 14))
         .overlay(
             RoundedRectangle(cornerRadius: 14)
-                .strokeBorder(frameBorderColor, lineWidth: isRecording ? 2.5 : 1)
+                .strokeBorder(frameBorderColor, lineWidth: frameBorderWidth)
         )
         .confirmationDialog(
             "Stop recording on \(session.camera.nickname)?",
@@ -1073,9 +1269,158 @@ private struct WoodstockPhoneCameraTile: View {
         }
     }
 
+    private var phoneTileHeader: some View {
+        HStack(alignment: .center, spacing: 8) {
+            CameraBrandBadge(family: .iPhoneCamera, modelName: session.camera.modelName, dimmed: isDimmed)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Text(session.camera.nickname)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(isDimmed ? Color(white: 0.78) : .primary)
+                        .lineLimit(1)
+                    if !isDimmed, let lens = session.activeLens {
+                        Text(lens.shortLabel)
+                            .font(.system(size: 10, weight: .bold).monospacedDigit())
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Color.mint.opacity(0.18), in: Capsule())
+                            .foregroundStyle(.mint)
+                    }
+                    if !isDimmed, let fpsLabel = session.telemetry.formattedFrameRate {
+                        Text(session.camera.allowMixedFrameRateOverride ? "\(fpsLabel) OVR" : fpsLabel)
+                            .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Color.white.opacity(0.10), in: Capsule())
+                            .foregroundStyle(.secondary)
+                    }
+                    if !session.camera.isHardwareVerified {
+                        Button {
+                            Task { await session.runCapabilityTest() }
+                        } label: {
+                            Text(session.isTestingCapabilities ? "Testing…" : "Unverified")
+                                .font(.system(size: 10, weight: .semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.orange.opacity(0.22), in: Capsule())
+                                .foregroundStyle(.orange)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!session.linkStatus.isConnected || !isStopped || isBusy)
+                    }
+                }
+                if !subtitleText.isEmpty {
+                    Text(subtitleText)
+                        .font(.caption2)
+                        .foregroundStyle(isDimmed ? Color(white: 0.42) : .secondary)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 4)
+            phoneOverflowMenu
+        }
+    }
+
+    private var phoneOverflowMenu: some View {
+        Menu {
+            Button { onEdit() } label: {
+                Label("Edit Name / Role / IP", systemImage: "pencil")
+            }
+            Button {
+                session.setInlinePreviewEnabled(!session.isInlinePreviewEnabled)
+            } label: {
+                Label(
+                    session.isInlinePreviewEnabled ? "Hide Live Preview" : "Show Live Preview",
+                    systemImage: session.isInlinePreviewEnabled ? "video.slash" : "video.fill"
+                )
+            }
+            .disabled(!session.linkStatus.isConnected)
+            Button {
+                if !session.isInlinePreviewEnabled {
+                    session.setInlinePreviewEnabled(true)
+                }
+                showingSinglePreviewSheet = true
+            } label: {
+                Label("Open Large Preview", systemImage: "arrow.up.left.and.arrow.down.right")
+            }
+            .disabled(!session.linkStatus.isConnected)
+            if session.availableLenses.count > 1 {
+                Menu {
+                    ForEach(session.availableLenses) { descriptor in
+                        Button {
+                            Task { _ = await session.selectLens(descriptor.lens) }
+                        } label: {
+                            if session.activeLens == descriptor.lens {
+                                Label("\(descriptor.displayLabel) \(descriptor.lens.displayName)", systemImage: "checkmark")
+                            } else {
+                                Text("\(descriptor.displayLabel) \(descriptor.lens.displayName)")
+                            }
+                        }
+                    }
+                } label: {
+                    Label("Select Lens", systemImage: "camera.aperture")
+                }
+                .disabled(!session.linkStatus.isConnected || !isStopped || isBusy)
+            }
+            if session.shotRecallCapability.isSupported {
+                Button {
+                    showingPhoneShotRecallSheet = true
+                } label: {
+                    Label("Shot Recall Presets", systemImage: "scope")
+                }
+            }
+            Menu {
+                ForEach(store.kit.presets) { preset in
+                    Button {
+                        Task { _ = await session.applyPreset(preset) }
+                    } label: {
+                        Text("\(preset.name) (\(preset.resolution.label) · \(preset.frameRate.label))")
+                    }
+                }
+            } label: {
+                Label("Format Preset", systemImage: "slider.horizontal.3")
+            }
+            .disabled(!session.linkStatus.isConnected || !isStopped || isBusy)
+
+            Button {
+                Task { await session.runCapabilityTest() }
+            } label: {
+                Label("Run 3 s Capability Test", systemImage: "checkmark.seal")
+            }
+            .disabled(!session.linkStatus.isConnected || !isStopped || isBusy)
+
+            Button { onShowWireLog() } label: {
+                Label("Wire Log (\(session.commandLog.count))", systemImage: "list.bullet.rectangle")
+            }
+
+            Divider()
+
+            if session.linkStatus.isConnected || session.linkStatus.isAttemptingConnection {
+                Button { store.disconnectCamera(session.cameraID) } label: {
+                    Label("Disconnect (Keeps Recording)", systemImage: "bolt.slash")
+                }
+            } else {
+                Button { Task { await store.connectCamera(session.cameraID) } } label: {
+                    Label("Connect", systemImage: "bolt.fill")
+                }
+            }
+
+            Button(role: .destructive) { confirmRemove = true } label: {
+                Label("Remove from Kit", systemImage: "trash")
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .font(.title3)
+                .foregroundStyle(.secondary)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel("Options for \(session.camera.nickname)")
+    }
+
     @ViewBuilder
     private var phoneTelemetryBox: some View {
-        VStack(spacing: 7) {
+        VStack(alignment: .leading, spacing: compactVertical ? 5 : 10) {
             phoneRecordingBanner
             if showWifiRow {
                 phoneWifiRow
@@ -1088,23 +1433,6 @@ private struct WoodstockPhoneCameraTile: View {
                 phoneLensRow
             }
         }
-        .padding(10)
-        .frame(maxWidth: .infinity, minHeight: 112)
-        .background(
-            isRecording
-                ? (isDimmed ? Color(red: 0.55, green: 0.10, blue: 0.10).opacity(0.12) : Color.red.opacity(0.12))
-                : Color.black.opacity(isDimmed ? 0.85 : 0.75),
-            in: RoundedRectangle(cornerRadius: 10)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(
-                    isRecording
-                        ? (isDimmed ? Color(red: 0.72, green: 0.18, blue: 0.18).opacity(0.55) : Color.red.opacity(0.65))
-                        : Color.white.opacity(0.08),
-                    lineWidth: 1
-                )
-        )
     }
 
     @ViewBuilder
@@ -1345,7 +1673,7 @@ private struct WoodstockPhoneCameraTile: View {
                     .frame(maxWidth: .infinity, minHeight: 46)
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(isDimmed ? Color(red: 0.36, green: 0.10, blue: 0.10) : Color(red: 0.55, green: 0.14, blue: 0.14))
+                .tint(isDimmed ? Color(red: 0.36, green: 0.10, blue: 0.10) : AuditoriumPalette.crimsonTransportTint)
                 .disabled(isBusy)
             } else {
                 HStack(spacing: 6) {
@@ -1387,11 +1715,14 @@ private struct WoodstockPhoneCameraTile: View {
     }
 }
 
-/// One framed box in the Woodstock split-screen mosaic.
-/// Reserves bright red strictly for confirmed REC; keeps Disconnect/Edit/Restore/Remove in a menu.
+/// Flattened single-surface camera tally card for dark-auditorium legibility.
+/// Uses a clean left-edge tally accent bar, broadcast crimson for confirmed REC,
+/// a live metadata pill row (format, color, interactive zoom), optical lens switcher,
+/// and bottom-aligned controls.
 private struct WoodstockCameraTile: View {
     let store: StageControllerStore
     let session: DJIStationSession
+    var compactVertical: Bool = false
     let onInspect: () -> Void
     let isDimmed: Bool
     let onEdit: () -> Void
@@ -1412,6 +1743,23 @@ private struct WoodstockCameraTile: View {
             : .normal
     }
 
+    private var tallyTone: ControlsTallyTone {
+        ControlsTallyTone.resolve(
+            linkStatus: session.linkStatus,
+            recording: session.telemetry.recording
+        )
+    }
+
+    private var tallyAccentColor: Color {
+        let base: Color = switch tallyTone {
+        case .recording: AuditoriumPalette.crimsonTally
+        case .unknown: AuditoriumPalette.amberTally
+        case .stopped: AuditoriumPalette.slateTally
+        case .offline: AuditoriumPalette.offlineTally
+        }
+        return isDimmed ? base.opacity(0.65) : base
+    }
+
     private var showWifiHealthRow: Bool {
         if !isDimmed { return true }
         guard session.linkStatus.isConnected else { return true }
@@ -1430,50 +1778,85 @@ private struct WoodstockCameraTile: View {
     }
 
     private var frameBorderColor: Color {
-        if isRecording {
-            return isDimmed ? Color(red: 0.72, green: 0.18, blue: 0.18) : .red
+        switch tallyTone {
+        case .recording:
+            return isDimmed ? AuditoriumPalette.crimsonBorder.opacity(0.75) : AuditoriumPalette.crimsonBorder
+        case .offline:
+            return Color.white.opacity(0.08)
+        case .unknown:
+            return AuditoriumPalette.amberTally.opacity(0.65)
+        case .stopped:
+            if batteryAlert == .critical { return Color.orange.opacity(0.65) }
+            return Color.white.opacity(isDimmed ? 0.08 : 0.14)
         }
-        if !session.linkStatus.isConnected { return Color.white.opacity(0.10) }
-        if batteryAlert == .critical { return .orange }
-        if session.telemetry.recording == .unknown { return .orange.opacity(0.7) }
-        return Color.white.opacity(isDimmed ? 0.08 : 0.18)
     }
 
-    private var stageBoxFillColor: Color {
-        if isRecording {
-            return isDimmed ? Color(red: 0.55, green: 0.10, blue: 0.10).opacity(0.12) : Color.red.opacity(0.12)
+    private var frameBorderWidth: CGFloat {
+        switch tallyTone {
+        case .recording: 1.5
+        case .unknown: 1.25
+        case .stopped: batteryAlert == .critical ? 1.25 : 1
+        case .offline: 1
         }
-        return Color.black.opacity(isDimmed ? 0.85 : 0.75)
     }
 
-    private var stageBoxBorderColor: Color {
-        if isRecording {
-            return isDimmed ? Color(red: 0.72, green: 0.18, blue: 0.18).opacity(0.55) : Color.red.opacity(0.65)
-        }
-        return Color.white.opacity(0.08)
+    private var metadataPills: CameraMetadataPillModel {
+        CameraMetadataPillModel.make(
+            telemetry: session.telemetry,
+            linkStatus: session.linkStatus,
+            reportedZoomFactor: session.reportedZoomFactor,
+            supportedZoomStops: session.supportedZoomStops,
+            allowMixedFrameRateOverride: session.camera.allowMixedFrameRateOverride
+        )
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            tileHeader
-            stageBox
-            opticalLensRow
+        HStack(spacing: 0) {
+            // Full-height left-edge broadcast tally accent bar
+            Rectangle()
+                .fill(tallyAccentColor)
+                .frame(width: 4)
+                .accessibilityHidden(true)
 
-            if let message = session.commandStatusMessage ?? session.lastError {
-                Text(message)
-                    .font(.caption2)
-                    .foregroundStyle(.orange)
-                    .lineLimit(2)
+            VStack(alignment: .leading, spacing: compactVertical ? 6 : 12) {
+                tileHeader
+
+                Rectangle()
+                    .fill(Color.white.opacity(0.07))
+                    .frame(height: 1)
+
+                stageBox
+                opticalLensRow
+
+                if let message = session.commandStatusMessage ?? session.lastError {
+                    Text(message)
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .lineLimit(compactVertical ? 1 : 2)
+                }
+
+                Spacer(minLength: 0)
+
+                // Primary action row (>= 46 pt targets, bottom-aligned across uneven row partners)
+                primaryControlRow
             }
-
-            // Primary action row (>= 48 pt targets, safe separation, never restarts active recovery)
-            primaryControlRow
+            .padding(.leading, 12)
+            .padding(.trailing, 12)
+            .padding(.vertical, compactVertical ? 8 : 14)
         }
-        .padding(12)
-        .background(Color(white: isDimmed ? 0.05 : 0.09), in: RoundedRectangle(cornerRadius: 14))
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background {
+            ZStack {
+                isDimmed ? Color(white: 0.05) : AuditoriumPalette.cardSurface
+                if isRecording {
+                    AuditoriumPalette.crimsonFillTint
+                }
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 14))
         .overlay(
             RoundedRectangle(cornerRadius: 14)
-                .strokeBorder(frameBorderColor, lineWidth: isRecording ? 2.5 : 1)
+                .strokeBorder(frameBorderColor, lineWidth: frameBorderWidth)
         )
         .confirmationDialog(
             "Stop recording on \(session.camera.nickname)?",
@@ -1550,14 +1933,6 @@ private struct WoodstockCameraTile: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(isDimmed ? Color(white: 0.78) : .primary)
                         .lineLimit(1)
-                    if !isDimmed, let fpsLabel = session.telemetry.formattedFrameRate {
-                        Text(session.camera.allowMixedFrameRateOverride ? "\(fpsLabel) OVR" : fpsLabel)
-                            .font(.system(size: 10, weight: .semibold).monospacedDigit())
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 2)
-                            .background(Color.white.opacity(0.10), in: Capsule())
-                            .foregroundStyle(.secondary)
-                    }
                     if !session.camera.isHardwareVerified {
                         Button {
                             Task { await session.runCapabilityTest() }
@@ -1602,10 +1977,8 @@ private struct WoodstockCameraTile: View {
                         Button {
                             Task { _ = await session.setZoom(factor: factor) }
                         } label: {
-                            let label = factor == floor(factor)
-                                ? "\(Int(factor))x"
-                                : String(format: "%.1fx", factor)
-                            if abs(session.currentZoomFactor - factor) < 0.05 {
+                            let label = CameraMetadataPillModel.formatZoomFactor(factor)
+                            if let reported = session.reportedZoomFactor, abs(reported - factor) < 0.05 {
                                 Label(label, systemImage: "checkmark")
                             } else {
                                 Text(label)
@@ -1613,8 +1986,10 @@ private struct WoodstockCameraTile: View {
                         }
                     }
                 } label: {
+                    let zoomSummary = session.reportedZoomFactor
+                        .map(CameraMetadataPillModel.formatZoomFactor) ?? "Select"
                     Label(
-                        String(format: "Live Zoom (%.1fx)", session.currentZoomFactor),
+                        "Live Zoom (\(zoomSummary))",
                         systemImage: "plus.magnifyingglass"
                     )
                 }
@@ -1684,27 +2059,32 @@ private struct WoodstockCameraTile: View {
     }
 
     private var stageBox: some View {
-        VStack(spacing: 7) {
+        let fwStatus = store.firmwareStatus(for: session)
+        let fwChanged = store.hasFirmwareChangedSinceTest(for: session)
+        let showFirmware = (!isDimmed || fwChanged) && fwStatus != .unknown
+
+        return VStack(alignment: .leading, spacing: compactVertical ? 5 : 11) {
             recordingBanner
+
+            if !metadataPills.isEmpty || showFirmware {
+                metadataAndFirmwareRow(
+                    pills: metadataPills,
+                    fwStatus: showFirmware ? fwStatus : .unknown,
+                    fwChanged: fwChanged
+                )
+            }
 
             // Live Wi-Fi connection health & speed row (hidden in Dim Mode while link is healthy)
             if showWifiHealthRow {
                 wifiHealthRow
             }
 
-            // Battery, ETA, storage/remaining record time, and firmware row
+            // Battery, ETA, and storage/remaining record time row
             telemetryStrip
 
             // Isolated stereo audio level meters (zero re-render cost on parent tile)
             AudioMeterBar(session: session, dimmed: isDimmed)
         }
-        .padding(10)
-        .frame(maxWidth: .infinity, minHeight: 112)
-        .background(stageBoxFillColor, in: RoundedRectangle(cornerRadius: 10))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(stageBoxBorderColor, lineWidth: 1)
-        )
     }
 
     @ViewBuilder
@@ -1730,27 +2110,189 @@ private struct WoodstockCameraTile: View {
     }
 
     private var recordingBanner: some View {
-        let recColor: Color = isDimmed ? Color(red: 0.82, green: 0.24, blue: 0.24) : .red
-        let (icon, label, color): (String, String, Color) = switch session.telemetry.recording {
+        let accessibilityStateLabel: String = switch session.telemetry.recording {
         case .recording(let sec):
-            ("record.circle.fill", sec.map { String(format: "REC  %02d:%02d", $0 / 60, $0 % 60) } ?? "REC", recColor)
+            sec.map { String(format: "REC %02d:%02d", $0 / 60, $0 % 60) } ?? "REC"
         case .stopped:
-            ("stop.circle", "STOPPED", Color(white: isDimmed ? 0.56 : 0.78))
+            "STOPPED"
         case .unknown:
-            ("exclamationmark.triangle.fill", "UNKNOWN", .orange)
+            "UNKNOWN"
         }
+        let recBadgeColor: Color = isDimmed ? AuditoriumPalette.crimsonBadge.opacity(0.78) : AuditoriumPalette.crimsonBadge
+        let timerColor: Color = isDimmed ? Color(white: 0.78) : AuditoriumPalette.timerText
 
-        return HStack(spacing: 6) {
-            Image(systemName: icon)
-                .font(.title3.weight(.bold))
-            Text(label)
-                .font(.title3.weight(.heavy).monospacedDigit())
-            Spacer()
+        return HStack(spacing: 7) {
+            switch session.telemetry.recording {
+            case .recording(let sec):
+                HStack(spacing: 5) {
+                    Image(systemName: "record.circle.fill")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(recBadgeColor)
+                    Text("REC")
+                        .font(.subheadline.weight(.heavy))
+                        .tracking(0.6)
+                        .foregroundStyle(recBadgeColor)
+                }
+                if let sec {
+                    Text(String(format: "%02d:%02d", sec / 60, sec % 60))
+                        .font(.title3.weight(.bold).monospacedDigit())
+                        .foregroundStyle(timerColor)
+                }
+            case .stopped:
+                Image(systemName: "stop.circle")
+                    .font(.headline.weight(.semibold))
+                    .foregroundStyle(Color(white: isDimmed ? 0.50 : 0.72))
+                Text("STOPPED")
+                    .font(.headline.weight(.bold))
+                    .tracking(0.4)
+                    .foregroundStyle(Color(white: isDimmed ? 0.56 : 0.78))
+            case .unknown:
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.headline.weight(.semibold))
+                    .foregroundStyle(AuditoriumPalette.amberTally)
+                Text("UNKNOWN")
+                    .font(.headline.weight(.bold))
+                    .tracking(0.4)
+                    .foregroundStyle(AuditoriumPalette.amberTally)
+            }
+            Spacer(minLength: 4)
             TimecodeBadge(session: session)
         }
-        .foregroundStyle(color)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(session.camera.nickname) status \(label)")
+        .accessibilityLabel("\(session.camera.nickname) status \(accessibilityStateLabel)")
+    }
+
+    /// Scannable live metadata pill row (e.g., `4K30 · D-Log M · 1.0x`) paired with the
+    /// right-aligned firmware badge so narrow 45% columns keep firmware on a single crisp line.
+    /// Zoom pill is strictly gated by `DJICaptureCapabilityProfile` (`session.supportedZoomStops`):
+    /// tapping cycles to the next supported zoom stop and long-pressing opens the full stop picker,
+    /// without disrupting active recording.
+    private func metadataAndFirmwareRow(
+        pills: CameraMetadataPillModel,
+        fwStatus: FirmwareStatus,
+        fwChanged: Bool
+    ) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 6) {
+                metadataPillCluster(pills: pills)
+                    .fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 4)
+                firmwareBadge(status: fwStatus, changedSinceTest: fwChanged)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                if !pills.isEmpty {
+                    metadataPillCluster(pills: pills)
+                }
+                firmwareBadge(status: fwStatus, changedSinceTest: fwChanged)
+            }
+        }
+    }
+
+    private func metadataPillCluster(pills: CameraMetadataPillModel) -> some View {
+        HStack(spacing: 5) {
+            if let format = pills.formatLabel {
+                Text(format)
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(Color(white: 0.88))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(AuditoriumPalette.pillSurface, in: Capsule())
+                    .lineLimit(1)
+            }
+
+            if let color = pills.colorLabel {
+                Text(color)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(Color(white: 0.78))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(AuditoriumPalette.pillSurface, in: Capsule())
+                    .lineLimit(1)
+            }
+
+            if pills.canCycleZoom, let zoom = pills.zoomLabel {
+                Menu {
+                    ForEach(pills.zoomStops, id: \.self) { stop in
+                        Button {
+                            Task { _ = await session.setZoom(factor: stop) }
+                        } label: {
+                            let label = CameraMetadataPillModel.formatZoomFactor(stop)
+                            if let reported = session.reportedZoomFactor, abs(reported - stop) < 0.05 {
+                                Label(label, systemImage: "checkmark")
+                            } else {
+                                Text(label)
+                            }
+                        }
+                    }
+                } label: {
+                    zoomPillLabel(text: zoom)
+                } primaryAction: {
+                    guard let reported = session.reportedZoomFactor,
+                          let nextStop = CameraMetadataPillModel.nextZoomStop(
+                              current: reported,
+                              supportedStops: pills.zoomStops,
+                              lastAcceptedRequest: session.lastAcceptedZoomRequest
+                          )
+                    else { return }
+                    Task { _ = await session.setZoom(factor: nextStop) }
+                }
+                .disabled(
+                    session.isZoomCommandInFlight
+                        || !session.linkStatus.isConnected
+                        || session.isInPlaybackMode
+                        || session.isPlaybackExitUncertain
+                )
+                .accessibilityLabel(
+                    "Zoom \(zoom) on \(session.camera.nickname). Tap to cycle supported zoom stops or press and hold to choose."
+                )
+            } else if pills.isZoomInteractive {
+                // Zoom-capable camera connected without fresh zoom feedback yet: open stop picker
+                // directly rather than cycling blindly from an unreported or stale factor.
+                Menu {
+                    ForEach(pills.zoomStops, id: \.self) { stop in
+                        Button {
+                            Task { _ = await session.setZoom(factor: stop) }
+                        } label: {
+                            Text(CameraMetadataPillModel.formatZoomFactor(stop))
+                        }
+                    }
+                } label: {
+                    zoomPillLabel(text: "Zoom")
+                }
+                .disabled(
+                    session.isZoomCommandInFlight
+                        || !session.linkStatus.isConnected
+                        || session.isInPlaybackMode
+                        || session.isPlaybackExitUncertain
+                )
+                .accessibilityLabel(
+                    "Choose zoom stop on \(session.camera.nickname). Live zoom factor not yet reported."
+                )
+            }
+        }
+    }
+
+    private func zoomPillLabel(text: String) -> some View {
+        HStack(spacing: 3) {
+            Image(systemName: "plus.magnifyingglass")
+                .font(.system(size: 9, weight: .semibold))
+            Text(text)
+                .font(.caption2.weight(.semibold).monospacedDigit())
+        }
+        .foregroundStyle(Color.cyan.opacity(0.95))
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .background(AuditoriumPalette.zoomPillSurface, in: Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(AuditoriumPalette.zoomPillBorder, lineWidth: 0.75)
+        )
+        .lineLimit(1)
+        .frame(minWidth: 44, minHeight: 44)
+        .contentShape(Rectangle())
+        .padding(.vertical, compactVertical ? -10 : -8)
     }
 
     private var wifiHealthRow: some View {
@@ -1799,31 +2341,18 @@ private struct WoodstockCameraTile: View {
     }
 
     private var telemetryStrip: some View {
-        let fwStatus = store.firmwareStatus(for: session)
-        let fwChanged = store.hasFirmwareChangedSinceTest(for: session)
-
-        return ViewThatFits(in: .horizontal) {
-            HStack(spacing: 8) {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 6) {
                 batteryTelemetryView
                     .fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 6)
                 storageTelemetryView
                     .fixedSize(horizontal: true, vertical: false)
-                Spacer(minLength: 4)
-                if !isDimmed || fwChanged {
-                    firmwareBadge(status: fwStatus, changedSinceTest: fwChanged)
-                        .fixedSize(horizontal: true, vertical: false)
-                }
             }
 
             VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 8) {
-                    batteryTelemetryView
-                    storageTelemetryView
-                    Spacer(minLength: 0)
-                }
-                if !isDimmed || fwChanged {
-                    firmwareBadge(status: fwStatus, changedSinceTest: fwChanged)
-                }
+                batteryTelemetryView
+                storageTelemetryView
             }
         }
     }
@@ -1867,7 +2396,7 @@ private struct WoodstockCameraTile: View {
                         .background(Color.orange.opacity(0.22), in: Capsule())
                 }
             }
-            .font(.caption.monospacedDigit())
+            .font(.caption2.monospacedDigit())
             .foregroundStyle(battColor)
             .lineLimit(1)
         }
@@ -1916,7 +2445,7 @@ private struct WoodstockCameraTile: View {
                         .background(Color.orange.opacity(0.22), in: Capsule())
                 }
             }
-            .font(.caption.monospacedDigit())
+            .font(.caption2.monospacedDigit())
             .foregroundStyle(storageColor)
             .lineLimit(1)
         }
@@ -2018,7 +2547,7 @@ private struct WoodstockCameraTile: View {
                         .frame(maxWidth: .infinity, minHeight: 46)
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(isDimmed ? Color(red: 0.36, green: 0.10, blue: 0.10) : Color(red: 0.55, green: 0.14, blue: 0.14))
+                    .tint(isDimmed ? Color(red: 0.36, green: 0.10, blue: 0.10) : AuditoriumPalette.crimsonTransportTint)
                     .disabled(isBusy)
                     .accessibilityLabel("Start recording on \(session.camera.nickname)")
                 } else {
@@ -2127,7 +2656,7 @@ private struct AudioMeterBar: View {
                         .frame(width: max(2, geo.size.width * normalizedLevel(dbfs)))
                 }
             }
-            .frame(height: 4)
+            .frame(height: 5)
         }
     }
 }

@@ -313,6 +313,10 @@ public struct CameraTelemetry: Equatable, Hashable, Sendable {
     public var firmware: String?
     /// Camera-reported recording frame rate (e.g., `24.0`, `29.97`, `30.0`, `60.0`), `nil` when unknown.
     public var frameRate: Double?
+    /// Camera-reported recording resolution label (e.g., `"4K"`, `"1080p"`, `"2.7K"`), `nil` when unknown.
+    public var videoResolutionLabel: String?
+    /// Camera-reported color profile label (e.g., `"D-Log M"`, `"Normal"`, `"D-Log2"`), `nil` when unknown.
+    public var colorModeLabel: String?
 
     public init(
         recording: RecordingState = .unknown,
@@ -324,7 +328,9 @@ public struct CameraTelemetry: Equatable, Hashable, Sendable {
         storageTotalMB: Int? = nil,
         recordRemainingSeconds: Int? = nil,
         firmware: String? = nil,
-        frameRate: Double? = nil
+        frameRate: Double? = nil,
+        videoResolutionLabel: String? = nil,
+        colorModeLabel: String? = nil
     ) {
         self.recording = recording
         self.batteryPercent = batteryPercent
@@ -336,6 +342,8 @@ public struct CameraTelemetry: Equatable, Hashable, Sendable {
         self.recordRemainingSeconds = recordRemainingSeconds
         self.firmware = firmware
         self.frameRate = frameRate
+        self.videoResolutionLabel = videoResolutionLabel
+        self.colorModeLabel = colorModeLabel
     }
 
     public var formattedFrameRate: String? {
