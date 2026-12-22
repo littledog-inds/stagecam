@@ -240,7 +240,18 @@ struct PreferencesView: View {
                     }
                 }
 
-                Section("Diagnostics & Firmware") {
+                Section("Diagnostics, Catalog & Inventory") {
+                    NavigationLink {
+                        GearInventoryView(store: store)
+                    } label: {
+                        HStack {
+                            Label("Gear Inventory & Catalog", systemImage: "camera.on.rectangle")
+                            Spacer()
+                            Text("\(store.gearInventory.units.count) unit\(store.gearInventory.units.count == 1 ? "" : "s")")
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                     LabeledContent("Firmware Table", value: store.firmwareCatalog.catalogDate)
                     if FileManager.default.fileExists(atPath: logFileURL.path) {
                         ShareLink(item: logFileURL) {
@@ -266,6 +277,11 @@ struct PreferencesView: View {
                                 .font(.caption.monospaced())
                                 .foregroundStyle(.secondary)
                         }
+                    }
+                    NavigationLink {
+                        LicensesView(info: aboutInfo)
+                    } label: {
+                        Label("Licenses & Third-Party Notices", systemImage: "doc.text.magnifyingglass")
                     }
                 }
 

@@ -84,6 +84,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     @ObservationIgnored private let claimedHosts: @MainActor () -> Set<String>
     @ObservationIgnored private let showNetworkCredentials: @MainActor () throws -> (ssid: String, password: String)?
     @ObservationIgnored private let onCameraUpdated: @MainActor (KitCamera) -> Void
+    @ObservationIgnored private let onFirmwareObserved: (@MainActor (UUID, String) -> Void)?
     @ObservationIgnored private let timing: TimingPolicy
     @ObservationIgnored private let now: @Sendable () -> MonotonicInstant
     @ObservationIgnored private let dateNow: @Sendable () -> Date
@@ -289,6 +290,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         claimedHosts: @escaping @MainActor () -> Set<String> = { [] },
         showNetworkCredentials: @escaping @MainActor () throws -> (ssid: String, password: String)? = { nil },
         onCameraUpdated: @escaping @MainActor (KitCamera) -> Void = { _ in },
+        onFirmwareObserved: (@MainActor (UUID, String) -> Void)? = nil,
         timing: TimingPolicy = TimingPolicy(),
         now: @escaping @Sendable () -> MonotonicInstant = MonotonicInstant.now,
         dateNow: @escaping @Sendable () -> Date = Date.init,
@@ -305,6 +307,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         self.claimedHosts = claimedHosts
         self.showNetworkCredentials = showNetworkCredentials
         self.onCameraUpdated = onCameraUpdated
+        self.onFirmwareObserved = onFirmwareObserved
         self.timing = timing
         self.now = now
         self.dateNow = dateNow
@@ -2245,6 +2248,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             reportedFrameRate = nil
         }
 
+        let previousFirmware = telemetry.firmware
+        let nextFirmware = status.firmware ?? telemetry.firmware
         let next = CameraTelemetry(
             recording: recording,
             batteryPercent: battery,
@@ -2254,11 +2259,14 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             storageFreeMB: storageFree,
             storageTotalMB: storageTotal,
             recordRemainingSeconds: remainSec,
-            firmware: status.firmware ?? telemetry.firmware,
+            firmware: nextFirmware,
             frameRate: reportedFrameRate
         )
         if next != telemetry {
             telemetry = next
+        }
+        if let reportedFW = status.firmware, !reportedFW.isEmpty, reportedFW != previousFirmware {
+            onFirmwareObserved?(cameraID, reportedFW)
         }
         // Only advance `recordingEpoch` when entering `.recording` from stopped/unknown — never
         // on elapsed-second jitter between 0x02/0x80 and 0x00/0x99 cam_record_time pushes.
