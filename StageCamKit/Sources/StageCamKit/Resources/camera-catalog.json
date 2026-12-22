@@ -135,6 +135,158 @@
       "notes": "Controlled over Bluetooth LE via Insta360 CE80 GPS Remote peripheral emulation. Toggle-only shutter with no battery, storage, preview, or timecode telemetry; keep docked in Action Pod for long sets (~110 min vs ~29 min standalone)."
     },
     {
+      "id": "insta360-x3",
+      "vendor": "Insta360",
+      "modelName": "Insta360 X3",
+      "aliases": [
+        "X3",
+        "ONE X3",
+        "Insta360 ONE X3"
+      ],
+      "family": "insta360GPSRemote",
+      "bleModelId": null,
+      "controlTransport": "bleGPSRemote",
+      "supportStatus": "experimental",
+      "minimumTestedFirmware": null,
+      "latestKnownFirmware": null,
+      "capabilities": {
+        "multiLens": false,
+        "opticalStops": [1.0],
+        "gimbal": false,
+        "livePreview": false,
+        "hevc": true,
+        "bleStationCommissioning": false,
+        "timecodeRead": false,
+        "builtInTracking": false
+      },
+      "notes": "Controlled over Bluetooth LE via Insta360 CE80 GPS Remote peripheral emulation (360 and Single-Lens modes). Requires independent per-unit 3 s hardware verification before group recording."
+    },
+    {
+      "id": "insta360-x4",
+      "vendor": "Insta360",
+      "modelName": "Insta360 X4",
+      "aliases": [
+        "X4"
+      ],
+      "family": "insta360GPSRemote",
+      "bleModelId": null,
+      "controlTransport": "bleGPSRemote",
+      "supportStatus": "experimental",
+      "minimumTestedFirmware": null,
+      "latestKnownFirmware": null,
+      "capabilities": {
+        "multiLens": false,
+        "opticalStops": [1.0],
+        "gimbal": false,
+        "livePreview": false,
+        "hevc": true,
+        "bleStationCommissioning": false,
+        "timecodeRead": false,
+        "builtInTracking": false
+      },
+      "notes": "Controlled over Bluetooth LE via Insta360 CE80 GPS Remote peripheral emulation (8K 360 and Single-Lens modes). Requires independent per-unit 3 s hardware verification before group recording."
+    },
+    {
+      "id": "insta360-x5",
+      "vendor": "Insta360",
+      "modelName": "Insta360 X5",
+      "aliases": [
+        "X5"
+      ],
+      "family": "insta360GPSRemote",
+      "bleModelId": null,
+      "controlTransport": "bleGPSRemote",
+      "supportStatus": "experimental",
+      "minimumTestedFirmware": null,
+      "latestKnownFirmware": null,
+      "capabilities": {
+        "multiLens": false,
+        "opticalStops": [1.0],
+        "gimbal": false,
+        "livePreview": false,
+        "hevc": true,
+        "bleStationCommissioning": false,
+        "timecodeRead": false,
+        "builtInTracking": false
+      },
+      "notes": "Controlled over Bluetooth LE via Insta360 CE80 GPS Remote peripheral emulation (8K 360, PureVideo, and InstaFrame modes). Requires independent per-unit 3 s hardware verification before group recording."
+    },
+    {
+      "id": "insta360-x6",
+      "vendor": "Insta360",
+      "modelName": "Insta360 X6",
+      "aliases": [
+        "X6"
+      ],
+      "family": "insta360GPSRemote",
+      "bleModelId": null,
+      "controlTransport": "bleGPSRemote",
+      "supportStatus": "experimental",
+      "minimumTestedFirmware": null,
+      "latestKnownFirmware": null,
+      "capabilities": {
+        "multiLens": false,
+        "opticalStops": [1.0],
+        "gimbal": false,
+        "livePreview": false,
+        "hevc": true,
+        "bleStationCommissioning": false,
+        "timecodeRead": false,
+        "builtInTracking": false
+      },
+      "notes": "Controlled over Bluetooth LE via Insta360 CE80 GPS Remote peripheral emulation (360 and flat video modes). Requires independent per-unit 3 s hardware verification before group recording."
+    },
+    {
+      "id": "insta360-luna-ultra",
+      "vendor": "Insta360",
+      "modelName": "Insta360 Luna Ultra",
+      "aliases": [
+        "Luna Ultra"
+      ],
+      "family": "insta360Luna",
+      "bleModelId": null,
+      "controlTransport": "wifiStation",
+      "supportStatus": "experimental",
+      "minimumTestedFirmware": null,
+      "latestKnownFirmware": null,
+      "capabilities": {
+        "multiLens": true,
+        "opticalStops": [1.0, 3.0],
+        "gimbal": true,
+        "livePreview": true,
+        "hevc": true,
+        "bleStationCommissioning": true,
+        "timecodeRead": false,
+        "builtInTracking": true
+      },
+      "notes": "Controlled via pinned OpenCine Insta360Apple (BE80 BLE station commissioning + TCP 6666 UCD2 + 30 s SetWifiConnectionInfo keepalive). Multi-lens 1x/3x gimbal camera; requires per-unit 3 s hardware verification."
+    },
+    {
+      "id": "insta360-luna-pro",
+      "vendor": "Insta360",
+      "modelName": "Insta360 Luna Pro",
+      "aliases": [
+        "Luna Pro"
+      ],
+      "family": "insta360Luna",
+      "bleModelId": null,
+      "controlTransport": "wifiStation",
+      "supportStatus": "experimental",
+      "minimumTestedFirmware": null,
+      "latestKnownFirmware": null,
+      "capabilities": {
+        "multiLens": false,
+        "opticalStops": [1.0],
+        "gimbal": true,
+        "livePreview": true,
+        "hevc": true,
+        "bleStationCommissioning": true,
+        "timecodeRead": false,
+        "builtInTracking": true
+      },
+      "notes": "Controlled via pinned OpenCine Insta360Apple (BE80 BLE station commissioning + TCP 6666 UCD2 + 30 s SetWifiConnectionInfo keepalive). Single-lens 1x gimbal camera; requires per-unit 3 s hardware verification."
+    },
+    {
       "id": "apple-iphone-camera-node",
       "vendor": "Apple",
       "modelName": "iPhone Camera Node",

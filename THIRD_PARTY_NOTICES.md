@@ -10,11 +10,19 @@ StageCam is licensed under the MIT License (see [LICENSE](LICENSE)). Any binary 
 - Copyright 2026 Erik Sutton and OpenCine contributors
 - Upstream `LICENSE`, `NOTICE`, and `THIRD-PARTY-NOTICES.md` live in the resolved SwiftPM checkout (Xcode: Package Dependencies > OpenCine).
 
-Linked products: `OpenCineCore`, `OpenCineMulticam`, `OpenCineDJI`, and `OpenCineDJIApple` (plus their transitive dependencies `OpenCineMedia`, `OpenCineMotion`, and `OpenCineCameraVocabulary`).
+Linked products: `OpenCineCore`, `OpenCineMulticam`, `OpenCineDJI`, `OpenCineDJIApple`, `Insta360Protocol`, and `Insta360Apple` (plus their transitive dependencies `OpenCineMedia`, `OpenCineMotion`, `OpenCineCameraVocabulary`, and `CKcp`).
 
-## Planned upstream references (not yet ported)
+## KCP (`ikcp`, linked via OpenCine `CKcp`)
 
-- Multicam: Action Cam Remote (https://github.com/dstrat28/action-multicam-remote), MIT License: planned reference for Insta360 GO 3S `CE80` GPS Remote and extra Bluetooth camera drivers in Phase 1a Chunk 3 and Phase 1b Chunk 8. Keep its copyright header and license notice on any ported files.
+- Source: https://github.com/skywind3000/kcp (vendored inside OpenCine `Sources/CKcp/ikcp.c` and `ikcp.h`)
+- License: MIT License (full text bundled in `StageCamKit/Sources/StageCamKit/Resources/CKCP-LICENSE.txt`)
+- Copyright (c) 2017 Lin Wei (`skywind3000`)
+
+## Open-source protocol references (MIT)
+
+- Multicam: Action Cam Remote (https://github.com/dstrat28/action-multicam-remote), MIT License: reference for Insta360 `CE80` GPS Remote BLE peripheral architecture.
+- RideSync (https://github.com/llazzaro/RideSync) and `insta360_ble_esp32` (https://github.com/pchwalek/insta360_ble_esp32), MIT License: clean-room references for Insta360 X3/X4/X5/X6 `CE80` GPS Remote command framing and display parsing.
+- `diamondfsd/luna-ai-cut`, MIT License (Copyright (c) 2026 diamondfsd): upstream Luna protocol research reference documented in OpenCine `THIRD-PARTY-NOTICES.md`. No proprietary Insta360 SDK files are committed or linked.
 
 ## AI-generated documentation demo stills
 

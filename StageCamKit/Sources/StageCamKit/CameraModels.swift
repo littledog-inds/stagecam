@@ -4,6 +4,7 @@ import Foundation
 public enum CameraFamily: String, Codable, Hashable, Sendable {
     case djiStation
     case insta360GPSRemote
+    case insta360Luna
     case iPhoneCamera
     case djiBluetooth
     case insta360Bluetooth

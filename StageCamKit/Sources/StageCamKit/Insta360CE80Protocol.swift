@@ -1,5 +1,151 @@
 import Foundation
 
+/// Model-qualified Insta360 camera families supported over the clean-room `CE80` GPS Remote BLE
+/// peripheral architecture (referencing `RideSync` and `insta360_ble_esp32`).
+///
+/// Model qualification gates protocol eligibility only — per-unit Start/Stop admission still
+/// requires each physical camera unit to pass its own independent 3-second hardware capability test.
+public enum Insta360CE80Model: String, CaseIterable, Codable, Equatable, Hashable, Sendable {
+    case go3S = "insta360-go-3s"
+    case x3 = "insta360-x3"
+    case x4 = "insta360-x4"
+    case x5 = "insta360-x5"
+    case x6 = "insta360-x6"
+
+    public var catalogID: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .go3S: "Insta360 GO 3S"
+        case .x3: "Insta360 X3"
+        case .x4: "Insta360 X4"
+        case .x5: "Insta360 X5"
+        case .x6: "Insta360 X6"
+        }
+    }
+
+    public var shortAdvertisedPrefix: String {
+        switch self {
+        case .go3S: "GO 3S"
+        case .x3: "X3"
+        case .x4: "X4"
+        case .x5: "X5"
+        case .x6: "X6"
+        }
+    }
+
+    /// `true` for 360-capable Insta360 X-series cameras (X3, X4, X5, X6).
+    public var isXSeries: Bool {
+        switch self {
+        case .go3S: false
+        case .x3, .x4, .x5, .x6: true
+        }
+    }
+
+    /// X-series cameras expose 360° and Single-Lens/flat capture mode strings over `CE81`.
+    public var supports360CaptureModes: Bool { isXSeries }
+    public var supportsGPSInjection: Bool { true }
+    public var supportsScreenToggle: Bool { true }
+    public var supportsPowerOff: Bool { true }
+
+    /// Identifies a qualified `CE80` model from the camera's configured `modelName` and optional
+    /// BLE `advertisedName` (for example `"X5 Q1W2E3"` or `"GO 3S AB12CD"`).
+    ///
+    /// Returns `nil` for unlisted/unqualified Insta360 models (such as `ONE RS`, `Ace Pro`, `X2`,
+    /// `X7`, or `Luna Ultra`) or when `modelName` and `advertisedName` contradict each other.
+    public static func identify(modelName: String, advertisedName: String? = nil) -> Insta360CE80Model? {
+        let trimmedModel = modelName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let modelTokens = normalizeWords(trimmedModel)
+        let isGenericBrandOnly = modelTokens.isEmpty || modelTokens == ["insta360"]
+
+        let fromModel: Insta360CE80Model?
+        if isGenericBrandOnly {
+            fromModel = nil
+        } else {
+            guard let matched = matchNormalizedModelTokens(modelTokens) else {
+                return nil
+            }
+            fromModel = matched
+        }
+
+        if let advertisedName {
+            let trimmedAdv = advertisedName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedAdv.isEmpty {
+                // Allow a bare 6-character alphanumeric serial containing at least one ASCII digit
+                // (e.g. "AB12CD") without a model prefix when `modelName` already qualified the model.
+                // Requiring a digit prevents non-serial 6-letter model names like "AcePro" from bypassing
+                // model contradiction checks.
+                let isBareSerial = trimmedAdv.count == 6
+                    && trimmedAdv.unicodeScalars.allSatisfy(Insta360CE80Protocol.isASCIIAlphanumericScalar)
+                    && trimmedAdv.unicodeScalars.contains(where: { (0x30...0x39).contains($0.value) })
+                    && matchNormalizedModelTokens(normalizeWords(trimmedAdv)) == nil
+                if !isBareSerial {
+                    guard let fromAdv = identifyFromAdvertisedName(trimmedAdv) else {
+                        return nil
+                    }
+                    if let fromModel, fromModel != fromAdv {
+                        return nil
+                    }
+                    return fromAdv
+                }
+            }
+        }
+
+        return fromModel
+    }
+
+    /// Identifies a qualified `CE80` model from an advertised BLE name such as `"X5 Q1W2E3"`,
+    /// `"Insta360 X4-98ZY76"`, or `"GO 3S AB12CD"`.
+    public static func identifyFromAdvertisedName(_ advertisedName: String) -> Insta360CE80Model? {
+        let trimmed = advertisedName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let fullTokens = normalizeWords(trimmed)
+        if let exact = matchNormalizedModelTokens(fullTokens) {
+            return exact
+        }
+
+        // Strip a trailing 6-character alphanumeric serial suffix separated by whitespace / '-' / '_'.
+        if let serial = Insta360CE80Protocol.cameraIdentifierString(from: trimmed),
+           trimmed.count > serial.count
+        {
+            let prefixEnd = trimmed.index(trimmed.endIndex, offsetBy: -serial.count)
+            let prefix = String(trimmed[..<prefixEnd]).trimmingCharacters(in: CharacterSet(charactersIn: " -_:"))
+            let prefixTokens = normalizeWords(prefix)
+            return matchNormalizedModelTokens(prefixTokens)
+        }
+        return nil
+    }
+
+    private static func normalizeWords(_ raw: String) -> [String] {
+        raw.lowercased()
+            .split(whereSeparator: { $0.isWhitespace || $0 == "-" || $0 == "_" })
+            .map(String.init)
+    }
+
+    private static func matchNormalizedModelTokens(_ rawTokens: [String]) -> Insta360CE80Model? {
+        var tokens = rawTokens
+        if tokens.first == "insta360" {
+            tokens.removeFirst()
+        }
+        guard !tokens.isEmpty else { return nil }
+        switch tokens {
+        case ["go", "3s"], ["go3s"]:
+            return .go3S
+        case ["x3"], ["one", "x3"], ["onex3"]:
+            return .x3
+        case ["x4"]:
+            return .x4
+        case ["x5"]:
+            return .x5
+        case ["x6"]:
+            return .x6
+        default:
+            return nil
+        }
+    }
+}
+
 /// Shooting mode observed from an Insta360 `CE81` GPS Remote display notification.
 public enum Insta360CameraMode: String, Codable, Equatable, Hashable, Sendable {
     case video
@@ -177,12 +323,23 @@ public enum Insta360CE80Protocol {
     }
 
     /// Extracts the 6-character ASCII alphanumeric wake/handshake suffix from an advertised camera
-    /// name (e.g., `"GO 3S ABC123"` -> `"ABC123"`).
+    /// name (e.g., `"GO 3S ABC123"` -> `"ABC123"`, `"X5 Q1W2E3"` -> `"Q1W2E3"`).
+    ///
+    /// Requires either an exact 6-character serial or a separator (` `, `-`, `_`, `:`) before the
+    /// final 6 characters so bare model names without a serial (such as `"Insta360X5"`) are never
+    /// misread as camera identifiers.
     public static func cameraIdentifierString(from cameraName: String) -> String? {
         let trimmed = cameraName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 6 else { return nil }
-        let suffix = String(trimmed.suffix(6))
-        guard suffix.unicodeScalars.allSatisfy(isASCIIAlphanumeric) else { return nil }
+        let suffixStart = trimmed.index(trimmed.endIndex, offsetBy: -6)
+        if trimmed.count > 6 {
+            let beforeSuffix = trimmed[trimmed.index(before: suffixStart)]
+            guard beforeSuffix.isWhitespace || beforeSuffix == "-" || beforeSuffix == "_" || beforeSuffix == ":" else {
+                return nil
+            }
+        }
+        let suffix = String(trimmed[suffixStart...])
+        guard suffix.unicodeScalars.allSatisfy(isASCIIAlphanumericScalar) else { return nil }
         return suffix
     }
 
@@ -453,15 +610,33 @@ public enum Insta360CE80Protocol {
     }
 
     /// Recognizes strict idle capture-mode display frames ONLY when every non-battery token belongs
-    /// to a known idle mode/settings vocabulary, preventing arbitrary text like `"VIDEO RECORDING"`
-    /// or `"ERROR 4K|30"` from being misclassified as confirmed stopped.
+    /// to a known GO 3S / X3 / X4 / X5 / X6 idle mode/settings vocabulary, preventing arbitrary
+    /// text like `"VIDEO RECORDING"`, `"ERROR 4K|30"`, or bare `"360"` from being misclassified as
+    /// confirmed stopped.
     private static func detectIdleCameraMode(tokens: [String]) -> Insta360CameraMode? {
         let modeTokens = tokens.filter { !isBatteryToken($0) }
         guard !modeTokens.isEmpty else { return nil }
 
         var detectedMode: Insta360CameraMode?
-        for token in modeTokens {
-            let t = token.uppercased()
+        var sawVideoOnlyQualifier = false
+        var index = 0
+
+        while index < modeTokens.count {
+            let t = modeTokens[index].uppercased()
+            let next = index + 1 < modeTokens.count ? modeTokens[index + 1].uppercased() : nil
+
+            // Verified two-token Insta360 X-series / GO 3S video mode phrases.
+            if let next, isVerifiedTwoTokenVideoPhrase(first: t, second: next) {
+                if detectedMode == .photo {
+                    return nil
+                }
+                if detectedMode == nil {
+                    detectedMode = .video
+                }
+                index += 2
+                continue
+            }
+
             if t == "TIMELAPSE" || t == "TIMESHIFT" || t == "STARLAPSE" {
                 if detectedMode == .photo {
                     return nil
@@ -473,22 +648,53 @@ public enum Insta360CE80Protocol {
                 } else {
                     return nil
                 }
-            } else if t == "VIDEO" || t == "FREEFRAME" || t == "LOOP" || t == "PRE-REC" || t == "PREREC" || matchesVideoFormatToken(t) {
+            } else if t == "VIDEO"
+                || t == "FREEFRAME"
+                || t == "LOOP"
+                || t == "PRE-REC"
+                || t == "PREREC"
+                || t == "PUREVIDEO"
+                || t == "INSTAFRAME"
+                || t == "BULLETTIME"
+                || t == "SINGLE-LENS"
+                || matchesVideoFormatToken(t)
+            {
                 if detectedMode == nil {
                     detectedMode = .video
                 } else if detectedMode == .photo {
                     return nil
                 }
-            } else if t == "HDR" || t == "ME" || t == "MODE" {
-                // Allowed qualifier alongside an explicit mode token (e.g. "HDR PHOTO", "HDR VIDEO", "ME MODE").
-                continue
+            } else if t == "HDR" || t == "360" {
+                // Allowed qualifier alongside an explicit mode token (e.g. "HDR PHOTO", "360 8K|30").
+            } else if t == "FLAT" {
+                // Video-only lens qualifier (e.g. "FLAT 4K|60"); never valid alone or with photo.
+                sawVideoOnlyQualifier = true
             } else {
                 // Unknown extra token alongside a mode word (e.g., "RECORDING", "ERROR", "STOPPING"):
                 // refuse to infer confirmed idle!
                 return nil
             }
+            index += 1
+        }
+
+        if sawVideoOnlyQualifier && detectedMode == .photo {
+            return nil
         }
         return detectedMode
+    }
+
+    private static func isVerifiedTwoTokenVideoPhrase(first: String, second: String) -> Bool {
+        switch (first, second) {
+        case ("SINGLE", "LENS"),
+             ("ME", "MODE"),
+             ("BULLET", "TIME"),
+             ("ROAD", "MODE"),
+             ("PURE", "VIDEO"),
+             ("ACTIVE", "HDR"):
+            true
+        default:
+            false
+        }
     }
 
     private static func isBatteryToken(_ token: String) -> Bool {
@@ -499,20 +705,24 @@ public enum Insta360CE80Protocol {
         let primary = token.split(separator: "|", maxSplits: 1).first.map(String.init) ?? token
         guard primary.hasSuffix("MP"), primary.count >= 3 else { return false }
         let num = primary.dropLast(2)
-        return !num.isEmpty && num.allSatisfy { $0.isASCII && ($0.isNumber || $0 == ".") }
+        return isStrictPositiveDecimal(num)
     }
 
     private static func matchesVideoFormatToken(_ token: String) -> Bool {
-        // Matches "<res>|<fps>" or "<res>/<fps>" where <res> ends in K or P (e.g. "4K|30", "5.7K|30", "1080P|60").
+        // Matches "<res>|<fps>" or "<res>/<fps>" where <res> ends in K, K+, or P
+        // (e.g. "4K|30", "5.7K|30", "5.7K+|30", "8K|30", "4K|120", "1080P|60").
         let separators: [Character] = ["|", "/"]
         for sep in separators where token.contains(sep) {
             let parts = token.split(separator: sep, omittingEmptySubsequences: false)
             guard parts.count == 2 else { continue }
-            let res = String(parts[0])
+            var res = String(parts[0])
+            if res.hasSuffix("+") {
+                res.removeLast()
+            }
             let fps = String(parts[1])
             let validRes = (res.hasSuffix("K") || res.hasSuffix("P"))
                 && res.count >= 2
-                && res.dropLast().allSatisfy { $0.isASCII && ($0.isNumber || $0 == ".") }
+                && isStrictPositiveDecimal(res.dropLast())
             let validFPS = !fps.isEmpty
                 && fps.count <= 3
                 && fps.allSatisfy { $0.isASCII && $0.isNumber }
@@ -522,6 +732,21 @@ public enum Insta360CE80Protocol {
             }
         }
         return false
+    }
+
+    /// Validates a strict positive decimal such as `"4"`, `"5.7"`, `"1080"`, or `"72"`.
+    /// Rejects malformed dot-only strings like `"."`, `".."`, `".5"`, `"5."`, or `"0"`.
+    private static func isStrictPositiveDecimal(_ text: Substring) -> Bool {
+        guard !text.isEmpty else { return false }
+        let parts = text.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 1 || parts.count == 2 else { return false }
+        for part in parts {
+            guard !part.isEmpty, part.allSatisfy({ $0.isASCII && $0.isNumber }) else {
+                return false
+            }
+        }
+        guard let value = Double(text), value.isFinite, value > 0 else { return false }
+        return true
     }
 
     private static func isRemainingRuntimeOrCount(tokens: [String]) -> Bool {
@@ -638,7 +863,7 @@ public enum Insta360CE80Protocol {
         return nmeaXORChecksum(body) == expected
     }
 
-    private static func isASCIIAlphanumeric(_ scalar: Unicode.Scalar) -> Bool {
+    static func isASCIIAlphanumericScalar(_ scalar: Unicode.Scalar) -> Bool {
         (0x30...0x39).contains(scalar.value)
             || (0x41...0x5A).contains(scalar.value)
             || (0x61...0x7A).contains(scalar.value)
