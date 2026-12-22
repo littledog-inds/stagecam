@@ -16,6 +16,18 @@ SWIFT_EMIT_LOC_STRINGS = YES
 
 // Compiler
 ALWAYS_SEARCH_USER_PATHS = NO
+// Allow the Embed Build Metadata Run Script phase to query `.git` without modifying tracked files.
+ENABLE_USER_SCRIPT_SANDBOXING = NO
+
+// Non-secret CI build metadata forwarded by scripts/build.sh into the Run Script phase.
+STAGECAM_GITHUB_ACTIONS =
+STAGECAM_GITHUB_SHA =
+STAGECAM_GITHUB_REF_NAME =
+STAGECAM_GITHUB_REPOSITORY =
+STAGECAM_GITHUB_RUN_NUMBER =
+STAGECAM_GITHUB_RUN_ID =
+STAGECAM_GITHUB_WORKFLOW =
+STAGECAM_SOURCE_DATE_EPOCH =
 
 // Identity and signing. BUNDLE_ID_PREFIX and DEVELOPMENT_TEAM are overridden in Local.xcconfig.
 BUNDLE_ID_PREFIX = com.example.change-me
