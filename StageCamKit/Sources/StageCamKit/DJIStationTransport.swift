@@ -1,6 +1,9 @@
 import Foundation
 import OpenCineCore
 import OpenCineDJI
+#if os(iOS)
+import OpenCineDJIApple
+#endif
 
 /// Platform-neutral representation of a DJI camera seen in a BLE scan.
 public struct DJIDiscoveredCamera: Equatable, Hashable, Identifiable, Sendable {
@@ -72,6 +75,10 @@ public protocol DJIDatalinkHandle: AnyObject {
     /// Returns any parameter-set Annex-B bytes (`VPS`/`SPS`/`PPS`) captured during datalink
     /// handshake / identity verification before `adoptDatalink` attached live video callbacks.
     func consumeInitialParameterSets() -> [UInt8]?
+    #if os(iOS)
+    var mediaIngressSlot: DjiAppleMediaIngressSlot? { get }
+    func setMediaFrameHandler(_ handler: (@MainActor (Duml.Frame, DjiAppleMediaIngress?) -> Void)?)
+    #endif
 }
 
 public extension DJIDatalinkHandle {
@@ -83,6 +90,10 @@ public extension DJIDatalinkHandle {
         onDiscontinuity: (@MainActor () -> Void)?
     ) {}
     func consumeInitialParameterSets() -> [UInt8]? { nil }
+    #if os(iOS)
+    var mediaIngressSlot: DjiAppleMediaIngressSlot? { nil }
+    func setMediaFrameHandler(_ handler: (@MainActor (Duml.Frame, DjiAppleMediaIngress?) -> Void)?) {}
+    #endif
 }
 
 /// Transport seam separating platform-neutral DJI session logic from CoreBluetooth/Network on iOS.

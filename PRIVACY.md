@@ -16,10 +16,11 @@ StageCam stores four items locally inside its iOS app sandbox:
 - Bluetooth (`NSBluetoothAlwaysUsageDescription`): scans for compatible cameras, pairs with them, sends your configured show Wi-Fi credentials, and restores a camera's access point when removed.
 - Local Network (`NSLocalNetworkUsageDescription`): opens direct TCP/UDP control, telemetry, and live-preview links with your cameras on your local show Wi-Fi network.
 - Location When In Use (`NSLocationWhenInUseUsageDescription`, strictly opt-in): never requested unless you turn on `Tag Takes with GPS Location` in Preferences. When enabled, coordinates stay inside your local take sidecars (`show-take.json`, `track.gpx`) and files you explicitly export. StageCam never sends location data to any server.
+- Photos Library Add-Only (`NSPhotoLibraryAddUsageDescription`, on-demand): requested only when you tap Save to Photos during wireless clip offload. StageCam writes only the clips or proxies you explicitly export and never reads your existing Photos library.
 
 ## Video footage and future Mac editing (Phase 2)
 
-Cameras record video directly to their own memory cards. When Phase 2 adds Mac post-production sync and local AI editing, all analysis will run on-device on macOS so live-event and performance footage never leaves your machine or uploads to cloud APIs.
+Cameras record video directly to their own memory cards. When you use Wireless Clip Offload, StageCam streams selected clips or `.LRF` proxies over your local show Wi-Fi directly into temporary files inside the app sandbox until you export them to Apple Photos (which queues automatic iCloud Photos sync once you rejoin the internet), Files / iCloud Drive, or an attached USB-C SSD, or clear the local cache. When Phase 2 adds Mac post-production sync and local AI editing, all analysis will run on-device on macOS so live-event and performance footage never leaves your machine or uploads to cloud APIs.
 
 ## Removing local data
 
