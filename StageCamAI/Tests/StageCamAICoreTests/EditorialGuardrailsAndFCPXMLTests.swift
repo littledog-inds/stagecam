@@ -937,4 +937,95 @@ struct EditorialGuardrailsAndFCPXMLTests {
         #expect(noWideAngles[0].isWideSafety == false)
         #expect(noWideAngles[1].isWideSafety == true)
     }
+
+    @Test("Issue #63 Bad Take cues never trigger automatic camera cuts and export as incomplete FCPXML review markers")
+    func badTakeCuesExcludedFromAutomaticCuts() throws {
+        let wide = makeAngle(id: "wide", name: "Wide", role: .wideSafety, isWideSafety: true, isProgramAudio: true, duration: 20)
+        let tight = makeAngle(id: "tight", name: "Close-up", role: .closeUp, duration: 20)
+        let wideTL = makeUniformVideoTimeline(angleID: wide.id, duration: 20) { t in
+            FrameSample(timestampSeconds: t, faceCount: 1, primaryFaceCoverage: 0.08, framingScore: 0.88, sharpness: 0.90, confidence: 0.92)
+        }
+        let tightTL = makeUniformVideoTimeline(angleID: tight.id, duration: 20) { t in
+            FrameSample(timestampSeconds: t, faceCount: 1, primaryFaceCoverage: 0.14, framingScore: 0.94, sharpness: 0.94, confidence: 0.94)
+        }
+
+        let badTakeCue = TakeCueMarker(
+            elapsedSeconds: 8.0,
+            label: "Bad Take 1",
+            note: "Mic bump",
+            cueType: "badTake"
+        )
+        let planner = EditorialPlanner(config: .init(
+            minShotDurationSeconds: 2.0,
+            maxShotDurationSeconds: 25.0,
+            strictlyHonorLiveCues: true
+        ))
+        let plan = try planner.plan(
+            showTitle: "Bad Take Guardrail",
+            angles: [wide, tight],
+            videoTimelines: [wide.id: wideTL, tight.id: tightTL],
+            audioTimeline: makeAudioTimeline(duration: 20),
+            cueMarkers: [badTakeCue],
+            frameRate: .fps30
+        )
+
+        // Bad Take cue must NOT cause an automatic cut at t = 8.0s and is recorded as suppressed for review.
+        #expect(plan.decisions.count == 1)
+        #expect(plan.decisions[0].angleID == tight.id)
+        #expect(plan.guardrailReport.liveCueHonoredCount == 0)
+        #expect(plan.suppressedCues.count == 1)
+        #expect(plan.suppressedCues[0].cueID == badTakeCue.id)
+
+        // FCPXML preserves the Bad Take marker with completed="0" for human review.
+        let xml = try FCPXMLEditExporter.render(plan)
+        let doc = try FCPXMLEditExporter.validateXML(xml)
+        let markers = try doc.nodes(forXPath: "//sequence/spine/mc-clip/marker").compactMap { $0 as? XMLElement }
+        let badMarker = try #require(markers.first { $0.attribute(forName: "value")?.stringValue == "Cue: Bad Take 1" })
+        #expect(badMarker.attribute(forName: "completed")?.stringValue == "0")
+
+        // Verify Segment exports as <chapter-marker> and ranged Highlight crossing a cut emits
+        // clipped <keyword> segments on both <mc-clip>s.
+        let typedCues = [
+            TakeCueMarker(elapsedSeconds: 4.0, label: "Song 1", cueType: "segment"),
+            TakeCueMarker(
+                elapsedSeconds: 10.0,
+                label: "Highlight 1",
+                note: "Big finish",
+                cueType: "highlight",
+                rangeStartOffsetSeconds: 5.0,
+                rangeEndOffsetSeconds: 15.0
+            ),
+        ]
+        let wideLeadTL = makeUniformVideoTimeline(angleID: wide.id, duration: 20) { t in
+            FrameSample(timestampSeconds: t, faceCount: 1, primaryFaceCoverage: 0.12, framingScore: t < 10.0 ? 0.96 : 0.80, sharpness: 0.94, confidence: 0.95)
+        }
+        let tightLeadTL = makeUniformVideoTimeline(angleID: tight.id, duration: 20) { t in
+            FrameSample(timestampSeconds: t, faceCount: 1, primaryFaceCoverage: 0.14, framingScore: t < 10.0 ? 0.72 : 0.96, sharpness: 0.94, confidence: 0.95)
+        }
+        let cutTimeline = try planner.plan(
+            showTitle: "Typed Cue AI Export",
+            angles: [wide, tight],
+            videoTimelines: [wide.id: wideLeadTL, tight.id: tightLeadTL],
+            audioTimeline: makeAudioTimeline(duration: 20),
+            cueMarkers: typedCues,
+            frameRate: .fps30
+        )
+        #expect(cutTimeline.decisions.count >= 2)
+        let typedXML = try FCPXMLEditExporter.render(cutTimeline)
+        let typedDoc = try FCPXMLEditExporter.validateXML(typedXML)
+        let chapters = try typedDoc.nodes(forXPath: "//sequence/spine/mc-clip/chapter-marker").compactMap { $0 as? XMLElement }
+        #expect(chapters.count == 1)
+        #expect(chapters[0].attribute(forName: "value")?.stringValue == "Cue: Song 1")
+        let keywords = try typedDoc.nodes(forXPath: "//sequence/spine/mc-clip/keyword").compactMap { $0 as? XMLElement }
+        #expect(keywords.count >= 2)
+        #expect(keywords.allSatisfy { $0.attribute(forName: "value")?.stringValue == "Highlight" })
+        // Total Highlight duration across split <mc-clip> segments equals the full 10s (300 frames) range.
+        let totalHighlightFrames = keywords.compactMap { elem -> Int? in
+            guard let dur = elem.attribute(forName: "duration")?.stringValue,
+                  let slash = dur.firstIndex(of: "/")
+            else { return nil }
+            return Int(dur[..<slash])
+        }.reduce(0, +)
+        #expect(totalHighlightFrames == 300)
+    }
 }
