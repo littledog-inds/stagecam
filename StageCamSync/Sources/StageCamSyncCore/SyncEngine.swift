@@ -95,6 +95,148 @@ public struct SyncedCueMarker: Codable, Equatable, Sendable {
     public let offsetFrames: Int64
     public let offsetTime: RationalTime
     public let originalElapsedSeconds: Double
+    public let cueType: ShowCueType?
+    public let rangeStartOffsetFrames: Int64?
+    public let rangeEndOffsetFrames: Int64?
+
+    public init(
+        id: UUID,
+        label: String,
+        note: String?,
+        offsetFrames: Int64,
+        offsetTime: RationalTime,
+        originalElapsedSeconds: Double,
+        cueType: ShowCueType? = nil,
+        rangeStartOffsetFrames: Int64? = nil,
+        rangeEndOffsetFrames: Int64? = nil
+    ) {
+        self.id = id
+        self.label = label
+        self.note = note
+        self.offsetFrames = offsetFrames
+        self.offsetTime = offsetTime
+        self.originalElapsedSeconds = originalElapsedSeconds
+        self.cueType = cueType
+        self.rangeStartOffsetFrames = rangeStartOffsetFrames
+        self.rangeEndOffsetFrames = rangeEndOffsetFrames
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, label, note, offsetFrames, offsetTime, originalElapsedSeconds
+        case cueType, rangeStartOffsetFrames, rangeEndOffsetFrames
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(UUID.self, forKey: .id)
+        self.label = try c.decode(String.self, forKey: .label)
+        self.note = try c.decodeIfPresent(String.self, forKey: .note)
+        self.offsetFrames = try c.decode(Int64.self, forKey: .offsetFrames)
+        self.offsetTime = try c.decode(RationalTime.self, forKey: .offsetTime)
+        self.originalElapsedSeconds = try c.decode(Double.self, forKey: .originalElapsedSeconds)
+        self.cueType = try c.decodeIfPresent(ShowCueType.self, forKey: .cueType)
+        self.rangeStartOffsetFrames = try c.decodeIfPresent(Int64.self, forKey: .rangeStartOffsetFrames)
+        self.rangeEndOffsetFrames = try c.decodeIfPresent(Int64.self, forKey: .rangeEndOffsetFrames)
+    }
+}
+
+/// Live switcher / director angle-switch decision projected onto the synchronized multicam timeline.
+public struct SyncedDirectorCut: Codable, Equatable, Sendable {
+    public let id: UUID
+    public let targetCameraID: UUID
+    /// Resolved `SyncedAngle.angleID`, or `nil` when the requested camera's media was not imported.
+    public let targetAngleID: String?
+    public let targetAngleName: String
+    public let previousAngleID: String?
+    /// Frame offset from the multicam timeline start (`>= 0`).
+    public let offsetFrames: Int64
+    public let offsetTime: RationalTime
+    public let originalElapsedSeconds: Double
+    public let transitionStyle: LiveDirectorTransitionStyle
+    public let transitionDurationFrames: Int64?
+    public let transitionDurationTime: RationalTime?
+    public let latencyOffsetSeconds: Double?
+    public let reason: String
+    public let isWideSafetyFallback: Bool
+    public let requestedLensLabel: String?
+
+    public init(
+        id: UUID,
+        targetCameraID: UUID,
+        targetAngleID: String?,
+        targetAngleName: String,
+        previousAngleID: String? = nil,
+        offsetFrames: Int64,
+        offsetTime: RationalTime,
+        originalElapsedSeconds: Double,
+        transitionStyle: LiveDirectorTransitionStyle = .cut,
+        transitionDurationFrames: Int64? = nil,
+        transitionDurationTime: RationalTime? = nil,
+        latencyOffsetSeconds: Double? = nil,
+        reason: String = "",
+        isWideSafetyFallback: Bool = false,
+        requestedLensLabel: String? = nil
+    ) {
+        self.id = id
+        self.targetCameraID = targetCameraID
+        self.targetAngleID = targetAngleID
+        self.targetAngleName = targetAngleName
+        self.previousAngleID = previousAngleID
+        self.offsetFrames = offsetFrames
+        self.offsetTime = offsetTime
+        self.originalElapsedSeconds = originalElapsedSeconds
+        self.transitionStyle = transitionStyle
+        self.transitionDurationFrames = transitionDurationFrames
+        self.transitionDurationTime = transitionDurationTime
+        self.latencyOffsetSeconds = latencyOffsetSeconds
+        self.reason = reason
+        self.isWideSafetyFallback = isWideSafetyFallback
+        self.requestedLensLabel = requestedLensLabel
+    }
+
+    public var isResolvedAngle: Bool {
+        targetAngleID != nil
+    }
+
+    public var fcpxmlMarkerValue: String {
+        let base: String
+        if targetAngleID == nil {
+            base = "[Missing Angle] \(targetAngleName)"
+        } else if isWideSafetyFallback {
+            base = "[Safety Wide] \(targetAngleName)"
+        } else if transitionStyle == .dissolve {
+            let secs = transitionDurationTime?.seconds ?? 0.5
+            base = String(format: "Dissolve (%.2gs): %@", locale: Locale(identifier: "en_US_POSIX"), secs, targetAngleName)
+        } else {
+            base = "Switch: \(targetAngleName)"
+        }
+        if let lens = requestedLensLabel, !lens.isEmpty {
+            return "\(base) (\(lens))"
+        }
+        return base
+    }
+
+    public var fcpxmlMarkerNote: String {
+        let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        var parts: [String] = []
+        if !trimmed.isEmpty {
+            parts.append("Reason: \(trimmed)")
+        }
+        if targetAngleID == nil {
+            parts.append("Unresolved: source media for this angle was not imported")
+        }
+        if transitionStyle == .dissolve {
+            let secs = transitionDurationTime?.seconds ?? 0.5
+            parts.append(String(format: "Transition: dissolve %.2fs", locale: Locale(identifier: "en_US_POSIX"), secs))
+        }
+        if let lat = latencyOffsetSeconds, lat > 0 {
+            parts.append(String(format: "Latency Offset: -%.2fs", locale: Locale(identifier: "en_US_POSIX"), lat))
+        }
+        if isWideSafetyFallback {
+            parts.append("Fallback: wide-safety")
+        }
+        return parts.joined(separator: " | ")
+    }
 }
 
 /// Complete deterministic output of `SyncEngine.synchronize(...)`.
@@ -113,7 +255,66 @@ public struct SyncPlan: Codable, Equatable, Sendable {
     public let primaryVideoAngleID: String?
     public let primaryAudioAngleID: String?
     public let markers: [SyncedCueMarker]
+    public let directorCuts: [SyncedDirectorCut]
     public let warnings: [String]
+
+    public init(
+        showTitle: String,
+        takeID: UUID?,
+        frameRate: LTCFrameRate,
+        frameDuration: RationalTime,
+        timelineStartTimecode: SMPTETimecode,
+        timelineStartTime: RationalTime,
+        totalDurationFrames: Int64,
+        totalDuration: RationalTime,
+        angles: [SyncedAngle],
+        primaryVideoAngleID: String?,
+        primaryAudioAngleID: String?,
+        markers: [SyncedCueMarker],
+        directorCuts: [SyncedDirectorCut] = [],
+        warnings: [String]
+    ) {
+        self.showTitle = showTitle
+        self.takeID = takeID
+        self.frameRate = frameRate
+        self.frameDuration = frameDuration
+        self.timelineStartTimecode = timelineStartTimecode
+        self.timelineStartTime = timelineStartTime
+        self.totalDurationFrames = totalDurationFrames
+        self.totalDuration = totalDuration
+        self.angles = angles
+        self.primaryVideoAngleID = primaryVideoAngleID
+        self.primaryAudioAngleID = primaryAudioAngleID
+        self.markers = markers
+        self.directorCuts = directorCuts
+        self.warnings = warnings
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case showTitle, takeID, frameRate, frameDuration
+        case timelineStartTimecode, timelineStartTime
+        case totalDurationFrames, totalDuration, angles
+        case primaryVideoAngleID, primaryAudioAngleID
+        case markers, directorCuts, warnings
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.showTitle = try c.decode(String.self, forKey: .showTitle)
+        self.takeID = try c.decodeIfPresent(UUID.self, forKey: .takeID)
+        self.frameRate = try c.decode(LTCFrameRate.self, forKey: .frameRate)
+        self.frameDuration = try c.decode(RationalTime.self, forKey: .frameDuration)
+        self.timelineStartTimecode = try c.decode(SMPTETimecode.self, forKey: .timelineStartTimecode)
+        self.timelineStartTime = try c.decode(RationalTime.self, forKey: .timelineStartTime)
+        self.totalDurationFrames = try c.decode(Int64.self, forKey: .totalDurationFrames)
+        self.totalDuration = try c.decode(RationalTime.self, forKey: .totalDuration)
+        self.angles = try c.decode([SyncedAngle].self, forKey: .angles)
+        self.primaryVideoAngleID = try c.decodeIfPresent(String.self, forKey: .primaryVideoAngleID)
+        self.primaryAudioAngleID = try c.decodeIfPresent(String.self, forKey: .primaryAudioAngleID)
+        self.markers = try c.decodeIfPresent([SyncedCueMarker].self, forKey: .markers) ?? []
+        self.directorCuts = try c.decodeIfPresent([SyncedDirectorCut].self, forKey: .directorCuts) ?? []
+        self.warnings = try c.decodeIfPresent([String].self, forKey: .warnings) ?? []
+    }
 }
 
 public enum SyncEngineError: Error, LocalizedError, Equatable, Sendable {
@@ -696,7 +897,14 @@ public enum SyncEngine {
         // assign distinct deterministic `angleID`s when clips overlap.
         let angles = buildAngles(from: rawSegments)
 
-        // Step 11: Compute total timeline span (including cue markers).
+        // Step 11: Pick primary video angle and master audio angle deterministically.
+        let primaryVideoAngleID = angles.first(where: { !$0.isAudioOnly })?.angleID
+        let primaryAudioAngleID = selectPrimaryAudioAngleID(
+            angles: angles,
+            preference: configuration.masterAudioPreference
+        )
+
+        // Step 12: Compute total timeline span (including cue markers and live switcher cuts).
         let maxClipEndFrames = angles
             .flatMap(\.segments)
             .map { $0.offsetFrames + $0.durationFrames }
@@ -707,20 +915,28 @@ public enum SyncEngine {
             matchedCameras: matchedCameras,
             unwrappedStarts: unwrappedStarts,
             earliestRawSeconds: earliestRawSec,
+            maxRecordedFrames: maxClipEndFrames,
             targetRate: targetRate,
             daySeconds: daySeconds
         )
 
-        let maxMarkerEndFrames = projectedMarkers.map { $0.offsetFrames + 1 }.max() ?? 0
-        let totalDurationFrames = max(1, max(maxClipEndFrames, maxMarkerEndFrames))
-        let totalDuration = RationalTime(frames: totalDurationFrames, frameDuration: frameDur)
-
-        // Step 12: Pick primary video angle and master audio angle deterministically.
-        let primaryVideoAngleID = angles.first(where: { !$0.isAudioOnly })?.angleID
-        let primaryAudioAngleID = selectPrimaryAudioAngleID(
+        let projectedDirectorCuts = projectDirectorCuts(
+            take: takeSidecar,
             angles: angles,
-            preference: configuration.masterAudioPreference
+            matchedCameras: matchedCameras,
+            unwrappedStarts: unwrappedStarts,
+            earliestRawSeconds: earliestRawSec,
+            targetRate: targetRate,
+            daySeconds: daySeconds,
+            warnings: &warnings
         )
+
+        // Never extend the synchronized sequence beyond recorded media just for Highlight/Slo-Mo
+        // post-roll windows (ranges are clamped strictly within [0, maxClipEndFrames]).
+        let maxMarkerEndFrames = projectedMarkers.map { $0.offsetFrames + 1 }.max() ?? 0
+        let maxCutEndFrames = projectedDirectorCuts.map { $0.offsetFrames + 1 }.max() ?? 0
+        let totalDurationFrames = max(1, max(maxClipEndFrames, max(maxMarkerEndFrames, maxCutEndFrames)))
+        let totalDuration = RationalTime(frames: totalDurationFrames, frameDuration: frameDur)
 
         return SyncPlan(
             showTitle: takeSidecar?.displayTitle ?? "StageCam Multicam",
@@ -735,6 +951,7 @@ public enum SyncEngine {
             primaryVideoAngleID: primaryVideoAngleID,
             primaryAudioAngleID: primaryAudioAngleID,
             markers: projectedMarkers,
+            directorCuts: projectedDirectorCuts,
             warnings: warnings
         )
     }
@@ -1153,16 +1370,26 @@ public enum SyncEngine {
         return nil
     }
 
+    /// Upper bound on sidecar timeline seconds (~115 days), preventing `Int64` traps on malformed JSON.
+    private static let maxSidecarOffsetSeconds: Double = 10_000_000.0
+
+    private static func clampSidecarSeconds(_ seconds: Double) -> Double {
+        guard seconds.isFinite, seconds > 0 else { return 0.0 }
+        return min(seconds, maxSidecarOffsetSeconds)
+    }
+
     private static func projectMarkers(
         take: ShowTakeSidecar?,
         matchedCameras: [Int: TakeCameraRecord],
         unwrappedStarts: [Int: Double],
         earliestRawSeconds: Double,
+        maxRecordedFrames: Int64,
         targetRate: LTCFrameRate,
         daySeconds: Double
     ) -> [SyncedCueMarker] {
         guard let take, !take.markers.isEmpty else { return [] }
         let frameDur = targetRate.frameDuration
+        let recordedLimit = max(1, maxRecordedFrames)
 
         let takeOriginTimelineSec = deriveTakeOriginTimelineSeconds(
             take: take,
@@ -1181,17 +1408,161 @@ public enum SyncEngine {
         return take.markers
             .sorted { $0.elapsedSeconds < $1.elapsedSeconds }
             .map { marker in
-                let projectedSec = max(0.0, takeOriginOffsetSeconds + marker.elapsedSeconds)
+                let safeElapsed = clampSidecarSeconds(marker.elapsedSeconds)
+                let projectedSec = clampSidecarSeconds(takeOriginOffsetSeconds + safeElapsed)
                 let offsetFrames = max(0, RationalTime.quantizedFrames(seconds: projectedSec, frameDuration: frameDur))
+                let rangeStartFrames: Int64?
+                let rangeEndFrames: Int64?
+                if let rStart = marker.rangeStartOffsetSeconds, let rEnd = marker.rangeEndOffsetSeconds {
+                    let safeStartSec = clampSidecarSeconds(takeOriginOffsetSeconds + clampSidecarSeconds(rStart))
+                    let safeEndSec = clampSidecarSeconds(takeOriginOffsetSeconds + clampSidecarSeconds(rEnd))
+                    let rawStart = max(0, RationalTime.quantizedFrames(seconds: safeStartSec, frameDuration: frameDur))
+                    let rawEnd = max(rawStart + 1, RationalTime.quantizedFrames(seconds: safeEndSec, frameDuration: frameDur))
+                    let clampedStart = min(rawStart, max(0, recordedLimit - 1))
+                    let clampedEnd = min(max(clampedStart + 1, rawEnd), recordedLimit)
+                    rangeStartFrames = clampedStart
+                    rangeEndFrames = clampedEnd
+                } else {
+                    rangeStartFrames = nil
+                    rangeEndFrames = nil
+                }
                 return SyncedCueMarker(
                     id: marker.id,
                     label: marker.label,
                     note: marker.note,
                     offsetFrames: offsetFrames,
                     offsetTime: RationalTime(frames: offsetFrames, frameDuration: frameDur),
-                    originalElapsedSeconds: marker.elapsedSeconds
+                    originalElapsedSeconds: safeElapsed,
+                    cueType: marker.cueType,
+                    rangeStartOffsetFrames: rangeStartFrames,
+                    rangeEndOffsetFrames: rangeEndFrames
                 )
             }
+    }
+
+    private static func projectDirectorCuts(
+        take: ShowTakeSidecar?,
+        angles: [SyncedAngle],
+        matchedCameras: [Int: TakeCameraRecord],
+        unwrappedStarts: [Int: Double],
+        earliestRawSeconds: Double,
+        targetRate: LTCFrameRate,
+        daySeconds: Double,
+        warnings: inout [String]
+    ) -> [SyncedDirectorCut] {
+        guard let take, let cues = take.directorCues, !cues.isEmpty, !angles.isEmpty else { return [] }
+        let frameDur = targetRate.frameDuration
+        let videoAngles = angles.filter { !$0.isAudioOnly }
+        let candidateAngles = videoAngles.isEmpty ? angles : videoAngles
+
+        let takeOriginTimelineSec = deriveTakeOriginTimelineSeconds(
+            take: take,
+            matchedCameras: matchedCameras,
+            anchoredStarts: unwrappedStarts,
+            targetRate: targetRate,
+            daySeconds: daySeconds
+        )
+        let takeOriginOffsetSeconds: Double = takeOriginTimelineSec.map { $0 - earliestRawSeconds } ?? 0.0
+
+        func angleCoversFrame(_ angle: SyncedAngle, frame: Int64) -> Bool {
+            angle.segments.contains { seg in
+                seg.offsetFrames <= frame && frame < (seg.offsetFrames + seg.durationFrames)
+            }
+        }
+
+        func matchingAngles(cameraID: UUID?, angleName: String?) -> [SyncedAngle] {
+            if let cameraID {
+                let byID = candidateAngles.filter { $0.matchedCameraID == cameraID }
+                if !byID.isEmpty { return byID }
+            }
+            if let angleName, !angleName.isEmpty {
+                let norm = normalizeToken(angleName)
+                let byName = candidateAngles.filter { normalizeToken($0.name) == norm }
+                if !byName.isEmpty { return byName }
+            }
+            return []
+        }
+
+        func resolveAngle(cameraID: UUID?, angleName: String?, coveringFrame frame: Int64?) -> (angle: SyncedAngle?, matchedButUncovered: Bool) {
+            let matches = matchingAngles(cameraID: cameraID, angleName: angleName)
+            guard !matches.isEmpty else { return (nil, false) }
+            if let frame {
+                if let covering = matches.first(where: { angleCoversFrame($0, frame: frame) }) {
+                    return (covering, false)
+                }
+                return (nil, true)
+            }
+            return (matches.first, false)
+        }
+
+        return cues.enumerated()
+            .map { idx, cue -> (index: Int, cut: SyncedDirectorCut) in
+                let safeElapsed = clampSidecarSeconds(cue.elapsedSeconds)
+                let projectedSec = clampSidecarSeconds(takeOriginOffsetSeconds + safeElapsed)
+                let offsetFrames = max(0, RationalTime.quantizedFrames(seconds: projectedSec, frameDuration: frameDur))
+                let targetResolution = resolveAngle(cameraID: cue.targetCameraID, angleName: cue.targetAngleName, coveringFrame: offsetFrames)
+                let targetAngle = targetResolution.angle
+                if targetAngle == nil {
+                    if targetResolution.matchedButUncovered {
+                        warnings.append(
+                            String(
+                                format: "Director cut at %.2fs targets angle '%@' which has no recorded media covering frame %lld; preserved marker without switching to blank video.",
+                                locale: Locale(identifier: "en_US_POSIX"),
+                                safeElapsed,
+                                cue.targetAngleName,
+                                offsetFrames
+                            )
+                        )
+                    } else {
+                        warnings.append(
+                            String(
+                                format: "Director cut at %.2fs targets missing angle '%@' (no matching source media imported); preserved marker without inventing a substitute angle switch.",
+                                locale: Locale(identifier: "en_US_POSIX"),
+                                safeElapsed,
+                                cue.targetAngleName
+                            )
+                        )
+                    }
+                }
+                let previousAngle = resolveAngle(cameraID: cue.previousProgramCameraID, angleName: nil, coveringFrame: nil).angle
+                let style = cue.effectiveTransitionStyle
+                let dissolveFrames: Int64?
+                let dissolveTime: RationalTime?
+                if style == .dissolve {
+                    let durSec = min(max(cue.transitionDurationSeconds ?? 0.5, 0.1), 5.0)
+                    let frames = max(2, RationalTime.quantizedFrames(seconds: durSec, frameDuration: frameDur))
+                    dissolveFrames = frames
+                    dissolveTime = RationalTime(frames: frames, frameDuration: frameDur)
+                } else {
+                    dissolveFrames = nil
+                    dissolveTime = nil
+                }
+                let cut = SyncedDirectorCut(
+                    id: cue.id,
+                    targetCameraID: cue.targetCameraID,
+                    targetAngleID: targetAngle?.angleID,
+                    targetAngleName: targetAngle?.name ?? cue.targetAngleName,
+                    previousAngleID: previousAngle?.angleID,
+                    offsetFrames: offsetFrames,
+                    offsetTime: RationalTime(frames: offsetFrames, frameDuration: frameDur),
+                    originalElapsedSeconds: safeElapsed,
+                    transitionStyle: style,
+                    transitionDurationFrames: dissolveFrames,
+                    transitionDurationTime: dissolveTime,
+                    latencyOffsetSeconds: cue.latencyOffsetSeconds,
+                    reason: cue.reason,
+                    isWideSafetyFallback: cue.isWideSafetyFallback,
+                    requestedLensLabel: cue.requestedLensLabel
+                )
+                return (idx, cut)
+            }
+            .sorted { lhs, rhs in
+                if lhs.cut.offsetFrames != rhs.cut.offsetFrames {
+                    return lhs.cut.offsetFrames < rhs.cut.offsetFrames
+                }
+                return lhs.index < rhs.index
+            }
+            .map(\.cut)
     }
 
     private static func unwrappedDelta(_ delta: Double, daySeconds: Double) -> Double {

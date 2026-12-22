@@ -122,114 +122,26 @@ struct WoodstockMosaicView: View {
                         .buttonStyle(.borderedProminent)
                 }
             } else {
-                ZStack {
-                    WoodstockCinemaLayout(gutter: 2) {
-                        ForEach(Array(shownSessions.enumerated()), id: \.element.cameraID) { index, managed in
-                            paneContainer(
-                                managed: managed,
-                                paneIndex: index,
-                                totalCount: sessions.count,
-                                orderedIDs: sessionIDs
-                            )
-                        }
-                    }
-                    .ignoresSafeArea()
-
-                    if let drag = activeDrag,
-                       !drag.isBlockedByPinch,
-                       let sourceSession = sessions.first(where: { $0.cameraID == drag.sourceID })
-                    {
-                        HStack(spacing: 6) {
-                            Image(systemName: "arrow.left.arrow.right")
-                                .font(.caption2.weight(.semibold))
-                            Text(sourceSession.camera.nickname)
-                                .font(.caption.weight(.semibold))
-                        }
-                        .foregroundStyle(.white.opacity(0.92))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(Color.black.opacity(0.78), in: Capsule())
-                        .overlay(
-                            Capsule().strokeBorder(Color.white.opacity(0.35), lineWidth: 1)
-                        )
-                        .position(x: drag.location.x, y: max(36, drag.location.y - 36))
-                        .allowsHitTesting(false)
-                    }
-                }
-                .coordinateSpace(name: "woodstockMosaic")
-            }
-
-            if let swapErrorMessage {
-                VStack {
-                    HStack(spacing: 6) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
-                        Text(swapErrorMessage)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.white.opacity(0.9))
-                            .lineLimit(2)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(Color.black.opacity(0.8), in: Capsule())
-                    .overlay(
-                        Capsule().strokeBorder(Color.orange.opacity(0.65), lineWidth: 1)
+                VStack(spacing: 0) {
+                    mosaicStageArea(
+                        sessions: sessions,
+                        shownSessions: shownSessions,
+                        sessionIDs: sessionIDs
                     )
-                    .padding(.top, 14)
-                    Spacer()
-                }
-                .allowsHitTesting(false)
-                .transition(.opacity)
-            } else if soloHintVisible,
-               !hudVisible,
-               let soloID = interaction.soloCameraID,
-               let soloSession = sessions.first(where: { $0.cameraID == soloID })
-            {
-                VStack {
-                    Text("Solo · \(soloSession.camera.nickname) · Double-tap to return")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.white.opacity(0.75))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 5)
-                        .background(Color.black.opacity(0.55), in: Capsule())
-                        .padding(.top, 14)
-                    Spacer()
-                }
-                .allowsHitTesting(false)
-                .transition(.opacity)
-            }
 
-            if store.kit.preferences.woodstockCornerRecTimerEnabled && !hudVisible && recordingCount > 0 {
-                cornerRecRuntimeOverlay(sessions: sessions)
-            }
-
-            if demoMode {
-                VStack {
-                    Spacer()
-                    HStack {
-                        Spacer()
-                        Text("DEMO · AI-GENERATED STILLS")
-                            .font(.caption2.monospaced().weight(.semibold))
-                            .foregroundStyle(.white.opacity(0.82))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(Color.black.opacity(0.62), in: Capsule())
-                            .padding(10)
+                    if store.virtualSwitcher.isDirectorModeActive {
+                        VirtualLiveSwitcherView(
+                            store: store,
+                            sessions: sessions,
+                            onToggleHUD: { toggleHUD() },
+                            onExitDirectorMode: {
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    store.virtualSwitcher.setDirectorModeActive(false)
+                                }
+                            }
+                        )
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
-                }
-                .allowsHitTesting(false)
-            }
-
-            if hudVisible {
-                floatingHUD(sessions: sessions, shownSessions: shownSessions)
-                    .transition(.opacity)
-            } else if let alertBanner = persistentWarningBanner {
-                // Always surface partial Start/Stop All or preset failures even while HUD is hidden.
-                VStack {
-                    alertBanner
-                        .padding(.horizontal, 16)
-                        .padding(.top, 12)
-                    Spacer()
                 }
             }
         }
@@ -243,6 +155,7 @@ struct WoodstockMosaicView: View {
                 soloHintVisible = false
             }
             store.setWoodstockSoloCamera(interaction.soloCameraID)
+            store.virtualSwitcher.reconcileCameras()
         }
         .onChange(of: activeDrag) { previous, current in
             if let current {
@@ -322,6 +235,181 @@ struct WoodstockMosaicView: View {
     }
 
     @ViewBuilder
+    private func mosaicStageArea(
+        sessions: [ManagedCameraSession],
+        shownSessions: [ManagedCameraSession],
+        sessionIDs: [UUID]
+    ) -> some View {
+        ZStack {
+            ZStack {
+                WoodstockCinemaLayout(gutter: 2) {
+                    ForEach(Array(shownSessions.enumerated()), id: \.element.cameraID) { index, managed in
+                        paneContainer(
+                            managed: managed,
+                            paneIndex: index,
+                            totalCount: sessions.count,
+                            orderedIDs: sessionIDs
+                        )
+                    }
+                }
+                .ignoresSafeArea(edges: store.virtualSwitcher.isDirectorModeActive ? [.top, .horizontal] : .all)
+
+                if let drag = activeDrag,
+                   !drag.isBlockedByPinch,
+                   let sourceSession = sessions.first(where: { $0.cameraID == drag.sourceID })
+                {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.left.arrow.right")
+                            .font(.caption2.weight(.semibold))
+                        Text(sourceSession.camera.nickname)
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(.white.opacity(0.92))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color.black.opacity(0.78), in: Capsule())
+                    .overlay(
+                        Capsule().strokeBorder(Color.white.opacity(0.35), lineWidth: 1)
+                    )
+                    .position(x: drag.location.x, y: max(36, drag.location.y - 36))
+                    .allowsHitTesting(false)
+                }
+            }
+            .coordinateSpace(name: "woodstockMosaic")
+
+            mosaicOverlays(sessions: sessions, shownSessions: shownSessions)
+        }
+    }
+
+    @ViewBuilder
+    private func mosaicOverlays(
+        sessions: [ManagedCameraSession],
+        shownSessions: [ManagedCameraSession]
+    ) -> some View {
+        if let swapErrorMessage {
+            VStack {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(swapErrorMessage)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.white.opacity(0.9))
+                        .lineLimit(2)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color.black.opacity(0.8), in: Capsule())
+                .overlay(
+                    Capsule().strokeBorder(Color.orange.opacity(0.65), lineWidth: 1)
+                )
+                .padding(.top, 14)
+                Spacer()
+            }
+            .allowsHitTesting(false)
+            .transition(.opacity)
+        } else if soloHintVisible,
+           !hudVisible,
+           let soloID = interaction.soloCameraID,
+           let soloSession = sessions.first(where: { $0.cameraID == soloID })
+        {
+            VStack {
+                Text("Solo · \(soloSession.camera.nickname) · Double-tap to return")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.75))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                    .background(Color.black.opacity(0.55), in: Capsule())
+                    .padding(.top, 14)
+                Spacer()
+            }
+            .allowsHitTesting(false)
+            .transition(.opacity)
+        }
+
+        if store.kit.preferences.woodstockCornerRecTimerEnabled && !hudVisible && recordingCount > 0 {
+            cornerRecRuntimeOverlay(sessions: sessions)
+        }
+
+        if demoMode {
+            VStack {
+                Spacer()
+                HStack {
+                    Spacer()
+                    Text("DEMO · AI-GENERATED STILLS")
+                        .font(.caption2.monospaced().weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.82))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.black.opacity(0.62), in: Capsule())
+                        .padding(10)
+                }
+            }
+            .allowsHitTesting(false)
+        }
+
+        if hudVisible {
+            floatingHUD(sessions: sessions, shownSessions: shownSessions)
+                .transition(.opacity)
+        } else if let alertBanner = persistentWarningBanner {
+            // Always surface partial Start/Stop All or preset failures even while HUD is hidden.
+            VStack {
+                alertBanner
+                    .padding(.horizontal, 16)
+                    .padding(.top, 12)
+                Spacer()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func directorPaneOverlay(for cameraID: UUID) -> some View {
+        let switcher: VirtualLiveSwitcherService = store.virtualSwitcher
+        let isProgram = switcher.programCameraID == cameraID
+        let isPreview = switcher.previewCameraID == cameraID && !isProgram
+        let isSafety = switcher.safetyWideCameraID == cameraID
+
+        ZStack(alignment: .bottomLeading) {
+            if isProgram {
+                Rectangle()
+                    .strokeBorder(Color(red: 0.92, green: 0.18, blue: 0.18), lineWidth: 3.5)
+            } else if isPreview {
+                Rectangle()
+                    .strokeBorder(Color(red: 0.18, green: 0.78, blue: 0.36), lineWidth: 3.0)
+            }
+
+            if isProgram || isPreview || isSafety {
+                HStack(spacing: 4) {
+                    if isProgram {
+                        Text("PGM")
+                            .font(.caption2.weight(.heavy).monospaced())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color(red: 0.84, green: 0.14, blue: 0.14), in: Capsule())
+                    } else if isPreview {
+                        Text("PVW")
+                            .font(.caption2.weight(.heavy).monospaced())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color(red: 0.12, green: 0.60, blue: 0.28), in: Capsule())
+                    }
+                    if isSafety {
+                        Text(switcher.isSafetyLockEngaged ? "SAFE LOCK" : "SAFE")
+                            .font(.system(size: 9, weight: .bold).monospaced())
+                            .foregroundStyle(.white.opacity(0.92))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(Color(red: 0.14, green: 0.38, blue: 0.74).opacity(0.88), in: Capsule())
+                    }
+                }
+                .padding(8)
+            }
+        }
+        .allowsHitTesting(false)
+    }
+
+    @ViewBuilder
     private func paneContainer(
         managed: ManagedCameraSession,
         paneIndex: Int,
@@ -347,7 +435,7 @@ struct WoodstockMosaicView: View {
             }
             .exclusively(
                 before: TapGesture(count: 1).onEnded {
-                    handleSingleTap()
+                    handleSingleTap(on: managed.cameraID)
                 }
             )
 
@@ -510,6 +598,8 @@ struct WoodstockMosaicView: View {
                                 .background(Color.black.opacity(0.75), in: Capsule())
                         }
                         .allowsHitTesting(false)
+                } else if store.virtualSwitcher.isDirectorModeActive {
+                    directorPaneOverlay(for: managed.cameraID)
                 }
             }
             .contentShape(Rectangle())
@@ -814,6 +904,28 @@ struct WoodstockMosaicView: View {
             )
 
             Button {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    store.virtualSwitcher.toggleDirectorMode()
+                }
+                scheduleHUDAutoHide()
+            } label: {
+                Label(
+                    "Director",
+                    systemImage: store.virtualSwitcher.isDirectorModeActive
+                        ? "rectangle.split.2x1.fill"
+                        : "rectangle.split.2x1"
+                )
+                .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.bordered)
+            .tint(store.virtualSwitcher.isDirectorModeActive ? .red : .white)
+            .accessibilityLabel(
+                store.virtualSwitcher.isDirectorModeActive
+                    ? "Hide Director Mode switcher"
+                    : "Show Director Mode switcher"
+            )
+
+            Button {
                 showSubtleLabels.toggle()
                 scheduleHUDAutoHide()
             } label: {
@@ -1114,10 +1226,24 @@ struct WoodstockMosaicView: View {
 
     // MARK: - Interaction Handlers
 
-    private func handleSingleTap() {
+    private func handleSingleTap(on cameraID: UUID) {
         guard Date() >= suppressTapUntil else { return }
         if interaction.zoomPillCameraID != nil {
             dismissQuickZoomPill()
+            return
+        }
+        if store.virtualSwitcher.isDirectorModeActive {
+            let outcome = store.virtualSwitcher.handlePaneTap(cameraID: cameraID)
+            switch outcome {
+            case .switched:
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            case .previewSelected, .alreadyOnProgram:
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            case .blocked, .nothingToUndo:
+                UINotificationFeedbackGenerator().notificationOccurred(.warning)
+            case .undone:
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            }
             return
         }
         toggleHUD()

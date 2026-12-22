@@ -57,6 +57,24 @@ public enum FCPXMLMulticamExporter {
         }
     }
 
+    private static let crossDissolveUID = "FxPlug:4731E73A-8DAC-4113-9A30-AE85B1761265"
+
+    private struct SpineCutSegment {
+        let startFrames: Int64
+        let endFrames: Int64
+        let videoAngleID: String?
+        let angleName: String
+        let incomingTransitionStyle: LiveDirectorTransitionStyle
+        let incomingDissolveFrames: Int64?
+
+        var durationFrames: Int64 { max(1, endFrames - startFrames) }
+    }
+
+    private struct EmittedSpineDissolve {
+        let offsetFrames: Int64
+        let durationFrames: Int64
+    }
+
     private struct FormatKey: Hashable {
         let width: Int
         let height: Int
@@ -143,6 +161,11 @@ public enum FCPXMLMulticamExporter {
             }
         }
 
+        // Pre-compute spine cut segments and any bounded dissolve transitions so we only allocate
+        // the Cross Dissolve <effect> resource when at least one <transition> will be emitted.
+        let spinePlan = buildSpinePlan(for: plan)
+        let dissolveEffectID: String? = spinePlan.dissolvesBySegmentIndex.isEmpty ? nil : allocateID()
+
         // Allocate <media><multicam> resource with a UID incorporating sorted source identities
         // so unrelated exports never collide in Final Cut Pro while identical re-exports stay deterministic.
         let multicamMediaID = allocateID()
@@ -160,6 +183,11 @@ public enum FCPXMLMulticamExporter {
         ]
         lines.append(contentsOf: formatLines)
         lines.append(contentsOf: assetLines)
+        if let dissolveEffectID {
+            lines.append(
+                #"    <effect id="\#(dissolveEffectID)" name="Cross Dissolve" uid="\#(crossDissolveUID)"/>"#
+            )
+        }
 
         lines.append(#"    <media id="\#(multicamMediaID)" name="\#(xmlEscape(multicamName))" uid="\#(multicamUID)">"#)
         lines.append(
@@ -227,39 +255,101 @@ public enum FCPXMLMulticamExporter {
             #"        <sequence format="\#(projectFormatID)" duration="\#(plan.totalDuration.fcpxmlString)" tcStart="\#(plan.timelineStartTime.fcpxmlString)" tcFormat="\#(plan.frameRate.fcpxmlTCFormat)" audioLayout="stereo" audioRate="\#(seqAudioRate)">"#
         )
         lines.append("          <spine>")
-        lines.append(
-            #"            <mc-clip ref="\#(multicamMediaID)" offset="\#(plan.timelineStartTime.fcpxmlString)" name="\#(xmlEscape(multicamName))" start="\#(plan.timelineStartTime.fcpxmlString)" duration="\#(plan.totalDuration.fcpxmlString)">"#
-        )
 
-        // Emit <mc-source> BEFORE <marker> to satisfy FCPXML v1.11 DTD ordering.
-        if let videoID = plan.primaryVideoAngleID, let audioID = plan.primaryAudioAngleID {
-            if videoID == audioID {
-                lines.append(#"              <mc-source angleID="\#(xmlEscape(videoID))" srcEnable="all"/>"#)
-            } else {
+        for (segIdx, seg) in spinePlan.segments.enumerated() {
+            if let dissolveEffectID, let dissolve = spinePlan.dissolvesBySegmentIndex[segIdx] {
+                let transOffset = plan.timelineStartTime + RationalTime(frames: dissolve.offsetFrames, frameDuration: plan.frameDuration)
+                let transDur = RationalTime(frames: dissolve.durationFrames, frameDuration: plan.frameDuration)
+                lines.append(
+                    #"            <transition name="Cross Dissolve" offset="\#(transOffset.fcpxmlString)" duration="\#(transDur.fcpxmlString)">"#
+                )
+                lines.append(
+                    #"              <filter-video ref="\#(dissolveEffectID)" name="Cross Dissolve"/>"#
+                )
+                lines.append("            </transition>")
+            }
+
+            let clipOffset = plan.timelineStartTime + RationalTime(frames: seg.startFrames, frameDuration: plan.frameDuration)
+            let clipDuration = RationalTime(frames: seg.durationFrames, frameDuration: plan.frameDuration)
+            let clipName = plan.directorCuts.isEmpty ? multicamName : "\(plan.showTitle) — \(seg.angleName)"
+            lines.append(
+                #"            <mc-clip ref="\#(multicamMediaID)" offset="\#(clipOffset.fcpxmlString)" name="\#(xmlEscape(clipName))" start="\#(clipOffset.fcpxmlString)" duration="\#(clipDuration.fcpxmlString)">"#
+            )
+
+            // Emit <mc-source> BEFORE any marker/chapter-marker/keyword to satisfy FCPXML v1.11 DTD ordering.
+            if let videoID = seg.videoAngleID, let audioID = plan.primaryAudioAngleID {
+                if videoID == audioID {
+                    lines.append(#"              <mc-source angleID="\#(xmlEscape(videoID))" srcEnable="all"/>"#)
+                } else {
+                    lines.append(#"              <mc-source angleID="\#(xmlEscape(videoID))" srcEnable="video"/>"#)
+                    lines.append(#"              <mc-source angleID="\#(xmlEscape(audioID))" srcEnable="audio"/>"#)
+                }
+            } else if let videoID = seg.videoAngleID {
                 lines.append(#"              <mc-source angleID="\#(xmlEscape(videoID))" srcEnable="video"/>"#)
+            } else if let audioID = plan.primaryAudioAngleID {
                 lines.append(#"              <mc-source angleID="\#(xmlEscape(audioID))" srcEnable="audio"/>"#)
             }
-        } else if let videoID = plan.primaryVideoAngleID {
-            lines.append(#"              <mc-source angleID="\#(xmlEscape(videoID))" srcEnable="video"/>"#)
-        } else if let audioID = plan.primaryAudioAngleID {
-            lines.append(#"              <mc-source angleID="\#(xmlEscape(audioID))" srcEnable="audio"/>"#)
-        }
 
-        // Emit live tapped cue markers in the <mc-clip> local timeline (anchored at timelineStartTime).
-        for marker in plan.markers {
-            let markerStart = plan.timelineStartTime + marker.offsetTime
-            let noteAttr: String
-            if let note = marker.note, !note.isEmpty {
-                noteAttr = #" note="\#(xmlEscape(note))""#
-            } else {
-                noteAttr = ""
+            // Emit live tapped cue markers falling inside this <mc-clip> segment.
+            for marker in plan.markers {
+                let clampedFrame = min(max(0, marker.offsetFrames), max(0, plan.totalDurationFrames - 1))
+                guard clampedFrame >= seg.startFrames && clampedFrame < seg.endFrames else { continue }
+                let markerStart = plan.timelineStartTime + RationalTime(frames: clampedFrame, frameDuration: plan.frameDuration)
+                let noteAttr: String
+                if let note = marker.note, !note.isEmpty {
+                    noteAttr = #" note="\#(xmlEscape(note))""#
+                } else {
+                    noteAttr = ""
+                }
+                let markerValue = fcpxmlMarkerValue(for: marker)
+                switch marker.cueType {
+                case .segment:
+                    lines.append(
+                        #"              <chapter-marker start="\#(markerStart.fcpxmlString)" duration="\#(plan.frameDuration.fcpxmlString)" value="\#(xmlEscape(markerValue))" posterOffset="0s"\#(noteAttr)/>"#
+                    )
+                case .badTake:
+                    lines.append(
+                        #"              <marker start="\#(markerStart.fcpxmlString)" duration="\#(plan.frameDuration.fcpxmlString)" value="\#(xmlEscape(markerValue))" completed="0"\#(noteAttr)/>"#
+                    )
+                case .none, .mark, .highlight, .sloMo:
+                    lines.append(
+                        #"              <marker start="\#(markerStart.fcpxmlString)" duration="\#(plan.frameDuration.fcpxmlString)" value="\#(xmlEscape(markerValue))"\#(noteAttr)/>"#
+                    )
+                }
             }
-            lines.append(
-                #"              <marker start="\#(markerStart.fcpxmlString)" duration="\#(plan.frameDuration.fcpxmlString)" value="\#(xmlEscape(marker.label))"\#(noteAttr)/>"#
-            )
+
+            // Emit live director / switcher cut markers falling inside this <mc-clip> segment.
+            for cut in plan.directorCuts {
+                let clampedFrame = min(max(0, cut.offsetFrames), max(0, plan.totalDurationFrames - 1))
+                guard clampedFrame >= seg.startFrames && clampedFrame < seg.endFrames else { continue }
+                let cutStart = plan.timelineStartTime + RationalTime(frames: clampedFrame, frameDuration: plan.frameDuration)
+                let noteText = cut.fcpxmlMarkerNote
+                let noteAttr = noteText.isEmpty ? "" : #" note="\#(xmlEscape(noteText))""#
+                lines.append(
+                    #"              <marker start="\#(cutStart.fcpxmlString)" duration="\#(plan.frameDuration.fcpxmlString)" value="\#(xmlEscape(cut.fcpxmlMarkerValue))"\#(noteAttr)/>"#
+                )
+            }
+
+            // Emit ranged typed cue <keyword> slices intersecting this <mc-clip> segment.
+            for marker in plan.markers {
+                guard let rStart = marker.rangeStartOffsetFrames,
+                      let rEnd = marker.rangeEndOffsetFrames
+                else { continue }
+                let clippedStart = max(min(rStart, plan.totalDurationFrames - 1), seg.startFrames)
+                let clippedEnd = min(min(rEnd, plan.totalDurationFrames), seg.endFrames)
+                guard clippedEnd > clippedStart else { continue }
+                let kwStart = plan.timelineStartTime + RationalTime(frames: clippedStart, frameDuration: plan.frameDuration)
+                let kwDur = RationalTime(frames: clippedEnd - clippedStart, frameDuration: plan.frameDuration)
+                let kwValue = (marker.cueType ?? .mark).fcpxmlKeywordValue
+                let noteAttr = fcpxmlKeywordNote(for: marker, keywordValue: kwValue).map { #" note="\#(xmlEscape($0))""# } ?? ""
+                lines.append(
+                    #"              <keyword start="\#(kwStart.fcpxmlString)" duration="\#(kwDur.fcpxmlString)" value="\#(xmlEscape(kwValue))"\#(noteAttr)/>"#
+                )
+            }
+
+            lines.append("            </mc-clip>")
         }
 
-        lines.append("            </mc-clip>")
         lines.append("          </spine>")
         lines.append("        </sequence>")
         lines.append("      </project>")
@@ -267,6 +357,170 @@ public enum FCPXMLMulticamExporter {
         lines.append("  </library>")
         lines.append("</fcpxml>")
         return lines.joined(separator: "\n") + "\n"
+    }
+
+    private static func buildSpinePlan(
+        for plan: SyncPlan
+    ) -> (segments: [SpineCutSegment], dissolvesBySegmentIndex: [Int: EmittedSpineDissolve]) {
+        let angleNameByID = Dictionary(uniqueKeysWithValues: plan.angles.map { ($0.angleID, $0.name) })
+        let defaultVideoID = plan.primaryVideoAngleID
+        let defaultName = defaultVideoID.flatMap { angleNameByID[$0] } ?? plan.showTitle
+
+        // Preserve the earliest known opening angle even if the very first cut targeted an
+        // unresolved/missing camera angle (so opening footage isn't replaced by alphabetical default).
+        let earliestKnownOpeningID = plan.directorCuts.first(where: { $0.previousAngleID != nil })?.previousAngleID
+        let resolvedCuts = plan.directorCuts.filter { $0.targetAngleID != nil }
+        guard !resolvedCuts.isEmpty else {
+            let openID = earliestKnownOpeningID ?? defaultVideoID
+            let openName = openID.flatMap { angleNameByID[$0] } ?? defaultName
+            return (
+                segments: [
+                    SpineCutSegment(
+                        startFrames: 0,
+                        endFrames: plan.totalDurationFrames,
+                        videoAngleID: openID,
+                        angleName: openName,
+                        incomingTransitionStyle: .cut,
+                        incomingDissolveFrames: nil
+                    ),
+                ],
+                dissolvesBySegmentIndex: [:]
+            )
+        }
+
+        // Collapse multiple resolved cuts quantized to the same frame into one cut boundary.
+        var cutPoints: [(frame: Int64, angleID: String, angleName: String, style: LiveDirectorTransitionStyle, dissolveFrames: Int64?, prevAngleID: String?)] = []
+        for cut in resolvedCuts {
+            guard let resolvedAngleID = cut.targetAngleID else { continue }
+            let clampedFrame = min(max(0, cut.offsetFrames), max(0, plan.totalDurationFrames - 1))
+            if let lastIdx = cutPoints.indices.last, cutPoints[lastIdx].frame == clampedFrame {
+                cutPoints[lastIdx] = (
+                    frame: clampedFrame,
+                    angleID: resolvedAngleID,
+                    angleName: cut.targetAngleName,
+                    style: cut.transitionStyle,
+                    dissolveFrames: cut.transitionDurationFrames,
+                    prevAngleID: cutPoints[lastIdx].prevAngleID ?? cut.previousAngleID
+                )
+            } else {
+                cutPoints.append((
+                    frame: clampedFrame,
+                    angleID: resolvedAngleID,
+                    angleName: cut.targetAngleName,
+                    style: cut.transitionStyle,
+                    dissolveFrames: cut.transitionDurationFrames,
+                    prevAngleID: cut.previousAngleID
+                ))
+            }
+        }
+
+        var segments: [SpineCutSegment] = []
+        if let first = cutPoints.first {
+            if first.frame > 0 {
+                let openID = first.prevAngleID ?? earliestKnownOpeningID ?? defaultVideoID
+                let openName = openID.flatMap { angleNameByID[$0] } ?? defaultName
+                segments.append(
+                    SpineCutSegment(
+                        startFrames: 0,
+                        endFrames: first.frame,
+                        videoAngleID: openID,
+                        angleName: openName,
+                        incomingTransitionStyle: .cut,
+                        incomingDissolveFrames: nil
+                    )
+                )
+            }
+            for i in cutPoints.indices {
+                let cp = cutPoints[i]
+                let endFrame = (i + 1 < cutPoints.count) ? cutPoints[i + 1].frame : plan.totalDurationFrames
+                guard endFrame > cp.frame else { continue }
+                segments.append(
+                    SpineCutSegment(
+                        startFrames: cp.frame,
+                        endFrames: endFrame,
+                        videoAngleID: cp.angleID,
+                        angleName: cp.angleName,
+                        incomingTransitionStyle: cp.style,
+                        incomingDissolveFrames: cp.dissolveFrames
+                    )
+                )
+            }
+        }
+        if segments.isEmpty {
+            segments.append(
+                SpineCutSegment(
+                    startFrames: 0,
+                    endFrames: plan.totalDurationFrames,
+                    videoAngleID: defaultVideoID,
+                    angleName: defaultName,
+                    incomingTransitionStyle: .cut,
+                    incomingDissolveFrames: nil
+                )
+            )
+        }
+
+        // Reserve non-overlapping half-budgets on segments with dissolves on both ends so
+        // consecutive AUTO transitions can never overlap each other.
+        var dissolves: [Int: EmittedSpineDissolve] = [:]
+        var hasIncomingDissolve = Array(repeating: false, count: segments.count)
+        var hasOutgoingDissolve = Array(repeating: false, count: segments.count)
+        for i in 1..<segments.count where segments[i].incomingTransitionStyle == .dissolve {
+            hasIncomingDissolve[i] = true
+            hasOutgoingDissolve[i - 1] = true
+        }
+        var incomingBudget = Array(repeating: Int64(0), count: segments.count)
+        var outgoingBudget = Array(repeating: Int64(0), count: segments.count)
+        for i in segments.indices {
+            let dur = segments[i].durationFrames
+            if hasIncomingDissolve[i] && hasOutgoingDissolve[i] {
+                incomingBudget[i] = dur / 2
+                outgoingBudget[i] = dur - incomingBudget[i]
+            } else if hasIncomingDissolve[i] {
+                incomingBudget[i] = dur
+            } else if hasOutgoingDissolve[i] {
+                outgoingBudget[i] = dur
+            }
+        }
+        for i in 1..<segments.count {
+            let incoming = segments[i]
+            guard incoming.incomingTransitionStyle == .dissolve else { continue }
+            let outgoing = segments[i - 1]
+            let maxHalf = min(outgoingBudget[i - 1], incomingBudget[i])
+            guard maxHalf >= 1 else { continue }
+            let requestedFrames = incoming.incomingDissolveFrames
+                ?? max(2, RationalTime.quantizedFrames(seconds: 0.5, frameDuration: plan.frameDuration))
+            let dissolveFrames = min(max(2, requestedFrames), maxHalf * 2)
+            let halfBefore = dissolveFrames / 2
+            let offsetFrames = incoming.startFrames - halfBefore
+            guard offsetFrames >= outgoing.startFrames else { continue }
+            dissolves[i] = EmittedSpineDissolve(offsetFrames: offsetFrames, durationFrames: dissolveFrames)
+        }
+
+        return (segments: segments, dissolvesBySegmentIndex: dissolves)
+    }
+
+    private static func fcpxmlMarkerValue(for marker: SyncedCueMarker) -> String {
+        guard let cueType = marker.cueType, cueType != .mark else {
+            return marker.label
+        }
+        let prefix = cueType.defaultLabelPrefix
+        let trimmed = marker.label.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.lowercased().hasPrefix(prefix.lowercased()) {
+            return trimmed
+        }
+        return "\(prefix): \(trimmed)"
+    }
+
+    private static func fcpxmlKeywordNote(for marker: SyncedCueMarker, keywordValue: String) -> String? {
+        var parts: [String] = []
+        let trimmedLabel = marker.label.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedLabel.isEmpty && trimmedLabel.caseInsensitiveCompare(keywordValue) != .orderedSame {
+            parts.append(trimmedLabel)
+        }
+        if let note = marker.note?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
+            parts.append(note)
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " | ")
     }
 
     private static func firstVideoDimension(
@@ -416,7 +670,7 @@ public enum FCPXMLValidator {
     <!ELEMENT fcpxml (resources, library)>
     <!ATTLIST fcpxml version CDATA #REQUIRED>
 
-    <!ELEMENT resources ((format | asset | media)+)>
+    <!ELEMENT resources ((format | asset | effect | media)+)>
 
     <!ELEMENT format EMPTY>
     <!ATTLIST format
@@ -426,6 +680,12 @@ public enum FCPXMLValidator {
         width CDATA #IMPLIED
         height CDATA #IMPLIED
         colorSpace CDATA #IMPLIED>
+
+    <!ELEMENT effect EMPTY>
+    <!ATTLIST effect
+        id ID #REQUIRED
+        name CDATA #IMPLIED
+        uid CDATA #REQUIRED>
 
     <!ELEMENT asset (media-rep)>
     <!ATTLIST asset
@@ -500,9 +760,27 @@ public enum FCPXMLValidator {
         audioLayout (mono|stereo|surround) #IMPLIED
         audioRate CDATA #IMPLIED>
 
-    <!ELEMENT spine (mc-clip+)>
+    <!ELEMENT spine ((mc-clip | transition)+)>
 
-    <!ELEMENT mc-clip (mc-source*, marker*)>
+    <!ELEMENT transition (filter-video?, filter-audio?)>
+    <!ATTLIST transition
+        name CDATA #IMPLIED
+        offset CDATA #REQUIRED
+        duration CDATA #REQUIRED>
+
+    <!ELEMENT filter-video EMPTY>
+    <!ATTLIST filter-video
+        ref IDREF #REQUIRED
+        name CDATA #IMPLIED
+        enabled (0|1) "1">
+
+    <!ELEMENT filter-audio EMPTY>
+    <!ATTLIST filter-audio
+        ref IDREF #REQUIRED
+        name CDATA #IMPLIED
+        enabled (0|1) "1">
+
+    <!ELEMENT mc-clip (mc-source*, (marker | chapter-marker | keyword)*)>
     <!ATTLIST mc-clip
         ref IDREF #REQUIRED
         offset CDATA #REQUIRED
@@ -517,6 +795,22 @@ public enum FCPXMLValidator {
 
     <!ELEMENT marker EMPTY>
     <!ATTLIST marker
+        start CDATA #REQUIRED
+        duration CDATA #REQUIRED
+        value CDATA #REQUIRED
+        completed (0|1) #IMPLIED
+        note CDATA #IMPLIED>
+
+    <!ELEMENT chapter-marker EMPTY>
+    <!ATTLIST chapter-marker
+        start CDATA #REQUIRED
+        duration CDATA #REQUIRED
+        value CDATA #REQUIRED
+        posterOffset CDATA #IMPLIED
+        note CDATA #IMPLIED>
+
+    <!ELEMENT keyword EMPTY>
+    <!ATTLIST keyword
         start CDATA #REQUIRED
         duration CDATA #REQUIRED
         value CDATA #REQUIRED
@@ -562,6 +856,7 @@ public enum FCPXMLValidator {
 
         var formatIDs: Set<String> = []
         var assetIDs: Set<String> = []
+        var effectIDs: Set<String> = []
         var mediaIDs: Set<String> = []
         var angleIDsByMediaID: [String: Set<String>] = [:]
 
@@ -608,6 +903,16 @@ public enum FCPXMLValidator {
                     issues.append(FCPXMLValidationIssue(code: "asset-dur", message: "Asset '\(id)' duration '\(durStr)' must be a valid positive rational time"))
                     continue
                 }
+            }
+        }
+
+        for effect in resources.elements(forName: "effect") {
+            let id = effect.attribute(forName: "id")?.stringValue ?? ""
+            if id.isEmpty || !effectIDs.insert(id).inserted {
+                issues.append(FCPXMLValidationIssue(code: "dup-id", message: "Invalid or duplicate effect id '\(id)'"))
+            }
+            if (effect.attribute(forName: "uid")?.stringValue ?? "").isEmpty {
+                issues.append(FCPXMLValidationIssue(code: "effect-uid", message: "Effect '\(id)' missing uid"))
             }
         }
 
@@ -688,12 +993,71 @@ public enum FCPXMLValidator {
                     issues.append(FCPXMLValidationIssue(code: "spine", message: "sequence missing <spine>"))
                     continue
                 }
+                let spineChildren = (spine.children ?? []).compactMap { $0 as? XMLElement }
                 let mcClips = spine.elements(forName: "mc-clip")
                 if mcClips.isEmpty {
                     issues.append(FCPXMLValidationIssue(code: "mc-clip", message: "Expected at least one <mc-clip> in timeline spine"))
                 }
                 var expectedSpineOffset = seqTCStart
-                for mcClip in mcClips {
+                var lastTransitionEnd: RationalTime?
+
+                for (childIdx, child) in spineChildren.enumerated() {
+                    if child.name == "transition" {
+                        guard childIdx > 0,
+                              childIdx + 1 < spineChildren.count,
+                              spineChildren[childIdx - 1].name == "mc-clip",
+                              spineChildren[childIdx + 1].name == "mc-clip"
+                        else {
+                            issues.append(FCPXMLValidationIssue(code: "transition-placement", message: "transition must sit directly between two adjacent mc-clip elements"))
+                            continue
+                        }
+                        guard let offStr = child.attribute(forName: "offset")?.stringValue,
+                              let transOff = RationalTime.parseFCPXML(offStr),
+                              let durStr = child.attribute(forName: "duration")?.stringValue,
+                              let transDur = RationalTime.parseFCPXML(durStr),
+                              transDur.seconds > 0
+                        else {
+                            issues.append(FCPXMLValidationIssue(code: "transition-timing", message: "transition must have valid offset and positive duration"))
+                            continue
+                        }
+                        let transEnd = transOff + transDur
+                        if transOff < seqTCStart || transEnd > (seqTCStart + seqDur) {
+                            issues.append(FCPXMLValidationIssue(code: "transition-bounds", message: "transition [\(transOff), \(transEnd)] extends outside sequence bounds"))
+                        }
+                        // Verify transition spans the shared edit point between its immediately adjacent clips
+                        // and does not overlap any earlier transition.
+                        let prevClip = spineChildren[childIdx - 1]
+                        let nextClip = spineChildren[childIdx + 1]
+                        if let prevOffStr = prevClip.attribute(forName: "offset")?.stringValue,
+                           let prevDurStr = prevClip.attribute(forName: "duration")?.stringValue,
+                           let nextOffStr = nextClip.attribute(forName: "offset")?.stringValue,
+                           let nextDurStr = nextClip.attribute(forName: "duration")?.stringValue,
+                           let prevOff = RationalTime.parseFCPXML(prevOffStr),
+                           let prevDur = RationalTime.parseFCPXML(prevDurStr),
+                           let nextOff = RationalTime.parseFCPXML(nextOffStr),
+                           let nextDur = RationalTime.parseFCPXML(nextDurStr)
+                        {
+                            let sharedCut = prevOff + prevDur
+                            let nextEnd = nextOff + nextDur
+                            if sharedCut != nextOff || transOff < prevOff || transOff >= sharedCut || transEnd <= sharedCut || transEnd > nextEnd {
+                                issues.append(FCPXMLValidationIssue(code: "transition-boundary", message: "transition [\(transOff), \(transEnd)] must span shared cut \(sharedCut) within adjacent clips [\(prevOff), \(nextEnd)]"))
+                            }
+                        }
+                        if let prevTransEnd = lastTransitionEnd, transOff < prevTransEnd {
+                            issues.append(FCPXMLValidationIssue(code: "transition-overlap", message: "transition starting at \(transOff) overlaps previous transition ending at \(prevTransEnd)"))
+                        }
+                        lastTransitionEnd = transEnd
+                        if let filterVideo = child.elements(forName: "filter-video").first {
+                            let ref = filterVideo.attribute(forName: "ref")?.stringValue ?? ""
+                            if !effectIDs.contains(ref) {
+                                issues.append(FCPXMLValidationIssue(code: "bad-ref", message: "filter-video ref '\(ref)' does not match any <effect> resource"))
+                            }
+                        }
+                        continue
+                    }
+
+                    guard child.name == "mc-clip" else { continue }
+                    let mcClip = child
                     let ref = mcClip.attribute(forName: "ref")?.stringValue ?? ""
                     if !mediaIDs.contains(ref) {
                         issues.append(FCPXMLValidationIssue(code: "bad-ref", message: "mc-clip ref '\(ref)' does not match any <media> resource"))
@@ -729,18 +1093,20 @@ public enum FCPXMLValidator {
                             issues.append(FCPXMLValidationIssue(code: "bad-angle", message: "mc-source references unknown angleID '\(angleID)' for multicam '\(ref)'"))
                         }
                     }
-                    for marker in mcClip.elements(forName: "marker") {
-                        guard let startStr = marker.attribute(forName: "start")?.stringValue,
-                              let durStr = marker.attribute(forName: "duration")?.stringValue,
-                              let mStart = RationalTime.parseFCPXML(startStr),
-                              let mDur = RationalTime.parseFCPXML(durStr),
-                              mDur.seconds > 0
-                        else {
-                            issues.append(FCPXMLValidationIssue(code: "marker-time", message: "Invalid marker start/duration"))
-                            continue
-                        }
-                        if mStart < clipStart || (mStart + mDur) > (clipStart + clipDur) {
-                            issues.append(FCPXMLValidationIssue(code: "marker-bounds", message: "Marker [\(mStart), \(mStart + mDur)] extends outside mc-clip [\(clipStart), \(clipStart + clipDur)]"))
+                    for elemName in ["marker", "chapter-marker", "keyword"] {
+                        for item in mcClip.elements(forName: elemName) {
+                            guard let startStr = item.attribute(forName: "start")?.stringValue,
+                                  let durStr = item.attribute(forName: "duration")?.stringValue,
+                                  let mStart = RationalTime.parseFCPXML(startStr),
+                                  let mDur = RationalTime.parseFCPXML(durStr),
+                                  mDur.seconds > 0
+                            else {
+                                issues.append(FCPXMLValidationIssue(code: "marker-time", message: "Invalid \(elemName) start/duration"))
+                                continue
+                            }
+                            if mStart < clipStart || (mStart + mDur) > (clipStart + clipDur) {
+                                issues.append(FCPXMLValidationIssue(code: "marker-bounds", message: "\(elemName) [\(mStart), \(mStart + mDur)] extends outside mc-clip [\(clipStart), \(clipStart + clipDur)]"))
+                            }
                         }
                     }
                 }
