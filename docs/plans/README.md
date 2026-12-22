@@ -29,4 +29,10 @@ Phase 1a gate: one app drives four cameras through two consecutive full-length r
 
 ## Phase 2 and Phase 3 (Epic `#42`)
 
-Phase 2a (deterministic Mac sync and FCPXML multicam export, `#35`), Phase 2b (100% on-device macOS AI editor, `#36`), and Phase 3 (hardware timecode jam and guardrailed live director, `#37`): see [design.md](../design.md) and [ROADMAP.md](../../ROADMAP.md).
+| Phase | Scope | Plan | Status |
+|---|---|---|---|
+| Phase 2a | Deterministic Mac post-production sync and FCPXML multicam export (`#35`) | — | Planned |
+| Phase 2b | Local on-device macOS AI editor (`StageCamAI/`, Apple Silicon Vision/SoundAnalysis, editorial guardrails, FCPXML v1.11, zero cloud) (`#36`) | [phase2b-local-ai-editor.md](phase2b-local-ai-editor.md) | In review (`feat/mac-local-ai-editor`) |
+| Phase 3 | Hardware timecode jam and guardrailed live director (`#37`) | — | Planned |
+
+See [design.md](../design.md) and [ROADMAP.md](../../ROADMAP.md).
