@@ -136,6 +136,7 @@ public struct StageCamAboutInfo: Sendable, Equatable {
     public let openCineRevision: String
     public let openCineShortRevision: String
     public let firmwareCatalogDate: String
+    public let buildMetadata: AppBuildMetadata?
     public let licenseName: String
     public let stageCamLicenseText: String
     public let repositoryURL: URL
@@ -152,6 +153,7 @@ public struct StageCamAboutInfo: Sendable, Equatable {
         openCineRevision: String = OpenCinePin.revision,
         openCineShortRevision: String = OpenCinePin.shortRevision,
         firmwareCatalogDate: String,
+        buildMetadata: AppBuildMetadata? = nil,
         licenseName: String = "MIT License",
         stageCamLicenseText: String = BundledLicenses.stageCamMITLicense,
         repositoryURL: URL = URL(string: "https://github.com/littledog-inds/stagecam")!,
@@ -170,6 +172,7 @@ public struct StageCamAboutInfo: Sendable, Equatable {
         self.openCineRevision = openCineRevision
         self.openCineShortRevision = openCineShortRevision
         self.firmwareCatalogDate = firmwareCatalogDate
+        self.buildMetadata = buildMetadata
         self.licenseName = licenseName
         self.stageCamLicenseText = stageCamLicenseText
         self.repositoryURL = repositoryURL
@@ -178,7 +181,8 @@ public struct StageCamAboutInfo: Sendable, Equatable {
         self.trademarkNotice = trademarkNotice
     }
 
-    /// Reads version, build, and bundle identifier from `bundle` (defaults to `Bundle.main`).
+    /// Reads version, build, bundle identifier, and embedded build metadata from `bundle`
+    /// (defaults to `Bundle.main`).
     public static func current(
         bundle: Bundle = .main,
         firmwareCatalogDate: String
@@ -190,7 +194,8 @@ public struct StageCamAboutInfo: Sendable, Equatable {
             marketingVersion: version,
             buildNumber: build,
             bundleIdentifier: bundleID,
-            firmwareCatalogDate: firmwareCatalogDate
+            firmwareCatalogDate: firmwareCatalogDate,
+            buildMetadata: AppBuildMetadata.load(from: bundle)
         )
     }
 
@@ -207,9 +212,29 @@ public struct StageCamAboutInfo: Sendable, Equatable {
         var lines = [
             "\(appName) \(versionDisplay)",
             "Bundle: \(bundleIdentifier)",
-            "OpenCine: \(openCineShortRevision) (\(openCineRevision))",
-            "Firmware Catalog: \(firmwareCatalogDate)",
         ]
+        if let meta = buildMetadata {
+            if let fullSHA = meta.validatedFullCommitSHA {
+                lines.append("Commit: \(meta.shortCommitDisplay) (\(fullSHA))")
+            } else {
+                lines.append("Commit: \(meta.shortCommitDisplay)")
+            }
+            lines.append("Branch: \(meta.diagnosticBranchDisplay)")
+            if meta.isGitHubActions, let workflow = meta.validatedWorkflow {
+                lines.append("Build Source: \(meta.buildSourceDisplay) (\(workflow))")
+            } else {
+                lines.append("Build Source: \(meta.buildSourceDisplay)")
+            }
+            lines.append("Built: \(meta.formattedBuildDate)")
+            if let commitURL = meta.commitURL {
+                lines.append("Commit URL: \(commitURL.absoluteString)")
+            }
+            if let runURL = meta.workflowRunURL {
+                lines.append("Workflow Run: \(runURL.absoluteString)")
+            }
+        }
+        lines.append("OpenCine: \(openCineShortRevision) (\(openCineRevision))")
+        lines.append("Firmware Catalog: \(firmwareCatalogDate)")
         if !cleanModel.isEmpty || !cleanOS.isEmpty {
             let platform = [cleanModel, cleanOS].filter { !$0.isEmpty }.joined(separator: " · ")
             lines.append("Device: \(platform)")

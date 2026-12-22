@@ -8,10 +8,12 @@ import UIKit
 /// or wrapped in `AboutSheetView` when presented directly from the main controller toolbar.
 struct AboutView: View {
     let info: StageCamAboutInfo
-    @State private var copiedDiagnostics = false
+    @State private var copiedBuildInfo = false
+    @State private var copiedCommit = false
     @State private var copiedPin = false
+    @State private var commitResetTask: Task<Void, Never>?
     @State private var pinResetTask: Task<Void, Never>?
-    @State private var diagnosticsResetTask: Task<Void, Never>?
+    @State private var buildInfoResetTask: Task<Void, Never>?
 
     private var deviceModel: String {
         #if canImport(UIKit)
@@ -31,144 +33,278 @@ struct AboutView: View {
 
     var body: some View {
         Form {
-            Section {
-                VStack(spacing: 10) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 18, style: .continuous)
-                            .fill(
-                                LinearGradient(
-                                    colors: [Color(red: 0.72, green: 0.12, blue: 0.18), Color(red: 0.25, green: 0.06, blue: 0.10)],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                )
+            headerSection
+            buildAndDependenciesSection
+            safetyGuaranteesSection
+            openSourceSection
+        }
+        .navigationTitle("About StageCam")
+        .navigationBarTitleDisplayMode(.inline)
+        .onDisappear {
+            commitResetTask?.cancel()
+            pinResetTask?.cancel()
+            buildInfoResetTask?.cancel()
+        }
+        .preferredColorScheme(.dark)
+    }
+
+    @ViewBuilder
+    private var headerSection: some View {
+        Section {
+            VStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [Color(red: 0.72, green: 0.12, blue: 0.18), Color(red: 0.25, green: 0.06, blue: 0.10)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
                             )
-                            .frame(width: 68, height: 68)
-                        Image(systemName: "rectangle.split.2x2.fill")
-                            .font(.system(size: 30, weight: .semibold))
-                            .foregroundStyle(.white)
-                    }
-                    .accessibilityHidden(true)
+                        )
+                        .frame(width: 68, height: 68)
+                    Image(systemName: "rectangle.split.2x2.fill")
+                        .font(.system(size: 30, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+                .accessibilityHidden(true)
 
-                    Text(info.appName)
-                        .font(.title2.weight(.bold))
+                Text(info.appName)
+                    .font(.title2.weight(.bold))
 
-                    Text(info.tagline)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
+                Text(info.tagline)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
 
+                HStack(spacing: 8) {
                     Text(info.versionDisplay)
                         .font(.caption.monospaced().weight(.semibold))
                         .padding(.horizontal, 10)
                         .padding(.vertical, 4)
                         .background(Color.white.opacity(0.08), in: Capsule())
                         .foregroundStyle(.primary)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 8)
-            }
-            .listRowBackground(Color.clear)
 
-            Section("Build & Dependencies") {
-                LabeledContent("Version", value: info.marketingVersion)
-                LabeledContent("Build", value: info.buildNumber)
-                LabeledContent("Bundle ID") {
-                    Text(info.bundleIdentifier)
+                    if let metadata = info.buildMetadata, metadata.validatedShortCommitSHA != nil {
+                        Text(metadata.shortCommitDisplay)
+                            .font(.caption.monospaced().weight(.semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(
+                                (metadata.gitDirty ? Color.orange.opacity(0.20) : Color.white.opacity(0.08)),
+                                in: Capsule()
+                            )
+                            .foregroundStyle(metadata.gitDirty ? .orange : .secondary)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 8)
+        }
+        .listRowBackground(Color.clear)
+    }
+
+    @ViewBuilder
+    private var buildAndDependenciesSection: some View {
+        Section("Build & Dependencies") {
+            LabeledContent("Version", value: info.marketingVersion)
+            LabeledContent("Build", value: info.buildNumber)
+
+            if let metadata = info.buildMetadata {
+                buildMetadataRows(metadata)
+            } else {
+                LabeledContent("Git Commit", value: "Unavailable")
+            }
+
+            LabeledContent("Bundle ID") {
+                Text(info.bundleIdentifier)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+
+            openCinePinButton
+
+            LabeledContent("Firmware Catalog", value: info.firmwareCatalogDate)
+
+            copyBuildInfoButton
+        }
+    }
+
+    @ViewBuilder
+    private func buildMetadataRows(_ metadata: AppBuildMetadata) -> some View {
+        if let copyValue = metadata.validatedFullCommitSHA ?? metadata.validatedShortCommitSHA {
+            Button {
+                copyToPasteboard(copyValue)
+                copiedCommit = true
+                commitResetTask?.cancel()
+                commitResetTask = Task { @MainActor in
+                    try? await Task.sleep(for: .seconds(2))
+                    guard !Task.isCancelled else { return }
+                    copiedCommit = false
+                }
+            } label: {
+                HStack {
+                    Text("Git Commit")
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Text(copiedCommit ? "Copied SHA" : metadata.shortCommitDisplay)
                         .font(.caption.monospaced())
+                        .foregroundStyle(
+                            copiedCommit ? .green : (metadata.gitDirty ? .orange : .secondary)
+                        )
+                }
+            }
+            .accessibilityLabel("Copy Git commit SHA")
+        } else {
+            LabeledContent("Git Commit", value: metadata.shortCommitDisplay)
+        }
+
+        LabeledContent("Branch / Tag") {
+            Text(metadata.branchDisplay)
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+
+        LabeledContent("Build Source") {
+            Text(metadata.buildSourceDisplay)
+                .font(.caption)
+                .foregroundStyle(metadata.isGitHubActions ? .primary : .secondary)
+        }
+
+        if metadata.isGitHubActions, let workflow = metadata.validatedWorkflow {
+            LabeledContent("Workflow") {
+                Text(workflow)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+        }
+
+        LabeledContent("Built (UTC)") {
+            Text(metadata.formattedBuildDate)
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+        }
+
+        if let commitURL = metadata.commitURL {
+            Link(destination: commitURL) {
+                HStack {
+                    Label("View Commit on GitHub", systemImage: "point.topleft.down.curvedto.point.bottomright.up")
+                    Spacer()
+                    Image(systemName: "arrow.up.right")
+                        .font(.caption)
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                }
-                Button {
-                    copyToPasteboard(info.openCineRevision)
-                    copiedPin = true
-                    pinResetTask?.cancel()
-                    pinResetTask = Task { @MainActor in
-                        try? await Task.sleep(for: .seconds(2))
-                        guard !Task.isCancelled else { return }
-                        copiedPin = false
-                    }
-                } label: {
-                    HStack {
-                        Text("OpenCine Pin")
-                            .foregroundStyle(.primary)
-                        Spacer()
-                        Text(copiedPin ? "Copied SHA" : info.openCineShortRevision)
-                            .font(.caption.monospaced())
-                            .foregroundStyle(copiedPin ? .green : .secondary)
-                    }
-                }
-                .accessibilityLabel("Copy full OpenCine commit SHA")
-
-                LabeledContent("Firmware Catalog", value: info.firmwareCatalogDate)
-
-                Button {
-                    copyToPasteboard(info.diagnosticSummary(deviceModel: deviceModel, osVersion: osVersion))
-                    copiedDiagnostics = true
-                    diagnosticsResetTask?.cancel()
-                    diagnosticsResetTask = Task { @MainActor in
-                        try? await Task.sleep(for: .seconds(2))
-                        guard !Task.isCancelled else { return }
-                        copiedDiagnostics = false
-                    }
-                } label: {
-                    Label(
-                        copiedDiagnostics ? "Diagnostics Copied" : "Copy Build Diagnostics",
-                        systemImage: copiedDiagnostics ? "checkmark.circle.fill" : "doc.on.doc"
-                    )
-                    .foregroundStyle(copiedDiagnostics ? .green : .accentColor)
                 }
             }
+        }
 
-            Section("Recording Safety & Privacy") {
-                ForEach(info.safetyGuarantees) { guarantee in
-                    HStack(alignment: .top, spacing: 12) {
-                        Image(systemName: guarantee.systemImage)
-                            .font(.body)
-                            .foregroundStyle(.secondary)
-                            .frame(width: 22)
-                            .padding(.top, 2)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(guarantee.title)
-                                .font(.subheadline.weight(.semibold))
-                            Text(guarantee.detail)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .padding(.vertical, 2)
+        if let runURL = metadata.workflowRunURL {
+            Link(destination: runURL) {
+                HStack {
+                    Label("View GitHub Actions Run", systemImage: "gearshape.2")
+                    Spacer()
+                    Image(systemName: "arrow.up.right")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
+        }
+    }
 
-            Section {
-                LabeledContent("License", value: info.licenseName)
-                Link(destination: info.repositoryURL) {
-                    HStack {
-                        Label("Source Code on GitHub", systemImage: "chevron.left.forwardslash.chevron.right")
-                        Spacer()
-                        Image(systemName: "arrow.up.right")
+    @ViewBuilder
+    private var openCinePinButton: some View {
+        Button {
+            copyToPasteboard(info.openCineRevision)
+            copiedPin = true
+            pinResetTask?.cancel()
+            pinResetTask = Task { @MainActor in
+                try? await Task.sleep(for: .seconds(2))
+                guard !Task.isCancelled else { return }
+                copiedPin = false
+            }
+        } label: {
+            HStack {
+                Text("OpenCine Pin")
+                    .foregroundStyle(.primary)
+                Spacer()
+                Text(copiedPin ? "Copied SHA" : info.openCineShortRevision)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(copiedPin ? .green : .secondary)
+            }
+        }
+        .accessibilityLabel("Copy full OpenCine commit SHA")
+    }
+
+    @ViewBuilder
+    private var copyBuildInfoButton: some View {
+        Button {
+            copyToPasteboard(info.diagnosticSummary(deviceModel: deviceModel, osVersion: osVersion))
+            copiedBuildInfo = true
+            buildInfoResetTask?.cancel()
+            buildInfoResetTask = Task { @MainActor in
+                try? await Task.sleep(for: .seconds(2))
+                guard !Task.isCancelled else { return }
+                copiedBuildInfo = false
+            }
+        } label: {
+            Label(
+                copiedBuildInfo ? "Build Info Copied" : "Copy Build Info",
+                systemImage: copiedBuildInfo ? "checkmark.circle.fill" : "doc.on.doc"
+            )
+            .foregroundStyle(copiedBuildInfo ? .green : .accentColor)
+        }
+    }
+
+    @ViewBuilder
+    private var safetyGuaranteesSection: some View {
+        Section("Recording Safety & Privacy") {
+            ForEach(info.safetyGuarantees) { guarantee in
+                HStack(alignment: .top, spacing: 12) {
+                    Image(systemName: guarantee.systemImage)
+                        .font(.body)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22)
+                        .padding(.top, 2)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(guarantee.title)
+                            .font(.subheadline.weight(.semibold))
+                        Text(guarantee.detail)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                 }
-                NavigationLink {
-                    LicensesView(info: info)
-                } label: {
-                    Label("Licenses & Third-Party Notices", systemImage: "doc.text.magnifyingglass")
-                }
-            } header: {
-                Text("Open Source")
-            } footer: {
-                Text(info.trademarkNotice)
+                .padding(.vertical, 2)
             }
         }
-        .navigationTitle("About StageCam")
-        .navigationBarTitleDisplayMode(.inline)
-        .onDisappear {
-            pinResetTask?.cancel()
-            diagnosticsResetTask?.cancel()
+    }
+
+    @ViewBuilder
+    private var openSourceSection: some View {
+        Section {
+            LabeledContent("License", value: info.licenseName)
+            Link(destination: info.repositoryURL) {
+                HStack {
+                    Label("Source Code on GitHub", systemImage: "chevron.left.forwardslash.chevron.right")
+                    Spacer()
+                    Image(systemName: "arrow.up.right")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            NavigationLink {
+                LicensesView(info: info)
+            } label: {
+                Label("Licenses & Third-Party Notices", systemImage: "doc.text.magnifyingglass")
+            }
+        } header: {
+            Text("Open Source")
+        } footer: {
+            Text(info.trademarkNotice)
         }
-        .preferredColorScheme(.dark)
     }
 
     private func copyToPasteboard(_ text: String) {
