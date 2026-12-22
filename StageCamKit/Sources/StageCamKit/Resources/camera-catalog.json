@@ -1,0 +1,166 @@
+{
+  "schemaVersion": 1,
+  "catalogDate": "2026-12-21",
+  "models": [
+    {
+      "id": "dji-osmo-pocket-4-pro",
+      "vendor": "DJI",
+      "modelName": "Osmo Pocket 4 Pro",
+      "aliases": [
+        "Pocket 4 Pro",
+        "Pocket 4P",
+        "OsmoPocket4P",
+        "OsmoPocket4Pro"
+      ],
+      "family": "djiStation",
+      "bleModelId": 34,
+      "controlTransport": "wifiStation",
+      "supportStatus": "supported",
+      "minimumTestedFirmware": "01.02.1149",
+      "latestKnownFirmware": "01.02.1149",
+      "capabilities": {
+        "multiLens": true,
+        "opticalStops": [1.0, 3.0],
+        "gimbal": true,
+        "livePreview": true,
+        "hevc": true,
+        "bleStationCommissioning": true,
+        "timecodeRead": true,
+        "builtInTracking": true
+      },
+      "notes": "Primary reference gimbal camera over 5 GHz station Wi-Fi via OpenCine. Supports 1x/3x optical lens stops, live HEVC preview, audio dBFS meters, and direct DJI Mic 2/Mini/3 Bluetooth pairing."
+    },
+    {
+      "id": "dji-osmo-pocket-3",
+      "vendor": "DJI",
+      "modelName": "Osmo Pocket 3",
+      "aliases": [
+        "Pocket 3",
+        "OsmoPocket3"
+      ],
+      "family": "djiStation",
+      "bleModelId": 32,
+      "controlTransport": "wifiStation",
+      "supportStatus": "supported",
+      "minimumTestedFirmware": "01.06.10.04",
+      "latestKnownFirmware": "01.06.10.04",
+      "capabilities": {
+        "multiLens": false,
+        "opticalStops": [1.0, 2.0],
+        "gimbal": true,
+        "livePreview": true,
+        "hevc": true,
+        "bleStationCommissioning": true,
+        "timecodeRead": true,
+        "builtInTracking": true
+      },
+      "notes": "3-axis gimbal camera over 5 GHz station Wi-Fi via OpenCine. Resolves by BLE advertised name; avoids mid-recording re-registration to preserve stop-command responsiveness."
+    },
+    {
+      "id": "dji-osmo-nano",
+      "vendor": "DJI",
+      "modelName": "Osmo Nano",
+      "aliases": [
+        "Nano",
+        "OsmoNano"
+      ],
+      "family": "djiStation",
+      "bleModelId": 25,
+      "controlTransport": "wifiStation",
+      "supportStatus": "supported",
+      "minimumTestedFirmware": "01.01.27.51",
+      "latestKnownFirmware": "01.01.27.51",
+      "capabilities": {
+        "multiLens": false,
+        "opticalStops": [1.0],
+        "gimbal": false,
+        "livePreview": true,
+        "hevc": true,
+        "bleStationCommissioning": true,
+        "timecodeRead": false,
+        "builtInTracking": false
+      },
+      "notes": "Compact action/overhead camera over 5 GHz station Wi-Fi (requires channels 149-165 / 5.725-5.850 GHz). Timecode readback is unsupported on body; synchronize via LTC chirp or audio."
+    },
+    {
+      "id": "dji-osmo-action-6",
+      "vendor": "DJI",
+      "modelName": "Osmo Action 6",
+      "aliases": [
+        "Action 6",
+        "OsmoAction6"
+      ],
+      "family": "djiStation",
+      "bleModelId": 24,
+      "controlTransport": "wifiStation",
+      "supportStatus": "supported",
+      "minimumTestedFirmware": "01.06.01.37",
+      "latestKnownFirmware": "01.06.01.37",
+      "capabilities": {
+        "multiLens": false,
+        "opticalStops": [1.0],
+        "gimbal": false,
+        "livePreview": true,
+        "hevc": true,
+        "bleStationCommissioning": true,
+        "timecodeRead": true,
+        "builtInTracking": false
+      },
+      "notes": "Fixed-lens action camera over 5 GHz station Wi-Fi via OpenCine with HEVC live preview and telemetry readback."
+    },
+    {
+      "id": "insta360-go-3s",
+      "vendor": "Insta360",
+      "modelName": "Insta360 GO 3S",
+      "aliases": [
+        "GO 3S",
+        "GO3S"
+      ],
+      "family": "insta360GPSRemote",
+      "bleModelId": null,
+      "controlTransport": "bleGPSRemote",
+      "supportStatus": "experimental",
+      "minimumTestedFirmware": null,
+      "latestKnownFirmware": null,
+      "capabilities": {
+        "multiLens": false,
+        "opticalStops": [1.0],
+        "gimbal": false,
+        "livePreview": false,
+        "hevc": true,
+        "bleStationCommissioning": false,
+        "timecodeRead": false,
+        "builtInTracking": false
+      },
+      "notes": "Controlled over Bluetooth LE via Insta360 CE80 GPS Remote peripheral emulation. Toggle-only shutter with no battery, storage, preview, or timecode telemetry; keep docked in Action Pod for long sets (~110 min vs ~29 min standalone)."
+    },
+    {
+      "id": "apple-iphone-camera-node",
+      "vendor": "Apple",
+      "modelName": "iPhone Camera Node",
+      "aliases": [
+        "iPhone",
+        "iPhone Camera",
+        "iPhone 18 Pro Max",
+        "iPhone Pro"
+      ],
+      "family": "iPhoneCamera",
+      "bleModelId": null,
+      "controlTransport": "lanPeer",
+      "supportStatus": "planned",
+      "minimumTestedFirmware": "26.0",
+      "latestKnownFirmware": null,
+      "capabilities": {
+        "multiLens": true,
+        "opticalStops": [0.5, 1.0, 2.0, 4.0],
+        "gimbal": false,
+        "livePreview": true,
+        "hevc": true,
+        "bleStationCommissioning": false,
+        "timecodeRead": true,
+        "builtInTracking": false
+      },
+      "notes": "StageCam running on an iPhone (iOS 26+) in camera mode over the local show Wi-Fi network. Writes crash-safe fragmented QuickTime movies with system-clock timecode and multi-lens switching."
+    }
+  ]
+}

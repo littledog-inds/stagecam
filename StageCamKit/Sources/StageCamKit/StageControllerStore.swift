@@ -34,14 +34,20 @@ public final class StageControllerStore {
     public private(set) var activeTake: ShowTakeSidecar?
     private var activeTakeGlobalOverrideAtStart = false
     public private(set) var recentTakes: [ShowTakeSidecar] = []
+    public var cameraCatalog: CameraCatalog = .bundled
     public var firmwareCatalog: FirmwareCatalog = .bundled
     public private(set) var mediaOffload: MediaOffloadCoordinator!
+    public private(set) var gearInventory: GearInventory = GearInventory()
+    /// Non-nil when `gear-inventory.json` failed to load; locks persistence until reloaded or explicitly reset
+    /// so corrupt/unreadable saved gear data is never silently overwritten.
+    public private(set) var gearInventoryLoadError: String?
 
     @ObservationIgnored private let transport: any DJIStationTransport
     @ObservationIgnored private let bluetoothGate = BluetoothSerialGate()
     @ObservationIgnored private let persistence: any ShowKitPersistence
     @ObservationIgnored private let secrets: any SecretStore
     @ObservationIgnored private let takeSidecars: any ShowTakeSidecarPersistence
+    @ObservationIgnored private let gearInventoryStore: GearInventoryStore
     @ObservationIgnored private let locationProvider: any LocationTaggingProvider
     @ObservationIgnored private let dateNow: @Sendable () -> Date
     @ObservationIgnored private var locationEnabledAt: Date?
@@ -57,6 +63,8 @@ public final class StageControllerStore {
         persistence: any ShowKitPersistence = JSONFileShowKitStore(fileURL: JSONFileShowKitStore.defaultURL()),
         secrets: any SecretStore = KeychainSecretStore(),
         takeSidecars: any ShowTakeSidecarPersistence = FileShowTakeSidecarStore(),
+        gearInventoryPersistence: (any GearInventoryPersistence)? = nil,
+        cameraCatalog: CameraCatalog = .bundled,
         locationProvider: (any LocationTaggingProvider)? = nil,
         mediaOffloadTransport: (any MediaOffloadTransport)? = nil,
         availableStorageProvider: (@Sendable () -> UInt64?)? = nil,
@@ -67,6 +75,20 @@ public final class StageControllerStore {
         self.persistence = persistence
         self.secrets = secrets
         self.takeSidecars = takeSidecars
+        let resolvedGearPersistence: any GearInventoryPersistence
+        if let gearInventoryPersistence {
+            resolvedGearPersistence = gearInventoryPersistence
+        } else if let fileKitStore = persistence as? JSONFileShowKitStore {
+            let siblingURL = fileKitStore.fileURL
+                .deletingLastPathComponent()
+                .appendingPathComponent("gear-inventory.json")
+            resolvedGearPersistence = JSONFileGearInventoryStore(fileURL: siblingURL)
+        } else {
+            resolvedGearPersistence = InMemoryGearInventoryStore()
+        }
+        self.gearInventoryStore = GearInventoryStore(persistence: resolvedGearPersistence)
+        self.cameraCatalog = cameraCatalog
+        self.firmwareCatalog = cameraCatalog.firmwareCatalog()
         #if canImport(CoreLocation)
         self.locationProvider = locationProvider ?? CoreLocationTaggingProvider()
         #else
@@ -107,6 +129,36 @@ public final class StageControllerStore {
 
         for saved in kit.cameras where saved.family == .djiStation {
             sessions[saved.id] = makeSession(for: saved)
+        }
+        do {
+            let loadedInventory = try gearInventoryStore.load()
+            let reconciled = GearInventoryStore.reconcile(
+                existing: loadedInventory,
+                kit: self.kit,
+                healthSnapshots: [],
+                catalog: self.cameraCatalog,
+                now: self.dateNow()
+            )
+            self.gearInventory = reconciled
+            self.gearInventoryLoadError = nil
+            if reconciled != loadedInventory {
+                try? gearInventoryStore.save(reconciled)
+            }
+        } catch {
+            // Keep an in-memory view from the active kit without writing to disk, protecting any
+            // recoverable saved inventory file until the user reloads or explicitly resets it.
+            self.gearInventory = GearInventoryStore.reconcile(
+                existing: GearInventory(),
+                kit: self.kit,
+                healthSnapshots: [],
+                catalog: self.cameraCatalog,
+                now: self.dateNow()
+            )
+            let message = "Could not load gear inventory: \(error.localizedDescription)"
+            self.gearInventoryLoadError = message
+            if self.lastError == nil {
+                self.lastError = message
+            }
         }
         startNetworkPathMonitor()
         startThermalMonitor()
@@ -254,6 +306,195 @@ public final class StageControllerStore {
             reported: session.telemetry.firmware,
             tested: session.camera.firmwareWhenTested
         )
+    }
+
+    // MARK: - Owned-Unit Gear Inventory
+
+    /// Returns `true` when `unit` corresponds to a camera currently in the active `ShowKit`,
+    /// matching by unit UUID or shared Bluetooth peripheral identifier (same rules as reconciliation).
+    public func isUnitInActiveKit(_ unit: OwnedCameraUnit) -> Bool {
+        kit.cameras.contains { cam in
+            cam.id == unit.id || (unit.bleIdentifier != nil && cam.bleIdentifier == unit.bleIdentifier)
+        }
+    }
+
+    /// Retries loading persisted gear inventory after a load failure, unlocking writes on success.
+    @discardableResult
+    public func retryLoadGearInventory() -> Bool {
+        do {
+            let loaded = try gearInventoryStore.load()
+            let reconciled = GearInventoryStore.reconcile(
+                existing: loaded,
+                kit: kit,
+                healthSnapshots: cameraHealthSnapshots(),
+                catalog: cameraCatalog,
+                now: dateNow()
+            )
+            gearInventory = reconciled
+            gearInventoryLoadError = nil
+            if reconciled != loaded {
+                return persistGearInventory()
+            }
+            lastError = nil
+            return true
+        } catch {
+            let message = "Could not load gear inventory: \(error.localizedDescription)"
+            gearInventoryLoadError = message
+            lastError = message
+            return false
+        }
+    }
+
+    /// Explicitly resets the persisted gear inventory from the active `ShowKit` (operator recovery
+    /// action after an unrecoverable corrupt file).
+    @discardableResult
+    public func resetGearInventoryFromActiveKit() -> Bool {
+        let rebuilt = GearInventoryStore.reconcile(
+            existing: GearInventory(),
+            kit: kit,
+            healthSnapshots: cameraHealthSnapshots(),
+            catalog: cameraCatalog,
+            now: dateNow()
+        )
+        let previous = gearInventory
+        let previousLoadError = gearInventoryLoadError
+        gearInventory = rebuilt
+        gearInventoryLoadError = nil
+        guard persistGearInventory() else {
+            gearInventory = previous
+            gearInventoryLoadError = previousLoadError
+            return false
+        }
+        lastError = nil
+        return true
+    }
+
+    /// Builds live `CameraHealth` snapshots from all active camera sessions.
+    public func cameraHealthSnapshots() -> [CameraHealth] {
+        let now = dateNow()
+        return orderedSessions.map { session in
+            CameraHealth.from(session: session, observedAt: now)
+        }
+    }
+
+    /// Non-destructively reconciles `gearInventory` against `kit` and live `CameraHealth` snapshots.
+    /// Never removes retired units or wipes operator-entered serials/notes.
+    @discardableResult
+    public func reconcileGearInventory(healthSnapshots: [CameraHealth]? = nil) -> Bool {
+        let snapshots = healthSnapshots ?? cameraHealthSnapshots()
+        let reconciled = GearInventoryStore.reconcile(
+            existing: gearInventory,
+            kit: kit,
+            healthSnapshots: snapshots,
+            catalog: cameraCatalog,
+            now: dateNow()
+        )
+        guard reconciled != gearInventory else { return gearInventoryLoadError == nil }
+        if gearInventoryLoadError != nil {
+            // Keep in-memory state fresh without clobbering the unreadable on-disk file.
+            gearInventory = reconciled
+            return false
+        }
+        let previous = gearInventory
+        gearInventory = reconciled
+        guard persistGearInventory() else {
+            gearInventory = previous
+            return false
+        }
+        return true
+    }
+
+    /// Adds or replaces an owned camera unit in the persisted gear inventory.
+    @discardableResult
+    public func upsertOwnedUnit(_ unit: OwnedCameraUnit) -> Bool {
+        let trimmedNickname = unit.nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedNickname.isEmpty else {
+            lastError = "Camera unit nickname cannot be empty."
+            return false
+        }
+        var cleaned = unit
+        cleaned.nickname = trimmedNickname
+        let previous = gearInventory
+        if let idx = gearInventory.units.firstIndex(where: { $0.id == cleaned.id }) {
+            gearInventory.units[idx] = cleaned
+        } else {
+            gearInventory.units.append(cleaned)
+        }
+        guard persistGearInventory() else {
+            gearInventory = previous
+            return false
+        }
+        lastError = nil
+        return true
+    }
+
+    /// Updates operator-managed metadata for one owned camera unit.
+    @discardableResult
+    public func updateOwnedUnit(
+        _ id: UUID,
+        nickname: String,
+        serialNumber: String?,
+        macAddress: String?,
+        notes: String,
+        catalogModelID: String? = nil
+    ) -> Bool {
+        guard let idx = gearInventory.units.firstIndex(where: { $0.id == id }) else { return false }
+        let trimmedNickname = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedNickname.isEmpty else {
+            lastError = "Camera unit nickname cannot be empty."
+            return false
+        }
+        let previous = gearInventory
+        var updated = gearInventory.units[idx]
+        updated.nickname = trimmedNickname
+        updated.serialNumber = OwnedCameraUnit.cleanOptionalText(serialNumber)
+        updated.macAddress = OwnedCameraUnit.cleanOptionalText(macAddress)
+        updated.notes = notes.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let catalogModelID {
+            let trimmedModel = catalogModelID.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedModel.isEmpty && trimmedModel != updated.catalogModelID {
+                guard !isUnitInActiveKit(updated) else {
+                    lastError = "Remove \(updated.nickname) from the active show kit before changing its camera model."
+                    return false
+                }
+                updated.catalogModelID = trimmedModel
+                if let entry = cameraCatalog.model(id: trimmedModel) {
+                    updated.modelNameFallback = entry.modelName
+                }
+                // Changing hardware model invalidates prior body verification and firmware baselines.
+                updated.verifiedCapabilities = [:]
+                updated.verifiedAt = nil
+                updated.verifiedFirmware = nil
+                updated.lastSeenFirmware = nil
+            }
+        }
+        gearInventory.units[idx] = updated
+        guard persistGearInventory() else {
+            gearInventory = previous
+            return false
+        }
+        lastError = nil
+        return true
+    }
+
+    /// Removes a retired camera unit from the persisted gear inventory.
+    /// Refuses removal while the camera is still in the active `ShowKit` so reconciliation never
+    /// silently recreates it without its serial number or notes.
+    @discardableResult
+    public func removeOwnedUnit(_ id: UUID) -> Bool {
+        guard let unit = gearInventory.units.first(where: { $0.id == id }) else { return false }
+        guard !isUnitInActiveKit(unit) else {
+            lastError = "Remove \(unit.nickname) from the active show kit before retiring it from Gear Inventory."
+            return false
+        }
+        let previous = gearInventory
+        gearInventory.units.removeAll { $0.id == id }
+        guard persistGearInventory() else {
+            gearInventory = previous
+            return false
+        }
+        lastError = nil
+        return true
     }
 
     /// Explicit Start All across all eligible cameras via `OpenCineMulticam.RecordPlan.make(.eligibleSubset)`.
@@ -892,6 +1133,7 @@ public final class StageControllerStore {
         if let allowMixedFrameRateOverride {
             updated.allowMixedFrameRateOverride = allowMixedFrameRateOverride
         }
+        var hostChangedWithoutIdentity = false
         if let host {
             let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty {
@@ -906,6 +1148,8 @@ public final class StageControllerStore {
             if updated.stationIdentity == nil && updated.lastKnownHost != previous.lastKnownHost {
                 updated.capabilities = [:]
                 updated.lastTestedAt = nil
+                updated.firmwareWhenTested = nil
+                hostChangedWithoutIdentity = true
             }
         }
         kit.cameras[idx] = updated
@@ -914,6 +1158,21 @@ public final class StageControllerStore {
             return false
         }
         sessions[id]?.applyMetadataUpdate(updated)
+        if hostChangedWithoutIdentity,
+           let unitIdx = gearInventory.units.firstIndex(where: {
+               $0.id == id || (updated.bleIdentifier != nil && $0.bleIdentifier == updated.bleIdentifier)
+           })
+        {
+            gearInventory.units[unitIdx].verifiedCapabilities = [:]
+            gearInventory.units[unitIdx].verifiedAt = nil
+            gearInventory.units[unitIdx].verifiedFirmware = nil
+            gearInventory.units[unitIdx].lastSeenFirmware = nil
+            // Keep the in-memory invalidation even if saving inventory fails so an untested body
+            // is never presented as Verified, and surface the persistence error honestly.
+            if gearInventoryLoadError == nil, !persistGearInventory() {
+                return true
+            }
+        }
         lastError = nil
         return true
     }
@@ -1340,6 +1599,7 @@ public final class StageControllerStore {
             sessions[saved.id] = makeSession(for: saved)
         }
         persistKit()
+        _ = reconcileGearInventory()
     }
 
     private func makeSession(for saved: KitCamera) -> DJIStationSession {
@@ -1360,7 +1620,11 @@ public final class StageControllerStore {
                 if let idx = self.kit.cameras.firstIndex(where: { $0.id == updated.id }) {
                     self.kit.cameras[idx] = updated
                     self.persistKit()
+                    _ = self.reconcileGearInventory()
                 }
+            },
+            onFirmwareObserved: { [weak self] _, _ in
+                _ = self?.reconcileGearInventory()
             },
             timing: timing
         )
@@ -1382,6 +1646,21 @@ public final class StageControllerStore {
             )
         )
         return session
+    }
+
+    @discardableResult
+    private func persistGearInventory() -> Bool {
+        if let loadError = gearInventoryLoadError {
+            lastError = "\(loadError) Reload or explicitly reset Gear Inventory before saving changes."
+            return false
+        }
+        do {
+            try gearInventoryStore.save(gearInventory)
+            return true
+        } catch {
+            lastError = "Failed to save gear inventory: \(error.localizedDescription)"
+            return false
+        }
     }
 
     private func claimedHosts(excludingCameraID excludedID: UUID? = nil) -> Set<String> {

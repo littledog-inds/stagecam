@@ -157,6 +157,7 @@ public enum ScreenshotDemoBootstrap {
             persistence: DemoKitPersistence(kit),
             secrets: secrets,
             takeSidecars: InMemoryShowTakeSidecarStore(),
+            gearInventoryPersistence: InMemoryGearInventoryStore(),
             locationProvider: NullLocationTaggingProvider(),
             timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
         )

@@ -152,9 +152,9 @@ struct AboutView: View {
                     }
                 }
                 NavigationLink {
-                    ThirdPartyNoticesView(notices: info.thirdPartyNotices)
+                    LicensesView(info: info)
                 } label: {
-                    Label("Third-Party Licenses & Notices", systemImage: "doc.text.magnifyingglass")
+                    Label("Licenses & Third-Party Notices", systemImage: "doc.text.magnifyingglass")
                 }
             } header: {
                 Text("Open Source")
@@ -196,12 +196,26 @@ struct AboutSheetView: View {
     }
 }
 
-private struct ThirdPartyNoticesView: View {
-    let notices: [ThirdPartyNotice]
+/// Full in-app license & attribution viewer shipping StageCam's MIT License alongside
+/// OpenCine's complete Apache License 2.0 text and NOTICE file for TestFlight/binary compliance.
+struct LicensesView: View {
+    let info: StageCamAboutInfo
 
     var body: some View {
         Form {
-            ForEach(notices) { notice in
+            Section("StageCam") {
+                LabeledContent("License", value: info.licenseName)
+                NavigationLink {
+                    FullLicenseDocumentView(
+                        title: "StageCam — MIT License",
+                        bodyText: info.stageCamLicenseText
+                    )
+                } label: {
+                    Label("View Full MIT License", systemImage: "doc.plaintext")
+                }
+            }
+
+            ForEach(info.thirdPartyNotices) { notice in
                 Section(notice.name) {
                     LabeledContent("License", value: notice.license)
                     Text(notice.copyright)
@@ -226,6 +240,26 @@ private struct ThirdPartyNoticesView: View {
                     Text(notice.notes)
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    if !notice.licenseText.isEmpty {
+                        NavigationLink {
+                            FullLicenseDocumentView(
+                                title: "\(notice.name) — \(notice.license)",
+                                bodyText: notice.licenseText
+                            )
+                        } label: {
+                            Label("View Full \(notice.license)", systemImage: "doc.plaintext")
+                        }
+                    }
+                    if let noticeText = notice.noticeText, !noticeText.isEmpty {
+                        NavigationLink {
+                            FullLicenseDocumentView(
+                                title: "\(notice.name) — NOTICE",
+                                bodyText: noticeText
+                            )
+                        } label: {
+                            Label("View \(notice.name) NOTICE", systemImage: "text.document")
+                        }
+                    }
                     Link(destination: notice.repositoryURL) {
                         HStack {
                             Text(notice.repositoryURL.absoluteString)
@@ -238,8 +272,34 @@ private struct ThirdPartyNoticesView: View {
                     }
                 }
             }
+
+            Section("Trademarks & Non-Affiliation") {
+                Text(info.trademarkNotice)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
-        .navigationTitle("Third-Party Notices")
+        .navigationTitle("Licenses & Notices")
+        .navigationBarTitleDisplayMode(.inline)
+        .preferredColorScheme(.dark)
+    }
+}
+
+private struct FullLicenseDocumentView: View {
+    let title: String
+    let bodyText: String
+
+    var body: some View {
+        ScrollView {
+            Text(bodyText)
+                .font(.caption.monospaced())
+                .foregroundStyle(.primary)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding()
+        }
+        .background(Color.black.ignoresSafeArea())
+        .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         .preferredColorScheme(.dark)
     }

@@ -33,6 +33,9 @@ let package = Package(
                 // Bluetooth / Wi-Fi / datalink transport; only meaningful on iOS.
                 .product(name: "OpenCineDJIApple", package: "OpenCine", condition: .when(platforms: [.iOS])),
             ],
+            resources: [
+                .process("Resources"),
+            ],
             swiftSettings: [.swiftLanguageMode(.v6)]
         ),
         .testTarget(

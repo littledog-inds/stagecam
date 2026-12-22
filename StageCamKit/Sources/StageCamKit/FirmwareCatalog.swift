@@ -16,16 +16,9 @@ public struct FirmwareCatalog: Equatable, Sendable {
         self.catalogDate = catalogDate
     }
 
-    /// Bundled known-latest firmware versions verified against DJI release notes (Dec 2026).
-    public static let bundled = FirmwareCatalog(
-        latestByNormalizedModel: [
-            "Osmo Pocket 4 Pro": "01.02.1149",
-            "Osmo Pocket 3": "01.06.10.04",
-            "Osmo Nano": "01.01.27.51",
-            "Osmo Action 6": "01.06.01.37",
-        ],
-        catalogDate: "2026-12-21"
-    )
+    /// Bundled known-latest firmware versions derived from the bundled data-driven camera catalog
+    /// (verified against DJI release notes, Dec 2026).
+    public static let bundled: FirmwareCatalog = CameraCatalog.bundled.firmwareCatalog()
 
     /// Compares a camera's reported firmware string against the catalog's known-latest entry.
     /// Returns `.unknown` when unreported, `.unlisted` when the model is absent from the catalog
