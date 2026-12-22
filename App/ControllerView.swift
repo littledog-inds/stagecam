@@ -17,6 +17,7 @@ struct ControllerView: View {
     @State private var showingPreferencesSheet: Bool
     @State private var showingWoodstockMosaic: Bool
     @State private var showingAddCameraSheet = false
+    @State private var showingMediaOffloadSheet = false
     @State private var showingAboutSheet = false
     @State private var editingCamera: KitCamera?
     @State private var wireLogSession: DJIStationSession?
@@ -163,6 +164,14 @@ struct ControllerView: View {
                     .accessibilityLabel("Apply pre-roll camera preset")
 
                     Button {
+                        showingMediaOffloadSheet = true
+                    } label: {
+                        Label("Clips", systemImage: "tray.and.arrow.down")
+                    }
+                    .disabled(store.orderedSessions.isEmpty)
+                    .accessibilityLabel("Wireless clip and proxy offload")
+
+                    Button {
                         showingPreferencesSheet = true
                     } label: {
                         Label("Preferences", systemImage: "gearshape")
@@ -193,6 +202,9 @@ struct ControllerView: View {
                         showingNetworkSheet = true
                     }
                 )
+            }
+            .sheet(isPresented: $showingMediaOffloadSheet) {
+                MediaOffloadView(store: store)
             }
             .sheet(isPresented: $showingAddCameraSheet, onDismiss: { store.refreshLocalStationIP() }) {
                 AddDJICameraSheet(store: store)

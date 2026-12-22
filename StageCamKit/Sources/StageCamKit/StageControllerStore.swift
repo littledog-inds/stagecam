@@ -35,6 +35,7 @@ public final class StageControllerStore {
     private var activeTakeGlobalOverrideAtStart = false
     public private(set) var recentTakes: [ShowTakeSidecar] = []
     public var firmwareCatalog: FirmwareCatalog = .bundled
+    public private(set) var mediaOffload: MediaOffloadCoordinator!
 
     @ObservationIgnored private let transport: any DJIStationTransport
     @ObservationIgnored private let bluetoothGate = BluetoothSerialGate()
@@ -56,6 +57,8 @@ public final class StageControllerStore {
         secrets: any SecretStore = KeychainSecretStore(),
         takeSidecars: any ShowTakeSidecarPersistence = FileShowTakeSidecarStore(),
         locationProvider: (any LocationTaggingProvider)? = nil,
+        mediaOffloadTransport: (any MediaOffloadTransport)? = nil,
+        availableStorageProvider: (@Sendable () -> UInt64?)? = nil,
         dateNow: @escaping @Sendable () -> Date = Date.init,
         timing: DJIStationSession.TimingPolicy = .init()
     ) {
@@ -80,6 +83,18 @@ public final class StageControllerStore {
         }
 
         self.recentTakes = (try? takeSidecars.loadAll()) ?? []
+        self.mediaOffload = MediaOffloadCoordinator(
+            transport: mediaOffloadTransport ?? DJIMediaOffloadTransport(),
+            sessionsProvider: { [weak self] in self?.orderedSessions ?? [] },
+            takesProvider: { [weak self] in
+                guard let self else { return [] }
+                if let active = self.activeTake {
+                    return [active] + self.recentTakes.filter { $0.id != active.id }
+                }
+                return self.recentTakes
+            },
+            availableStorageProvider: availableStorageProvider
+        )
         self.locationProvider.onSample = { [weak self] sample in
             self?.recordLocationSample(sample)
         }
@@ -232,6 +247,9 @@ public final class StageControllerStore {
         isGroupCommandInFlight = true
         defer { isGroupCommandInFlight = false }
         lastError = nil
+        // Hard safety rule: cancel active wireless offload and wait for playback exit before
+        // transmitting Start All commands to cameras.
+        await mediaOffload.cancelAndDrainForRecording()
 
         let dispatchedAt = dateNow()
         let result = await GroupRecordCoordinator.startAll(
@@ -1299,7 +1317,7 @@ public final class StageControllerStore {
     }
 
     private func makeSession(for saved: KitCamera) -> DJIStationSession {
-        DJIStationSession(
+        let session = DJIStationSession(
             camera: saved,
             transport: transport,
             bluetoothGate: bluetoothGate,
@@ -1320,6 +1338,16 @@ public final class StageControllerStore {
             },
             timing: timing
         )
+        session.onRecordingWillStart = { [weak self] in
+            await self?.mediaOffload.cancelAndDrainForRecording()
+        }
+        session.onRecordingStateChanged = { [weak self, weak session] nextState in
+            guard let self, let session else { return }
+            if nextState.isConfirmedRecording || (session.linkStatus.isConnected && nextState == .unknown) {
+                self.mediaOffload.cancelActiveTransfersForRecording()
+            }
+        }
+        return session
     }
 
     private func claimedHosts(excludingCameraID excludedID: UUID? = nil) -> Set<String> {

@@ -1,0 +1,700 @@
+import Photos
+import StageCamKit
+import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
+
+/// Dark-auditorium wireless clip and proxy offload sheet.
+/// Enforces hard recording-safety guardrails, displays local iPad free-space warnings,
+/// streams `.LRF` proxies or full `.MP4` clips directly to disk, and exports to Apple Photos
+/// (iCloud Photos), Files / iCloud Drive, or an external USB-C SSD.
+struct MediaOffloadView: View {
+    let store: StageControllerStore
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var selectedCameraID: UUID?
+    @State private var exportingFileURL: URL?
+    @State private var photosFeedback: String?
+    @State private var photosFeedbackIsError = false
+    @State private var isSavingToPhotos = false
+
+    private var offload: MediaOffloadCoordinator { store.mediaOffload }
+
+    private var selectedSession: DJIStationSession? {
+        if let selectedCameraID,
+           let match = store.orderedSessions.first(where: { $0.cameraID == selectedCameraID })
+        {
+            return match
+        }
+        return store.orderedSessions.first(where: { $0.linkStatus.isConnected }) ?? store.orderedSessions.first
+    }
+
+    private var currentClips: [CameraMediaClip] {
+        guard let id = selectedSession?.cameraID else { return [] }
+        let listed = offload.clipsByCameraID[id] ?? []
+        let listedIDs = Set(listed.map(\.id))
+        let completedOffline = offload.transfers.values
+            .filter { $0.clip.cameraID == id && $0.status.completedFileURL != nil && !listedIDs.contains($0.clip.id) }
+            .map(\.clip)
+        return listed + completedOffline
+    }
+
+    private var hasCompletedForSelectedCamera: Bool {
+        guard let id = selectedSession?.cameraID else { return false }
+        return offload.transfers.values.contains { $0.clip.cameraID == id && $0.status.completedFileURL != nil }
+    }
+
+    private var blockReason: MediaOffloadBlockReason? {
+        offload.recordingBlockReason()
+    }
+
+    private var qualityBinding: Binding<OffloadQuality> {
+        Binding(
+            get: { offload.selectedQuality },
+            set: { offload.selectedQuality = $0 }
+        )
+    }
+
+    private var embedMetadataBinding: Binding<Bool> {
+        Binding(
+            get: { offload.embedTakeMetadata },
+            set: { offload.embedTakeMetadata = $0 }
+        )
+    }
+
+    private var overallPreflight: StoragePreflightResult {
+        DeviceStoragePreflight.evaluate(
+            availableBytes: offload.availableStorageBytes,
+            requiredBytes: nil,
+            quality: offload.selectedQuality
+        )
+    }
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                Color.black.ignoresSafeArea()
+                VStack(spacing: 10) {
+                    headerControls
+
+                    if let block = blockReason {
+                        banner(
+                            block.message,
+                            icon: "record.circle.fill",
+                            tint: .red
+                        )
+                    }
+
+                    if overallPreflight.severity != .ok, let warning = overallPreflight.message {
+                        banner(
+                            warning,
+                            icon: "internaldrive.fill",
+                            tint: overallPreflight.severity == .blocked ? .red : .orange
+                        )
+                    }
+
+                    if let notice = offload.lastNotice {
+                        banner(notice, icon: "info.circle.fill", tint: .blue)
+                    }
+
+                    if let feedback = photosFeedback {
+                        banner(
+                            feedback,
+                            icon: photosFeedbackIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill",
+                            tint: photosFeedbackIsError ? .orange : .green
+                        )
+                    }
+
+                    if let error = offload.lastError {
+                        banner(error, icon: "exclamationmark.triangle.fill", tint: .orange)
+                    }
+
+                    clipListContent
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+            }
+            .navigationTitle("Wireless Clip Offload")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Clear Cache") {
+                        offload.clearDownloadedCache()
+                        photosFeedback = nil
+                    }
+                    .disabled(offload.hasActiveTransfers)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+            .onAppear {
+                if selectedCameraID == nil {
+                    selectedCameraID = selectedSession?.cameraID
+                }
+                offload.refreshAvailableStorage()
+            }
+            .onChange(of: store.orderedSessions.map(\.cameraID)) { _, ids in
+                if let current = selectedCameraID, !ids.contains(current) {
+                    selectedCameraID = ids.first
+                } else if selectedCameraID == nil {
+                    selectedCameraID = ids.first
+                }
+            }
+            #if canImport(UIKit)
+            .sheet(
+                isPresented: Binding(
+                    get: { exportingFileURL != nil },
+                    set: { presented in
+                        if !presented { exportingFileURL = nil }
+                    }
+                )
+            ) {
+                if let url = exportingFileURL {
+                    DocumentExportSheet(url: url) { completed in
+                        exportingFileURL = nil
+                        if completed {
+                            photosFeedbackIsError = false
+                            photosFeedback = "Exported \(url.lastPathComponent) to Files / iCloud Drive / external drive."
+                        }
+                    }
+                    .ignoresSafeArea()
+                }
+            }
+            #endif
+        }
+        .preferredColorScheme(.dark)
+    }
+
+    private var headerControls: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 10) {
+                if !store.orderedSessions.isEmpty {
+                    Menu {
+                        ForEach(store.orderedSessions, id: \.cameraID) { session in
+                            Button {
+                                selectedCameraID = session.cameraID
+                            } label: {
+                                let status = session.linkStatus.isConnected ? "Online" : "Offline"
+                                Text("\(session.camera.nickname) (\(status))")
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "video.fill")
+                                .foregroundStyle(.secondary)
+                            Text(selectedSession?.camera.nickname ?? "Select Camera")
+                                .font(.subheadline.weight(.semibold))
+                                .lineLimit(1)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                        .background(Color(white: 0.12), in: RoundedRectangle(cornerRadius: 10))
+                    }
+                    .accessibilityLabel("Select camera to browse clips")
+                }
+
+                Spacer(minLength: 4)
+
+                freeSpaceBadge
+
+                Button {
+                    guard let id = selectedSession?.cameraID else { return }
+                    Task { _ = await offload.browseClips(for: id) }
+                } label: {
+                    if offload.browsingCameraID == selectedSession?.cameraID {
+                        ProgressView()
+                            .controlSize(.small)
+                            .frame(minWidth: 76, minHeight: 44)
+                    } else {
+                        Label("Browse", systemImage: "arrow.clockwise")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(minHeight: 44)
+                            .padding(.horizontal, 6)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.blue)
+                .disabled(
+                    selectedSession == nil
+                        || selectedSession?.linkStatus.isConnected != true
+                        || blockReason != nil
+                        || offload.browsingCameraID != nil
+                )
+                .accessibilityLabel("Browse recorded clips on selected camera")
+            }
+
+            HStack(spacing: 10) {
+                Picker("Quality", selection: qualityBinding) {
+                    ForEach(OffloadQuality.allCases) { quality in
+                        Text(quality.label).tag(quality)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .accessibilityLabel("Download quality")
+
+                Toggle(isOn: embedMetadataBinding) {
+                    Text("Tag Take Info")
+                        .font(.caption.weight(.semibold))
+                }
+                .toggleStyle(.button)
+                .tint(.blue)
+                .controlSize(.small)
+                .accessibilityLabel("Embed lossless show take metadata when matching sidecar exists")
+            }
+
+            HStack {
+                Text(offload.selectedQuality.detailLabel)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(
+                    offload.embedTakeMetadata
+                        ? "Lossless QuickTime metadata (GPS opt-in only)"
+                        : "Raw camera file (no metadata remux)"
+                )
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            }
+        }
+        .padding(12)
+        .background(Color(white: 0.09), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private var freeSpaceBadge: some View {
+        let severity = overallPreflight.severity
+        let tint: Color = switch severity {
+        case .ok: .secondary
+        case .warning: .orange
+        case .blocked: .red
+        }
+        let labelText: String
+        if let free = offload.availableStorageBytes {
+            labelText = "\(CameraMediaClip.formatByteCount(free)) free"
+        } else {
+            labelText = "Storage —"
+        }
+        return Label(labelText, systemImage: "internaldrive")
+            .font(.caption.weight(.semibold).monospacedDigit())
+            .foregroundStyle(tint)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(
+                (severity == .ok ? Color.white.opacity(0.08) : tint.opacity(0.18)),
+                in: Capsule()
+            )
+            .accessibilityLabel("Available iPad storage \(labelText)")
+    }
+
+    @ViewBuilder
+    private var clipListContent: some View {
+        if store.orderedSessions.isEmpty {
+            emptyPlaceholder(
+                icon: "video.slash",
+                title: "No cameras configured",
+                detail: "Add and connect a DJI camera on your show Wi-Fi before offloading clips."
+            )
+        } else if let session = selectedSession, !session.linkStatus.isConnected, currentClips.isEmpty {
+            emptyPlaceholder(
+                icon: "wifi.slash",
+                title: "\(session.camera.nickname) is offline",
+                detail: "Connect \(session.camera.nickname) on show Wi-Fi to browse and pull recorded takes."
+            )
+        } else if currentClips.isEmpty {
+            emptyPlaceholder(
+                icon: "film.stack",
+                title: offload.browsingCameraID != nil ? "Loading camera clips…" : "No clips loaded",
+                detail: "Tap Browse when all cameras are confirmed STOPPED to list clips and .LRF proxies."
+            )
+        } else {
+            VStack(spacing: 8) {
+                if let session = selectedSession, !session.linkStatus.isConnected {
+                    banner(
+                        "\(session.camera.nickname) is offline. Already downloaded clips remain available below for Photos, Files / SSD, or Share export.",
+                        icon: "wifi.slash",
+                        tint: .secondary
+                    )
+                }
+                ScrollView {
+                    LazyVStack(spacing: 8) {
+                        ForEach(currentClips) { clip in
+                            clipRow(clip, cameraOnline: selectedSession?.linkStatus.isConnected == true)
+                        }
+                    }
+                    .padding(.bottom, 12)
+                }
+            }
+        }
+    }
+
+    private func clipRow(_ clip: CameraMediaClip, cameraOnline: Bool) -> some View {
+        let quality = offload.selectedQuality
+        let record = offload.transferRecord(for: clip, quality: quality)
+        let status = record?.status ?? .idle
+        let matched = offload.matchingTake(for: clip)
+        // Use side-effect-free cached storage snapshot during SwiftUI body evaluation.
+        let preflight = offload.cachedPreflightStorage(for: clip, quality: quality)
+        let proxyMissing = (quality == .proxyLRF && !clip.hasProxy)
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(clip.fileName)
+                            .font(.subheadline.weight(.semibold).monospaced())
+                            .lineLimit(1)
+                        Text(clip.storageLabel)
+                            .font(.system(size: 10, weight: .semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.white.opacity(0.10), in: Capsule())
+                            .foregroundStyle(.secondary)
+                        if clip.hasProxy {
+                            Text(".LRF")
+                                .font(.system(size: 10, weight: .bold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.blue.opacity(0.24), in: Capsule())
+                                .foregroundStyle(.blue)
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        if let duration = clip.formattedDuration {
+                            Label(duration, systemImage: "clock")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Text(clip.formattedSize(for: quality))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        if let created = clip.createdAt {
+                            Text(created.formatted(date: .abbreviated, time: .shortened))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if let matched {
+                        Label(
+                            "Matches take: \(matched.take.displayTitle)\(matched.take.locationTaggingEnabled ? " (GPS opt-in)" : "")",
+                            systemImage: "tag.fill"
+                        )
+                        .font(.caption2)
+                        .foregroundStyle(.blue)
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                clipPrimaryAction(
+                    clip: clip,
+                    quality: quality,
+                    status: status,
+                    cameraOnline: cameraOnline,
+                    proxyMissing: proxyMissing,
+                    storageBlocked: preflight.severity == .blocked
+                )
+            }
+
+            if preflight.severity != .ok, !status.isInFlight, status.completedFileURL == nil,
+               let msg = preflight.message
+            {
+                Text(msg)
+                    .font(.caption2)
+                    .foregroundStyle(preflight.severity == .blocked ? .red : .orange)
+            }
+
+            switch status {
+            case .downloading(let progress):
+                VStack(alignment: .leading, spacing: 4) {
+                    if let fraction = progress.fractionCompleted {
+                        ProgressView(value: fraction)
+                            .tint(.blue)
+                    } else {
+                        ProgressView()
+                            .progressViewStyle(.linear)
+                            .tint(.blue)
+                    }
+                    HStack {
+                        let written = CameraMediaClip.formatByteCount(progress.bytesWritten)
+                        if let total = progress.totalBytesExpected {
+                            let pct = Int(((progress.fractionCompleted ?? 0) * 100).rounded())
+                            Text("\(written) / \(CameraMediaClip.formatByteCount(total)) (\(pct)%)")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text("\(written) downloaded…")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Pause") {
+                            offload.pauseTransfer(for: clip, quality: quality)
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+
+                        Button("Cancel", role: .destructive) {
+                            offload.cancelTransfer(for: clip, quality: quality)
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                }
+
+            case .taggingMetadata:
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Embedding lossless take metadata…")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
+            case .paused(let resumeBytes, let reason):
+                HStack(spacing: 8) {
+                    Image(systemName: "pause.circle.fill")
+                        .foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(reason)
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                        if resumeBytes > 0 {
+                            Text("\(CameraMediaClip.formatByteCount(resumeBytes)) saved for resume")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text("Will restart from beginning on resume")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer()
+                    Button("Discard", role: .destructive) {
+                        offload.cancelTransfer(for: clip, quality: quality)
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+
+            case .completed(let localURL, let tagged):
+                HStack(spacing: 8) {
+                    Label(
+                        tagged ? "Ready (tagged)" : "Ready on iPad",
+                        systemImage: "checkmark.circle.fill"
+                    )
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.green)
+
+                    Spacer()
+
+                    Button {
+                        Task { await saveToPhotos(url: localURL, isVideo: clip.isVideo, fileName: clip.fileName) }
+                    } label: {
+                        Label("Photos", systemImage: "photo.on.rectangle.angled")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.blue)
+                    .controlSize(.small)
+                    .disabled(isSavingToPhotos)
+                    .accessibilityLabel("Save \(clip.fileName) to Apple Photos")
+
+                    Button {
+                        exportingFileURL = localURL
+                    } label: {
+                        Label("Files / SSD", systemImage: "externaldrive.badge.plus")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .accessibilityLabel("Export \(clip.fileName) to Files, iCloud Drive, or USB-C SSD")
+
+                    ShareLink(item: localURL) {
+                        Label("Share", systemImage: "square.and.arrow.up")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+            case .failed(let message):
+                Text(message)
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+
+            case .idle:
+                EmptyView()
+            }
+        }
+        .padding(12)
+        .background(Color(white: 0.09), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(Color.white.opacity(0.10), lineWidth: 1)
+        )
+    }
+
+    @ViewBuilder
+    private func clipPrimaryAction(
+        clip: CameraMediaClip,
+        quality: OffloadQuality,
+        status: MediaOffloadTransferStatus,
+        cameraOnline: Bool,
+        proxyMissing: Bool,
+        storageBlocked: Bool
+    ) -> some View {
+        switch status {
+        case .downloading, .taggingMetadata:
+            Button(role: .destructive) {
+                offload.cancelTransfer(for: clip, quality: quality)
+            } label: {
+                Label("Cancel", systemImage: "xmark.circle.fill")
+                    .font(.caption.weight(.semibold))
+                    .frame(minHeight: 36)
+            }
+            .buttonStyle(.bordered)
+
+        case .paused:
+            Button {
+                Task { _ = await offload.downloadClip(clip, quality: quality) }
+            } label: {
+                Label("Resume", systemImage: "play.fill")
+                    .font(.caption.weight(.semibold))
+                    .frame(minHeight: 36)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.blue)
+            .disabled(!cameraOnline || blockReason != nil || storageBlocked)
+
+        case .completed:
+            Button {
+                offload.cancelTransfer(for: clip, quality: quality)
+            } label: {
+                Image(systemName: "trash")
+                    .frame(minWidth: 36, minHeight: 36)
+            }
+            .buttonStyle(.bordered)
+            .accessibilityLabel("Remove temporary downloaded copy of \(clip.fileName)")
+
+        case .idle, .failed:
+            Button {
+                Task { _ = await offload.downloadClip(clip, quality: quality) }
+            } label: {
+                Label(
+                    quality == .proxyLRF ? "Pull .LRF" : "Pull Full",
+                    systemImage: "arrow.down.circle.fill"
+                )
+                .font(.caption.weight(.semibold))
+                .frame(minHeight: 36)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(proxyMissing ? .gray : .blue)
+            .disabled(!cameraOnline || blockReason != nil || proxyMissing || storageBlocked)
+        }
+    }
+
+    private func saveToPhotos(url: URL, isVideo: Bool, fileName: String) async {
+        isSavingToPhotos = true
+        defer { isSavingToPhotos = false }
+        let auth = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard auth == .authorized || auth == .limited else {
+            photosFeedbackIsError = true
+            photosFeedback = "Photos permission denied. Enable Add Photos Only in iPad Settings to save clips."
+            return
+        }
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                if isVideo {
+                    PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
+                } else {
+                    PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: url)
+                }
+            }
+            photosFeedbackIsError = false
+            photosFeedback = "Saved \(fileName) to Photos (queues iCloud Photos sync when online)."
+        } catch {
+            photosFeedbackIsError = true
+            photosFeedback = "Could not save \(fileName) to Photos: \(error.localizedDescription)"
+        }
+    }
+
+    private func banner(_ text: String, icon: String, tint: Color) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: icon)
+                .foregroundStyle(tint)
+            Text(text)
+                .font(.caption)
+            Spacer()
+        }
+        .padding(10)
+        .background(tint.opacity(0.16), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(tint.opacity(0.35), lineWidth: 1)
+        )
+    }
+
+    private func emptyPlaceholder(icon: String, title: String, detail: String) -> some View {
+        VStack(spacing: 10) {
+            Image(systemName: icon)
+                .font(.largeTitle)
+                .foregroundStyle(.secondary)
+            Text(title)
+                .font(.headline)
+            Text(detail)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(28)
+        .background(Color(white: 0.08), in: RoundedRectangle(cornerRadius: 14))
+    }
+}
+
+#if canImport(UIKit)
+/// Native streaming document exporter (`UIDocumentPickerViewController(forExporting:asCopy:)`)
+/// so large 4K clips copy directly to Files, iCloud Drive, or an external USB-C SSD without
+/// loading file bytes into RAM.
+private struct DocumentExportSheet: UIViewControllerRepresentable {
+    let url: URL
+    let onFinish: (Bool) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onFinish: onFinish)
+    }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forExporting: [url], asCopy: true)
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onFinish: (Bool) -> Void
+
+        init(onFinish: @escaping (Bool) -> Void) {
+            self.onFinish = onFinish
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            onFinish(!urls.isEmpty)
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            onFinish(false)
+        }
+    }
+}
+#endif

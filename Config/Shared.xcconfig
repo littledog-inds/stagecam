@@ -39,6 +39,7 @@ INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = UIInterfaceOrientationPort
 INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription = StageCam uses Bluetooth to discover DJI cameras and join them to your show Wi-Fi network.
 INFOPLIST_KEY_NSLocalNetworkUsageDescription = StageCam connects to your cameras over your local show Wi-Fi network.
 INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = Optional: when you enable Location Tagging in Preferences, StageCam records venue GPS coordinates in local take sidecars and exported clips.
+INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = StageCam saves offloaded camera clips and proxies to your Photos library when you choose Save to Photos.
 
 // Assets
 ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon

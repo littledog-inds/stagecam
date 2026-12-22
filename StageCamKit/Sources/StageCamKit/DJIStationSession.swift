@@ -5,6 +5,9 @@ import OpenCineCore
 import OpenCineDJI
 import OpenCineMedia
 import OpenCineMulticam
+#if os(iOS)
+import OpenCineDJIApple
+#endif
 
 /// Platform-neutral DJI station session wrapping OpenCine's `DJICameraSessionAdapter` and
 /// `DJIControlPort`.
@@ -113,11 +116,131 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     @ObservationIgnored private var didFirstPictureFormatPoke = false
     @ObservationIgnored private var awaitingSettingKeys: Set<PendingSettingKey> = []
     @ObservationIgnored private var receivedSettingReplies: [PendingSettingKey: CameraReply] = [:]
+    @ObservationIgnored private var awaitingMediaReplyKeys: Set<PendingMediaReplyKey> = []
+    @ObservationIgnored private var receivedMediaReplies: [PendingMediaReplyKey: Duml.Frame] = [:]
+    /// Async hook invoked before an explicit start-recording command locks `isCommandInFlight`
+    /// so wireless clip offload cancels and exits playback mode cleanly before Start Record sends.
+    @ObservationIgnored public var onRecordingWillStart: (@MainActor () async -> Void)?
+    /// Hook invoked whenever recording state transitions between stopped, recording, and unknown,
+    /// or when a camera first connects in `.unknown` state.
+    @ObservationIgnored public var onRecordingStateChanged: (@MainActor (RecordingState) -> Void)?
+    /// Hook invoked on `0x00/0x27` DUML media manifest chunks while media browse is active (macOS fallback).
+    @ObservationIgnored public var onMediaChunkFrame: (@MainActor (Duml.Frame) -> Void)?
 
     private struct PendingSettingKey: Hashable {
         let cmdId: UInt8
         let seq: UInt16
     }
+
+    private struct PendingMediaReplyKey: Hashable {
+        let cmdSet: UInt8
+        let cmdId: UInt8
+        let seq: UInt16
+    }
+
+    /// Connected station LAN IPv4 host when `linkStatus` is `.connected`, otherwise `nil`.
+    public var connectedHost: String? {
+        if case .connected(let host) = linkStatus { return host }
+        return nil
+    }
+
+    /// True when the camera currently reports playback mode (`0x4000_0000` flag in status).
+    public var isInPlaybackMode: Bool {
+        controlPort.rawStatus.inPlayback
+    }
+
+    /// True if a media browse's `exitPlayback` return loop exhausted without confirmation, until
+    /// a fresh `0x02/0x80` telemetry frame confirms playback mode has exited.
+    public private(set) var isPlaybackExitUncertain = false
+
+    public func setPlaybackExitUncertain(_ uncertain: Bool) {
+        isPlaybackExitUncertain = uncertain
+    }
+
+    /// Whether this body only exposes a single microSD mount (`storage=0`, e.g., Osmo Pocket 3).
+    public var isSingleSDStorage: Bool {
+        let policy = DJIMediaSourcePolicy(
+            model: resolvedModel,
+            inPlayback: controlPort.rawStatus.inPlayback,
+            internalTotalMB: controlPort.rawStatus.internalTotalMb
+        )
+        return policy.singleSDStorage ?? resolvedModel.isPocket3
+    }
+
+    /// Sends a DUML media query frame (`0x00/0x26` / `0x02/0x0C`) ONLY while the camera is
+    /// connected, healthy, idle, and confirmed stopped. Never transmits while recording or unknown.
+    @discardableResult
+    public func sendMediaQueryFrame(_ frame: Duml.Frame) -> UInt16? {
+        guard hasHealthyDatalink,
+              telemetry.recording.isConfirmedStopped,
+              !isCommandInFlight,
+              !isTestingCapabilities
+        else { return nil }
+        return datalink?.send(frame)
+    }
+
+    /// Sends a playback mode frame (`0x02/0x0C`) and awaits its DUML command reply.
+    /// Strictly blocked whenever the camera is recording or in an unknown recording state.
+    public func requestMediaPlaybackFrame(
+        _ frame: Duml.Frame,
+        timeout: Duration = .milliseconds(900)
+    ) async throws -> Duml.Frame {
+        let startGen = generation
+        guard hasHealthyDatalink,
+              telemetry.recording.isConfirmedStopped,
+              !isCommandInFlight,
+              !isTestingCapabilities,
+              let seq = datalink?.send(frame)
+        else {
+            throw MediaServiceError.unavailable
+        }
+        let key = PendingMediaReplyKey(cmdSet: frame.cmdSet, cmdId: frame.cmdId, seq: seq)
+        awaitingMediaReplyKeys.insert(key)
+        defer {
+            awaitingMediaReplyKeys.remove(key)
+            receivedMediaReplies.removeValue(forKey: key)
+        }
+        let deadline = now() + timeout
+        while !Task.isCancelled {
+            guard generation == startGen, hasOpenDatalink, telemetry.recording.isConfirmedStopped else {
+                throw MediaServiceError.retired
+            }
+            if let reply = receivedMediaReplies.removeValue(forKey: key) {
+                return reply
+            }
+            if now() >= deadline {
+                throw MediaServiceError.unavailable
+            }
+            try await sleep(.milliseconds(10))
+        }
+        throw CancellationError()
+    }
+
+    /// Re-enables live preview after exiting playback mode if live preview was requested and the
+    /// camera is still connected and confirmed stopped.
+    @discardableResult
+    public func restoreLiveViewAfterMediaBrowse() -> Bool {
+        guard isLivePreviewRequested,
+              let handle = datalink,
+              !handle.isClosed,
+              telemetry.recording.isConfirmedStopped
+        else { return false }
+        liveVideo.noteDiscontinuity()
+        handle.startLiveView(model: resolvedModel)
+        return true
+    }
+
+    #if os(iOS)
+    /// Underlying OpenCine `DjiAppleMediaIngressSlot` bound to the active datalink receive queue.
+    public var mediaIngressSlot: DjiAppleMediaIngressSlot? {
+        datalink?.mediaIngressSlot
+    }
+
+    /// Installs or clears the queue-admitted `0x00/0x27` media frame handler on the active datalink.
+    public func setMediaFrameHandler(_ handler: (@MainActor (Duml.Frame, DjiAppleMediaIngress?) -> Void)?) {
+        datalink?.setMediaFrameHandler(handler)
+    }
+    #endif
 
     /// Optical/digital zoom stops supported by this camera model in its current resolution and
     /// shooting mode (uses OpenCine's `DJICaptureCapabilityProfile` mode and resolution ceilings;
@@ -572,6 +695,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         adapter.sessionDidChange()
         adapter.linkDidChange()
         refreshAdmissionRevision()
+        // Notify offload safety guards immediately on connect (recording starts `.unknown` until
+        // fresh 0x02/0x80 arrives, so any active offload on sibling cameras pauses right away).
+        onRecordingStateChanged?(telemetry.recording)
         log("connected host=\(host)")
 
         // Query DJI DUML GetVersion (0x00/0x00) so `CameraStatusDecoder` populates `telemetry.firmware`.
@@ -1176,6 +1302,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                     self.commandStatusMessage = "Recording status stale — check camera"
                     self.adapter.sessionDidChange()
                     self.refreshAdmissionRevision()
+                    self.onRecordingStateChanged?(.unknown)
                     self.log("0x02/0x80 recording telemetry stale -> UNKNOWN (no stop sent)")
                 }
                 self.sampleLinkMetrics(handle: handle)
@@ -1285,11 +1412,17 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         didFirstPictureFormatPoke = false
         awaitingSettingKeys.removeAll()
         receivedSettingReplies.removeAll()
+        awaitingMediaReplyKeys.removeAll()
+        receivedMediaReplies.removeAll()
+        isPlaybackExitUncertain = false
         liveVideo.onFirstPictureRendered = nil
         liveVideo.deactivate(preserveParameterSets: false)
         if let handle = datalink {
             datalink = nil
             handle.setVideoCallbacks(onAccessUnit: nil, onDiscontinuity: nil)
+            #if os(iOS)
+            handle.setMediaFrameHandler(nil)
+            #endif
             // Hard rule: close() never sends recordStop.
             handle.close()
         }
@@ -1324,6 +1457,33 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         guard linkStatus.isConnected, datalink != nil else {
             appendLog(command: label, stage: "notSent", startedAt: startedAt, detail: "not connected")
             return .notSent("Camera is not connected.")
+        }
+
+        let startGeneration = generation
+        if start, let onWillStart = onRecordingWillStart {
+            // Drain active media browse (exiting playback mode) BEFORE setting `isCommandInFlight`
+            // so `requestMediaPlaybackFrame(Commands.exitPlayback)` can finish cleanly.
+            await onWillStart()
+            guard !Task.isCancelled else {
+                appendLog(command: label, stage: "outcomeUnknown", startedAt: startedAt, detail: "cancelled during browse exit")
+                return .notSent("Cancelled while exiting media browse.")
+            }
+            guard generation == startGeneration else {
+                appendLog(command: label, stage: "notSent", startedAt: startedAt, detail: "connection changed during browse exit")
+                return .notSent("Connection changed while exiting media browse.")
+            }
+            guard !isCommandInFlight else {
+                appendLog(command: label, stage: "notSent", startedAt: startedAt, detail: "command already in flight")
+                return .notSent("Another command is already in flight.")
+            }
+            guard linkStatus.isConnected, datalink != nil else {
+                appendLog(command: label, stage: "notSent", startedAt: startedAt, detail: "disconnected during browse exit")
+                return .notSent("Camera is not connected.")
+            }
+        }
+        if start && (isInPlaybackMode || isPlaybackExitUncertain) {
+            appendLog(command: label, stage: "notSent", startedAt: startedAt, detail: "camera still in playback mode")
+            return finishOutcome(.notSent("Camera is still in playback mode; exit playback before recording."), start: start)
         }
 
         isCommandInFlight = true
@@ -1379,6 +1539,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             telemetry = updated
             commandStatusMessage = "UNKNOWN — Check camera body"
             adapter.sessionDidChange()
+            onRecordingStateChanged?(.unknown)
         }
         return outcome
     }
@@ -1493,6 +1654,19 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         lastFrameReceivedAt = currentNow
         receivedBytesSinceLastTick += frame.payload.count + 13
 
+        // Forward 0x00/0x27 DUML media manifest chunks to any active media browse session.
+        if frame.cmdSet == 0x00, frame.cmdId == 0x27 {
+            onMediaChunkFrame?(frame)
+        }
+
+        // Capture camera ACK replies for pending media playback requests (0x02/0x0C).
+        if Duml.isCommandReply(frame.flags) {
+            let mediaKey = PendingMediaReplyKey(cmdSet: frame.cmdSet, cmdId: frame.cmdId, seq: frame.seq)
+            if awaitingMediaReplyKeys.contains(mediaKey) {
+                receivedMediaReplies[mediaKey] = frame
+            }
+        }
+
         // Capture camera ACK replies for pending setting commands (0x02/0x18, 0x02/0x42, 0x02/0xB8).
         if frame.cmdSet == 0x02, Duml.isCommandReply(frame.flags) {
             let settingKey = PendingSettingKey(cmdId: frame.cmdId, seq: frame.seq)
@@ -1550,6 +1724,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         if CameraStatusDecoder.apply(frame, to: &controlPort.rawStatus, model: resolvedModel) {
             if frame.cmdSet == 0x02 && frame.cmdId == 0x80 && controlPort.rawStatus.recordingReported {
                 lastRecordingStatusAt = currentNow
+                if !controlPort.rawStatus.inPlayback && isPlaybackExitUncertain {
+                    isPlaybackExitUncertain = false
+                }
                 if commandStatusMessage?.hasPrefix("Recording status stale") == true
                     || commandStatusMessage?.hasPrefix("UNKNOWN") == true
                 {
@@ -1696,6 +1873,12 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         // on elapsed-second jitter between 0x02/0x80 and 0x00/0x99 cam_record_time pushes.
         if !previousRecording.isConfirmedRecording && recording.isConfirmedRecording {
             recordingEpoch &+= 1
+        }
+        let bucketChanged =
+            previousRecording.isConfirmedRecording != recording.isConfirmedRecording
+            || previousRecording.isConfirmedStopped != recording.isConfirmedStopped
+        if bucketChanged {
+            onRecordingStateChanged?(recording)
         }
     }
 
