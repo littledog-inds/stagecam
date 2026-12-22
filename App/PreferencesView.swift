@@ -1,8 +1,20 @@
 import StageCamKit
 import SwiftUI
 
-/// Dark auditorium Preferences sheet: show Wi-Fi, battery alerts, keep-awake, mosaic layout,
-/// firmware catalog info, and rolling `session.log` export.
+private enum PresetEditorMode: Identifiable {
+    case create
+    case edit(CameraPreset)
+
+    var id: String {
+        switch self {
+        case .create: "create"
+        case .edit(let preset): preset.id.uuidString
+        }
+    }
+}
+
+/// Dark auditorium Preferences sheet: show Wi-Fi, auditorium display & dim mode, custom camera
+/// presets, battery alerts, show metadata, firmware catalog info, and rolling `session.log` export.
 struct PreferencesView: View {
     let store: StageControllerStore
     var roleOverride: DeviceRoleOverride = .auto
@@ -10,6 +22,8 @@ struct PreferencesView: View {
     let onOpenShowNetwork: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var showAllTakes = false
+    @State private var presetEditorMode: PresetEditorMode?
+    @State private var presetPendingDelete: CameraPreset?
 
     private var roleOverrideBinding: Binding<DeviceRoleOverride> {
         Binding(
@@ -67,12 +81,23 @@ struct PreferencesView: View {
         )
     }
 
-    private var asymmetricLayoutBinding: Binding<Bool> {
+    private var controlsLayoutBinding: Binding<ControlsLayoutStyle> {
         Binding(
-            get: { store.kit.preferences.woodstockAsymmetricLayout },
+            get: { store.kit.preferences.controlsLayout },
             set: { newValue in
                 _ = store.updatePreferences { prefs in
-                    prefs.woodstockAsymmetricLayout = newValue
+                    prefs.controlsLayout = newValue
+                }
+            }
+        )
+    }
+
+    private var auditoriumDimModeBinding: Binding<Bool> {
+        Binding(
+            get: { store.kit.preferences.auditoriumDimModeEnabled },
+            set: { newValue in
+                _ = store.updatePreferences { prefs in
+                    prefs.auditoriumDimModeEnabled = newValue
                 }
             }
         )
@@ -116,6 +141,15 @@ struct PreferencesView: View {
             get: { store.kit.preferences.allowMixedFrameRates },
             set: { newValue in
                 _ = store.setGlobalMixedFrameRateOverride(newValue)
+            }
+        )
+    }
+
+    private var isDeletePresetDialogPresented: Binding<Bool> {
+        Binding(
+            get: { presetPendingDelete != nil },
+            set: { presented in
+                if !presented { presetPendingDelete = nil }
             }
         )
     }
@@ -202,6 +236,71 @@ struct PreferencesView: View {
                 }
 
                 Section {
+                    LabeledContent("Controls Layout") {
+                        Picker("Controls Layout", selection: controlsLayoutBinding) {
+                            ForEach(ControlsLayoutStyle.allCases, id: \.self) { style in
+                                Text(style.label).tag(style)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(maxWidth: 220)
+                    }
+                    Toggle("Auditorium Dim Mode", isOn: auditoriumDimModeBinding)
+                    Toggle("Keep Screen Awake During Show", isOn: keepAwakeBinding)
+                    Toggle("Woodstock Corner REC Timer", isOn: cornerRecTimerBinding)
+                } header: {
+                    Text("Auditorium Display")
+                } footer: {
+                    Text("Controls Layout switches camera tiles on the Controls screen between Asymmetric proportions and a single-column List (independent of the full-screen Woodstock video view). Auditorium Dim Mode lowers bright accents and hides non-essential badges while rolling, preserving REC tally, battery alerts, and Stop safety. Corner REC Timer shows a dim elapsed runtime badge when the Woodstock HUD auto-hides.")
+                }
+
+                Section {
+                    ForEach(store.kit.presets) { preset in
+                        Button {
+                            presetEditorMode = .edit(preset)
+                        } label: {
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(preset.name)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                    Text(preset.summary)
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Edit preset \(preset.name), \(preset.summary)")
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            if store.kit.presets.count > 1 {
+                                Button(role: .destructive) {
+                                    presetPendingDelete = preset
+                                } label: {
+                                    Label("Delete", systemImage: "trash")
+                                }
+                            }
+                        }
+                    }
+
+                    Button {
+                        presetEditorMode = .create
+                    } label: {
+                        Label("Add Preset", systemImage: "plus.circle")
+                    }
+                } header: {
+                    Text("Camera Presets")
+                } footer: {
+                    Text("Pre-roll presets apply resolution, frame rate, and color profile to connected, stopped cameras from the Presets menu. Keep at least one preset saved.")
+                }
+
+                Section {
                     Stepper(
                         "Warning at \(store.kit.preferences.lowBatteryWarningPercent)%",
                         value: warningBinding,
@@ -219,16 +318,6 @@ struct PreferencesView: View {
                     Text("Battery Alerts & Runtime")
                 } footer: {
                     Text("Alerts pause automatically while a camera is charging. Estimated battery minutes appear once StageCam observes at least 2% discharge over 60 seconds.")
-                }
-
-                Section {
-                    Toggle("Keep Screen Awake During Show", isOn: keepAwakeBinding)
-                    Toggle("Woodstock Asymmetric Mosaic", isOn: asymmetricLayoutBinding)
-                    Toggle("Woodstock Corner REC Timer", isOn: cornerRecTimerBinding)
-                } header: {
-                    Text("Auditorium Display")
-                } footer: {
-                    Text("Keep Screen Awake prevents auto-lock whenever at least one camera is connected or recording. Asymmetric Mosaic frames 3–4 cameras in editorial split-screen proportions. Corner REC Timer shows a dim elapsed runtime badge when the Woodstock HUD auto-hides.")
                 }
 
                 Section {
@@ -336,6 +425,175 @@ struct PreferencesView: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
                 }
+            }
+            .sheet(item: $presetEditorMode) { mode in
+                switch mode {
+                case .create:
+                    PresetEditorSheet(store: store, existingPreset: nil)
+                case .edit(let preset):
+                    PresetEditorSheet(store: store, existingPreset: preset)
+                }
+            }
+            .confirmationDialog(
+                "Delete preset \"\(presetPendingDelete?.name ?? "")\"?",
+                isPresented: isDeletePresetDialogPresented,
+                titleVisibility: .visible
+            ) {
+                Button("Delete Preset", role: .destructive) {
+                    if let target = presetPendingDelete {
+                        _ = store.deletePreset(target.id)
+                    }
+                    presetPendingDelete = nil
+                }
+                Button("Cancel", role: .cancel) {
+                    presetPendingDelete = nil
+                }
+            } message: {
+                Text("This removes the preset from your show kit. Cameras already configured are not changed.")
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+}
+
+/// Dark-auditorium form for creating, editing, or deleting a saved pre-roll camera preset.
+private struct PresetEditorSheet: View {
+    let store: StageControllerStore
+    let existingPreset: CameraPreset?
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var name: String
+    @State private var resolution: PresetResolution
+    @State private var frameRate: PresetFrameRate
+    @State private var colorMode: PresetColorMode
+    @State private var validationError: String?
+    @State private var confirmDelete = false
+
+    init(store: StageControllerStore, existingPreset: CameraPreset?) {
+        self.store = store
+        self.existingPreset = existingPreset
+        _name = State(initialValue: existingPreset?.name ?? "")
+        _resolution = State(initialValue: existingPreset?.resolution ?? .p4K)
+        _frameRate = State(initialValue: existingPreset?.frameRate ?? .fps30)
+        _colorMode = State(initialValue: existingPreset?.colorMode ?? .normal)
+    }
+
+    private var trimmedName: String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var previewSummary: String {
+        "\(resolution.label) · \(frameRate.label) · \(colorMode.label)"
+    }
+
+    private var canDelete: Bool {
+        existingPreset != nil && store.kit.presets.count > 1
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Preset Identity") {
+                    TextField("Preset Name (e.g. Recital 4K30)", text: $name)
+                        .autocorrectionDisabled()
+                        .onChange(of: name) { _, _ in
+                            validationError = nil
+                        }
+                    LabeledContent("Summary", value: previewSummary)
+                        .font(.subheadline.monospacedDigit())
+                }
+
+                Section {
+                    Picker("Resolution", selection: $resolution) {
+                        ForEach(PresetResolution.allCases, id: \.self) { res in
+                            Text(res.label).tag(res)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    Picker("Frame Rate", selection: $frameRate) {
+                        ForEach(PresetFrameRate.allCases, id: \.self) { fps in
+                            Text(fps.label).tag(fps)
+                        }
+                    }
+
+                    Picker("Color Profile", selection: $colorMode) {
+                        ForEach(PresetColorMode.allCases, id: \.self) { mode in
+                            Text(mode.label).tag(mode)
+                        }
+                    }
+                } header: {
+                    Text("Capture Settings")
+                } footer: {
+                    Text("Color profile support varies by camera model (for example, D-Log M on Pocket 3, Osmo Nano, and Action 6; HDR on Pocket 3 and Pocket 4 Pro; Normal 10-bit on Osmo Nano and Action 6). Unsupported profiles are skipped safely.")
+                }
+
+                if let validationError {
+                    Section {
+                        Text(validationError)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                }
+
+                if existingPreset != nil {
+                    Section {
+                        Button("Delete Preset", role: .destructive) {
+                            confirmDelete = true
+                        }
+                        .disabled(!canDelete)
+                    } footer: {
+                        if !canDelete {
+                            Text("Keep at least one camera preset in your show kit.")
+                        }
+                    }
+                }
+            }
+            .navigationTitle(existingPreset == nil ? "New Preset" : "Edit Preset")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        let candidate = CameraPreset(
+                            id: existingPreset?.id ?? UUID(),
+                            name: name,
+                            resolution: resolution,
+                            frameRate: frameRate,
+                            colorMode: colorMode
+                        )
+                        if let error = store.validatePreset(candidate) {
+                            validationError = error
+                            return
+                        }
+                        if store.savePreset(candidate) {
+                            dismiss()
+                        } else {
+                            validationError = store.lastError ?? "Could not save preset."
+                        }
+                    }
+                    .disabled(trimmedName.isEmpty)
+                }
+            }
+            .confirmationDialog(
+                "Delete preset \"\(existingPreset?.name ?? "")\"?",
+                isPresented: $confirmDelete,
+                titleVisibility: .visible
+            ) {
+                Button("Delete Preset", role: .destructive) {
+                    if let existingPreset {
+                        if store.deletePreset(existingPreset.id) {
+                            dismiss()
+                        } else {
+                            validationError = store.lastError ?? "Could not delete preset."
+                        }
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("This removes the preset from your show kit. Cameras already configured are not changed.")
             }
         }
         .preferredColorScheme(.dark)
