@@ -25,17 +25,19 @@ public enum PhoneCameraProtocol {
     }
 }
 
-/// Physical rear camera lenses exposed by an iPhone Camera Node.
+/// Physical rear camera lenses exposed by a StageCam Camera Node (iOS or Android).
 public enum PhoneCameraLens: String, Codable, Hashable, CaseIterable, Sendable {
     case ultraWide
     case wide
     case telephoto
+    case superTelephoto
 
     public var shortLabel: String {
         switch self {
         case .ultraWide: "0.5x"
         case .wide: "1x"
         case .telephoto: "Tele"
+        case .superTelephoto: "5x"
         }
     }
 
@@ -44,6 +46,7 @@ public enum PhoneCameraLens: String, Codable, Hashable, CaseIterable, Sendable {
         case .ultraWide: "Ultra Wide"
         case .wide: "Wide"
         case .telephoto: "Telephoto"
+        case .superTelephoto: "Super Telephoto"
         }
     }
 
@@ -52,21 +55,134 @@ public enum PhoneCameraLens: String, Codable, Hashable, CaseIterable, Sendable {
         case .ultraWide: 0.5
         case .wide: 1.0
         case .telephoto: 3.0
+        case .superTelephoto: 5.0
         }
     }
 }
 
-/// Hardware-discovered lens metadata reported by an iPhone Camera Node.
+/// Hardware-discovered lens metadata reported by a StageCam Camera Node.
 public struct PhoneLensDescriptor: Codable, Equatable, Hashable, Identifiable, Sendable {
     public var id: PhoneCameraLens { lens }
     public let lens: PhoneCameraLens
     public let displayLabel: String
     public let zoomFactor: Double
+    /// Optional platform camera identifier (e.g. Android Camera2 physical camera ID `"2"`, `"5"`, `"6"`).
+    public let physicalCameraID: String?
+    /// Optional 35 mm equivalent focal length in millimeters (e.g. `13`, `24`, `70`, `120`).
+    public let focalLengthEquivalentMm: Int?
 
-    public init(lens: PhoneCameraLens, displayLabel: String? = nil, zoomFactor: Double? = nil) {
+    public init(
+        lens: PhoneCameraLens,
+        displayLabel: String? = nil,
+        zoomFactor: Double? = nil,
+        physicalCameraID: String? = nil,
+        focalLengthEquivalentMm: Int? = nil
+    ) {
         self.lens = lens
         self.displayLabel = displayLabel ?? lens.shortLabel
         self.zoomFactor = zoomFactor ?? lens.defaultZoomFactor
+        self.physicalCameraID = physicalCameraID
+        self.focalLengthEquivalentMm = focalLengthEquivalentMm
+    }
+}
+
+/// Operating system family reported by a StageCam Camera Node (optional in protocol v1).
+public enum PhoneNodePlatform: String, Codable, Equatable, Hashable, Sendable {
+    case ios
+    case android
+    case unknown
+
+    public init(from decoder: any Decoder) throws {
+        let single = try decoder.singleValueContainer()
+        let raw = try single.decode(String.self).lowercased()
+        switch raw {
+        case "ios": self = .ios
+        case "android": self = .android
+        default: self = .unknown
+        }
+    }
+}
+
+/// Result of LAN 4-timestamp NTP / RecSync-style clock alignment (`nodeTime ≈ controllerTime + offsetMs`).
+public struct PhoneClockSyncEstimate: Equatable, Hashable, Sendable {
+    /// Estimated clock offset in milliseconds (`nodeClock - controllerClock`).
+    public let offsetMs: Double
+    /// Best (minimum) observed round-trip network delay in milliseconds, excluding node processing time.
+    public let roundTripMs: Int64
+    /// Symmetric upper bound on synchronization error (`roundTripMs / 2.0`).
+    public let uncertaintyMs: Double
+    /// Number of valid samples currently retained in the sliding window.
+    public let sampleCount: Int
+
+    public init(offsetMs: Double, roundTripMs: Int64, uncertaintyMs: Double, sampleCount: Int) {
+        self.offsetMs = offsetMs
+        self.roundTripMs = roundTripMs
+        self.uncertaintyMs = uncertaintyMs
+        self.sampleCount = sampleCount
+    }
+}
+
+/// Sliding-window minimum-RTT LAN clock offset estimator using NTP / RecSync-android 4-timestamp exchange:
+/// controller send `t1`, node receive `t2`, node transmit `t3`, controller receive `t4`.
+public struct PhoneClockSyncEstimator: Sendable {
+    public struct Sample: Equatable, Hashable, Sendable {
+        public let offsetMs: Double
+        public let roundTripMs: Int64
+    }
+
+    public let maxSamples: Int
+    private var samples: [Sample] = []
+
+    public init(maxSamples: Int = 8) {
+        self.maxSamples = max(1, maxSamples)
+    }
+
+    public mutating func reset() {
+        samples.removeAll(keepingCapacity: false)
+    }
+
+    /// Records one 4-timestamp exchange and returns the updated minimum-RTT estimate,
+    /// or `nil` if the timestamps are invalid or overflow signed 64-bit arithmetic.
+    @discardableResult
+    public mutating func recordExchange(
+        t1ControllerSendMs: Int64,
+        t2NodeReceiveMs: Int64,
+        t3NodeTransmitMs: Int64,
+        t4ControllerReceiveMs: Int64
+    ) -> PhoneClockSyncEstimate? {
+        guard t4ControllerReceiveMs >= t1ControllerSendMs,
+              t3NodeTransmitMs >= t2NodeReceiveMs
+        else { return nil }
+
+        let (totalElapsed, elapsedOverflow) = t4ControllerReceiveMs.subtractingReportingOverflow(t1ControllerSendMs)
+        let (nodeProcessing, processingOverflow) = t3NodeTransmitMs.subtractingReportingOverflow(t2NodeReceiveMs)
+        let (d1, d1Overflow) = t2NodeReceiveMs.subtractingReportingOverflow(t1ControllerSendMs)
+        let (d2, d2Overflow) = t3NodeTransmitMs.subtractingReportingOverflow(t4ControllerReceiveMs)
+        guard !elapsedOverflow, !processingOverflow, !d1Overflow, !d2Overflow,
+              totalElapsed >= 0, nodeProcessing >= 0
+        else { return nil }
+
+        let rtt = max(Int64(0), totalElapsed - nodeProcessing)
+        // Offset = ((t2 - t1) + (t3 - t4)) / 2  =>  nodeClock ≈ controllerClock + offset
+        let offset = (Double(d1) + Double(d2)) / 2.0
+        guard offset.isFinite else { return nil }
+
+        samples.append(Sample(offsetMs: offset, roundTripMs: rtt))
+        if samples.count > maxSamples {
+            samples.removeFirst(samples.count - maxSamples)
+        }
+        return currentEstimate
+    }
+
+    /// Best estimate chosen from the sample with minimum RTT (rejects asymmetric Wi-Fi jitter spikes).
+    public var currentEstimate: PhoneClockSyncEstimate? {
+        guard let best = samples.min(by: { $0.roundTripMs < $1.roundTripMs }) else { return nil }
+        return PhoneClockSyncEstimate(
+            offsetMs: best.offsetMs,
+            roundTripMs: best.roundTripMs,
+            uncertaintyMs: Double(best.roundTripMs) / 2.0,
+            sampleCount: samples.count
+        )
     }
 }
 
@@ -167,6 +283,16 @@ public struct PhoneCameraStatus: Codable, Equatable, Hashable, Sendable {
     public let audioRightDBFS: Double?
     public let isPreviewStreaming: Bool
     public let serverPort: UInt16
+    /// Optional platform identifier (`"ios"` / `"android"`). Omitted by legacy v1 nodes.
+    public let platform: PhoneNodePlatform?
+    /// Optional node-reported LAN clock offset (`nodeClock - controllerClock`) in milliseconds.
+    public let clockOffsetMs: Double?
+    /// Optional clock alignment uncertainty bound (`RTT / 2`) in milliseconds.
+    public let clockUncertaintyMs: Double?
+    /// Optional local recording container descriptor (e.g. `"mov"`, `"fmp4"`, `"mp4-segmented"`).
+    public let containerFormat: String?
+    /// Optional hardware video codec descriptor (e.g. `"hevc"`, `"h264"`).
+    public let videoCodec: String?
 
     public init(
         nodeID: UUID,
@@ -191,7 +317,12 @@ public struct PhoneCameraStatus: Codable, Equatable, Hashable, Sendable {
         audioLeftDBFS: Double? = nil,
         audioRightDBFS: Double? = nil,
         isPreviewStreaming: Bool = false,
-        serverPort: UInt16 = PhoneCameraProtocol.defaultPort
+        serverPort: UInt16 = PhoneCameraProtocol.defaultPort,
+        platform: PhoneNodePlatform? = nil,
+        clockOffsetMs: Double? = nil,
+        clockUncertaintyMs: Double? = nil,
+        containerFormat: String? = nil,
+        videoCodec: String? = nil
     ) {
         self.nodeID = nodeID
         self.deviceName = deviceName
@@ -216,6 +347,11 @@ public struct PhoneCameraStatus: Codable, Equatable, Hashable, Sendable {
         self.audioRightDBFS = audioRightDBFS
         self.isPreviewStreaming = isPreviewStreaming
         self.serverPort = serverPort
+        self.platform = platform
+        self.clockOffsetMs = clockOffsetMs
+        self.clockUncertaintyMs = clockUncertaintyMs
+        self.containerFormat = containerFormat
+        self.videoCodec = videoCodec
     }
 }
 
@@ -357,7 +493,7 @@ public enum PhoneCameraCommand: Codable, Equatable, Hashable, Sendable {
     }
 }
 
-/// iPhone Camera Node -> Controller events.
+/// Camera Node -> Controller events.
 public enum PhoneCameraEvent: Codable, Equatable, Hashable, Sendable {
     case welcome(protocolVersion: Int, status: PhoneCameraStatus)
     case status(PhoneCameraStatus)
@@ -369,7 +505,13 @@ public enum PhoneCameraEvent: Codable, Equatable, Hashable, Sendable {
         message: String?,
         status: PhoneCameraStatus?
     )
-    case pong(timestampMs: Int64)
+    /// Echoes the controller's `timestampMs` (`t1`) and optionally attaches node receive (`t2`) and
+    /// node transmit (`t3`) epoch millisecond timestamps for NTP / RecSync-style LAN clock alignment.
+    case pong(
+        timestampMs: Int64,
+        nodeReceiveTimestampMs: Int64? = nil,
+        nodeTransmitTimestampMs: Int64? = nil
+    )
     case error(code: String, message: String)
 
     private enum CodingKeys: String, CodingKey {
@@ -382,6 +524,8 @@ public enum PhoneCameraEvent: Codable, Equatable, Hashable, Sendable {
         case errorCode
         case message
         case timestampMs
+        case nodeReceiveTimestampMs
+        case nodeTransmitTimestampMs
         case code
     }
 
@@ -406,7 +550,11 @@ public enum PhoneCameraEvent: Codable, Equatable, Hashable, Sendable {
                 status: try c.decodeIfPresent(PhoneCameraStatus.self, forKey: .status)
             )
         case "pong":
-            self = .pong(timestampMs: try c.decode(Int64.self, forKey: .timestampMs))
+            self = .pong(
+                timestampMs: try c.decode(Int64.self, forKey: .timestampMs),
+                nodeReceiveTimestampMs: try c.decodeIfPresent(Int64.self, forKey: .nodeReceiveTimestampMs),
+                nodeTransmitTimestampMs: try c.decodeIfPresent(Int64.self, forKey: .nodeTransmitTimestampMs)
+            )
         case "error":
             self = .error(
                 code: try c.decode(String.self, forKey: .code),
@@ -439,9 +587,11 @@ public enum PhoneCameraEvent: Codable, Equatable, Hashable, Sendable {
             try c.encodeIfPresent(errorCode, forKey: .errorCode)
             try c.encodeIfPresent(message, forKey: .message)
             try c.encodeIfPresent(status, forKey: .status)
-        case let .pong(timestampMs):
+        case let .pong(timestampMs, nodeReceiveTimestampMs, nodeTransmitTimestampMs):
             try c.encode("pong", forKey: .type)
             try c.encode(timestampMs, forKey: .timestampMs)
+            try c.encodeIfPresent(nodeReceiveTimestampMs, forKey: .nodeReceiveTimestampMs)
+            try c.encodeIfPresent(nodeTransmitTimestampMs, forKey: .nodeTransmitTimestampMs)
         case let .error(code, message):
             try c.encode("error", forKey: .type)
             try c.encode(code, forKey: .code)

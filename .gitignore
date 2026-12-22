@@ -114,3 +114,11 @@ worktrees/
 .tokenade/
 .gitignore.tokenade-original
 .fastembed_cache/
+
+# Android Companion (Gradle / Android Studio local artifacts)
+AndroidCompanion/.gradle/
+AndroidCompanion/build/
+AndroidCompanion/app/build/
+AndroidCompanion/local.properties
+AndroidCompanion/*.iml
+AndroidCompanion/app/*.iml

@@ -197,9 +197,10 @@ public final class PhoneCameraAppleTransport: PhoneCameraTransport {
     private static func parseNode(from result: NWBrowser.Result) -> PhoneCameraDiscoveredNode? {
         guard case .service(let name, _, _, _) = result.endpoint else { return nil }
         var nodeID: UUID?
-        var modelName = "iPhone"
+        var modelName = "Camera Node"
         var port: UInt16?
         var displayName = name
+        var platform: PhoneNodePlatform?
         if case .bonjour(let txt) = result.metadata {
             if let idStr = txt["nodeID"] {
                 nodeID = UUID(uuidString: idStr)
@@ -213,6 +214,9 @@ public final class PhoneCameraAppleTransport: PhoneCameraTransport {
             if let friendly = txt["name"], !friendly.isEmpty {
                 displayName = friendly
             }
+            if let rawPlatform = txt["platform"]?.lowercased(), !rawPlatform.isEmpty {
+                platform = PhoneNodePlatform(rawValue: rawPlatform) ?? .unknown
+            }
         }
         return PhoneCameraDiscoveredNode(
             serviceName: name,
@@ -220,7 +224,8 @@ public final class PhoneCameraAppleTransport: PhoneCameraTransport {
             nodeID: nodeID,
             host: nil,
             port: port,
-            modelName: modelName
+            modelName: modelName,
+            platform: platform
         )
     }
 
