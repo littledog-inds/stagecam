@@ -74,9 +74,31 @@ public struct GroupRecordResult: Equatable, Sendable {
     }
 }
 
+/// Any camera session controller (DJI station, Insta360 `CE80` GPS Remote, iPhone camera node)
+/// that exposes an OpenCine `CameraSnapshot` and monotonic take tokens so it can participate
+/// safely in `GroupRecordCoordinator` Start All and confirmed Stop All plans.
+@MainActor
+public protocol GroupRecordableSession: CameraSessionController {
+    var multicamSessionID: CameraSessionID { get }
+    var isTestingCapabilities: Bool { get }
+    var connectionGeneration: UInt64 { get }
+    var recordingEpoch: UInt64 { get }
+    var admissionRevision: UInt64 { get }
+
+    func multicamSnapshot(at now: MonotonicInstant) -> CameraSnapshot
+}
+
+extension DJIStationSession: GroupRecordableSession {
+    public var multicamSessionID: CameraSessionID { adapter.id }
+
+    public func multicamSnapshot(at now: MonotonicInstant) -> CameraSnapshot {
+        adapter.current
+    }
+}
+
 /// Wraps `OpenCineMulticam`'s `RecordPlan.make(.eligibleSubset)` and `isCurrent(in:at:)` so group
 /// Start All and confirmed Stop All share OpenCine's admission/fingerprint rules while enforcing
-/// StageCam's hardware-verified capability gate and per-take stop-token binding.
+/// StageCam's hardware-verified capability gate and per-take stop-token binding across vendors.
 @MainActor
 public enum GroupRecordCoordinator {
     public struct EvaluationContext {
@@ -84,12 +106,12 @@ public enum GroupRecordCoordinator {
         public let snapshot: MulticamSnapshot
         public let orderedEntryIDs: [MonitorEntryID]
         public let unverifiedExclusions: [GroupExclusion]
-        public let sessionByCameraSessionID: [CameraSessionID: DJIStationSession]
-        public let sessionByEntryID: [MonitorEntryID: DJIStationSession]
+        public let sessionByCameraSessionID: [CameraSessionID: any GroupRecordableSession]
+        public let sessionByEntryID: [MonitorEntryID: any GroupRecordableSession]
     }
 
     public static func buildContext(
-        sessions: [DJIStationSession],
+        sessions: [any GroupRecordableSession],
         busyCameraIDs: Set<UUID> = [],
         now: MonotonicInstant = .now()
     ) -> EvaluationContext {
@@ -98,8 +120,8 @@ public enum GroupRecordCoordinator {
         var busyEntries: Set<MonitorEntryID> = []
         var orderedEntryIDs: [MonitorEntryID] = []
         var unverifiedExclusions: [GroupExclusion] = []
-        var byCameraSession: [CameraSessionID: DJIStationSession] = [:]
-        var byEntry: [MonitorEntryID: DJIStationSession] = [:]
+        var byCameraSession: [CameraSessionID: any GroupRecordableSession] = [:]
+        var byEntry: [MonitorEntryID: any GroupRecordableSession] = [:]
 
         for session in sessions {
             // Hard rule (docs/development.md): capabilities come only from hardware test evidence.
@@ -118,7 +140,7 @@ public enum GroupRecordCoordinator {
             }
 
             let entryID = MonitorEntryID(session.cameraID)
-            let sessionID = session.adapter.id
+            let sessionID = session.multicamSessionID
             let descriptor = MonitorEntryDescriptor(
                 id: entryID,
                 name: session.camera.nickname,
@@ -131,7 +153,7 @@ public enum GroupRecordCoordinator {
             byCameraSession[sessionID] = session
             byEntry[entryID] = session
 
-            snapshots.append(session.adapter.current)
+            snapshots.append(session.multicamSnapshot(at: now))
             if busyCameraIDs.contains(session.cameraID)
                 || session.isCommandInFlight
                 || session.isTestingCapabilities
@@ -157,6 +179,15 @@ public enum GroupRecordCoordinator {
         )
     }
 
+    /// Convenience overload preserving concrete `[DJIStationSession]` callers.
+    public static func buildContext(
+        sessions: [DJIStationSession],
+        busyCameraIDs: Set<UUID> = [],
+        now: MonotonicInstant = .now()
+    ) -> EvaluationContext {
+        buildContext(sessions: sessions as [any GroupRecordableSession], busyCameraIDs: busyCameraIDs, now: now)
+    }
+
     /// Evaluates an `.eligibleSubset` plan using OpenCine's `RecordPlan.make`.
     public static func makePlan(
         _ direction: RecordDirection,
@@ -174,7 +205,7 @@ public enum GroupRecordCoordinator {
     /// Evaluates a Start All plan and immediately dispatches explicit `startRecording()` concurrently
     /// to every eligible hardware-verified stopped camera. Never stops any rolling camera on failure.
     public static func startAll(
-        sessions: [DJIStationSession],
+        sessions: [any GroupRecordableSession],
         busyCameraIDs: Set<UUID> = [],
         now: MonotonicInstant = .now()
     ) async -> GroupRecordResult {
@@ -195,11 +226,20 @@ public enum GroupRecordCoordinator {
         return await execute(plan: plan, context: context, requiredTokens: startTokens)
     }
 
+    /// Convenience overload preserving concrete `[DJIStationSession]` callers.
+    public static func startAll(
+        sessions: [DJIStationSession],
+        busyCameraIDs: Set<UUID> = [],
+        now: MonotonicInstant = .now()
+    ) async -> GroupRecordResult {
+        await startAll(sessions: sessions as [any GroupRecordableSession], busyCameraIDs: busyCameraIDs, now: now)
+    }
+
     /// Builds a Stop All plan for confirmation UI without sending any command.
     /// Captures each target's `(connectionGeneration, recordingEpoch)` take token.
     /// Returns `nil` when no verified connected camera is confirmed recording.
     public static func prepareStopAll(
-        sessions: [DJIStationSession],
+        sessions: [any GroupRecordableSession],
         busyCameraIDs: Set<UUID> = [],
         now: MonotonicInstant = .now()
     ) -> PendingGroupStopPlan? {
@@ -229,12 +269,21 @@ public enum GroupRecordCoordinator {
         )
     }
 
+    /// Convenience overload preserving concrete `[DJIStationSession]` callers.
+    public static func prepareStopAll(
+        sessions: [DJIStationSession],
+        busyCameraIDs: Set<UUID> = [],
+        now: MonotonicInstant = .now()
+    ) -> PendingGroupStopPlan? {
+        prepareStopAll(sessions: sessions as [any GroupRecordableSession], busyCameraIDs: busyCameraIDs, now: now)
+    }
+
     /// Revalidates `pending.plan` via `RecordPlan.isCurrent(in:at:)` AND verifies every target's
     /// `(connectionGeneration, recordingEpoch)` take token before sending Stop.
     /// Returns `nil` (sending nothing) if cameras, links, or recording takes changed since prepare.
     public static func confirmStopAll(
         _ pending: PendingGroupStopPlan,
-        sessions: [DJIStationSession],
+        sessions: [any GroupRecordableSession],
         busyCameraIDs: Set<UUID> = [],
         now: MonotonicInstant = .now()
     ) async -> GroupRecordResult? {
@@ -254,6 +303,16 @@ public enum GroupRecordCoordinator {
             }
         }
         return await execute(plan: pending.plan, context: context, requiredTokens: pending.targetTokens)
+    }
+
+    /// Convenience overload preserving concrete `[DJIStationSession]` callers.
+    public static func confirmStopAll(
+        _ pending: PendingGroupStopPlan,
+        sessions: [DJIStationSession],
+        busyCameraIDs: Set<UUID> = [],
+        now: MonotonicInstant = .now()
+    ) async -> GroupRecordResult? {
+        await confirmStopAll(pending, sessions: sessions as [any GroupRecordableSession], busyCameraIDs: busyCameraIDs, now: now)
     }
 
     // MARK: - Private helpers
