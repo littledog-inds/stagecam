@@ -171,12 +171,27 @@ public enum FirmwareStatus: Equatable, Hashable, Sendable {
     }
 }
 
+/// Layout style for camera tiles on the Controls screen (distinct from the full-screen Woodstock video view).
+public enum ControlsLayoutStyle: String, CaseIterable, Hashable, Sendable {
+    case asymmetric
+    case list
+
+    public var label: String {
+        switch self {
+        case .asymmetric: "Asymmetric"
+        case .list: "List"
+        }
+    }
+}
+
 /// Operator preferences persisted inside `ShowKit` (no secrets).
 public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
     public var lowBatteryWarningPercent: Int
     public var lowBatteryCriticalPercent: Int
     public var lowBatteryHapticEnabled: Bool
     public var keepScreenAwake: Bool
+    /// Underlying persisted boolean for Controls Layout (`true` = Asymmetric, `false` = List).
+    /// Kept under the legacy key name for backward-compatible `show-kit.json` decoding.
     public var woodstockAsymmetricLayout: Bool
     public var showTitle: String
     /// Strictly opt-in (default `false`). When `false`, CoreLocation is never requested and zero
@@ -190,6 +205,15 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
     public var woodstockCornerRecTimerEnabled: Bool
     /// Device role override (`auto` = iPad Controller / iPhone Camera Node).
     public var deviceRoleOverride: DeviceRoleOverride
+    /// When enabled, reduces bright accent luminance and hides non-essential secondary badges in
+    /// `ControllerView` while any camera is confirmed rolling (default `false`).
+    public var auditoriumDimModeEnabled: Bool
+
+    /// Typed Controls screen layout style backed by `woodstockAsymmetricLayout` for backward compatibility.
+    public var controlsLayout: ControlsLayoutStyle {
+        get { woodstockAsymmetricLayout ? .asymmetric : .list }
+        set { woodstockAsymmetricLayout = (newValue == .asymmetric) }
+    }
 
     public init(
         lowBatteryWarningPercent: Int = 25,
@@ -201,7 +225,8 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
         locationTaggingEnabled: Bool = false,
         allowMixedFrameRates: Bool = false,
         woodstockCornerRecTimerEnabled: Bool = false,
-        deviceRoleOverride: DeviceRoleOverride = .auto
+        deviceRoleOverride: DeviceRoleOverride = .auto,
+        auditoriumDimModeEnabled: Bool = false
     ) {
         self.lowBatteryWarningPercent = lowBatteryWarningPercent
         self.lowBatteryCriticalPercent = lowBatteryCriticalPercent
@@ -213,6 +238,7 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
         self.allowMixedFrameRates = allowMixedFrameRates
         self.woodstockCornerRecTimerEnabled = woodstockCornerRecTimerEnabled
         self.deviceRoleOverride = deviceRoleOverride
+        self.auditoriumDimModeEnabled = auditoriumDimModeEnabled
         self.normalize()
     }
 
@@ -240,6 +266,7 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
         case allowMixedFrameRates
         case woodstockCornerRecTimerEnabled
         case deviceRoleOverride
+        case auditoriumDimModeEnabled
     }
 
     public init(from decoder: any Decoder) throws {
@@ -254,6 +281,7 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
         let mixedFPS = try c.decodeIfPresent(Bool.self, forKey: .allowMixedFrameRates) ?? false
         let cornerRecTimer = try c.decodeIfPresent(Bool.self, forKey: .woodstockCornerRecTimerEnabled) ?? false
         let roleOverride = try c.decodeIfPresent(DeviceRoleOverride.self, forKey: .deviceRoleOverride) ?? .auto
+        let dimMode = try c.decodeIfPresent(Bool.self, forKey: .auditoriumDimModeEnabled) ?? false
         self.init(
             lowBatteryWarningPercent: warn,
             lowBatteryCriticalPercent: crit,
@@ -264,7 +292,8 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
             locationTaggingEnabled: locTagging,
             allowMixedFrameRates: mixedFPS,
             woodstockCornerRecTimerEnabled: cornerRecTimer,
-            deviceRoleOverride: roleOverride
+            deviceRoleOverride: roleOverride,
+            auditoriumDimModeEnabled: dimMode
         )
     }
 }

@@ -397,6 +397,14 @@ public final class StageControllerStore {
             && allOrderedSessions.contains { $0.linkStatus.isConnected || $0.telemetry.recording.isConfirmedRecording }
     }
 
+    /// True when Auditorium Dim Mode is enabled and at least one camera is confirmed recording,
+    /// allowing the controller UI to dim bright accents and hide non-essential secondary badges
+    /// while preserving REC tally, battery warnings, and Stop safety.
+    public var isAuditoriumDimActive: Bool {
+        kit.preferences.auditoriumDimModeEnabled
+            && allOrderedSessions.contains { $0.telemetry.recording.isConfirmedRecording }
+    }
+
     /// Evaluates Start All and Stop All eligible camera counts in a single context pass, reading
     /// each session's observable `admissionRevision` so SwiftUI refreshes on mode/capability changes.
     public var groupEligibility: (startCount: Int, stopCount: Int) {
@@ -2303,15 +2311,40 @@ public final class StageControllerStore {
         return summary
     }
 
+    /// Validates a preset candidate without mutating store state or `lastError`.
+    public func validatePreset(_ preset: CameraPreset) -> String? {
+        let trimmed = Self.sanitizedPresetName(preset.name)
+        guard !trimmed.isEmpty else {
+            return "Preset name cannot be empty."
+        }
+        guard trimmed.count <= 60 else {
+            return "Preset name must be 60 characters or fewer."
+        }
+        let normalizedKey = trimmed.lowercased()
+        if kit.presets.contains(where: {
+            $0.id != preset.id
+                && Self.sanitizedPresetName($0.name).lowercased() == normalizedKey
+        }) {
+            return "A preset named \"\(trimmed)\" already exists."
+        }
+        return nil
+    }
+
+    private static func sanitizedPresetName(_ name: String) -> String {
+        name
+            .components(separatedBy: .newlines)
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     @discardableResult
     public func savePreset(_ preset: CameraPreset) -> Bool {
-        let trimmed = preset.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            lastError = "Preset name cannot be empty."
+        if let validationError = validatePreset(preset) {
+            lastError = validationError
             return false
         }
         var updated = preset
-        updated.name = trimmed
+        updated.name = Self.sanitizedPresetName(preset.name)
         let previous = kit.presets
         if let idx = kit.presets.firstIndex(where: { $0.id == updated.id }) {
             kit.presets[idx] = updated
@@ -2328,6 +2361,10 @@ public final class StageControllerStore {
 
     @discardableResult
     public func deletePreset(_ id: UUID) -> Bool {
+        guard kit.presets.contains(where: { $0.id == id }) else {
+            lastError = "Preset not found."
+            return false
+        }
         guard kit.presets.count > 1 else {
             lastError = "Keep at least one camera preset."
             return false

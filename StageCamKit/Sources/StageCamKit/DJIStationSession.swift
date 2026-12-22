@@ -1052,11 +1052,6 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             return false
         }
 
-        // Reserve the session across both format and color writes so Start All, concurrent presets,
-        // and preview recovery cannot interleave mid-change.
-        isCommandInFlight = true
-
-        let startedAt = now()
         let resolution: VideoResolution = switch preset.resolution {
         case .p1080: .p1080
         case .p4K: .p4K
@@ -1068,6 +1063,23 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         case .dLogM: .dLogM
         case .hdr: .hdr
         }
+
+        let profile = resolvedModel.captureProfile ?? DJICaptureCapabilityProfile.make(for: resolvedModel)
+        let supportedColors = CamCapColorMode.wheel(
+            available: controlPort.rawStatus.availableColorModes,
+            order: profile.labels.colorModes ?? []
+        )
+        if !supportedColors.isEmpty && !supportedColors.contains(color) {
+            lastError = "\(camera.nickname) (\(resolvedModel.name)) does not support \(preset.colorMode.label)."
+            appendLog(command: "applyPreset", stage: "unsupported-color", startedAt: now(), detail: preset.summary)
+            return false
+        }
+
+        // Reserve the session across both format and color writes so Start All, concurrent presets,
+        // and preview recovery cannot interleave mid-change.
+        isCommandInFlight = true
+
+        let startedAt = now()
 
         let formatFrame = Commands.setVideoFormat(
             resolution: resolution,
