@@ -45,8 +45,15 @@ struct AboutInfoTests {
                 "OpenCineDJI",
                 "OpenCineDJIApple",
                 "OpenCineMotion",
+                "Insta360Protocol",
+                "Insta360Apple",
+                "CKcp",
             ])
         )
+        let ckcp = info.thirdPartyNotices.first { $0.id == "ckcp" }
+        #expect(ckcp != nil)
+        #expect(ckcp?.license == "MIT License")
+        #expect(ckcp?.licenseText.contains("Lin Wei") == true)
         #expect(info.safetyGuarantees.count == 4)
         #expect(info.trademarkNotice.contains("independent open-source project"))
     }

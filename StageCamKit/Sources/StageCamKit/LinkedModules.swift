@@ -1,3 +1,5 @@
+import Insta360Apple
+import Insta360Protocol
 import OpenCineCore
 import OpenCineDJI
 import OpenCineMulticam
@@ -46,6 +48,26 @@ public enum LinkedModules {
             ok: service.count == 36 && BleConstants.isDjiCompanyId(0x08AA)
         ))
 
+        let lunaService = LunaProtocol.bluetoothServiceUUID
+        let lunaPort = LunaProtocol.defaultPort
+        let keepAliveSeconds = LunaProtocol.stationKeepAliveInterval.components.seconds
+        modules.append(LinkedModule(
+            name: "Insta360Protocol",
+            evidence: "Luna BLE \(lunaService.prefix(8)) TCP \(lunaPort) keepalive \(keepAliveSeconds)s",
+            ok: lunaService.contains("BE80")
+                && lunaPort == 6666
+                && LunaProtocol.stationKeepAliveInterval == .seconds(30)
+                && LunaModel.supported.contains(.ultra)
+                && LunaModel.supported.contains(.pro)
+        ))
+
+        let lunaBackendType = String(describing: LunaCameraBackend.self)
+        modules.append(LinkedModule(
+            name: "Insta360Apple",
+            evidence: "\(lunaBackendType) available",
+            ok: lunaBackendType == "LunaCameraBackend"
+        ))
+
         #if os(iOS)
         let hostType = String(describing: DjiAppleTransportHost.self)
         modules.append(LinkedModule(
@@ -61,7 +83,13 @@ public enum LinkedModules {
     /// Modules that must be linked on the current platform. On iOS that includes the DJI
     /// transport; on macOS it is excluded by `Package.swift`, so it is not required there.
     public static var requiredNames: [String] {
-        var names = ["OpenCineCore", "OpenCineMulticam", "OpenCineDJI"]
+        var names = [
+            "OpenCineCore",
+            "OpenCineMulticam",
+            "OpenCineDJI",
+            "Insta360Protocol",
+            "Insta360Apple",
+        ]
         #if os(iOS)
         names.append("OpenCineDJIApple")
         #endif

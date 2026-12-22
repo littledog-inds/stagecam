@@ -1357,6 +1357,8 @@ private struct CameraBrandBadge: View {
             return .pocketGimbal
         case .insta360GPSRemote, .insta360Bluetooth:
             return .spherical360
+        case .insta360Luna:
+            return .pocketGimbal
         case .iPhoneCamera:
             return .phone
         }
@@ -1366,7 +1368,7 @@ private struct CameraBrandBadge: View {
         let (label, tint): (String, Color) = switch family {
         case .djiStation, .djiBluetooth:
             ("DJI", .cyan)
-        case .insta360GPSRemote, .insta360Bluetooth:
+        case .insta360GPSRemote, .insta360Bluetooth, .insta360Luna:
             ("360", .yellow)
         case .iPhoneCamera:
             ("iOS", .mint)

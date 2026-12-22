@@ -2,10 +2,14 @@ import Foundation
 import Observation
 import OpenCineCore
 
-/// Platform-neutral Insta360 GO 3S (and compatible GPS Remote models) session speaking the `CE80`
-/// BLE peripheral protocol behind `CameraSessionController` and `GroupRecordableSession`.
+/// Platform-neutral Insta360 GO 3S and model-qualified X-series (`X3`, `X4`, `X5`, `X6`) session
+/// speaking the `CE80` BLE peripheral protocol behind `CameraSessionController` and
+/// `GroupRecordableSession`.
 ///
 /// Hard safety guarantees:
+/// - **Model qualification:** Only explicitly qualified `CE80` models (`GO 3S`, `X3`, `X4`, `X5`,
+///   `X6`) may connect or transmit `CE82` triggers. Model qualification never replaces per-unit
+///   3-second hardware verification.
 /// - **Toggle protection:** `CE80` shutter is a toggle trigger, never an idempotent start/stop.
 ///   `startRecording()` refuses cleanly (`.notSent`) unless `telemetry.recording == .stopped`.
 ///   `stopRecording()` refuses cleanly (`.notSent`) unless `telemetry.recording.isConfirmedRecording`.
@@ -69,6 +73,19 @@ public final class Insta360GPSRemoteSession: GroupRecordableSession, Identifiabl
     public private(set) var recordingEpoch: UInt64 = 0
     /// Monotonic token bumped whenever group-admission-relevant state changes.
     public private(set) var admissionRevision: UInt64 = 0
+
+    /// Model-qualified `CE80` profile resolved from `camera.modelName` and `camera.bleAdvertisedName`,
+    /// or `nil` when the camera model is unqualified or contradictory.
+    public var qualifiedModel: Insta360CE80Model? {
+        Insta360CE80Model.identify(modelName: camera.modelName, advertisedName: camera.bleAdvertisedName)
+    }
+
+    /// `true` when this camera belongs to a model-qualified `CE80` line (`GO 3S`, `X3`, `X4`, `X5`, `X6`).
+    /// Note: model qualification NEVER grants `camera.isHardwareVerified`; each unit must still
+    /// pass its own independent 3-second hardware capability test.
+    public var isModelQualified: Bool {
+        qualifiedModel != nil
+    }
 
     @ObservationIgnored private let transport: any Insta360BLEPeripheralTransport
     @ObservationIgnored private let onCameraUpdated: @MainActor (KitCamera) -> Void
@@ -140,8 +157,9 @@ public final class Insta360GPSRemoteSession: GroupRecordableSession, Identifiabl
     /// Updates editable camera metadata without resetting an active BLE link.
     public func applyMetadataUpdate(_ updated: KitCamera) {
         let verifiedChanged = camera.isHardwareVerified != updated.isHardwareVerified
+        let oldQualified = qualifiedModel
         camera = updated
-        if verifiedChanged {
+        if verifiedChanged || oldQualified != qualifiedModel {
             admissionRevision &+= 1
         }
     }
@@ -151,6 +169,19 @@ public final class Insta360GPSRemoteSession: GroupRecordableSession, Identifiabl
     /// `.connected` once the camera subscribes to `CE82`. Recording state remains `.unknown` until
     /// confirmed by an inbound `CE81` status packet.
     public func connect(explicitHost: String? = nil) async {
+        guard let model = qualifiedModel else {
+            let reason = "Model '\(camera.modelName)' is not qualified for Insta360 CE80 GPS Remote control."
+            if linkStatus != .disconnected {
+                disconnect()
+            } else {
+                admissionRevision &+= 1
+            }
+            lastError = reason
+            commandStatusMessage = reason
+            log("connect refused: unqualified modelName=\(camera.modelName)")
+            return
+        }
+
         // Tear down any prior advertising/subscription cleanly on repeated connect calls so the
         // peripheral transport re-publishes CE80 and receives a fresh subscription callback.
         if isSessionActive || transport.isAdvertising {
@@ -180,10 +211,10 @@ public final class Insta360GPSRemoteSession: GroupRecordableSession, Identifiabl
         cameraMode = .unknown
         telemetry = CameraTelemetry(recording: .unknown)
         linkMetrics = .offline
-        linkStatus = .connecting(phase: "Advertising Insta360 GPS Remote (CE80)…")
+        linkStatus = .connecting(phase: "Advertising Insta360 GPS Remote (CE80) for \(model.displayName)…")
         admissionRevision &+= 1
 
-        log("connect start advertising CE80 remoteName=\(Insta360CE80Protocol.advertisedRemoteName)")
+        log("connect start advertising CE80 model=\(model.rawValue) remoteName=\(Insta360CE80Protocol.advertisedRemoteName)")
         transport.startAdvertising(remoteName: Insta360CE80Protocol.advertisedRemoteName)
 
         // Start staleness & link-metrics monitor loop if advertising didn't immediately fail.
@@ -238,15 +269,18 @@ public final class Insta360GPSRemoteSession: GroupRecordableSession, Identifiabl
         await submitShutterToggle(targetRecording: false)
     }
 
-    /// Sends a `CE82` mode-cycle button press ONLY when confirmed `.stopped`.
+    /// Sends a `CE82` mode-cycle button press ONLY when model-qualified and confirmed `.stopped`.
     @discardableResult
     public func cycleMode() async -> CameraCommandOutcome {
         let startedAt = now()
         guard !Task.isCancelled else {
             return .notSent("Command cancelled before transmission.")
         }
+        guard isModelQualified else {
+            return .notSent("Model '\(camera.modelName)' is not qualified for Insta360 CE80 control.")
+        }
         evaluateStaleness(at: startedAt)
-        guard !isCommandInFlight else {
+        guard !isCommandInFlight, !isTestingCapabilities else {
             return .notSent("Another command is already in flight.")
         }
         guard linkStatus.isConnected, let centralID = connectedCentralID else {
@@ -273,11 +307,41 @@ public final class Insta360GPSRemoteSession: GroupRecordableSession, Identifiabl
         return .acceptedUnconfirmed
     }
 
+    /// Sends a `CE82` short power/screen toggle (`01 00 00`) for display wake/sleep without
+    /// altering recording state. Refuses cleanly when unqualified, disconnected, or busy.
+    @discardableResult
+    public func toggleScreen() async -> CameraCommandOutcome {
+        let startedAt = now()
+        guard !Task.isCancelled else {
+            return .notSent("Command cancelled before transmission.")
+        }
+        guard let model = qualifiedModel, model.supportsScreenToggle else {
+            return .notSent("Model '\(camera.modelName)' is not qualified for Insta360 CE80 screen toggle.")
+        }
+        guard !isCommandInFlight, !isTestingCapabilities else {
+            return .notSent("Another command is already in flight.")
+        }
+        guard linkStatus.isConnected, let centralID = connectedCentralID else {
+            return .notSent("Camera is not connected.")
+        }
+
+        let sentSeq = buttonSequence.value
+        let packet = Insta360CE80Protocol.screenTogglePacket(sequence: sentSeq)
+        guard transport.sendNotification(packet, to: centralID) else {
+            appendLog(command: "toggleScreen", stage: "notSent", startedAt: startedAt, detail: "BLE transmit busy")
+            return .notSent("Bluetooth peripheral transmit queue busy.")
+        }
+        buttonSequence.didSend()
+        appendLog(command: "toggleScreen", stage: "sent", startedAt: startedAt, detail: String(format: "seq=0x%02X", sentSeq))
+        return .acceptedUnconfirmed
+    }
+
     /// Transmits an optional opt-in `CE82` GPS location frame (`0x83`) when `isGPSInjectionEnabled`
-    /// is explicitly `true` and a camera is connected. Never logs coordinates.
+    /// is explicitly `true`, the model is qualified, and a camera is connected. Never logs coordinates.
     @discardableResult
     public func sendGPSFix(_ sample: LocationSample) -> Bool {
         guard isGPSInjectionEnabled else { return false }
+        guard let model = qualifiedModel, model.supportsGPSInjection else { return false }
         guard linkStatus.isConnected, let centralID = connectedCentralID else { return false }
         guard let packet = Insta360CE80Protocol.gpsLocationPacket(
             sample: sample,
@@ -296,6 +360,10 @@ public final class Insta360GPSRemoteSession: GroupRecordableSession, Identifiabl
     @discardableResult
     public func runCapabilityTest() async -> Bool {
         evaluateStaleness(at: now())
+        guard let model = qualifiedModel else {
+            lastError = "Model '\(camera.modelName)' is not qualified for Insta360 CE80 hardware verification."
+            return false
+        }
         guard linkStatus.isConnected else {
             lastError = "Connect \(camera.nickname) before running the 3 s test."
             return false
@@ -372,7 +440,7 @@ public final class Insta360GPSRemoteSession: GroupRecordableSession, Identifiabl
             if let verifiedID = discoveredCameraIdentifier,
                Insta360CE80Protocol.cameraIdentifierString(from: camera.bleAdvertisedName ?? "") == nil
             {
-                camera.bleAdvertisedName = "\(camera.modelName) \(verifiedID)"
+                camera.bleAdvertisedName = "\(model.shortAdvertisedPrefix) \(verifiedID)"
             }
             lastError = nil
         } else if Self.isUncertainOutcome(startOutcome) || (startConfirmed && Self.isUncertainOutcome(stopOutcome)) {
@@ -440,25 +508,29 @@ public final class Insta360GPSRemoteSession: GroupRecordableSession, Identifiabl
 
         var caps = CapabilitySnapshot()
         caps.revision = CapabilityRevision(admissionRevision)
-        let recordingAvailability: Availability
-        if isCommandInFlight || isTestingCapabilities {
-            recordingAvailability = .unavailable(.busy)
-        } else if cameraMode == .photo {
-            recordingAvailability = .unavailable(.mode)
+        if !isModelQualified {
+            caps.unsupported.insert(.recording)
         } else {
-            recordingAvailability = .available
-        }
-        caps.descriptors[.recording] = SettingDescriptor(
-            .recording,
-            access: .readWrite,
-            domain: nil,
-            availability: recordingAvailability,
-            semantics: SettingSemantics(
-                implementation: .emulated,
-                confirmation: .readback,
-                qualification: camera.isHardwareVerified ? .qualified : .unqualified
+            let recordingAvailability: Availability
+            if isCommandInFlight || isTestingCapabilities {
+                recordingAvailability = .unavailable(.busy)
+            } else if cameraMode == .photo {
+                recordingAvailability = .unavailable(.mode)
+            } else {
+                recordingAvailability = .available
+            }
+            caps.descriptors[.recording] = SettingDescriptor(
+                .recording,
+                access: .readWrite,
+                domain: nil,
+                availability: recordingAvailability,
+                semantics: SettingSemantics(
+                    implementation: .emulated,
+                    confirmation: .readback,
+                    qualification: camera.isHardwareVerified ? .qualified : .unqualified
+                )
             )
-        )
+        }
         snapshot.capabilities = caps
 
         if cameraMode != .unknown {
@@ -514,6 +586,13 @@ public final class Insta360GPSRemoteSession: GroupRecordableSession, Identifiabl
         guard !Task.isCancelled else {
             appendLog(command: label, stage: "notSent", startedAt: startedAt, detail: "cancelled before transmit")
             return .notSent("Command cancelled before transmission.")
+        }
+
+        guard isModelQualified else {
+            let reason = "Model '\(camera.modelName)' is not qualified for Insta360 CE80 control."
+            appendLog(command: label, stage: "notSent", startedAt: startedAt, detail: reason)
+            commandStatusMessage = reason
+            return .notSent(reason)
         }
 
         // Always enforce freshness right before evaluating shutter admission.
