@@ -51,6 +51,130 @@ public struct LocationSample: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+/// Operator cue category tapped live during a take on the EVS-style Typed Cue Pad.
+public enum ShowCueType: String, Codable, CaseIterable, Equatable, Hashable, Identifiable, Sendable {
+    case mark
+    case highlight
+    case sloMo
+    case segment
+    case badTake
+
+    public var id: String { rawValue }
+
+    /// Full operator-facing title.
+    public var displayName: String {
+        switch self {
+        case .mark: "Mark"
+        case .highlight: "Highlight"
+        case .sloMo: "Slo-Mo"
+        case .segment: "Song / Segment"
+        case .badTake: "Mistake / Bad Take"
+        }
+    }
+
+    /// Compact button label for dark-auditorium cue pads.
+    public var shortLabel: String {
+        switch self {
+        case .mark: "Mark"
+        case .highlight: "Highlight"
+        case .sloMo: "Slo-Mo"
+        case .segment: "Segment"
+        case .badTake: "Bad Take"
+        }
+    }
+
+    /// Default numbered label prefix when the operator taps one-touch cues without custom text.
+    public var defaultLabelPrefix: String {
+        switch self {
+        case .mark: "Cue"
+        case .highlight: "Highlight"
+        case .sloMo: "Slo-Mo"
+        case .segment: "Segment"
+        case .badTake: "Bad Take"
+        }
+    }
+
+    /// SF Symbol icon name for cue pad buttons.
+    public var systemImage: String {
+        switch self {
+        case .mark: "bookmark.fill"
+        case .highlight: "star.fill"
+        case .sloMo: "slowmo"
+        case .segment: "music.note.list"
+        case .badTake: "exclamationmark.triangle.fill"
+        }
+    }
+
+    /// Automatic pre-/post-roll clip window for ranged cue types (`nil` for point cues).
+    public var defaultWindow: ShowCueRangeWindow? {
+        switch self {
+        case .highlight:
+            ShowCueRangeWindow(preRollSeconds: 10, postRollSeconds: 5)
+        case .sloMo:
+            ShowCueRangeWindow(preRollSeconds: 5, postRollSeconds: 5)
+        case .mark, .segment, .badTake:
+            nil
+        }
+    }
+
+    /// Final Cut Pro FCPXML `<keyword value="..."/>` tag name for ranged cues.
+    public var fcpxmlKeywordValue: String {
+        switch self {
+        case .mark: "Cue"
+        case .highlight: "Highlight"
+        case .sloMo: "Slo-Mo"
+        case .segment: "Segment"
+        case .badTake: "Bad Take"
+        }
+    }
+}
+
+/// Pre-/post-roll window around a live cue tap, clamped cleanly to take start (`>= 0`).
+public struct ShowCueRangeWindow: Codable, Equatable, Hashable, Sendable {
+    public let preRollSeconds: Double
+    public let postRollSeconds: Double
+
+    public init(preRollSeconds: Double, postRollSeconds: Double) {
+        self.preRollSeconds = max(0, preRollSeconds.isFinite ? preRollSeconds : 0)
+        self.postRollSeconds = max(0, postRollSeconds.isFinite ? postRollSeconds : 0)
+    }
+
+    /// Computes `[start, end]` offsets in seconds from take start, clamping `start >= 0`.
+    public func clampedRange(around elapsedSeconds: Double) -> (start: Double, end: Double) {
+        let safeElapsed = max(0, elapsedSeconds.isFinite ? elapsedSeconds : 0)
+        let start = max(0, safeElapsed - preRollSeconds)
+        let end = max(start, safeElapsed + postRollSeconds)
+        return (start, end)
+    }
+
+    /// Compact range label such as `-10/+5s`.
+    public var compactBadge: String {
+        "-\(Self.formatSeconds(preRollSeconds))/+\(Self.formatSeconds(postRollSeconds))s"
+    }
+
+    private static func formatSeconds(_ value: Double) -> String {
+        let rounded = value.rounded()
+        if abs(value - rounded) < 0.05 {
+            return String(Int(rounded))
+        }
+        return String(format: "%.1f", value)
+    }
+}
+
+/// Result of dropping a live cue marker, distinguishing durable sidecar saves from in-memory-only
+/// cues when disk persistence fails so Controls and Woodstock HUD can warn the operator immediately.
+public struct ShowCueAddResult: Equatable, Sendable {
+    public let marker: ShowCueMarker
+    public let persisted: Bool
+    public let errorMessage: String?
+
+    public init(marker: ShowCueMarker, persisted: Bool, errorMessage: String? = nil) {
+        self.marker = marker
+        self.persisted = persisted
+        self.errorMessage = errorMessage
+    }
+}
+
 /// Live cue/chapter marker tapped by the operator during a take.
 public struct ShowCueMarker: Codable, Equatable, Hashable, Identifiable, Sendable {
     public var id: UUID
@@ -58,19 +182,116 @@ public struct ShowCueMarker: Codable, Equatable, Hashable, Identifiable, Sendabl
     public var elapsedSeconds: Double
     public var label: String
     public var note: String?
+    /// Optional cue category (`nil` in legacy `show-take.json` files, treated as `.mark`).
+    public var cueType: ShowCueType?
+    /// Optional ranged clip start offset in seconds from take start (clamped `>= 0`).
+    public var rangeStartOffsetSeconds: Double?
+    /// Optional ranged clip end offset in seconds from take start (`>= rangeStartOffsetSeconds`).
+    public var rangeEndOffsetSeconds: Double?
 
     public init(
         id: UUID = UUID(),
         timestampUTC: Date,
         elapsedSeconds: Double,
         label: String,
-        note: String? = nil
+        note: String? = nil,
+        cueType: ShowCueType? = nil,
+        rangeStartOffsetSeconds: Double? = nil,
+        rangeEndOffsetSeconds: Double? = nil
     ) {
         self.id = id
         self.timestampUTC = timestampUTC
         self.elapsedSeconds = max(0, elapsedSeconds.isFinite ? elapsedSeconds : 0)
         self.label = label
         self.note = note
+        self.cueType = cueType
+        let sanitizedStart = rangeStartOffsetSeconds.flatMap { $0.isFinite ? max(0, $0) : nil }
+        let sanitizedEnd = rangeEndOffsetSeconds.flatMap { $0.isFinite ? max(0, $0) : nil }
+        if let start = sanitizedStart, let end = sanitizedEnd {
+            self.rangeStartOffsetSeconds = start
+            self.rangeEndOffsetSeconds = max(start, end)
+        } else {
+            self.rangeStartOffsetSeconds = sanitizedStart
+            self.rangeEndOffsetSeconds = sanitizedEnd
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, timestampUTC, elapsedSeconds, label, note
+        case cueType, rangeStartOffsetSeconds, rangeEndOffsetSeconds
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try c.decode(UUID.self, forKey: .id)
+        let timestampUTC = try c.decode(Date.self, forKey: .timestampUTC)
+        let elapsedSeconds = try c.decode(Double.self, forKey: .elapsedSeconds)
+        let label = try c.decode(String.self, forKey: .label)
+        let note = try c.decodeIfPresent(String.self, forKey: .note)
+        // Forward-compatible decoding: unknown future cueType raw strings fall back cleanly to nil.
+        let rawCueType = try c.decodeIfPresent(String.self, forKey: .cueType)
+        let cueType = rawCueType.flatMap(ShowCueType.init(rawValue:))
+        let rangeStart = try c.decodeIfPresent(Double.self, forKey: .rangeStartOffsetSeconds)
+        let rangeEnd = try c.decodeIfPresent(Double.self, forKey: .rangeEndOffsetSeconds)
+        self.init(
+            id: id,
+            timestampUTC: timestampUTC,
+            elapsedSeconds: elapsedSeconds,
+            label: label,
+            note: note,
+            cueType: cueType,
+            rangeStartOffsetSeconds: rangeStart,
+            rangeEndOffsetSeconds: rangeEnd
+        )
+    }
+
+    /// Creates a typed cue marker, automatically applying and clamping its range window when applicable.
+    public static func makeTyped(
+        id: UUID = UUID(),
+        type: ShowCueType,
+        timestampUTC: Date,
+        elapsedSeconds: Double,
+        label: String,
+        note: String? = nil,
+        window: ShowCueRangeWindow? = nil
+    ) -> ShowCueMarker {
+        let effectiveWindow = window ?? type.defaultWindow
+        let range = effectiveWindow?.clampedRange(around: elapsedSeconds)
+        return ShowCueMarker(
+            id: id,
+            timestampUTC: timestampUTC,
+            elapsedSeconds: elapsedSeconds,
+            label: label,
+            note: note,
+            cueType: type,
+            rangeStartOffsetSeconds: range?.start,
+            rangeEndOffsetSeconds: range?.end
+        )
+    }
+
+    /// Resolved cue type, defaulting legacy markers without `cueType` to `.mark`.
+    public var effectiveCueType: ShowCueType {
+        cueType ?? .mark
+    }
+
+    /// True when both start and end range offsets are present.
+    public var hasRange: Bool {
+        rangeStartOffsetSeconds != nil && rangeEndOffsetSeconds != nil
+    }
+
+    /// Formatted `MM:SS–MM:SS` clip range if ranged, or `MM:SS` tap timecode otherwise.
+    public var formattedTimeSummary: String {
+        if let start = rangeStartOffsetSeconds, let end = rangeEndOffsetSeconds {
+            return "\(Self.formatClock(start))–\(Self.formatClock(end))"
+        }
+        return Self.formatClock(elapsedSeconds)
+    }
+
+    private static func formatClock(_ seconds: Double) -> String {
+        let clamped = max(0, Int(seconds.rounded(.down)))
+        let mins = clamped / 60
+        let secs = clamped % 60
+        return String(format: "%02d:%02d", mins, secs)
     }
 }
 
@@ -270,6 +491,38 @@ public struct ShowTakeSidecar: Codable, Equatable, Identifiable, Sendable {
         let shortID = id.uuidString.prefix(8).lowercased()
         return "\(stamp)_\(shortID)"
     }
+
+    /// Minimum frame rate considered high-speed / slow-motion retime capable (covers 48/50/59.94/60/100/120/240 fps).
+    public static let sloMoMinimumFrameRate: Double = 47.9
+
+    /// Identifies cameras in a take recording at a harmonic / high slow-motion frame rate (e.g. 60 or 120 fps)
+    /// so `Slo-Mo` cues flag the intended retime angle(s) for post-production.
+    public static func sloMoCandidateCameras(in cameras: [TakeCameraRecord]) -> [TakeCameraRecord] {
+        let validRates = cameras.compactMap { cam -> (TakeCameraRecord, Double)? in
+            guard let fps = cam.frameRate, fps.isFinite, fps > 0, fps < 1000 else { return nil }
+            return (cam, fps)
+        }
+        guard !validRates.isEmpty else { return [] }
+        let minFPS = validRates.map(\.1).min() ?? 0
+        let highSpeed = validRates.filter { $0.1 >= sloMoMinimumFrameRate }
+        guard !highSpeed.isEmpty else { return [] }
+        // If cameras run at mixed rates (e.g., 30p base + 60p/120p slo-mo, or 60p + 120p),
+        // prefer the elevated high-speed angle(s) above the base frame rate.
+        let elevated = highSpeed.filter { $0.1 > minFPS + 0.5 }
+        return (elevated.isEmpty ? highSpeed : elevated).map(\.0)
+    }
+
+    /// Human-readable summary of slow-motion candidate cameras (e.g. `Close-up — Action 6 (120 fps)`).
+    public static func sloMoCandidateSummary(in cameras: [TakeCameraRecord]) -> String? {
+        let candidates = sloMoCandidateCameras(in: cameras)
+        guard !candidates.isEmpty else { return nil }
+        return candidates.map { cam in
+            if let fps = cam.frameRate {
+                return "\(cam.angleDisplayName) (\(FrameRateAudit.formatFPS(fps)))"
+            }
+            return cam.angleDisplayName
+        }.joined(separator: ", ")
+    }
 }
 
 /// Pure GPX 1.1 exporter for DJI Mimo Data Import, Telemetry Overlay, and archival GPS logs.
@@ -354,13 +607,30 @@ public enum GPXTrackExporter {
 }
 
 /// Pure Final Cut Pro FCPXML v1.11 exporter carrying camera angles, firmware/model notes,
-/// UTC start timestamps, and live tapped cue markers at exact rational frame positions.
+/// UTC start timestamps, color-coded typed cue markers, and ranged Highlight / Slo-Mo keywords
+/// at exact rational frame positions.
 public enum FCPXMLTakeExporter {
+    /// Upper bound on seconds converted to integer frames (~115 days), preventing `Int` traps
+    /// if malformed JSON carries absurd finite values like `1e20`.
+    private static let maxExportSeconds: Double = 10_000_000
+
     public static func render(_ take: ShowTakeSidecar, fps: Int = 30) -> String {
-        let safeFPS = max(1, fps)
+        let safeFPS = min(max(1, fps), 1000)
         let frameDuration = "1/\(safeFPS)s"
-        let maxMarkerEnd = take.markers.map { $0.elapsedSeconds + (1.0 / Double(safeFPS)) }.max() ?? 0
-        let spanSec = max(take.durationSeconds ?? 0, maxMarkerEnd)
+        let oneFrameSec = 1.0 / Double(safeFPS)
+        let maxMarkerEnd = take.markers.map { marker -> Double in
+            let safeElapsed = clampSeconds(marker.elapsedSeconds)
+            let pointEnd = safeElapsed + oneFrameSec
+            if take.stoppedAtUTC == nil, let rangeEnd = marker.rangeEndOffsetSeconds {
+                return max(pointEnd, clampSeconds(rangeEnd))
+            }
+            if let rangeStart = marker.rangeStartOffsetSeconds {
+                return max(pointEnd, clampSeconds(rangeStart) + oneFrameSec)
+            }
+            return pointEnd
+        }.max() ?? 0
+        let safeTakeDuration = take.durationSeconds.map(clampSeconds)
+        let spanSec = clampSeconds(max(safeTakeDuration ?? 0, maxMarkerEnd))
         let durationSec = max(1, Int(spanSec.rounded(.up)))
         let totalFrames = durationSec * safeFPS
         let iso = ISO8601DateFormatter()
@@ -381,12 +651,58 @@ public enum FCPXMLTakeExporter {
             #"            <gap name="Show Take Spine" offset="0s" duration="\#(totalFrames)/\#(safeFPS)s" start="0s">"#,
         ]
 
-        // Emit live tapped cue markers as FCPXML markers on the take spine.
-        for marker in take.markers {
-            let startFrame = max(0, Int((marker.elapsedSeconds * Double(safeFPS)).rounded()))
-            let noteAttr = marker.note.map { #" note="\#(xmlEscape($0))""# } ?? ""
+        // Emit live tapped cue markers as FCPXML markers / chapter-markers on the take spine.
+        // Color-coding in Final Cut Pro:
+        // - Standard blue `<marker>`: Mark / Highlight tap / Slo-Mo tap
+        // - Orange `<chapter-marker>`: Song / Segment boundary
+        // - Red `<marker completed="0">`: Mistake / Bad Take to-do fix marker
+        // For stopped takes, floor to the last complete recorded frame (with a tiny epsilon for
+        // exact binary-float frame boundaries like 60.2 * 30 == 1805.9999999999998 -> 1806).
+        let recordedFrameLimit: Int
+        if let actualDuration = safeTakeDuration {
+            let flooredFrames = Int(((actualDuration * Double(safeFPS)) + 1e-9).rounded(.down))
+            recordedFrameLimit = min(totalFrames, max(1, flooredFrames))
+        } else {
+            recordedFrameLimit = totalFrames
+        }
+        let resolvedRanges: [ResolvedFCPXMLRange?] = take.markers.map { marker in
+            resolvedFCPXMLRange(for: marker, fps: safeFPS, maxEndFrame: recordedFrameLimit)
+        }
+        for (marker, resolvedRange) in zip(take.markers, resolvedRanges) {
+            let safeElapsed = clampSeconds(marker.elapsedSeconds)
+            let startFrame = min(
+                max(0, Int((safeElapsed * Double(safeFPS)).rounded())),
+                max(0, recordedFrameLimit - 1)
+            )
+            let markerValue = fcpxmlMarkerValue(for: marker)
+            let noteText = fcpxmlMarkerNote(for: marker, resolvedRange: resolvedRange)
+            let noteAttr = noteText.map { #" note="\#(xmlEscape($0))""# } ?? ""
+            switch marker.effectiveCueType {
+            case .segment:
+                lines.append(
+                    #"              <chapter-marker start="\#(startFrame)/\#(safeFPS)s" duration="\#(frameDuration)" value="\#(xmlEscape(markerValue))" posterOffset="0s"\#(noteAttr)/>"#
+                )
+            case .badTake:
+                lines.append(
+                    #"              <marker start="\#(startFrame)/\#(safeFPS)s" duration="\#(frameDuration)" value="\#(xmlEscape(markerValue))" completed="0"\#(noteAttr)/>"#
+                )
+            case .mark, .highlight, .sloMo:
+                lines.append(
+                    #"              <marker start="\#(startFrame)/\#(safeFPS)s" duration="\#(frameDuration)" value="\#(xmlEscape(markerValue))"\#(noteAttr)/>"#
+                )
+            }
+        }
+
+        // Emit ranged typed cues (Highlight, Slo-Mo, or any marker carrying range offsets) as
+        // FCPXML `<keyword>` ranges clamped strictly to actual stopped take duration (or active
+        // spine end) with `duration >= 1/fps`.
+        for (marker, resolvedRange) in zip(take.markers, resolvedRanges) {
+            guard let resolvedRange else { continue }
+            let keywordValue = marker.effectiveCueType.fcpxmlKeywordValue
+            let keywordNote = fcpxmlKeywordNote(for: marker, keywordValue: keywordValue)
+            let noteAttr = keywordNote.map { #" note="\#(xmlEscape($0))""# } ?? ""
             lines.append(
-                #"              <marker start="\#(startFrame)/\#(safeFPS)s" duration="\#(frameDuration)" value="\#(xmlEscape(marker.label))"\#(noteAttr)/>"#
+                #"              <keyword start="\#(resolvedRange.startFrame)/\#(safeFPS)s" duration="\#(resolvedRange.durationFrames)/\#(safeFPS)s" value="\#(xmlEscape(keywordValue))"\#(noteAttr)/>"#
             )
         }
 
@@ -409,6 +725,94 @@ public enum FCPXMLTakeExporter {
         lines.append("  </library>")
         lines.append("</fcpxml>")
         return lines.joined(separator: "\n") + "\n"
+    }
+
+    private static func fcpxmlMarkerValue(for marker: ShowCueMarker) -> String {
+        guard let cueType = marker.cueType, cueType != .mark else {
+            return marker.label
+        }
+        let prefix = cueType.defaultLabelPrefix
+        let trimmed = marker.label.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.lowercased().hasPrefix(prefix.lowercased()) {
+            return trimmed
+        }
+        return "\(prefix): \(trimmed)"
+    }
+
+    private struct ResolvedFCPXMLRange {
+        let startFrame: Int
+        let durationFrames: Int
+        let startSeconds: Double
+        let endSeconds: Double
+    }
+
+    private static func clampSeconds(_ seconds: Double) -> Double {
+        guard seconds.isFinite, seconds > 0 else { return 0 }
+        return min(seconds, maxExportSeconds)
+    }
+
+    /// Computes frame-accurate `<keyword>` bounds clamped strictly within `[0, maxEndFrame]`
+    /// (avoiding overshoot caused by rounding `totalFrames` up to a whole second or overflowing `Int`).
+    private static func resolvedFCPXMLRange(
+        for marker: ShowCueMarker,
+        fps: Int,
+        maxEndFrame: Int
+    ) -> ResolvedFCPXMLRange? {
+        guard let rangeStart = marker.rangeStartOffsetSeconds,
+              let rangeEnd = marker.rangeEndOffsetSeconds
+        else { return nil }
+        let safeMaxEnd = max(1, maxEndFrame)
+        let maxEndSeconds = Double(safeMaxEnd) / Double(fps)
+        let boundedStartSec = min(clampSeconds(rangeStart), maxEndSeconds)
+        let boundedEndSec = min(clampSeconds(rangeEnd), maxEndSeconds)
+        let rawStartFrame = max(0, Int((boundedStartSec * Double(fps)).rounded()))
+        let rawEndFrame = max(rawStartFrame + 1, Int((boundedEndSec * Double(fps)).rounded()))
+        let clampedStart = min(rawStartFrame, max(0, safeMaxEnd - 1))
+        let clampedEnd = min(max(clampedStart + 1, rawEndFrame), safeMaxEnd)
+        let durationFrames = max(1, clampedEnd - clampedStart)
+        return ResolvedFCPXMLRange(
+            startFrame: clampedStart,
+            durationFrames: durationFrames,
+            startSeconds: Double(clampedStart) / Double(fps),
+            endSeconds: Double(clampedEnd) / Double(fps)
+        )
+    }
+
+    private static func fcpxmlMarkerNote(
+        for marker: ShowCueMarker,
+        resolvedRange: ResolvedFCPXMLRange?
+    ) -> String? {
+        let trimmedNote = marker.note?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasNote = trimmedNote.map { !$0.isEmpty } ?? false
+        if let resolvedRange {
+            let startClock = formatClock(resolvedRange.startSeconds)
+            let endClock = formatClock(resolvedRange.endSeconds)
+            let rangeInfo = "Window \(startClock)–\(endClock)"
+            if let note = trimmedNote, hasNote {
+                return "\(rangeInfo) | \(note)"
+            }
+            return rangeInfo
+        }
+        return hasNote ? trimmedNote : nil
+    }
+
+    private static func formatClock(_ seconds: Double) -> String {
+        let clamped = max(0, Int(seconds.rounded(.down)))
+        let mins = clamped / 60
+        let secs = clamped % 60
+        return String(format: "%02d:%02d", mins, secs)
+    }
+
+    private static func fcpxmlKeywordNote(for marker: ShowCueMarker, keywordValue: String) -> String? {
+        var parts: [String] = []
+        let trimmedLabel = marker.label.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedLabel.isEmpty && trimmedLabel.caseInsensitiveCompare(keywordValue) != .orderedSame {
+            parts.append(trimmedLabel)
+        }
+        if let note = marker.note?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
+            parts.append(note)
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " | ")
     }
 }
 

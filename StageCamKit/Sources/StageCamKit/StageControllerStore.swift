@@ -765,11 +765,51 @@ public final class StageControllerStore {
         return result
     }
 
-    /// Drops a live cue/chapter marker during the active take (or creates an ad-hoc take anchored to
-    /// camera-reported elapsed recording time if cameras were started individually) and atomically
-    /// updates `show-take.json` + `take.fcpxml`.
+    /// Single recording-aware candidate set shared by the cue pad indicator and saved `Slo-Mo` cue
+    /// notes: includes ONLY live sessions confirmed recording right now with currently valid live
+    /// frame-rate telemetry (never falls back to stale or invalidated take frame rates).
+    private func activeRecordingCameraRecords() -> [TakeCameraRecord] {
+        allOrderedSessions.compactMap { session -> TakeCameraRecord? in
+            guard session.telemetry.recording.isConfirmedRecording else { return nil }
+            return TakeCameraRecord(
+                cameraID: session.cameraID,
+                nickname: session.camera.nickname,
+                role: session.camera.role,
+                modelName: session.camera.modelName,
+                frameRate: session.telemetry.frameRate,
+                confirmedStart: true
+            )
+        }
+    }
+
+    /// Compact summary of actively recording high-speed slow-motion candidate cameras (e.g. 60/120 fps),
+    /// or `nil` when no slow-motion candidate camera is currently recording this take.
+    public var sloMoCandidateCameraSummary: String? {
+        ShowTakeSidecar.sloMoCandidateSummary(in: activeRecordingCameraRecords())
+    }
+
+    /// Drops a live cue/chapter/ranged marker during the active take (or creates an ad-hoc take
+    /// anchored to camera-reported elapsed recording time if cameras were started individually)
+    /// and atomically updates `show-take.json` + `take.fcpxml`.
     @discardableResult
-    public func addCueMarker(label: String? = nil, note: String? = nil) -> ShowCueMarker? {
+    public func addCueMarker(
+        type: ShowCueType? = nil,
+        label: String? = nil,
+        note: String? = nil,
+        window: ShowCueRangeWindow? = nil
+    ) -> ShowCueMarker? {
+        addCueMarkerWithOutcome(type: type, label: label, note: note, window: window)?.marker
+    }
+
+    /// Drops a live cue marker and returns both the created marker and whether atomic sidecar
+    /// persistence succeeded so Controls and Woodstock HUD can warn immediately on write failures.
+    @discardableResult
+    public func addCueMarkerWithOutcome(
+        type: ShowCueType? = nil,
+        label: String? = nil,
+        note: String? = nil,
+        window: ShowCueRangeWindow? = nil
+    ) -> ShowCueAddResult? {
         let nowDate = dateNow()
         let rollingSessions = allOrderedSessions.filter { $0.telemetry.recording.isConfirmedRecording }
         // If an earlier take's cameras all stopped individually, close it before starting a new take.
@@ -794,21 +834,53 @@ public final class StageControllerStore {
             )
         }
         guard var take = activeTake else { return nil }
-        let nextIndex = take.markers.count + 1
+        let resolvedType = type ?? .mark
+        let nextTypeIndex = take.markers.filter { $0.effectiveCueType == resolvedType }.count + 1
         let trimmedLabel = (label ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedLabel = trimmedLabel.isEmpty ? "Cue \(nextIndex)" : trimmedLabel
+        let resolvedLabel = trimmedLabel.isEmpty
+            ? "\(resolvedType.defaultLabelPrefix) \(nextTypeIndex)"
+            : trimmedLabel
         let elapsed = max(0, nowDate.timeIntervalSince(take.startedAtUTC))
-        let marker = ShowCueMarker(
+        var resolvedNote = note?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if resolvedNote?.isEmpty == true {
+            resolvedNote = nil
+        }
+        if resolvedType == .sloMo,
+           let sloMoCameras = ShowTakeSidecar.sloMoCandidateSummary(in: activeRecordingCameraRecords())
+        {
+            let retimeNote = "Retime: \(sloMoCameras)"
+            if let existing = resolvedNote {
+                resolvedNote = "\(existing) — \(retimeNote)"
+            } else {
+                resolvedNote = retimeNote
+            }
+        }
+        let marker = ShowCueMarker.makeTyped(
+            type: resolvedType,
             timestampUTC: nowDate,
             elapsedSeconds: elapsed,
             label: resolvedLabel,
-            note: note?.trimmingCharacters(in: .whitespacesAndNewlines)
+            note: resolvedNote,
+            window: window
         )
         take.markers.append(marker)
         activeTake = take
-        _ = persistActiveTake()
-        SessionLogStore.shared.append("marker", "added label=\(resolvedLabel) elapsed=\(String(format: "%.2fs", elapsed))")
-        return marker
+        let persisted = persistActiveTake()
+        let rangeSuffix: String
+        if let start = marker.rangeStartOffsetSeconds, let end = marker.rangeEndOffsetSeconds {
+            rangeSuffix = String(format: " range=%.2fs..%.2fs", start, end)
+        } else {
+            rangeSuffix = ""
+        }
+        SessionLogStore.shared.append(
+            "marker",
+            "added type=\(resolvedType.rawValue) label=\(resolvedLabel) elapsed=\(String(format: "%.2fs", elapsed))\(rangeSuffix) persisted=\(persisted)"
+        )
+        return ShowCueAddResult(
+            marker: marker,
+            persisted: persisted,
+            errorMessage: persisted ? nil : lastError
+        )
     }
 
     /// Updates per-camera stop records on the active take and finalizes it ONLY when no camera is

@@ -969,6 +969,20 @@ struct WoodstockMosaicView: View {
                 }
             }
 
+            if recordingCount > 0 || store.activeTake != nil {
+                TypedCuePadView(
+                    style: .woodstockHUD,
+                    markerCount: store.activeTake?.markers.count ?? 0,
+                    sloMoCameraSummary: store.sloMoCandidateCameraSummary,
+                    onTapCue: { cueType in
+                        let result = store.addCueMarkerWithOutcome(type: cueType)
+                        scheduleHUDAutoHide()
+                        return result
+                    }
+                )
+                .padding(.horizontal, 16)
+            }
+
             let eligibility = store.groupEligibility
             let zoomSessions = shownDJISessions.filter {
                 WoodstockZoomGestureMath.isZoomSupported(supportedStops: $0.supportedZoomStops)
@@ -1011,20 +1025,6 @@ struct WoodstockMosaicView: View {
                 .buttonStyle(.bordered)
                 .tint(.white)
                 .disabled(eligibility.stopCount == 0 || store.isGroupCommandInFlight)
-
-                if recordingCount > 0 || store.activeTake != nil {
-                    Button {
-                        _ = store.addCueMarker()
-                        scheduleHUDAutoHide()
-                    } label: {
-                        let count = store.activeTake?.markers.count ?? 0
-                        Label(count > 0 ? "Mark (\(count))" : "Mark", systemImage: "bookmark.fill")
-                            .font(.subheadline.weight(.semibold).monospacedDigit())
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(.blue)
-                    .accessibilityLabel("Drop live cue marker")
-                }
 
                 Menu {
                     ForEach(store.kit.presets) { preset in

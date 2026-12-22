@@ -390,60 +390,45 @@ struct ControllerView: View {
         let eligibility = store.groupEligibility
         let startCount = eligibility.startCount
         let stopCount = eligibility.stopCount
-        return HStack(spacing: 10) {
-            Button {
-                Task { await store.startAllEligible() }
-            } label: {
-                Label(
-                    store.isGroupCommandInFlight ? "Working…" : "Start All (\(startCount))",
-                    systemImage: "record.circle.fill"
+        return VStack(spacing: 8) {
+            if recordingCount > 0 || store.activeTake != nil {
+                TypedCuePadView(
+                    style: .controlsBar,
+                    markerCount: store.activeTake?.markers.count ?? 0,
+                    sloMoCameraSummary: store.sloMoCandidateCameraSummary,
+                    onTapCue: { cueType in
+                        store.addCueMarkerWithOutcome(type: cueType)
+                    }
                 )
-                .font(.subheadline.weight(.bold))
-                .frame(maxWidth: .infinity, minHeight: 48)
             }
-            .buttonStyle(.borderedProminent)
-            .tint(Color(red: 0.62, green: 0.12, blue: 0.12))
-            .disabled(store.isGroupCommandInFlight || startCount == 0)
-            .accessibilityLabel("Start recording on \(startCount) eligible cameras")
 
-            Button {
-                _ = store.prepareStopAll()
-            } label: {
-                Label("Stop All (\(stopCount))", systemImage: "stop.fill")
+            HStack(spacing: 10) {
+                Button {
+                    Task { await store.startAllEligible() }
+                } label: {
+                    Label(
+                        store.isGroupCommandInFlight ? "Working…" : "Start All (\(startCount))",
+                        systemImage: "record.circle.fill"
+                    )
                     .font(.subheadline.weight(.bold))
                     .frame(maxWidth: .infinity, minHeight: 48)
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(Color(white: 0.24))
-            .disabled(store.isGroupCommandInFlight || stopCount == 0)
-            .accessibilityLabel("Stop recording on \(stopCount) rolling cameras")
-
-            if recordingCount > 0 || store.activeTake != nil {
-                Menu {
-                    Button { _ = store.addCueMarker(label: "Cue") } label: {
-                        Label("Drop Cue Marker", systemImage: "bookmark.fill")
-                    }
-                    Button { _ = store.addCueMarker(label: "Solo") } label: {
-                        Label("Mark Solo", systemImage: "music.mic")
-                    }
-                    Button { _ = store.addCueMarker(label: "Highlight") } label: {
-                        Label("Mark Highlight", systemImage: "star.fill")
-                    }
-                    Button { _ = store.addCueMarker(label: "Retake") } label: {
-                        Label("Mark Retake", systemImage: "arrow.counterclockwise")
-                    }
-                } label: {
-                    let count = store.activeTake?.markers.count ?? 0
-                    Label(count > 0 ? "Mark (\(count))" : "Mark", systemImage: "bookmark.fill")
-                        .font(.subheadline.weight(.semibold).monospacedDigit())
-                        .frame(minHeight: 48)
-                        .padding(.horizontal, 6)
-                } primaryAction: {
-                    _ = store.addCueMarker()
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(Color.blue.opacity(0.85))
-                .accessibilityLabel("Drop live cue marker")
+                .tint(Color(red: 0.62, green: 0.12, blue: 0.12))
+                .disabled(store.isGroupCommandInFlight || startCount == 0)
+                .accessibilityLabel("Start recording on \(startCount) eligible cameras")
+
+                Button {
+                    _ = store.prepareStopAll()
+                } label: {
+                    Label("Stop All (\(stopCount))", systemImage: "stop.fill")
+                        .font(.subheadline.weight(.bold))
+                        .frame(maxWidth: .infinity, minHeight: 48)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Color(white: 0.24))
+                .disabled(store.isGroupCommandInFlight || stopCount == 0)
+                .accessibilityLabel("Stop recording on \(stopCount) rolling cameras")
             }
         }
         .padding(.horizontal, 10)

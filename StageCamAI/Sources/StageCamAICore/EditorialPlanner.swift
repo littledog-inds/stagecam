@@ -177,8 +177,21 @@ public struct EditorialPlanner: Sendable {
                 return lhs.label < rhs.label
             }
 
+        var suppressedCues: [SuppressedCueNote] = []
+
         var cuesByFrame: [Int: [TakeCueMarker]] = [:]
         for cue in sortedCues {
+            if cue.isBadTake {
+                suppressedCues.append(
+                    SuppressedCueNote(
+                        cueID: cue.id,
+                        label: cue.label,
+                        elapsedSeconds: cue.elapsedSeconds,
+                        reason: "Bad Take marker excluded from automatic cut decisions; preserved as FCPXML review marker."
+                    )
+                )
+                continue
+            }
             let cueFrame = min(totalFrames - 1, max(0, frameRate.frameIndex(forSeconds: cue.elapsedSeconds)))
             cuesByFrame[cueFrame, default: []].append(cue)
         }
@@ -193,8 +206,6 @@ public struct EditorialPlanner: Sendable {
             programAudioOffsetSeconds: programAudioOffsetSeconds,
             cueFrames: Array(cuesByFrame.keys)
         )
-
-        var suppressedCues: [SuppressedCueNote] = []
 
         // Select the opening shot at frame 0.
         let openingCue = cuesByFrame[0]?.first

@@ -309,8 +309,53 @@ public enum FCPXMLEditExporter {
                 let cueNoteAttr = noteParts.isEmpty
                     ? ""
                     : #" note="\#(xmlEscape(noteParts.joined(separator: " | ")))""#
+                if cue.isSegment {
+                    lines.append(
+                        #"              <chapter-marker start="\#(cueStartStr)" duration="\#(frameDurationStr)" value="\#(xmlEscape("Cue: \(cue.label)"))" posterOffset="0s"\#(cueNoteAttr)/>"#
+                    )
+                } else {
+                    let completedAttr = cue.isBadTake ? #" completed="0""# : ""
+                    lines.append(
+                        #"              <marker start="\#(cueStartStr)" duration="\#(frameDurationStr)" value="\#(xmlEscape("Cue: \(cue.label)"))"\#(completedAttr)\#(cueNoteAttr)/>"#
+                    )
+                }
+            }
+
+            // Preserve ranged typed cues (Highlight, Slo-Mo) as FCPXML `<keyword>` ranges clipped
+            // cleanly to each `<mc-clip>` span so ranges crossing camera cuts remain intact.
+            for cue in timeline.cueMarkers {
+                guard let rawStartSec = cue.rangeStartOffsetSeconds,
+                      let rawEndSec = cue.rangeEndOffsetSeconds
+                else { continue }
+                let maxTimelineSec = fps.seconds(forFrames: timeline.totalFrames)
+                let boundedStartSec = min(max(0, rawStartSec.isFinite ? rawStartSec : 0), maxTimelineSec)
+                let boundedEndSec = min(max(boundedStartSec, rawEndSec.isFinite ? rawEndSec : boundedStartSec), maxTimelineSec)
+                let rangeStartFrame = min(
+                    max(0, fps.frameIndex(forSeconds: boundedStartSec)),
+                    max(0, timeline.totalFrames - 1)
+                )
+                let rangeEndFrame = min(
+                    max(rangeStartFrame + 1, fps.frameIndex(forSeconds: boundedEndSec)),
+                    timeline.totalFrames
+                )
+                let clippedStart = max(rangeStartFrame, decision.startFrame)
+                let clippedEnd = min(rangeEndFrame, decision.endFrame)
+                guard clippedEnd > clippedStart else { continue }
+                let kwStartStr = fps.formatRationalTime(frames: clippedStart)
+                let kwDurationStr = fps.formatRationalTime(frames: clippedEnd - clippedStart)
+                var kwNoteParts: [String] = []
+                let trimmedLabel = cue.label.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmedLabel.isEmpty && trimmedLabel.caseInsensitiveCompare(cue.fcpxmlKeywordValue) != .orderedSame {
+                    kwNoteParts.append(trimmedLabel)
+                }
+                if let note = cue.note?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
+                    kwNoteParts.append(note)
+                }
+                let kwNoteAttr = kwNoteParts.isEmpty
+                    ? ""
+                    : #" note="\#(xmlEscape(kwNoteParts.joined(separator: " | ")))""#
                 lines.append(
-                    #"              <marker start="\#(cueStartStr)" duration="\#(frameDurationStr)" value="\#(xmlEscape("Cue: \(cue.label)"))"\#(cueNoteAttr)/>"#
+                    #"              <keyword start="\#(kwStartStr)" duration="\#(kwDurationStr)" value="\#(xmlEscape(cue.fcpxmlKeywordValue))"\#(kwNoteAttr)/>"#
                 )
             }
 

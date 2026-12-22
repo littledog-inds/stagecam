@@ -386,19 +386,64 @@ public struct TakeCueMarker: Codable, Equatable, Hashable, Identifiable, Sendabl
     public var elapsedSeconds: Double
     public var label: String
     public var note: String?
+    /// Optional cue category (`mark`, `highlight`, `sloMo`, `segment`, `badTake`; `nil` in legacy sidecars).
+    public var cueType: String?
+    /// Optional ranged clip start offset in seconds from take start (`>= 0`).
+    public var rangeStartOffsetSeconds: Double?
+    /// Optional ranged clip end offset in seconds from take start (`>= rangeStartOffsetSeconds`).
+    public var rangeEndOffsetSeconds: Double?
 
     public init(
         id: UUID = UUID(),
         timestampUTC: Date? = nil,
         elapsedSeconds: Double,
         label: String,
-        note: String? = nil
+        note: String? = nil,
+        cueType: String? = nil,
+        rangeStartOffsetSeconds: Double? = nil,
+        rangeEndOffsetSeconds: Double? = nil
     ) {
         self.id = id
         self.timestampUTC = timestampUTC
         self.elapsedSeconds = (elapsedSeconds.isFinite && elapsedSeconds >= 0) ? elapsedSeconds : 0
         self.label = label
         self.note = note
+        self.cueType = cueType
+        let sanitizedStart = rangeStartOffsetSeconds.flatMap { $0.isFinite ? max(0, $0) : nil }
+        let sanitizedEnd = rangeEndOffsetSeconds.flatMap { $0.isFinite ? max(0, $0) : nil }
+        if let start = sanitizedStart, let end = sanitizedEnd {
+            self.rangeStartOffsetSeconds = start
+            self.rangeEndOffsetSeconds = max(start, end)
+        } else {
+            self.rangeStartOffsetSeconds = sanitizedStart
+            self.rangeEndOffsetSeconds = sanitizedEnd
+        }
+    }
+
+    /// True when this cue is a Mistake / Bad Take review marker (`cueType == "badTake"`),
+    /// which must be preserved as a review marker without triggering automatic camera switches.
+    public var isBadTake: Bool {
+        normalizedCueType == "badtake"
+    }
+
+    /// True when this cue is a Song / Segment chapter marker (`cueType == "segment"`).
+    public var isSegment: Bool {
+        normalizedCueType == "segment"
+    }
+
+    /// FCPXML `<keyword value="..."/>` label for ranged cues (`Highlight`, `Slo-Mo`, etc.).
+    public var fcpxmlKeywordValue: String {
+        switch normalizedCueType {
+        case "highlight": "Highlight"
+        case "slomo": "Slo-Mo"
+        case "segment": "Segment"
+        case "badtake": "Bad Take"
+        default: "Cue"
+        }
+    }
+
+    private var normalizedCueType: String? {
+        cueType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 }
 
