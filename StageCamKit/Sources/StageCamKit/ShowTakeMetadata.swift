@@ -680,6 +680,30 @@ public enum FCPXMLTakeExporter {
         return 30
     }
 
+    private static let crossDissolveUID = "FxPlug:4731E73A-8DAC-4113-9A30-AE85B1761265"
+
+    private struct MulticamAngleSpec {
+        let angleID: String
+        let camera: TakeCameraRecord
+        let note: String
+    }
+
+    private struct CutSegment {
+        let startFrame: Int
+        let endFrame: Int
+        let angleID: String
+        let angleName: String
+        let incomingTransitionStyle: LiveDirectorTransitionStyle
+        let incomingDissolveSeconds: Double?
+
+        var durationFrames: Int { max(1, endFrame - startFrame) }
+    }
+
+    private struct EmittedDissolve {
+        let offsetFrame: Int
+        let durationFrames: Int
+    }
+
     public static func render(_ take: ShowTakeSidecar, fps: Int = 30) -> String {
         let safeFPS = min(max(1, fps), 1000)
         let frameDuration = "1/\(safeFPS)s"
@@ -702,6 +726,364 @@ public enum FCPXMLTakeExporter {
         let spanSec = clampSeconds(max(safeTakeDuration ?? 0, max(maxMarkerEnd, maxDirectorCueEnd)))
         let durationSec = max(1, Int(spanSec.rounded(.up)))
         let totalFrames = durationSec * safeFPS
+        let recordedFrameLimit: Int
+        if let actualDuration = safeTakeDuration {
+            let flooredFrames = Int(((actualDuration * Double(safeFPS)) + 1e-9).rounded(.down))
+            recordedFrameLimit = min(totalFrames, max(1, flooredFrames))
+        } else {
+            recordedFrameLimit = totalFrames
+        }
+
+        // When logged live-switcher / director cuts and camera angles exist, export an editable
+        // Final Cut Pro v1.11 multicam timeline (<multicam> + <mc-clip> sequence + continuous
+        // master audio + <transition> dissolves + all cues/keywords preserved).
+        if let directorCues = take.directorCues, !directorCues.isEmpty, !take.cameras.isEmpty {
+            return renderMulticamTimeline(
+                take: take,
+                directorCues: directorCues,
+                fps: safeFPS,
+                frameDuration: frameDuration,
+                totalFrames: totalFrames,
+                recordedFrameLimit: recordedFrameLimit
+            )
+        }
+
+        return renderGapTimeline(
+            take: take,
+            fps: safeFPS,
+            frameDuration: frameDuration,
+            totalFrames: totalFrames,
+            recordedFrameLimit: recordedFrameLimit
+        )
+    }
+
+    private static func renderMulticamTimeline(
+        take: ShowTakeSidecar,
+        directorCues: [LiveDirectorCue],
+        fps safeFPS: Int,
+        frameDuration: String,
+        totalFrames: Int,
+        recordedFrameLimit: Int
+    ) -> String {
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+
+        let angles: [MulticamAngleSpec] = take.cameras.enumerated().map { idx, cam in
+            let angleID = String(format: "angle-%02d", idx + 1)
+            var parts = [cam.angleDisplayName, cam.modelName]
+            if let fw = cam.firmwareVersion { parts.append("FW \(fw)") }
+            if let tc = cam.timecodeAtStart { parts.append("TC \(tc)") }
+            if let jamCam = take.timecodeJam?.record(for: cam.cameraID), let offset = jamCam.offsetFrames {
+                let sign = offset >= 0 ? "+" : ""
+                parts.append("TC Offset \(sign)\(offset)f")
+            }
+            if let driftCam = take.timecodeDrift?.record(for: cam.cameraID) {
+                parts.append(
+                    String(
+                        format: "TC Drift %+.2ff",
+                        locale: Locale(identifier: "en_US_POSIX"),
+                        driftCam.driftFrames
+                    )
+                )
+            }
+            return MulticamAngleSpec(angleID: angleID, camera: cam, note: parts.joined(separator: " | "))
+        }
+
+        func resolveAngle(cameraID: UUID?, angleName: String? = nil) -> MulticamAngleSpec {
+            if let cameraID, let exact = angles.first(where: { $0.camera.cameraID == cameraID }) {
+                return exact
+            }
+            if let angleName, !angleName.isEmpty,
+               let byName = angles.first(where: { $0.camera.angleDisplayName.caseInsensitiveCompare(angleName) == .orderedSame })
+            {
+                return byName
+            }
+            return angles[0]
+        }
+
+        let masterAudioAngle: MulticamAngleSpec = {
+            if let dedicated = angles.first(where: { spec in
+                let hay = "\(spec.camera.role) \(spec.camera.nickname) \(spec.camera.modelName)".lowercased()
+                return hay.contains("zoom") || hay.contains("audio") || hay.contains("master")
+            }) {
+                return dedicated
+            }
+            if let wide = angles.first(where: { $0.camera.role.localizedCaseInsensitiveContains("wide") }) {
+                return wide
+            }
+            return angles[0]
+        }()
+
+        // Sort cues stably by quantized frame position so out-of-order timestamps (e.g., latency
+        // adjustments mid-take) still yield a strictly monotonic, non-overlapping spine.
+        let indexedCues: [(index: Int, frame: Int, cue: LiveDirectorCue, angle: MulticamAngleSpec)] =
+            directorCues.enumerated().map { idx, cue in
+                let safeElapsed = clampSeconds(cue.elapsedSeconds)
+                let frame = min(
+                    max(0, Int((safeElapsed * Double(safeFPS)).rounded())),
+                    max(0, totalFrames - 1)
+                )
+                let resolved = resolveAngle(cameraID: cue.targetCameraID, angleName: cue.targetAngleName)
+                return (idx, frame, cue, resolved)
+            }.sorted { lhs, rhs in
+                if lhs.frame != rhs.frame { return lhs.frame < rhs.frame }
+                return lhs.index < rhs.index
+            }
+
+        // Collapse multiple cues on the same frame into one cut transition (using the last cue at
+        // that frame for the resulting angle) while keeping every cue marker in its segment.
+        var cutPoints: [(frame: Int, angle: MulticamAngleSpec, style: LiveDirectorTransitionStyle, dissolveSeconds: Double?, previousCameraID: UUID?)] = []
+        for entry in indexedCues {
+            if let lastIdx = cutPoints.indices.last, cutPoints[lastIdx].frame == entry.frame {
+                cutPoints[lastIdx] = (
+                    frame: entry.frame,
+                    angle: entry.angle,
+                    style: entry.cue.effectiveTransitionStyle,
+                    dissolveSeconds: entry.cue.transitionDurationSeconds,
+                    previousCameraID: cutPoints[lastIdx].previousCameraID ?? entry.cue.previousProgramCameraID
+                )
+            } else {
+                cutPoints.append((
+                    frame: entry.frame,
+                    angle: entry.angle,
+                    style: entry.cue.effectiveTransitionStyle,
+                    dissolveSeconds: entry.cue.transitionDurationSeconds,
+                    previousCameraID: entry.cue.previousProgramCameraID
+                ))
+            }
+        }
+
+        // Build contiguous segments covering [0, totalFrames).
+        var segments: [CutSegment] = []
+        if let firstCut = cutPoints.first {
+            if firstCut.frame > 0 {
+                let openingAngle: MulticamAngleSpec
+                if let prevID = firstCut.previousCameraID {
+                    openingAngle = resolveAngle(cameraID: prevID)
+                } else if let wide = angles.first(where: { $0.camera.role.localizedCaseInsensitiveContains("wide") }) {
+                    openingAngle = wide
+                } else {
+                    openingAngle = angles[0]
+                }
+                segments.append(
+                    CutSegment(
+                        startFrame: 0,
+                        endFrame: firstCut.frame,
+                        angleID: openingAngle.angleID,
+                        angleName: openingAngle.camera.angleDisplayName,
+                        incomingTransitionStyle: .cut,
+                        incomingDissolveSeconds: nil
+                    )
+                )
+            }
+            for i in cutPoints.indices {
+                let cut = cutPoints[i]
+                let endFrame = (i + 1 < cutPoints.count) ? cutPoints[i + 1].frame : totalFrames
+                guard endFrame > cut.frame else { continue }
+                segments.append(
+                    CutSegment(
+                        startFrame: cut.frame,
+                        endFrame: endFrame,
+                        angleID: cut.angle.angleID,
+                        angleName: cut.angle.camera.angleDisplayName,
+                        incomingTransitionStyle: cut.style,
+                        incomingDissolveSeconds: cut.dissolveSeconds
+                    )
+                )
+            }
+        }
+        if segments.isEmpty {
+            segments.append(
+                CutSegment(
+                    startFrame: 0,
+                    endFrame: totalFrames,
+                    angleID: angles[0].angleID,
+                    angleName: angles[0].camera.angleDisplayName,
+                    incomingTransitionStyle: .cut,
+                    incomingDissolveSeconds: nil
+                )
+            )
+        }
+
+        // Compute bounded, strictly non-overlapping <transition> dissolves between adjacent <mc-clip> segments.
+        // Whenever a segment has dissolves on BOTH its start and end boundaries, reserve non-overlapping
+        // half-budgets so consecutive dissolves can never overlap each other.
+        var dissolvesBySegmentIndex: [Int: EmittedDissolve] = [:]
+        var hasIncomingDissolve = Array(repeating: false, count: segments.count)
+        var hasOutgoingDissolve = Array(repeating: false, count: segments.count)
+        for i in 1..<segments.count where segments[i].incomingTransitionStyle == .dissolve {
+            hasIncomingDissolve[i] = true
+            hasOutgoingDissolve[i - 1] = true
+        }
+        var incomingBudget = Array(repeating: 0, count: segments.count)
+        var outgoingBudget = Array(repeating: 0, count: segments.count)
+        for i in segments.indices {
+            let dur = segments[i].durationFrames
+            if hasIncomingDissolve[i] && hasOutgoingDissolve[i] {
+                incomingBudget[i] = dur / 2
+                outgoingBudget[i] = dur - incomingBudget[i]
+            } else if hasIncomingDissolve[i] {
+                incomingBudget[i] = dur
+            } else if hasOutgoingDissolve[i] {
+                outgoingBudget[i] = dur
+            }
+        }
+        for i in 1..<segments.count {
+            let incoming = segments[i]
+            guard incoming.incomingTransitionStyle == .dissolve else { continue }
+            let outgoing = segments[i - 1]
+            let maxHalf = min(outgoingBudget[i - 1], incomingBudget[i])
+            guard maxHalf >= 1 else { continue }
+            let requestedSeconds = incoming.incomingDissolveSeconds ?? 0.5
+            let rawFrames = Int((requestedSeconds * Double(safeFPS)).rounded())
+            let dissolveFrames = min(max(2, rawFrames), maxHalf * 2)
+            let halfBefore = dissolveFrames / 2
+            let offsetFrame = incoming.startFrame - halfBefore
+            guard offsetFrame >= outgoing.startFrame else { continue }
+            dissolvesBySegmentIndex[i] = EmittedDissolve(offsetFrame: offsetFrame, durationFrames: dissolveFrames)
+        }
+
+        let hasDissolveEffect = !dissolvesBySegmentIndex.isEmpty
+        let dissolveEffectID = "r2"
+        let multicamMediaID = hasDissolveEffect ? "r3" : "r2"
+        let multicamName = "\(take.displayTitle) — Multicam"
+        let multicamUID = deterministicUID(seed: "stagecam-take-multicam|\(take.id.uuidString)|\(take.displayTitle)")
+
+        var lines: [String] = [
+            #"<?xml version="1.0" encoding="UTF-8"?>"#,
+            #"<!DOCTYPE fcpxml>"#,
+            #"<fcpxml version="1.11">"#,
+            "  <resources>",
+            #"    <format id="r1" name="FFVideoFormat1080p\#(safeFPS)" frameDuration="\#(frameDuration)" width="1920" height="1080"/>"#,
+        ]
+        if hasDissolveEffect {
+            lines.append(
+                #"    <effect id="\#(dissolveEffectID)" name="Cross Dissolve" uid="\#(crossDissolveUID)"/>"#
+            )
+        }
+        lines.append(#"    <media id="\#(multicamMediaID)" name="\#(xmlEscape(multicamName))" uid="\#(multicamUID)">"#)
+        lines.append(#"      <multicam format="r1" tcStart="0s" tcFormat="NDF" renderColorSpace="Rec. 709">"#)
+        for spec in angles {
+            lines.append(#"        <mc-angle name="\#(xmlEscape(spec.camera.angleDisplayName))" angleID="\#(spec.angleID)">"#)
+            lines.append(#"          <gap name="\#(xmlEscape(spec.camera.angleDisplayName))" offset="0s" duration="\#(totalFrames)/\#(safeFPS)s" start="0s">"#)
+            lines.append("            <note>\(xmlEscape(spec.note))</note>")
+            lines.append("          </gap>")
+            lines.append("        </mc-angle>")
+        }
+        lines.append("      </multicam>")
+        lines.append("    </media>")
+        lines.append("  </resources>")
+
+        let resolvedRanges: [ResolvedFCPXMLRange?] = take.markers.map { marker in
+            resolvedFCPXMLRange(for: marker, fps: safeFPS, maxEndFrame: recordedFrameLimit)
+        }
+
+        lines.append("  <library>")
+        lines.append(#"    <event name="\#(xmlEscape(take.displayTitle))">"#)
+        lines.append(#"      <project name="\#(xmlEscape(take.displayTitle)) — \#(iso.string(from: take.startedAtUTC))">"#)
+        lines.append(
+            #"        <sequence format="r1" duration="\#(totalFrames)/\#(safeFPS)s" tcStart="0s" tcFormat="NDF" audioLayout="stereo" audioRate="48k">"#
+        )
+        lines.append("          <spine>")
+
+        for (segIdx, seg) in segments.enumerated() {
+            if let dissolve = dissolvesBySegmentIndex[segIdx] {
+                let transOffset = dissolve.offsetFrame == 0 ? "0s" : "\(dissolve.offsetFrame)/\(safeFPS)s"
+                lines.append(
+                    #"            <transition name="Cross Dissolve" offset="\#(transOffset)" duration="\#(dissolve.durationFrames)/\#(safeFPS)s">"#
+                )
+                lines.append(
+                    #"              <filter-video ref="\#(dissolveEffectID)" name="Cross Dissolve"/>"#
+                )
+                lines.append("            </transition>")
+            }
+
+            let clipTimeStr = seg.startFrame == 0 ? "0s" : "\(seg.startFrame)/\(safeFPS)s"
+            let clipName = "\(take.displayTitle) — \(seg.angleName)"
+            lines.append(
+                #"            <mc-clip ref="\#(multicamMediaID)" offset="\#(clipTimeStr)" name="\#(xmlEscape(clipName))" start="\#(clipTimeStr)" duration="\#(seg.durationFrames)/\#(safeFPS)s">"#
+            )
+
+            // Emit <mc-source> FIRST (required by FCPXML v1.11 DTD) with continuous master audio.
+            if seg.angleID == masterAudioAngle.angleID {
+                lines.append(#"              <mc-source angleID="\#(seg.angleID)" srcEnable="all"/>"#)
+            } else {
+                lines.append(#"              <mc-source angleID="\#(seg.angleID)" srcEnable="video"/>"#)
+                lines.append(#"              <mc-source angleID="\#(masterAudioAngle.angleID)" srcEnable="audio"/>"#)
+            }
+
+            // Emit typed cue markers whose start frame lies in [seg.startFrame, seg.endFrame).
+            for (marker, resolvedRange) in zip(take.markers, resolvedRanges) {
+                let safeElapsed = clampSeconds(marker.elapsedSeconds)
+                let startFrame = min(
+                    max(0, Int((safeElapsed * Double(safeFPS)).rounded())),
+                    max(0, recordedFrameLimit - 1)
+                )
+                guard startFrame >= seg.startFrame && startFrame < seg.endFrame else { continue }
+                let markerValue = fcpxmlMarkerValue(for: marker)
+                let noteText = fcpxmlMarkerNote(for: marker, resolvedRange: resolvedRange)
+                let noteAttr = noteText.map { #" note="\#(xmlEscape($0))""# } ?? ""
+                switch marker.effectiveCueType {
+                case .segment:
+                    lines.append(
+                        #"              <chapter-marker start="\#(startFrame)/\#(safeFPS)s" duration="\#(frameDuration)" value="\#(xmlEscape(markerValue))" posterOffset="0s"\#(noteAttr)/>"#
+                    )
+                case .badTake:
+                    lines.append(
+                        #"              <marker start="\#(startFrame)/\#(safeFPS)s" duration="\#(frameDuration)" value="\#(xmlEscape(markerValue))" completed="0"\#(noteAttr)/>"#
+                    )
+                case .mark, .highlight, .sloMo:
+                    lines.append(
+                        #"              <marker start="\#(startFrame)/\#(safeFPS)s" duration="\#(frameDuration)" value="\#(xmlEscape(markerValue))"\#(noteAttr)/>"#
+                    )
+                }
+            }
+
+            // Emit live director / switcher cut markers falling inside this <mc-clip> segment.
+            for entry in indexedCues {
+                guard entry.frame >= seg.startFrame && entry.frame < seg.endFrame else { continue }
+                let noteText = entry.cue.fcpxmlMarkerNote
+                let noteAttr = noteText.isEmpty ? "" : #" note="\#(xmlEscape(noteText))""#
+                lines.append(
+                    #"              <marker start="\#(entry.frame)/\#(safeFPS)s" duration="\#(frameDuration)" value="\#(xmlEscape(entry.cue.fcpxmlMarkerValue))"\#(noteAttr)/>"#
+                )
+            }
+
+            // Emit ranged typed cue <keyword> slices intersecting this <mc-clip> segment.
+            for (marker, resolvedRange) in zip(take.markers, resolvedRanges) {
+                guard let resolvedRange else { continue }
+                let rangeStart = resolvedRange.startFrame
+                let rangeEnd = resolvedRange.startFrame + resolvedRange.durationFrames
+                let clippedStart = max(rangeStart, seg.startFrame)
+                let clippedEnd = min(rangeEnd, seg.endFrame)
+                guard clippedEnd > clippedStart else { continue }
+                let keywordValue = marker.effectiveCueType.fcpxmlKeywordValue
+                let keywordNote = fcpxmlKeywordNote(for: marker, keywordValue: keywordValue)
+                let noteAttr = keywordNote.map { #" note="\#(xmlEscape($0))""# } ?? ""
+                lines.append(
+                    #"              <keyword start="\#(clippedStart)/\#(safeFPS)s" duration="\#(clippedEnd - clippedStart)/\#(safeFPS)s" value="\#(xmlEscape(keywordValue))"\#(noteAttr)/>"#
+                )
+            }
+
+            lines.append("            </mc-clip>")
+        }
+
+        lines.append("          </spine>")
+        lines.append("        </sequence>")
+        lines.append("      </project>")
+        lines.append("    </event>")
+        lines.append("  </library>")
+        lines.append("</fcpxml>")
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    private static func renderGapTimeline(
+        take: ShowTakeSidecar,
+        fps safeFPS: Int,
+        frameDuration: String,
+        totalFrames: Int,
+        recordedFrameLimit: Int
+    ) -> String {
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime]
 
@@ -721,19 +1103,6 @@ public enum FCPXMLTakeExporter {
         ]
 
         // Emit live tapped cue markers as FCPXML markers / chapter-markers on the take spine.
-        // Color-coding in Final Cut Pro:
-        // - Standard blue `<marker>`: Mark / Highlight tap / Slo-Mo tap
-        // - Orange `<chapter-marker>`: Song / Segment boundary
-        // - Red `<marker completed="0">`: Mistake / Bad Take to-do fix marker
-        // For stopped takes, floor to the last complete recorded frame (with a tiny epsilon for
-        // exact binary-float frame boundaries like 60.2 * 30 == 1805.9999999999998 -> 1806).
-        let recordedFrameLimit: Int
-        if let actualDuration = safeTakeDuration {
-            let flooredFrames = Int(((actualDuration * Double(safeFPS)) + 1e-9).rounded(.down))
-            recordedFrameLimit = min(totalFrames, max(1, flooredFrames))
-        } else {
-            recordedFrameLimit = totalFrames
-        }
         let resolvedRanges: [ResolvedFCPXMLRange?] = take.markers.map { marker in
             resolvedFCPXMLRange(for: marker, fps: safeFPS, maxEndFrame: recordedFrameLimit)
         }
@@ -821,6 +1190,18 @@ public enum FCPXMLTakeExporter {
         lines.append("  </library>")
         lines.append("</fcpxml>")
         return lines.joined(separator: "\n") + "\n"
+    }
+
+    private static func deterministicUID(seed: String) -> String {
+        var h1: UInt64 = 0xcbf29ce484222325
+        var h2: UInt64 = 0x84222325cbf29ce4
+        for byte in seed.utf8 {
+            h1 ^= UInt64(byte)
+            h1 &*= 0x100000001b3
+            h2 ^= UInt64(byte) &+ 0x9e3779b97f4a7c15
+            h2 &*= 0x100000001b3
+        }
+        return String(format: "%016llX%016llX", h1, h2)
     }
 
     private static func fcpxmlMarkerValue(for marker: ShowCueMarker) -> String {

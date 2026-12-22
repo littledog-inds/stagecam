@@ -34,6 +34,37 @@ public struct LocationSample: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+/// Operator cue category tapped live during a take (`show-take.json`).
+public enum ShowCueType: String, Codable, CaseIterable, Equatable, Hashable, Identifiable, Sendable {
+    case mark
+    case highlight
+    case sloMo
+    case segment
+    case badTake
+
+    public var id: String { rawValue }
+
+    public var defaultLabelPrefix: String {
+        switch self {
+        case .mark: "Cue"
+        case .highlight: "Highlight"
+        case .sloMo: "Slo-Mo"
+        case .segment: "Segment"
+        case .badTake: "Bad Take"
+        }
+    }
+
+    public var fcpxmlKeywordValue: String {
+        switch self {
+        case .mark: "Cue"
+        case .highlight: "Highlight"
+        case .sloMo: "Slo-Mo"
+        case .segment: "Segment"
+        case .badTake: "Bad Take"
+        }
+    }
+}
+
 /// Live cue/chapter marker tapped by the operator during a take (`show-take.json`).
 public struct ShowCueMarker: Codable, Equatable, Hashable, Identifiable, Sendable {
     public var id: UUID
@@ -41,19 +72,176 @@ public struct ShowCueMarker: Codable, Equatable, Hashable, Identifiable, Sendabl
     public var elapsedSeconds: Double
     public var label: String
     public var note: String?
+    public var cueType: ShowCueType?
+    public var rangeStartOffsetSeconds: Double?
+    public var rangeEndOffsetSeconds: Double?
 
     public init(
         id: UUID = UUID(),
         timestampUTC: Date,
         elapsedSeconds: Double,
         label: String,
-        note: String? = nil
+        note: String? = nil,
+        cueType: ShowCueType? = nil,
+        rangeStartOffsetSeconds: Double? = nil,
+        rangeEndOffsetSeconds: Double? = nil
     ) {
         self.id = id
         self.timestampUTC = timestampUTC
         self.elapsedSeconds = max(0, elapsedSeconds.isFinite ? elapsedSeconds : 0)
         self.label = label
         self.note = note
+        self.cueType = cueType
+        let sanitizedStart = rangeStartOffsetSeconds.flatMap { $0.isFinite ? max(0, $0) : nil }
+        let sanitizedEnd = rangeEndOffsetSeconds.flatMap { $0.isFinite ? max(0, $0) : nil }
+        if let start = sanitizedStart, let end = sanitizedEnd {
+            self.rangeStartOffsetSeconds = start
+            self.rangeEndOffsetSeconds = max(start, end)
+        } else {
+            self.rangeStartOffsetSeconds = sanitizedStart
+            self.rangeEndOffsetSeconds = sanitizedEnd
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, timestampUTC, elapsedSeconds, label, note
+        case cueType, rangeStartOffsetSeconds, rangeEndOffsetSeconds
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try c.decode(UUID.self, forKey: .id)
+        let timestampUTC = try c.decode(Date.self, forKey: .timestampUTC)
+        let elapsedSeconds = try c.decode(Double.self, forKey: .elapsedSeconds)
+        let label = try c.decode(String.self, forKey: .label)
+        let note = try c.decodeIfPresent(String.self, forKey: .note)
+        let rawCueType = try c.decodeIfPresent(String.self, forKey: .cueType)
+        let cueType = rawCueType.flatMap(ShowCueType.init(rawValue:))
+        let rangeStart = try c.decodeIfPresent(Double.self, forKey: .rangeStartOffsetSeconds)
+        let rangeEnd = try c.decodeIfPresent(Double.self, forKey: .rangeEndOffsetSeconds)
+        self.init(
+            id: id,
+            timestampUTC: timestampUTC,
+            elapsedSeconds: elapsedSeconds,
+            label: label,
+            note: note,
+            cueType: cueType,
+            rangeStartOffsetSeconds: rangeStart,
+            rangeEndOffsetSeconds: rangeEnd
+        )
+    }
+
+    public var effectiveCueType: ShowCueType {
+        cueType ?? .mark
+    }
+}
+
+/// Transition style logged by `LiveDirectorService` and `VirtualLiveSwitcherService`.
+public enum LiveDirectorTransitionStyle: String, Codable, CaseIterable, Equatable, Hashable, Sendable {
+    case cut
+    case dissolve
+}
+
+/// One live angle-switching cue logged into `show-take.json` by `LiveDirectorService` / `VirtualLiveSwitcherService`.
+public struct LiveDirectorCue: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public var id: UUID
+    public var timestampUTC: Date
+    public var elapsedSeconds: Double
+    public var targetCameraID: UUID
+    public var targetAngleName: String
+    public var reason: String
+    public var isWideSafetyFallback: Bool
+    public var requestedLensLabel: String?
+    public var transitionStyle: LiveDirectorTransitionStyle?
+    public var transitionDurationSeconds: Double?
+    public var latencyOffsetSeconds: Double?
+    public var previousProgramCameraID: UUID?
+    public var rawElapsedSeconds: Double?
+
+    public init(
+        id: UUID = UUID(),
+        timestampUTC: Date,
+        elapsedSeconds: Double,
+        targetCameraID: UUID,
+        targetAngleName: String,
+        reason: String,
+        isWideSafetyFallback: Bool = false,
+        requestedLensLabel: String? = nil,
+        transitionStyle: LiveDirectorTransitionStyle? = nil,
+        transitionDurationSeconds: Double? = nil,
+        latencyOffsetSeconds: Double? = nil,
+        previousProgramCameraID: UUID? = nil,
+        rawElapsedSeconds: Double? = nil
+    ) {
+        self.id = id
+        self.timestampUTC = timestampUTC
+        self.elapsedSeconds = max(0, elapsedSeconds.isFinite ? elapsedSeconds : 0)
+        self.targetCameraID = targetCameraID
+        self.targetAngleName = targetAngleName
+        self.reason = reason
+        self.isWideSafetyFallback = isWideSafetyFallback
+        self.requestedLensLabel = requestedLensLabel
+        self.transitionStyle = transitionStyle
+        if let dur = transitionDurationSeconds, dur.isFinite, dur > 0 {
+            self.transitionDurationSeconds = min(max(dur, 0.1), 5.0)
+        } else {
+            self.transitionDurationSeconds = nil
+        }
+        if let lat = latencyOffsetSeconds, lat.isFinite {
+            self.latencyOffsetSeconds = min(max(lat, 0.0), 2.0)
+        } else {
+            self.latencyOffsetSeconds = nil
+        }
+        self.previousProgramCameraID = previousProgramCameraID
+        if let raw = rawElapsedSeconds, raw.isFinite {
+            self.rawElapsedSeconds = max(0, raw)
+        } else {
+            self.rawElapsedSeconds = nil
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, timestampUTC, elapsedSeconds, targetCameraID, targetAngleName
+        case reason, isWideSafetyFallback, requestedLensLabel
+        case transitionStyle, transitionDurationSeconds, latencyOffsetSeconds
+        case previousProgramCameraID, rawElapsedSeconds
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        let timestampUTC = try c.decode(Date.self, forKey: .timestampUTC)
+        let elapsedSeconds = try c.decodeIfPresent(Double.self, forKey: .elapsedSeconds) ?? 0
+        let targetCameraID = try c.decode(UUID.self, forKey: .targetCameraID)
+        let targetAngleName = try c.decode(String.self, forKey: .targetAngleName)
+        let reason = try c.decodeIfPresent(String.self, forKey: .reason) ?? ""
+        let isWideSafetyFallback = try c.decodeIfPresent(Bool.self, forKey: .isWideSafetyFallback) ?? false
+        let requestedLensLabel = try c.decodeIfPresent(String.self, forKey: .requestedLensLabel)
+        let rawStyle = try c.decodeIfPresent(String.self, forKey: .transitionStyle)
+        let transitionStyle = rawStyle.flatMap(LiveDirectorTransitionStyle.init(rawValue:))
+        let transitionDurationSeconds = try c.decodeIfPresent(Double.self, forKey: .transitionDurationSeconds)
+        let latencyOffsetSeconds = try c.decodeIfPresent(Double.self, forKey: .latencyOffsetSeconds)
+        let previousProgramCameraID = try c.decodeIfPresent(UUID.self, forKey: .previousProgramCameraID)
+        let rawElapsedSeconds = try c.decodeIfPresent(Double.self, forKey: .rawElapsedSeconds)
+        self.init(
+            id: id,
+            timestampUTC: timestampUTC,
+            elapsedSeconds: elapsedSeconds,
+            targetCameraID: targetCameraID,
+            targetAngleName: targetAngleName,
+            reason: reason,
+            isWideSafetyFallback: isWideSafetyFallback,
+            requestedLensLabel: requestedLensLabel,
+            transitionStyle: transitionStyle,
+            transitionDurationSeconds: transitionDurationSeconds,
+            latencyOffsetSeconds: latencyOffsetSeconds,
+            previousProgramCameraID: previousProgramCameraID,
+            rawElapsedSeconds: rawElapsedSeconds
+        )
+    }
+
+    public var effectiveTransitionStyle: LiveDirectorTransitionStyle {
+        transitionStyle ?? .cut
     }
 }
 
@@ -150,6 +338,7 @@ public struct ShowTakeSidecar: Codable, Equatable, Identifiable, Sendable {
     public var markers: [ShowCueMarker]
     public var frameRateAuditStatus: String?
     public var mixedFrameRateOverrideActive: Bool
+    public var directorCues: [LiveDirectorCue]?
 
     public init(
         schemaVersion: Int = ShowTakeSidecar.currentSchemaVersion,
@@ -163,7 +352,8 @@ public struct ShowTakeSidecar: Codable, Equatable, Identifiable, Sendable {
         cameras: [TakeCameraRecord] = [],
         markers: [ShowCueMarker] = [],
         frameRateAuditStatus: String? = nil,
-        mixedFrameRateOverrideActive: Bool = false
+        mixedFrameRateOverrideActive: Bool = false,
+        directorCues: [LiveDirectorCue]? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.id = id
@@ -182,12 +372,14 @@ public struct ShowTakeSidecar: Codable, Equatable, Identifiable, Sendable {
         self.markers = markers
         self.frameRateAuditStatus = frameRateAuditStatus
         self.mixedFrameRateOverrideActive = mixedFrameRateOverrideActive
+        self.directorCues = directorCues
     }
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, id, showTitle, startedAtUTC, stoppedAtUTC
         case locationTaggingEnabled, startLocation, locationTrack
         case cameras, markers, frameRateAuditStatus, mixedFrameRateOverrideActive
+        case directorCues
     }
 
     public init(from decoder: any Decoder) throws {
@@ -204,6 +396,7 @@ public struct ShowTakeSidecar: Codable, Equatable, Identifiable, Sendable {
         let markers = try c.decodeIfPresent([ShowCueMarker].self, forKey: .markers) ?? []
         let frameRateAuditStatus = try c.decodeIfPresent(String.self, forKey: .frameRateAuditStatus)
         let mixedFrameRateOverrideActive = try c.decodeIfPresent(Bool.self, forKey: .mixedFrameRateOverrideActive) ?? false
+        let directorCues = try c.decodeIfPresent([LiveDirectorCue].self, forKey: .directorCues)
         self.init(
             schemaVersion: schemaVersion,
             id: id,
@@ -216,7 +409,8 @@ public struct ShowTakeSidecar: Codable, Equatable, Identifiable, Sendable {
             cameras: cameras,
             markers: markers,
             frameRateAuditStatus: frameRateAuditStatus,
-            mixedFrameRateOverrideActive: mixedFrameRateOverrideActive
+            mixedFrameRateOverrideActive: mixedFrameRateOverrideActive,
+            directorCues: directorCues
         )
     }
 

@@ -2,8 +2,21 @@ import Foundation
 import Observation
 import OpenCineCore
 
-/// One live angle-switching cue logged by `LiveDirectorService` into `show-take.json` and
-/// exported as an FCPXML `<marker>` in `take.fcpxml`.
+/// Transition style logged by `LiveDirectorService` and `VirtualLiveSwitcherService`.
+public enum LiveDirectorTransitionStyle: String, Codable, CaseIterable, Equatable, Hashable, Sendable {
+    case cut
+    case dissolve
+
+    public var displayName: String {
+        switch self {
+        case .cut: "CUT"
+        case .dissolve: "AUTO"
+        }
+    }
+}
+
+/// One live angle-switching cue logged by `LiveDirectorService` or `VirtualLiveSwitcherService`
+/// into `show-take.json` and exported into `take.fcpxml`.
 public struct LiveDirectorCue: Codable, Equatable, Hashable, Identifiable, Sendable {
     public var id: UUID
     public var timestampUTC: Date
@@ -15,6 +28,16 @@ public struct LiveDirectorCue: Codable, Equatable, Hashable, Identifiable, Senda
     public var isWideSafetyFallback: Bool
     /// Optional optical lens label engaged alongside the cut (for example `"3x"`).
     public var requestedLensLabel: String?
+    /// Optional transition style (`nil` in legacy `show-take.json` files, treated as `.cut`).
+    public var transitionStyle: LiveDirectorTransitionStyle?
+    /// Optional dissolve duration in seconds when `transitionStyle == .dissolve`.
+    public var transitionDurationSeconds: Double?
+    /// Optional preview-latency compensation offset (in seconds) subtracted from tap time.
+    public var latencyOffsetSeconds: Double?
+    /// Optional prior Program camera ID before this cut (enables clean FCPXML opening angle & undo audit).
+    public var previousProgramCameraID: UUID?
+    /// Optional raw tap elapsed seconds prior to subtracting `latencyOffsetSeconds`.
+    public var rawElapsedSeconds: Double?
 
     public init(
         id: UUID = UUID(),
@@ -24,7 +47,12 @@ public struct LiveDirectorCue: Codable, Equatable, Hashable, Identifiable, Senda
         targetAngleName: String,
         reason: String,
         isWideSafetyFallback: Bool = false,
-        requestedLensLabel: String? = nil
+        requestedLensLabel: String? = nil,
+        transitionStyle: LiveDirectorTransitionStyle? = nil,
+        transitionDurationSeconds: Double? = nil,
+        latencyOffsetSeconds: Double? = nil,
+        previousProgramCameraID: UUID? = nil,
+        rawElapsedSeconds: Double? = nil
     ) {
         self.id = id
         self.timestampUTC = timestampUTC
@@ -34,11 +62,30 @@ public struct LiveDirectorCue: Codable, Equatable, Hashable, Identifiable, Senda
         self.reason = reason
         self.isWideSafetyFallback = isWideSafetyFallback
         self.requestedLensLabel = requestedLensLabel
+        self.transitionStyle = transitionStyle
+        if let dur = transitionDurationSeconds, dur.isFinite, dur > 0 {
+            self.transitionDurationSeconds = min(max(dur, 0.1), 5.0)
+        } else {
+            self.transitionDurationSeconds = nil
+        }
+        if let lat = latencyOffsetSeconds, lat.isFinite {
+            self.latencyOffsetSeconds = min(max(lat, 0.0), 2.0)
+        } else {
+            self.latencyOffsetSeconds = nil
+        }
+        self.previousProgramCameraID = previousProgramCameraID
+        if let raw = rawElapsedSeconds, raw.isFinite {
+            self.rawElapsedSeconds = max(0, raw)
+        } else {
+            self.rawElapsedSeconds = nil
+        }
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, timestampUTC, elapsedSeconds, targetCameraID, targetAngleName
         case reason, isWideSafetyFallback, requestedLensLabel
+        case transitionStyle, transitionDurationSeconds, latencyOffsetSeconds
+        case previousProgramCameraID, rawElapsedSeconds
     }
 
     public init(from decoder: any Decoder) throws {
@@ -51,6 +98,12 @@ public struct LiveDirectorCue: Codable, Equatable, Hashable, Identifiable, Senda
         let reason = try c.decodeIfPresent(String.self, forKey: .reason) ?? ""
         let isWideSafetyFallback = try c.decodeIfPresent(Bool.self, forKey: .isWideSafetyFallback) ?? false
         let requestedLensLabel = try c.decodeIfPresent(String.self, forKey: .requestedLensLabel)
+        let rawStyle = try c.decodeIfPresent(String.self, forKey: .transitionStyle)
+        let transitionStyle = rawStyle.flatMap(LiveDirectorTransitionStyle.init(rawValue:))
+        let transitionDurationSeconds = try c.decodeIfPresent(Double.self, forKey: .transitionDurationSeconds)
+        let latencyOffsetSeconds = try c.decodeIfPresent(Double.self, forKey: .latencyOffsetSeconds)
+        let previousProgramCameraID = try c.decodeIfPresent(UUID.self, forKey: .previousProgramCameraID)
+        let rawElapsedSeconds = try c.decodeIfPresent(Double.self, forKey: .rawElapsedSeconds)
         self.init(
             id: id,
             timestampUTC: timestampUTC,
@@ -59,15 +112,31 @@ public struct LiveDirectorCue: Codable, Equatable, Hashable, Identifiable, Senda
             targetAngleName: targetAngleName,
             reason: reason,
             isWideSafetyFallback: isWideSafetyFallback,
-            requestedLensLabel: requestedLensLabel
+            requestedLensLabel: requestedLensLabel,
+            transitionStyle: transitionStyle,
+            transitionDurationSeconds: transitionDurationSeconds,
+            latencyOffsetSeconds: latencyOffsetSeconds,
+            previousProgramCameraID: previousProgramCameraID,
+            rawElapsedSeconds: rawElapsedSeconds
         )
+    }
+
+    /// Resolved transition style, defaulting legacy entries without `transitionStyle` to `.cut`.
+    public var effectiveTransitionStyle: LiveDirectorTransitionStyle {
+        transitionStyle ?? .cut
     }
 
     /// Concise FCPXML `<marker value="...">` title.
     public var fcpxmlMarkerValue: String {
-        let base = isWideSafetyFallback
-            ? "[Safety Wide] \(targetAngleName)"
-            : "Switch: \(targetAngleName)"
+        let base: String
+        if isWideSafetyFallback {
+            base = "[Safety Wide] \(targetAngleName)"
+        } else if effectiveTransitionStyle == .dissolve {
+            let dur = transitionDurationSeconds ?? 0.5
+            base = String(format: "Dissolve (%.2gs): %@", locale: Locale(identifier: "en_US_POSIX"), dur, targetAngleName)
+        } else {
+            base = "Switch: \(targetAngleName)"
+        }
         if let lens = requestedLensLabel, !lens.isEmpty {
             return "\(base) (\(lens))"
         }
@@ -80,6 +149,13 @@ public struct LiveDirectorCue: Codable, Equatable, Hashable, Identifiable, Senda
         var parts: [String] = []
         if !trimmedReason.isEmpty {
             parts.append("Reason: \(trimmedReason)")
+        }
+        if effectiveTransitionStyle == .dissolve {
+            let dur = transitionDurationSeconds ?? 0.5
+            parts.append(String(format: "Transition: dissolve %.2fs", locale: Locale(identifier: "en_US_POSIX"), dur))
+        }
+        if let lat = latencyOffsetSeconds, lat > 0 {
+            parts.append(String(format: "Latency Offset: -%.2fs", locale: Locale(identifier: "en_US_POSIX"), lat))
         }
         if isWideSafetyFallback {
             parts.append("Fallback: wide-safety")
@@ -158,6 +234,39 @@ public final class DJIStationDirectorEndpoint: LiveDirectorCameraEndpoint {
     public func selectOpticalLens(_ lens: OpticalLens) async -> Bool {
         guard let session else { return false }
         return await session.selectOpticalLens(lens)
+    }
+}
+
+/// Thin adapter exposing a `PhoneCameraSession` through the stop-free `LiveDirectorCameraEndpoint` seam.
+@MainActor
+public final class PhoneCameraDirectorEndpoint: LiveDirectorCameraEndpoint {
+    private weak var session: PhoneCameraSession?
+    public let cameraID: UUID
+    private let fallbackNickname: String
+    private let fallbackRole: String
+    private let fallbackModelName: String
+
+    public init(session: PhoneCameraSession) {
+        self.session = session
+        self.cameraID = session.cameraID
+        self.fallbackNickname = session.camera.nickname
+        self.fallbackRole = session.camera.role
+        self.fallbackModelName = session.camera.modelName
+    }
+
+    public var nickname: String { session?.camera.nickname ?? fallbackNickname }
+    public var role: String { session?.camera.role ?? fallbackRole }
+    public var modelName: String { session?.camera.modelName ?? fallbackModelName }
+    public var linkStatus: CameraLinkStatus { session?.linkStatus ?? .disconnected }
+    public var linkHealth: LinkHealth { session?.linkMetrics.health ?? .offline }
+    public var recordingState: RecordingState { session?.telemetry.recording ?? .unknown }
+    public var capabilities: [CameraCapability: CapabilitySupport] { session?.camera.capabilities ?? [:] }
+    public var availableOpticalLenses: [OpticalLens] { [] }
+    public var activeOpticalLens: OpticalLens? { nil }
+
+    @discardableResult
+    public func selectOpticalLens(_ lens: OpticalLens) async -> Bool {
+        false
     }
 }
 
@@ -340,7 +449,9 @@ public final class LiveDirectorService {
     @ObservationIgnored private var stateEpoch: UInt64 = 0
     @ObservationIgnored private let endpointsProvider: @MainActor () -> [any LiveDirectorCameraEndpoint]
     @ObservationIgnored private let activeTakeStartProvider: @MainActor () -> Date?
+    @ObservationIgnored private let prepareTakeBeforeCut: (@MainActor () -> Void)?
     @ObservationIgnored private let onCueLogged: (@MainActor (LiveDirectorCue) -> Void)?
+    @ObservationIgnored private let onCueRemoved: (@MainActor (UUID) -> Void)?
     @ObservationIgnored private let dateNow: @Sendable () -> Date
     @ObservationIgnored private let monotonicNow: @Sendable () -> MonotonicInstant
 
@@ -348,14 +459,18 @@ public final class LiveDirectorService {
         guardrails: LiveDirectorGuardrails = LiveDirectorGuardrails(),
         endpointsProvider: @escaping @MainActor () -> [any LiveDirectorCameraEndpoint],
         activeTakeStartProvider: @escaping @MainActor () -> Date? = { nil },
+        prepareTakeBeforeCut: (@MainActor () -> Void)? = nil,
         onCueLogged: (@MainActor (LiveDirectorCue) -> Void)? = nil,
+        onCueRemoved: (@MainActor (UUID) -> Void)? = nil,
         dateNow: @escaping @Sendable () -> Date = Date.init,
         monotonicNow: @escaping @Sendable () -> MonotonicInstant = MonotonicInstant.now
     ) {
         self.guardrails = guardrails
         self.endpointsProvider = endpointsProvider
         self.activeTakeStartProvider = activeTakeStartProvider
+        self.prepareTakeBeforeCut = prepareTakeBeforeCut
         self.onCueLogged = onCueLogged
+        self.onCueRemoved = onCueRemoved
         self.dateNow = dateNow
         self.monotonicNow = monotonicNow
     }
@@ -492,6 +607,8 @@ public final class LiveDirectorService {
         isSafetyLockEngaged = engaged
         guard engaged else { return nil }
 
+        prepareTakeBeforeCut?()
+
         guard let safetyID = safetyWideCameraID, let safetyEndpoint = endpoint(for: safetyID) else {
             lastOutcome = .blocked(.missingWideSafetyAngle)
             return nil
@@ -500,7 +617,10 @@ public final class LiveDirectorService {
             lastOutcome = .blocked(.safetyWideCameraUnhealthy(problem.summary))
             return nil
         }
-        guard activeProgramCameraID != safetyID else { return nil }
+        guard activeProgramCameraID != safetyID else {
+            lastOutcome = nil
+            return nil
+        }
         let cue = recordCue(
             target: safetyEndpoint,
             reason: normalizedReason(reason, fallback: "Safety wide lock engaged"),
@@ -579,6 +699,10 @@ public final class LiveDirectorService {
         guard let safetyID = safetyWideCameraID, let safetyEndpoint = endpoint(for: safetyID) else {
             return recordOutcome(.blocked(.missingWideSafetyAngle))
         }
+
+        // Anchor any individually started rolling take BEFORE reading activeTakeStartProvider()
+        // so recording-aware guardrails and elapsedSeconds are accurate for ordinary director cuts too.
+        prepareTakeBeforeCut?()
 
         let entryEpoch = stateEpoch
         let entryTakeStart = activeTakeStartProvider()
@@ -809,6 +933,162 @@ public final class LiveDirectorService {
         loggedCues.removeAll()
         lastSwitchDate = nil
         lastSwitchMonotonic = nil
+    }
+
+    /// Logs a non-destructive switcher cut decision produced by `VirtualLiveSwitcherService`
+    /// while enforcing live-director guardrails (recording state, link health, wide safety lock,
+    /// safety camera health, pause, and minimum dwell) and anchoring any individually started take
+    /// before calculating latency-compensated timestamps.
+    @discardableResult
+    public func logSwitcherCut(
+        to targetCameraID: UUID,
+        previousProgramCameraID: UUID?,
+        transitionStyle: LiveDirectorTransitionStyle,
+        transitionDurationSeconds: Double?,
+        latencyOffsetSeconds: Double,
+        reason: String,
+        isWideSafetyFallback: Bool = false
+    ) -> LiveDirectorSwitchOutcome {
+        guard !isSwitchInFlight else {
+            return recordOutcome(.blocked(.switchInFlight))
+        }
+        if isActive && isPaused {
+            return recordOutcome(.blocked(.paused))
+        }
+        guard let targetEndpoint = endpoint(for: targetCameraID) else {
+            return recordOutcome(.blocked(.targetNotFound))
+        }
+        if isSafetyLockEngaged {
+            guard let safetyID = safetyWideCameraID else {
+                return recordOutcome(.blocked(.missingWideSafetyAngle))
+            }
+            if targetCameraID != safetyID {
+                return recordOutcome(.blocked(.safetyLockEngaged))
+            }
+        }
+
+        // Anchor any individually started rolling take BEFORE evaluating recording-aware guardrails
+        // and BEFORE computing the latency-compensated cut timestamp.
+        prepareTakeBeforeCut?()
+
+        let takeStart = activeTakeStartProvider()
+        let takeRolling = takeStart != nil
+
+        // Ensure a wide safety camera is designated when healthy candidates exist; enforce
+        // safety camera health whenever cutting away from the designated wide safety angle.
+        if safetyWideCameraID == nil, let suggested = suggestedSafetyWideCameraID() {
+            safetyWideCameraID = suggested
+        }
+        if let safetyID = safetyWideCameraID {
+            if targetCameraID != safetyID {
+                guard let safetyEndpoint = endpoint(for: safetyID) else {
+                    return recordOutcome(.blocked(.missingWideSafetyAngle))
+                }
+                if let safetyProblem = validateEndpoint(safetyEndpoint, isTakeRolling: takeRolling) {
+                    return recordOutcome(.blocked(.safetyWideCameraUnhealthy(safetyProblem.summary)))
+                }
+            }
+        } else if isActive {
+            return recordOutcome(.blocked(.missingWideSafetyAngle))
+        }
+
+        // Enforce minimum shot dwell independently of whether a wide safety camera is currently
+        // designated (returning to the designated wide safety angle is never throttled).
+        let isReturnToSafety = (safetyWideCameraID != nil && targetCameraID == safetyWideCameraID)
+        if !isReturnToSafety,
+           guardrails.minimumDwellSeconds > 0,
+           let lastSwitchMonotonic,
+           activeProgramCameraID != targetCameraID
+        {
+            let elapsed = durationSeconds(monotonicNow() - lastSwitchMonotonic)
+            if elapsed < guardrails.minimumDwellSeconds {
+                return recordOutcome(
+                    .blocked(.dwellTimeNotElapsed(remainingSeconds: guardrails.minimumDwellSeconds - elapsed))
+                )
+            }
+        }
+
+        // Enforce recording-state, connectivity, and link-health guardrails on the target camera.
+        if let targetProblem = validateEndpoint(targetEndpoint, isTakeRolling: takeRolling) {
+            return recordOutcome(.blocked(targetProblem))
+        }
+
+        let now = dateNow()
+        let clampedLatency: Double = {
+            guard !latencyOffsetSeconds.isNaN else { return 0 }
+            if latencyOffsetSeconds == .infinity { return 2.0 }
+            if latencyOffsetSeconds == -.infinity { return 0.0 }
+            return min(max(latencyOffsetSeconds, 0.0), 2.0)
+        }()
+        let rawElapsed: Double
+        let compensatedElapsed: Double
+        let compensatedTimestamp: Date
+        if let takeStart {
+            rawElapsed = max(0, now.timeIntervalSince(takeStart))
+            compensatedElapsed = max(0, rawElapsed - clampedLatency)
+            compensatedTimestamp = takeStart.addingTimeInterval(compensatedElapsed)
+        } else {
+            rawElapsed = 0
+            compensatedElapsed = 0
+            compensatedTimestamp = now
+        }
+
+        let resolvedDuration: Double? = if transitionStyle == .dissolve {
+            min(max(transitionDurationSeconds ?? 0.5, 0.1), 5.0)
+        } else {
+            nil
+        }
+
+        let cleanReason = normalizedReason(
+            reason,
+            fallback: transitionStyle == .dissolve ? "Live AUTO dissolve" : "Live CUT"
+        )
+        let cue = LiveDirectorCue(
+            timestampUTC: compensatedTimestamp,
+            elapsedSeconds: compensatedElapsed,
+            targetCameraID: targetEndpoint.cameraID,
+            targetAngleName: targetEndpoint.angleDisplayName,
+            reason: cleanReason,
+            isWideSafetyFallback: isWideSafetyFallback,
+            requestedLensLabel: nil,
+            transitionStyle: transitionStyle,
+            transitionDurationSeconds: resolvedDuration,
+            latencyOffsetSeconds: clampedLatency,
+            previousProgramCameraID: previousProgramCameraID,
+            rawElapsedSeconds: rawElapsed
+        )
+        activeProgramCameraID = targetEndpoint.cameraID
+        lastSwitchDate = now
+        lastSwitchMonotonic = monotonicNow()
+        loggedCues.append(cue)
+        onCueLogged?(cue)
+        SessionLogStore.shared.append(
+            "switcher",
+            "cut style=\(transitionStyle.rawValue) angle=\(targetEndpoint.angleDisplayName) elapsed=\(String(format: "%.2fs", compensatedElapsed)) latency=-\(String(format: "%.2fs", clampedLatency))"
+        )
+        return recordOutcome(.switched(cue: cue))
+    }
+
+    /// Reverts a previously logged switcher cue cleanly by ID, restoring `activeProgramCameraID`
+    /// and notifying persistence (`onCueRemoved`) so `show-take.json` and `take.fcpxml` stay in sync.
+    @discardableResult
+    public func removeLoggedCue(id: UUID, restoredProgramCameraID: UUID?) -> LiveDirectorCue? {
+        guard let idx = loggedCues.lastIndex(where: { $0.id == id }) else {
+            return nil
+        }
+        stateEpoch &+= 1
+        let removed = loggedCues.remove(at: idx)
+        activeProgramCameraID = restoredProgramCameraID ?? loggedCues.last?.targetCameraID ?? safetyWideCameraID
+        lastSwitchDate = loggedCues.last?.timestampUTC
+        if loggedCues.isEmpty {
+            lastSwitchMonotonic = nil
+        }
+        onCueRemoved?(removed.id)
+        SessionLogStore.shared.append(
+            "switcher",
+            "undo removedAngle=\(removed.targetAngleName) elapsed=\(String(format: "%.2fs", removed.elapsedSeconds))"
+        )
+        return removed
     }
 
     // MARK: - Private helpers

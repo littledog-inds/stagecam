@@ -109,5 +109,59 @@ struct RationalTimeAndSidecarTests {
         let reencoded = try decoded.encodeJSON()
         let second = try ShowTakeSidecar.decode(from: reencoded)
         #expect(second == decoded)
+        #expect(second.directorCues == nil)
+    }
+
+    @Test("ShowTakeSidecar decodes switcher directorCues and typed cue markers cleanly")
+    func showTakeSidecarDecodesDirectorCuesAndTypedMarkers() throws {
+        let camA = UUID()
+        let camB = UUID()
+        let json = """
+        {
+          "schemaVersion": 1,
+          "id": "\(UUID().uuidString)",
+          "showTitle": "Switcher Sidecar",
+          "startedAtUTC": "2026-12-22T20:00:00.000Z",
+          "stoppedAtUTC": "2026-12-22T20:01:00.000Z",
+          "locationTaggingEnabled": false,
+          "cameras": [],
+          "markers": [
+            {
+              "id": "\(UUID().uuidString)",
+              "timestampUTC": "2026-12-22T20:00:15.000Z",
+              "elapsedSeconds": 15.0,
+              "label": "Highlight 1",
+              "cueType": "highlight",
+              "rangeStartOffsetSeconds": 5.0,
+              "rangeEndOffsetSeconds": 20.0
+            }
+          ],
+          "directorCues": [
+            {
+              "id": "\(UUID().uuidString)",
+              "timestampUTC": "2026-12-22T20:00:10.000Z",
+              "elapsedSeconds": 10.0,
+              "targetCameraID": "\(camB.uuidString)",
+              "targetAngleName": "Close — Pocket 4P",
+              "previousProgramCameraID": "\(camA.uuidString)",
+              "reason": "Live AUTO dissolve",
+              "transitionStyle": "dissolve",
+              "transitionDurationSeconds": 0.75,
+              "latencyOffsetSeconds": 0.25
+            }
+          ]
+        }
+        """
+
+        let decoded = try ShowTakeSidecar.decode(from: Data(json.utf8))
+        #expect(decoded.markers.count == 1)
+        #expect(decoded.markers[0].cueType == .highlight)
+        #expect(decoded.markers[0].rangeStartOffsetSeconds == 5.0)
+        #expect(decoded.markers[0].rangeEndOffsetSeconds == 20.0)
+        #expect(decoded.directorCues?.count == 1)
+        #expect(decoded.directorCues?[0].effectiveTransitionStyle == .dissolve)
+        #expect(decoded.directorCues?[0].transitionDurationSeconds == 0.75)
+        #expect(decoded.directorCues?[0].latencyOffsetSeconds == 0.25)
+        #expect(decoded.directorCues?[0].previousProgramCameraID == camA)
     }
 }

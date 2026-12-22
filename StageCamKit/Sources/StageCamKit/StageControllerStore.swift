@@ -191,6 +191,9 @@ public final class StageControllerStore {
     public private(set) var gearInventoryLoadError: String?
     public private(set) var timecodeJam: TimecodeJamService!
     public private(set) var liveDirector: LiveDirectorService!
+    public private(set) var virtualSwitcher: VirtualLiveSwitcherService!
+
+    @ObservationIgnored private var lastDirectorCuePersisted: Bool = true
 
     @ObservationIgnored private let transport: any DJIStationTransport
     @ObservationIgnored private let phoneTransport: (any PhoneCameraTransport)?
@@ -302,15 +305,37 @@ public final class StageControllerStore {
         self.liveDirector = LiveDirectorService(
             endpointsProvider: { [weak self] in
                 guard let self else { return [] }
-                return self.orderedSessions.map { DJIStationDirectorEndpoint(session: $0) }
+                return self.allOrderedSessions.map { managed -> any LiveDirectorCameraEndpoint in
+                    switch managed {
+                    case .dji(let session):
+                        DJIStationDirectorEndpoint(session: session)
+                    case .phone(let session):
+                        PhoneCameraDirectorEndpoint(session: session)
+                    }
+                }
             },
             activeTakeStartProvider: { [weak self] in
                 self?.activeTake?.startedAtUTC
             },
+            prepareTakeBeforeCut: { [weak self] in
+                self?.ensureActiveTakeForRollingCamerasIfNeeded()
+            },
             onCueLogged: { [weak self] cue in
-                self?.recordLiveDirectorCue(cue)
+                _ = self?.recordLiveDirectorCue(cue)
+            },
+            onCueRemoved: { [weak self] cueID in
+                _ = self?.removeLiveDirectorCue(id: cueID)
             },
             dateNow: dateNow
+        )
+        self.virtualSwitcher = VirtualLiveSwitcherService(
+            liveDirector: self.liveDirector,
+            orderedCameraIDsProvider: { [weak self] in
+                self?.woodstockAllOrderedSessions.map(\.cameraID) ?? []
+            },
+            persistenceStatusProvider: { [weak self] in
+                self?.lastDirectorCuePersisted ?? false
+            }
         )
         self.locationProvider.onSample = { [weak self] sample in
             self?.recordLocationSample(sample)
@@ -333,6 +358,7 @@ public final class StageControllerStore {
                 break
             }
         }
+        self.virtualSwitcher.reconcileCameras()
         do {
             let loadedInventory = try gearInventoryStore.load()
             let reconciled = GearInventoryStore.reconcile(
@@ -936,15 +962,130 @@ public final class StageControllerStore {
         )
     }
 
-    /// Appends a guardrailed `LiveDirectorCue` to the active take (when rolling) and atomically
-    /// updates `show-take.json` and `take.fcpxml`.
-    public func recordLiveDirectorCue(_ cue: LiveDirectorCue) {
-        guard var take = activeTake else { return }
+    /// Ensures an active take sidecar is anchored to rolling cameras' elapsed recording time
+    /// before a live switcher/director cut calculates its timestamp:
+    /// - Closes stale takes when all cameras stopped (or all participants restarted individually).
+    /// - Extends an unbroken active take with any newly recording individual camera(s) while
+    ///   preserving each camera's individual `startedAtUTC`.
+    /// - Creates a fresh ad-hoc take anchored to the earliest rolling camera when `activeTake == nil`.
+    private func ensureActiveTakeForRollingCamerasIfNeeded() {
+        let rollingSessions = allOrderedSessions.filter { $0.telemetry.recording.isConfirmedRecording }
+        let anyUnknown = allOrderedSessions.contains { $0.linkStatus.isConnected && $0.telemetry.recording == .unknown }
+        let nowDate = dateNow()
+
+        if activeTake != nil {
+            if rollingSessions.isEmpty {
+                if !anyUnknown {
+                    finalizeActiveTake()
+                }
+                return
+            }
+            // If every tracked participant stopped/restarted (new recordingEpoch or confirmedStopCount)
+            // and no camera is in unknown state, close the ended take before starting the new one.
+            if !activeTakeParticipantTokens.isEmpty && !anyUnknown {
+                let anyUnbroken = activeTakeParticipantTokens.contains { cameraID, token in
+                    guard let session = managedSession(for: cameraID) else { return false }
+                    return session.sessionObjectID == token.sessionID
+                        && session.telemetry.recording.isConfirmedRecording
+                        && session.recordingEpoch == token.recordingEpoch
+                        && session.confirmedStopCount == token.confirmedStopCount
+                }
+                if !anyUnbroken {
+                    finalizeActiveTake()
+                }
+            }
+        }
+
+        if let existing = activeTake {
+            // Extend active take with any individually started rolling camera not yet recorded as rolling.
+            let newlyRolling = rollingSessions.filter { session in
+                guard let record = existing.cameras.first(where: { $0.cameraID == session.cameraID }) else {
+                    return true
+                }
+                return record.confirmedStop || !record.confirmedStart
+            }
+            if !newlyRolling.isEmpty {
+                var perCameraStarts: [UUID: Date] = [:]
+                for session in newlyRolling {
+                    if case .recording(let sec?) = session.telemetry.recording {
+                        perCameraStarts[session.cameraID] = nowDate.addingTimeInterval(-Double(max(0, sec)))
+                    } else {
+                        perCameraStarts[session.cameraID] = nowDate
+                    }
+                }
+                beginOrExtendTakeSidecar(
+                    confirmedStartIDs: Set(newlyRolling.map(\.cameraID)),
+                    anchoredStartUTC: existing.startedAtUTC,
+                    hasKnownRecordingStart: activeTakeHasKnownRecordingStart,
+                    perCameraStartUTC: perCameraStarts
+                )
+            }
+            return
+        }
+
+        guard !rollingSessions.isEmpty else { return }
+        var perCameraStarts: [UUID: Date] = [:]
+        var reportedElapsed: [Int] = []
+        for session in rollingSessions {
+            if case .recording(let sec?) = session.telemetry.recording {
+                let safeSec = max(0, sec)
+                reportedElapsed.append(safeSec)
+                perCameraStarts[session.cameraID] = nowDate.addingTimeInterval(-Double(safeSec))
+            } else {
+                perCameraStarts[session.cameraID] = nowDate
+            }
+        }
+        let maxElapsedSec = reportedElapsed.max() ?? 0
+        let anchoredStart = nowDate.addingTimeInterval(-Double(maxElapsedSec))
+        beginOrExtendTakeSidecar(
+            confirmedStartIDs: Set(rollingSessions.map(\.cameraID)),
+            anchoredStartUTC: anchoredStart,
+            hasKnownRecordingStart: !reportedElapsed.isEmpty,
+            perCameraStartUTC: perCameraStarts
+        )
+    }
+
+    /// Appends a guardrailed `LiveDirectorCue` to the active take (creating an ad-hoc take sidecar
+    /// if cameras are already rolling individually) and atomically updates `show-take.json` and
+    /// `take.fcpxml`.
+    @discardableResult
+    public func recordLiveDirectorCue(_ cue: LiveDirectorCue) -> Bool {
+        if activeTake == nil {
+            ensureActiveTakeForRollingCamerasIfNeeded()
+        }
+        guard var take = activeTake else {
+            lastDirectorCuePersisted = false
+            return false
+        }
         var cues = take.directorCues ?? []
         cues.append(cue)
         take.directorCues = cues
         activeTake = take
-        _ = persistActiveTake()
+        let persisted = persistActiveTake()
+        lastDirectorCuePersisted = persisted
+        return persisted
+    }
+
+    /// Removes a reverted `LiveDirectorCue` (for example after Virtual Live Switcher `UNDO`) from
+    /// the active take and atomically rewrites `show-take.json` and `take.fcpxml`.
+    @discardableResult
+    public func removeLiveDirectorCue(id: UUID) -> Bool {
+        guard var take = activeTake else {
+            lastDirectorCuePersisted = false
+            return false
+        }
+        var cues = take.directorCues ?? []
+        let beforeCount = cues.count
+        cues.removeAll { $0.id == id }
+        guard cues.count != beforeCount else {
+            lastDirectorCuePersisted = false
+            return false
+        }
+        take.directorCues = cues.isEmpty ? nil : cues
+        activeTake = take
+        let persisted = persistActiveTake()
+        lastDirectorCuePersisted = persisted
+        return persisted
     }
 
     /// Updates per-camera stop records on the active take and finalizes it ONLY when no camera is
@@ -1064,7 +1205,8 @@ public final class StageControllerStore {
         confirmedStartIDs: Set<UUID>,
         anchoredStartUTC: Date,
         hasKnownRecordingStart: Bool = true,
-        stopCountsAtDispatch: [UUID: UInt64] = [:]
+        stopCountsAtDispatch: [UUID: UInt64] = [:],
+        perCameraStartUTC: [UUID: Date] = [:]
     ) {
         if var existing = activeTake {
             let previousCameraStillActive = existing.cameras.contains { record in
@@ -1091,9 +1233,10 @@ public final class StageControllerStore {
                             )
                         }
                     }
+                    let camStartUTC = perCameraStartUTC[session.cameraID] ?? anchoredStartUTC
                     if let idx = existing.cameras.firstIndex(where: { $0.cameraID == session.cameraID }) {
                         existing.cameras[idx].confirmedStart = true
-                        existing.cameras[idx].startedAtUTC = anchoredStartUTC
+                        existing.cameras[idx].startedAtUTC = camStartUTC
                         existing.cameras[idx].confirmedStop = false
                         existing.cameras[idx].stoppedAtUTC = nil
                         existing.cameras[idx].frameRate = session.telemetry.frameRate
@@ -1112,7 +1255,7 @@ public final class StageControllerStore {
                                 mixedFrameRateOverride: session.camera.allowMixedFrameRateOverride,
                                 timecodeAtStart: session.timecode,
                                 timecodeAtStartCapturedAtUTC: session.timecode != nil ? tcSampledAt : nil,
-                                startedAtUTC: anchoredStartUTC,
+                                startedAtUTC: camStartUTC,
                                 confirmedStart: true
                             )
                         )
@@ -1147,6 +1290,7 @@ public final class StageControllerStore {
         activeTakeHasKnownRecordingStart = hasKnownRecordingStart
         activeTakeParticipantTokens.removeAll()
         liveDirector.clearCueLog()
+        virtualSwitcher.resetHistoryForNewTake()
         let participatingSessions = allOrderedSessions.filter {
             confirmedStartIDs.contains($0.cameraID) || $0.telemetry.recording.isConfirmedRecording
         }
@@ -1172,7 +1316,7 @@ public final class StageControllerStore {
                     mixedFrameRateOverride: session.camera.allowMixedFrameRateOverride,
                     timecodeAtStart: session.timecode,
                     timecodeAtStartCapturedAtUTC: session.timecode != nil ? tcSampledAt : nil,
-                    startedAtUTC: anchoredStartUTC,
+                    startedAtUTC: perCameraStartUTC[session.cameraID] ?? anchoredStartUTC,
                     confirmedStart: confirmedStartIDs.contains(session.cameraID)
                 )
             }
@@ -1848,6 +1992,7 @@ public final class StageControllerStore {
         }
         timecodeJam.invalidatePreRollJam()
         liveDirector.handleCameraRemoved(id)
+        virtualSwitcher.handleCameraRemoved(id)
         lastError = nil
         return true
     }
@@ -2732,6 +2877,7 @@ public final class StageControllerStore {
         }
         persistKit()
         _ = reconcileGearInventory()
+        virtualSwitcher?.reconcileCameras()
     }
 
     private func makePhoneSession(for saved: KitCamera) -> PhoneCameraSession? {
