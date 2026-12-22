@@ -44,7 +44,7 @@ public enum ScreenshotDemoBootstrap {
     private static let fixtures: [CameraFixture] = [
         CameraFixture(
             nickname: "Pocket 4 Pro",
-            role: "Wide",
+            role: "FOH Wide",
             modelName: "Osmo Pocket 4 Pro",
             host: "192.168.8.101",
             firmware: "01.02.1149",
@@ -63,7 +63,7 @@ public enum ScreenshotDemoBootstrap {
         ),
         CameraFixture(
             nickname: "Pocket 3",
-            role: "Stage / Piano",
+            role: "Center Stage",
             modelName: "Osmo Pocket 3",
             host: "192.168.8.102",
             firmware: "01.06.10.04",
@@ -82,7 +82,7 @@ public enum ScreenshotDemoBootstrap {
         ),
         CameraFixture(
             nickname: "Osmo Nano",
-            role: "Overhead",
+            role: "Stage Right",
             modelName: "Osmo Nano",
             host: "192.168.8.103",
             firmware: "01.01.27.51",
@@ -101,7 +101,7 @@ public enum ScreenshotDemoBootstrap {
         ),
         CameraFixture(
             nickname: "Action 6",
-            role: "Close-up",
+            role: "Stage Left",
             modelName: "Osmo Action 6",
             host: "192.168.8.104",
             firmware: "01.06.00.12",

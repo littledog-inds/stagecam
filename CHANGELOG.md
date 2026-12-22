@@ -6,35 +6,48 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-22
+
+Hardware-verified 4-camera live Woodstock multi-angle video monitoring (including Osmo Pocket 3 warm hardware decode while recording), wireless clip and proxy offload, pre-roll frame-rate mismatch protection, camera storage alerts, per-take metadata sidecars, and serialized BLE/subnet safety hardening.
+
 ### Highlights
 
-- Pure full-screen Woodstock live HEVC/AVC multi-angle video mosaic with zero-copy `AVSampleBufferDisplayLayer` decode, A12 thermal guardrails, saved DJI pre-roll presets, capability-gated live zoom, and two-phase `Connect All` (#13).
-- Per-take metadata sidecars (`show-take.json`, GPX 1.1 `track.gpx`, Final Cut Pro `take.fcpxml` v1.11), live `Mark` cue markers, strictly opt-in GPS location tagging, lossless passthrough QuickTime/MP4 metadata injection, and hardware-diagnosed Pocket 3 live-view and stop stability fixes (#22).
+- Simultaneous 4-camera live Woodstock HEVC/AVC mosaic on iPad mini 5 with persistent `Role · Camera` pane labels, A12 thermal guardrails, and a warm hardware `VTDecompressionSession` decoder so Osmo Pocket 3 renders live video both idle and mid-recording with zero camera commands sent while rolling (#13, #61).
+- Wireless clip and `.LRF` proxy offload to Apple Photos (iCloud Photos), Files / iCloud Drive, or USB-C SSD with hard recording-safety guards, aggregate storage headroom reservation, and automatic take-sidecar matching (#50).
+- Pre-roll Frame Rate Mismatch guard with one-tap FPS alignment, harmonic 2x/4x/8x slow-motion awareness, explicit overrides, camera storage fill bars and `LOW`/`FULL` alerts, serialized BLE commissioning, and Wi-Fi subnet mismatch warnings (#46, #48, #61).
+- Per-take metadata sidecars (`show-take.json`, GPX 1.1 `track.gpx`, Final Cut Pro `take.fcpxml` v1.11), live `Mark` cue markers, strictly opt-in GPS tagging, lossless QuickTime/MP4 passthrough metadata injection, and an in-app About StageCam screen (#22, #45).
 
 ### Added
 
-- Pure full-screen `WoodstockMosaicView` (`WoodstockCinemaLayout` asymmetric split panes with `2 pt` black seams, tap-to-reveal auto-hiding HUD, persistent partial-failure banners) and `LiveVideoStreamController` with `isReadyForDisplay` picture confirmation and `PreviewThermalPolicy` (#13).
-- Saved DJI pre-roll presets (`0x02/0x18`, `0x02/0x42`, ACK-verified and command-serialized while confirmed stopped) and `DJICaptureCapabilityProfile`-gated live zoom (`0x02/0xB8`) (#13).
-- Two-phase `Connect All` (`connectAllOffline()`: parallel LAN fast path, then serial BLE fallback) in Controls and Woodstock HUD (#13).
-- Per-take metadata sidecars (`ShowTakeMetadata`, `FileShowTakeSidecarStore`, `GPXTrackExporter`, `FCPXMLTakeExporter`), live `Mark` cue marker button, strictly opt-in `CoreLocationTaggingProvider` (off by default, rejecting stale or pre-consent fixes), and `LosslessVideoMetadataInjector` (`AVAssetExportPresetPassthrough` with atomic staging) (#22).
-- `PreferencesView` controls for Show Title, opt-in GPS tagging, and per-take sidecar export (`Show All Takes` toggle) (#22).
+- Full-screen `WoodstockMosaicView` (`WoodstockCinemaLayout` edge-to-edge split panes with `2 pt` black seams, persistent `Role · Camera` labels, tap-to-reveal HUD, persistent partial-failure banners) and `LiveVideoStreamController` with `PreviewThermalPolicy` (#13, #61).
+- Persistent hardware `VTDecompressionSession` warm decoder (`WarmHardwareVideoDecoder`) for no-periodic-GOP cameras (Osmo Pocket 3) with bounded pending frame queues, handshake AU buffering, codec-aware standalone AVC IDR detection, and `0x41` idle priming (#61).
+- Wireless clip and `.LRF` proxy offload (`MediaOffloadService`, `MediaOffloadView`, `App/PrivacyInfo.xcprivacy`) supporting Photos, Files / iCloud Drive, and USB-C SSD export while blocking browse/download whenever any connected camera is recording or unknown (#50).
+- Pre-roll `FrameRateAudit` mismatch warning banner, one-tap FPS alignment, harmonic 2x/4x/8x quiet mode, explicit per-camera or global intentional override, and custom camera form-factor silhouettes (#46, #48).
+- Prominent camera storage indicators (`StorageAlertLevel`, tile fill bars, `LOW`/`FULL` badges, top-bar counts, critical storage banner, persistent Woodstock pills) and DUML `0xD8` `"Storage full or missing SD card"` refusal mapping (#61).
+- Global `BluetoothSerialGate` serializing concurrent BLE commissioning and `ShowSubnetAudit` (`NWPathMonitor`) warning when the iPad is on a different Wi-Fi subnet than saved cameras (#48).
+- Saved DJI pre-roll presets (`0x02/0x18`, `0x02/0x42`, ACK-verified while confirmed stopped), `DJICaptureCapabilityProfile`-gated live zoom (`0x02/0xB8`), and two-phase `Connect All` (#13).
+- Per-take metadata sidecars (`ShowTakeMetadata`, `FileShowTakeSidecarStore`, `GPXTrackExporter`, `FCPXMLTakeExporter`), live `Mark` cue marker button, strictly opt-in `CoreLocationTaggingProvider`, and `LosslessVideoMetadataInjector` (`AVAssetExportPresetPassthrough`) (#22).
+- Dark-auditorium `AboutView` and `AboutInfo` displaying app version, pinned OpenCine SHA, safety summary, safe diagnostic copy, and third-party licenses (#45).
 - Verified DJI, Insta360, Zoom, iPhone/Android, and Blackmagic Camera protocol catalog in `docs/reference-repos.md` (#24).
 
 ### Changed
 
+- Moved `ProcessInfo.thermalStateDidChangeNotification` monitoring into `StageControllerStore` so thermal pause protects Pocket 3 warm decode even outside Woodstock and newly added sessions inherit the active thermal level (#61).
 - Filtered 1 Hz `flip:` and `feed: delivery` trace lines out of `session.log` so four active cameras no longer roll the 256 KB diagnostic log every two minutes (#13).
-- Updated `PRIVACY.md` and `Config/Shared.xcconfig` (`NSLocationWhenInUseUsageDescription`) for strictly opt-in location tagging (#22).
+- Updated `PRIVACY.md` and `Config/Shared.xcconfig` (`NSLocationWhenInUseUsageDescription`, `NSPhotoLibraryAddUsageDescription`) for strictly opt-in location tagging and add-only Photos export (#22, #50).
+- Refreshed `README.md`, `ROADMAP.md`, `SECURITY.md`, `THIRD_PARTY_NOTICES.md`, `docs/project-notes.md`, `docs/plans/README.md`, and iPad Simulator screenshots (with AI-disclosed small-club Woodstock demo stills staged only during Debug Simulator capture) (#43).
 
 ### Fixed
 
-- Closed the Pocket 3 BLE link right after Wi-Fi join succeeds and before the 30-second LAN discovery sweep, and trimmed `0x07/0x07` verification timeout to 8 seconds (#13).
-- Stopped running live-view stall recovery or `reRegister()` while a camera is recording, capped preview recovery to two attempts, never called `reRegister()` on Pocket 3, and sent Kaze's hardware-verified `01/01 START -> 09/A8 -> 01/01 IDLE` live-view startup sequence on Pocket 3 (#22).
-- Replaced a closure-literal `async` default parameter on `DJIStationSession.init` with OpenCineCore's named `hostSleep(for:)` to avoid the `Xcode 26.6` Swift 6.2 `swift_task_dealloc` crash in CI (#13).
+- Preserved Osmo Pocket 3's opening AVC IDR across connection and Woodstock toggles via warm hardware decode, switched Pocket 3 idle `09/A8` enable to receiver `0x41`, preserved the VT session on non-error dropped/interrupted frames, and decoupled stall detection from recovery command permissions (#61).
+- Closed the Pocket 3 BLE link right after Wi-Fi join succeeds and before LAN discovery, and trimmed `0x07/0x07` verification timeout to 8 seconds (#13).
+- Blocked live-view stall recovery and `reRegister()` whenever a camera is recording or unknown, capped preview recovery to two attempts, and never called `reRegister()` on Pocket 3 (#22, #61).
+- Replaced a closure-literal `async` default parameter on `DJIStationSession.init` with OpenCineCore's named `hostSleep(for:)` to avoid the Xcode 26.6 Swift 6.2 `swift_task_dealloc` crash in CI (#13).
 
 ### Internal
 
-- Expanded the `StageCamKit` Swift Testing suite to 46 tests across 5 suites covering live HEVC/AVC parsing, thermal throttling, pre-roll presets, opt-in GPS gating, GPX/FCPXML export, and lossless `.mov` metadata injection (#13, #22).
-- Refreshed all four iPad Simulator screenshots (`woodstock-mosaic.png`, `woodstock-ready.png`, `woodstock-recording.png`, `preferences.png`) (#13).
+- Expanded the `StageCamKit` Swift Testing suite to 75 tests across 9 suites running on macOS host and iPad Simulator with zero compiler warnings (#13, #22, #45, #46, #48, #50, #61).
+- Completed multi-round independent Codex `gpt-6.3-astra` High adversarial reviews across every `v0.2.0` feature PR (#13, #22, #45, #46, #48, #50, #61).
 
 ## [0.1.0] - 2026-12-21
 
@@ -81,5 +94,6 @@ First public milestone of StageCam, delivering 4-camera DJI station-mode control
 - 37 Swift Testing unit tests across 3 suites running on macOS host and iPad Simulator in `.github/workflows/ci.yml` (`macos-26`) (#4, #6).
 - Completed independent adversarial code reviews (including Codex `gpt-6.3-astra` High) across Chunks 1, 2, 4, and the StageCam rename (#4, #6).
 
-[Unreleased]: https://github.com/littledog-inds/stagecam/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/littledog-inds/stagecam/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/littledog-inds/stagecam/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/littledog-inds/stagecam/releases/tag/v0.1.0
