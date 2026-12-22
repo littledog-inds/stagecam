@@ -679,9 +679,52 @@ public protocol CameraSessionController: AnyObject {
     var lastError: String? { get }
     var isCommandInFlight: Bool { get }
 
+    /// Capability-derived physical optical lens profile (never model-name gated in UI).
+    var opticalLensProfile: OpticalLensProfile { get }
+    /// Current brand-neutral capture mode and resolution context for optical lens gating.
+    var opticalCaptureContext: OpticalCaptureContext { get }
+    /// Physical/selectable optical lenses declared by this camera (`count > 1` only on multi-lens hardware).
+    var availableOpticalLenses: [OpticalLens] { get }
+    /// Ordered optical lens pill options paired with their live availability in the active mode/resolution.
+    var opticalLensOptions: [OpticalLensOption] { get }
+    /// Currently engaged optical lens resolved from live zoom/lens telemetry, or `nil` when unavailable.
+    var activeOpticalLens: OpticalLens? { get }
+    /// Current reported zoom factor (`1.0` default before telemetry arrives).
+    var currentZoomFactor: Double { get }
+    /// `true` once live zoom/lens telemetry or an ACK-confirmed zoom/lens switch has established the active stop.
+    var hasReportedZoomFactor: Bool { get }
+    /// Identifier of an optical lens switch currently awaiting camera ACK, if any.
+    var pendingOpticalLensID: String? { get }
+
     func connect(explicitHost: String?) async
     func disconnect()
     @discardableResult func startRecording() async -> CameraCommandOutcome
     @discardableResult func stopRecording() async -> CameraCommandOutcome
     @discardableResult func runCapabilityTest() async -> Bool
+    /// Switches to a specific optical lens stop, confirming via transport ACK and cleanly rejecting
+    /// unsupported stops in the active mode/resolution without disrupting recording.
+    @discardableResult func selectOpticalLens(_ lens: OpticalLens) async -> Bool
+}
+
+@MainActor
+public extension CameraSessionController {
+    var opticalLensProfile: OpticalLensProfile { .none }
+    var opticalCaptureContext: OpticalCaptureContext { OpticalCaptureContext() }
+    var availableOpticalLenses: [OpticalLens] { opticalLensProfile.lenses }
+    var hasMultipleOpticalLenses: Bool { availableOpticalLenses.count > 1 }
+    var opticalLensOptions: [OpticalLensOption] {
+        opticalLensProfile.options(in: opticalCaptureContext)
+    }
+    var activeOpticalLens: OpticalLens? {
+        guard hasReportedZoomFactor else { return nil }
+        return opticalLensProfile.activeLens(forZoomFactor: currentZoomFactor)
+    }
+    var currentZoomFactor: Double { 1.0 }
+    var hasReportedZoomFactor: Bool { false }
+    var pendingOpticalLensID: String? { nil }
+
+    @discardableResult
+    func selectOpticalLens(_ lens: OpticalLens) async -> Bool {
+        false
+    }
 }
