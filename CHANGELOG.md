@@ -6,6 +6,36 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Highlights
+
+- Pure full-screen Woodstock live HEVC/AVC multi-angle video mosaic with zero-copy `AVSampleBufferDisplayLayer` decode, A12 thermal guardrails, saved DJI pre-roll presets, capability-gated live zoom, and two-phase `Connect All` (#13).
+- Per-take metadata sidecars (`show-take.json`, GPX 1.1 `track.gpx`, Final Cut Pro `take.fcpxml` v1.11), live `Mark` cue markers, strictly opt-in GPS location tagging, lossless passthrough QuickTime/MP4 metadata injection, and hardware-diagnosed Pocket 3 live-view and stop stability fixes (#22).
+
+### Added
+
+- Pure full-screen `WoodstockMosaicView` (`WoodstockCinemaLayout` asymmetric split panes with `2 pt` black seams, tap-to-reveal auto-hiding HUD, persistent partial-failure banners) and `LiveVideoStreamController` with `isReadyForDisplay` picture confirmation and `PreviewThermalPolicy` (#13).
+- Saved DJI pre-roll presets (`0x02/0x18`, `0x02/0x42`, ACK-verified and command-serialized while confirmed stopped) and `DJICaptureCapabilityProfile`-gated live zoom (`0x02/0xB8`) (#13).
+- Two-phase `Connect All` (`connectAllOffline()`: parallel LAN fast path, then serial BLE fallback) in Controls and Woodstock HUD (#13).
+- Per-take metadata sidecars (`ShowTakeMetadata`, `FileShowTakeSidecarStore`, `GPXTrackExporter`, `FCPXMLTakeExporter`), live `Mark` cue marker button, strictly opt-in `CoreLocationTaggingProvider` (off by default, rejecting stale or pre-consent fixes), and `LosslessVideoMetadataInjector` (`AVAssetExportPresetPassthrough` with atomic staging) (#22).
+- `PreferencesView` controls for Show Title, opt-in GPS tagging, and per-take sidecar export (`Show All Takes` toggle) (#22).
+- Verified DJI, Insta360, Zoom, iPhone/Android, and Blackmagic Camera protocol catalog in `docs/reference-repos.md` (#24).
+
+### Changed
+
+- Filtered 1 Hz `flip:` and `feed: delivery` trace lines out of `session.log` so four active cameras no longer roll the 256 KB diagnostic log every two minutes (#13).
+- Updated `PRIVACY.md` and `Config/Shared.xcconfig` (`NSLocationWhenInUseUsageDescription`) for strictly opt-in location tagging (#22).
+
+### Fixed
+
+- Closed the Pocket 3 BLE link right after Wi-Fi join succeeds and before the 30-second LAN discovery sweep, and trimmed `0x07/0x07` verification timeout to 8 seconds (#13).
+- Stopped running live-view stall recovery or `reRegister()` while a camera is recording, capped preview recovery to two attempts, never called `reRegister()` on Pocket 3, and sent Kaze's hardware-verified `01/01 START -> 09/A8 -> 01/01 IDLE` live-view startup sequence on Pocket 3 (#22).
+- Replaced a closure-literal `async` default parameter on `DJIStationSession.init` with OpenCineCore's named `hostSleep(for:)` to avoid the `Xcode 26.6` Swift 6.2 `swift_task_dealloc` crash in CI (#13).
+
+### Internal
+
+- Expanded the `StageCamKit` Swift Testing suite to 46 tests across 5 suites covering live HEVC/AVC parsing, thermal throttling, pre-roll presets, opt-in GPS gating, GPX/FCPXML export, and lossless `.mov` metadata injection (#13, #22).
+- Refreshed all four iPad Simulator screenshots (`woodstock-mosaic.png`, `woodstock-ready.png`, `woodstock-recording.png`, `preferences.png`) (#13).
+
 ## [0.1.0] - 2026-12-21
 
 First public milestone of StageCam, delivering 4-camera DJI station-mode control, coordinated group recording, Woodstock-style mosaic monitoring, battery and firmware telemetry, and full `StageCam` project and open-source hardening.

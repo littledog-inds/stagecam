@@ -1,92 +1,84 @@
 # Reference repositories
 
-Open-source projects and protocol references StageCam builds on or tracks (details and roles:
-`design.md` › "Existing tools and what to reuse"). Clone them **outside** this repo when you need
-to read them, e.g. `~/src/ref/<name>`; never vendor them in.
+Open-source projects and protocol references StageCam builds on or tracks (architecture roles in [design.md](design.md)). Clone reference repos **outside** this repository (for example, `~/src/ref/<name>`); never vendor them in.
 
-> **License boundary:** StageCam is MIT-licensed. Repos marked `GPL-3.0`, `AGPL-3.0`,
-> `NOASSERTION`, or `Unlicensed` are **protocol/architecture references only** — never copy code
-> from them into StageCam. Proprietary or NDA-gated vendor SDKs (Insta360 iOS Camera SDK, Atomos
-> AirGlu BT / UltraSync BLUE SDK) must never be committed to this repository.
+> **License boundary:** StageCam is MIT-licensed. Repositories marked `GPL-3.0`, `AGPL-3.0`, `NOASSERTION`, or `Unlicensed` are protocol and architecture references only; never copy code from them into StageCam. Proprietary or NDA-gated vendor SDKs (Insta360 iOS Camera SDK, Atomos AirGlu BT / UltraSync BLUE SDK) must never be committed to this repository.
 
-## Core dependencies & DJI
+## Core dependencies and DJI
 
 | Project | License | Role | Notes / Docs |
 |---|---|---|---|
 | [OpenCine](https://github.com/erik-sutton95/OpenCine) | Apache-2.0 | Pinned SwiftPM dependency: DJI driver, multicam engine, timecode jam, media HTTP, Insta360 Luna | Pinned at `936570cc` |
-| [OpenPocketCine](https://github.com/erik-sutton95/OpenPocketCine) | Apache-2.0 | Reference app over OpenCine | Read at `8348c1cc` |
+| [OpenPocketCine](https://github.com/erik-sutton95/OpenPocketCine) | Apache-2.0 | Reference app built on OpenCine | Read at `8348c1cc` |
 | [Kaze for DJI](https://github.com/brianmerchant/Kaze-for-DJI) | MIT | Hardware-verified Pocket 3 DUML protocol (`01/01` + `09/A8` live view, `02/02` rec, `04/4C` gimbal, settings) | `docs/POCKET3_DUML_PROTOCOL.md`, `docs/CAMERA_SETTINGS_PROTOCOL.md` |
-| [osmo-pocket-mac](https://github.com/jgalea/osmo-pocket-mac) | Apache-2.0 | Evidence that station mode works | — |
+| [osmo-pocket-mac](https://github.com/jgalea/osmo-pocket-mac) | Apache-2.0 | Evidence that DJI station mode works over local LAN | — |
 | [osmo-sync](https://github.com/Padomart/osmo-sync) | MIT | Hardware-verified DJI Osmo Wi-Fi media offload / HTTP clip pull without DJI Mimo (useful for `#11`) | `docs/PROTOCOL.md` |
-| [osmosis-DJI](https://github.com/LeveL7LLC/osmosis-DJI) | MIT | Android client for DJI Osmo (Action, Pocket, Nano) BLE + Wi-Fi media offload | `docs/01-protocol-map.md` |
-| [Osmo-GPS-Controller-Demo](https://github.com/dji-sdk/Osmo-GPS-Controller-Demo) | NOASSERTION (DJI sample; ref only) | Official DJI ESP32-C6 BLE remote + real-time GPS injection demo (Action 6 / 5 Pro / 4 / 360) | Reference only |
-| [osmo-action-remote](https://github.com/retweakeverything/osmo-action-remote) | MIT | Open-source Android BLE remote for DJI Osmo Action cameras + wake notes | `docs/PROTOCOL.md` |
+| [osmosis-DJI](https://github.com/LeveL7LLC/osmosis-DJI) | MIT | Android client for DJI Osmo (Action, Pocket, Nano) BLE and Wi-Fi media offload | `docs/01-protocol-map.md` |
+| [Osmo-GPS-Controller-Demo](https://github.com/dji-sdk/Osmo-GPS-Controller-Demo) | NOASSERTION (DJI sample; ref only) | Official DJI ESP32-C6 BLE remote and real-time GPS injection demo (Action 6 / 5 Pro / 4 / 360) | Reference only |
+| [osmo-action-remote](https://github.com/retweakeverything/osmo-action-remote) | MIT | Open-source Android BLE remote for DJI Osmo Action cameras with wake behavior notes | `docs/PROTOCOL.md` |
 | [dji-osmo-ble-protocol](https://github.com/coolboy/dji-osmo-ble-protocol) | MIT | Pocket 3 BLE DUML pairing (`fff5` quirks) and wire specification | `PROTOCOL.md` |
 | [dji-firmware-tools](https://github.com/o-gs/dji-firmware-tools) | GPL-3.0 (ref only) | Wireshark DUML dissector for packet inspection | `comm_dissector/wireshark/dji-dumlv1-proto.lua` |
 
 ## Insta360
 
-Insta360 uses two distinct wireless architectures across its lineup:
-1. **GPS Remote BLE peripheral (`CE80`)** — iPad advertises GATT service `CE80` (`CE81` camera writes, `CE82` notifications, `CE83` remote info) and GO 3S / X3 / X4 / X5 / Ace cameras connect as GATT clients for multi-cam record start/stop, timer telemetry, and live GPS injection without switching Wi-Fi.
-2. **Direct BLE (`BE80`) + TCP `6666` UCD2/protobuf** — client control, live H.264/HEVC preview, station-mode Wi-Fi join, and media offload (implemented for Luna Ultra/Pro in pinned OpenCine `Insta360Protocol` / `Insta360Apple`).
+Insta360 cameras use two distinct wireless architectures:
+
+1. GPS Remote BLE peripheral (`CE80`): the iPad advertises GATT service `CE80` (`CE81` camera writes, `CE82` notifications, `CE83` remote info) and GO 3S, X3, X4, X5, or Ace cameras connect as GATT clients for multi-camera record start/stop, timer telemetry, and live GPS injection without switching Wi-Fi.
+2. Direct BLE (`BE80`) plus TCP `6666` UCD2/protobuf: client control, live H.264/HEVC preview, station-mode Wi-Fi join, and media offload (implemented for Luna Ultra and Luna Pro in pinned OpenCine `Insta360Protocol` and `Insta360Apple`).
 
 | Project | License | Role | Notes / Docs |
 |---|---|---|---|
-| [OpenCine (`Insta360Protocol` / `Insta360Apple`)](https://github.com/erik-sutton95/OpenCine) | Apache-2.0 | Already in pinned checkout: UCD2/protobuf framing, BLE `BE80`, station join (`147`/`112`/`215`), 30 s keepalive, TCP `6666` preview & media (Luna Ultra/Pro gated via option `48`) | Local `docs/insta360/README.md` |
+| [OpenCine (`Insta360Protocol` / `Insta360Apple`)](https://github.com/erik-sutton95/OpenCine) | Apache-2.0 | Already in pinned checkout: UCD2/protobuf framing, BLE `BE80`, station join (`147`/`112`/`215`), 30 s keepalive, TCP `6666` preview and media (Luna Ultra/Pro gated via option `48`) | Local `docs/insta360/README.md` |
 | [OpenInstaCine](https://github.com/erik-sutton95/OpenInstaCine) | Apache-2.0 | iOS/Android field monitor consuming OpenCine `Insta360Apple` (Luna Ultra) | Reference app |
-| [Multicam: Action Cam Remote](https://github.com/dstrat28/action-multicam-remote) | MIT | iOS Swift multi-cam BLE controller for Insta360 (GO 3S / GPS Remote), GoPro, and DJI Action | Primary Swift reference for `CE80` |
+| [Multicam: Action Cam Remote](https://github.com/dstrat28/action-multicam-remote) | MIT | iOS Swift multi-camera BLE controller for Insta360 (GO 3S / GPS Remote), GoPro, and DJI Action | Primary Swift reference for `CE80` |
 | [insta360ctl](https://github.com/xaionaro-go/insta360ctl) | Unlicensed (ref only) | Go CLI documenting both Insta360 BLE architectures and Wi-Fi streaming | `doc/protocol.md` |
-| [RideSync](https://github.com/llazzaro/RideSync) | MIT | ESP32 `CE80`/`CE81`/`CE82`/`CE83` GPS Remote BLE peripheral + real-time GPS injection (X5, GO 3S, ONE RS, DJI Osmo) | `docs/insta360_protocol.md` |
-| [insta360_ble_esp32](https://github.com/pchwalek/insta360_ble_esp32) | MIT | BLE remote command table for X3 / ONE RS | — |
-| [insta360-ble-api](https://github.com/samhaa/insta360-ble-api) | GPL-3.0 (ref only) | Python BLE + TCP `6666` Wi-Fi protobuf control | Reference only |
-| [360-ble-remote](https://github.com/zjwhitehead/360-ble-remote) | Unlicensed (ref only) | BLE remote commands for X3 / X4 / X5 | Reference only |
-| [insta360-remote](https://github.com/elblogbruno/insta360-remote) | Unlicensed (ref only) | Android/WearOS BLE GPS remote & wake-on-BLE notes (X3) | `docs/PROTOCOL.md` |
+| [RideSync](https://github.com/llazzaro/RideSync) | MIT | ESP32 `CE80`/`CE81`/`CE82`/`CE83` GPS Remote BLE peripheral and live GPS injection (X5, GO 3S, ONE RS, DJI Osmo) | `docs/insta360_protocol.md` |
+| [insta360_ble_esp32](https://github.com/pchwalek/insta360_ble_esp32) | MIT | BLE remote command table for X3 and ONE RS | — |
+| [insta360-ble-api](https://github.com/samhaa/insta360-ble-api) | GPL-3.0 (ref only) | Python BLE and TCP `6666` Wi-Fi protobuf control | Reference only |
+| [360-ble-remote](https://github.com/zjwhitehead/360-ble-remote) | Unlicensed (ref only) | BLE remote commands for X3, X4, and X5 | Reference only |
+| [insta360-remote](https://github.com/elblogbruno/insta360-remote) | Unlicensed (ref only) | Android/WearOS BLE GPS remote and wake-on-BLE notes (X3) | `docs/PROTOCOL.md` |
 
-## Zoom audio/video recorders & BLE timecode
+## Zoom audio/video recorders and BLE timecode
 
-Zoom does **not** publish an open BLE specification for the **BTA-1** adapter (used by Zoom H4essential, Q8n-4K, F3, F6, etc.), and different Zoom product lines use separate control apps and GATT protocols. **UltraSync BLUE / Atomos AirGlu BT** timecode over BLE is also a proprietary licensed stack (and mutually exclusive with Zoom's own BLE control app on the recorder).
+Zoom does not publish an open BLE specification for the BTA-1 adapter (used by Zoom H4essential, Q8n-4K, F3, F6, and similar models), and separate Zoom lines use different control apps and GATT protocols. UltraSync BLUE (Atomos AirGlu BT) timecode over BLE is also a proprietary licensed stack that runs mutually exclusively with Zoom's own BLE control app on the recorder.
 
 | Project | License | Role | Notes / Docs |
 |---|---|---|---|
-| [zoom-f8-ble-protocol](https://github.com/Ashtry197/zoom-f8-ble-protocol) | NOASSERTION (ref only) | Clean-room wire-confirmed BLE GATT protocol reference for Zoom F8 / F8n / F8n Pro (transport, track arm, metering, vitals, SD browser, menu tree) — does not cover H4/Q8n/F3/F6 directly, but documents Zoom's ATT capture methodology | Reference only |
-| [PToB](https://github.com/yantisj2/PToB) | MIT | Experimental Precision Time over BLE periodic advertising & timing research (references Zoom F3 / UltraSync BLUE timing behavior) | Research reference |
-| [Awesome-REA](https://github.com/reacher-z/Awesome-REA) | MIT | Reverse-engineering case index referencing BLE audio/firmware capture methodology | `docs/cases/firmware.md` |
+| [zoom-f8-ble-protocol](https://github.com/Ashtry197/zoom-f8-ble-protocol) | NOASSERTION (ref only) | Clean-room wire-confirmed BLE GATT reference for Zoom F8 / F8n / F8n Pro (transport, track arm, metering, vitals, SD browser, menu tree); does not cover H4/Q8n/F3/F6 directly, but documents Zoom's ATT capture method | Reference only |
+| [PToB](https://github.com/yantisj2/PToB) | MIT | Experimental Precision Time over BLE periodic advertising and timing research (references Zoom F3 and UltraSync BLUE timing) | Research reference |
+| [Awesome-REA](https://github.com/reacher-z/Awesome-REA) | MIT | Reverse-engineering case index covering BLE audio and firmware capture methodology | `docs/cases/firmware.md` |
 
-## iPhones, Android phones (Samsung / Pixel), & Blackmagic Camera
+## iPhones, Android phones (Samsung / Pixel), and Blackmagic Camera
 
-Stock iPhone and Samsung/Android camera apps expose **no** remote-control API beyond basic Bluetooth HID volume-shutter triggers (no confirmed recording state, no lens selector, no live preview, no timecode). Reliable phone-camera integration requires either:
-1. **StageCam Camera Node mode** (built into our universal iOS app via `AVCaptureSession` / `AVCaptureMultiCamSession` + a thin open-source Android Camera2 companion speaking the same local mDNS/WebSocket/H.264-HEVC protocol — giving full Samsung 0.6x/1x/3x/5x and iPhone Ultra Wide/Wide/Tele lens switching, confirmed recording, and synchronized cues), or
-2. **Blackmagic Camera REST API** (native on Blackmagic Cinema/Studio/URSA hardware at `/control/api/v1/`; note the free Blackmagic Camera iOS/Android app includes its own built-in multi-cam Wi-Fi remote between Blackmagic app instances, though its mobile remote protocol is not an open third-party API).
+Stock iPhone and Samsung/Android camera apps expose no remote-control API beyond basic Bluetooth HID volume-shutter triggers (no confirmed recording tally, lens selector, live preview, or timecode). Reliable phone camera integration requires one of two paths:
+
+1. StageCam Camera Node mode: built into our universal iOS app using `AVCaptureSession` / `AVCaptureMultiCamSession`, paired with a thin open-source Android Camera2 companion speaking the same local mDNS/WebSocket/H.264-HEVC protocol. This gives full Samsung 0.6x/1x/3x/5x and iPhone Ultra Wide/Wide/Tele lens switching, confirmed recording, and synchronized cues.
+2. Blackmagic Camera REST API: native on Blackmagic Cinema, Studio, and URSA hardware at `/control/api/v1/`. The free Blackmagic Camera iOS/Android app includes built-in Wi-Fi multi-camera control between Blackmagic app instances, though its mobile remote protocol is not an open third-party API.
 
 | Project | License | Role | Notes / Docs |
 |---|---|---|---|
 | [Moblin](https://github.com/eerimoq/moblin) | MIT | Open-source iOS camera app with remote control, multi-lens capture, and SRT/LAN streaming | Swift iOS camera node reference |
 | [HaishinKit.swift](https://github.com/HaishinKit/HaishinKit.swift) | BSD-3-Clause | Swift audio/video capture, hardware encoding, and SRT/RTMP/WHIP/WHEP streaming for iOS/iPadOS | Potential iPhone node streaming dep |
-| [remote-shutter](https://github.com/security-union/remote-shutter) | Apache-2.0 | Peer-to-peer Wi-Fi iPhone live-preview viewfinder & remote shutter in Swift | Apple LAN discovery/preview pattern |
+| [remote-shutter](https://github.com/security-union/remote-shutter) | Apache-2.0 | Peer-to-peer Wi-Fi iPhone live-preview viewfinder and remote shutter in Swift | Apple LAN discovery/preview pattern |
 | [open-multicam](https://github.com/rami-maalouf/open-multicam) | Unlicensed (ref only) | Native `AVCaptureMultiCamSession` multi-lens recording architecture on iOS | Reference only |
-| [RecSync-android](https://github.com/MobileRoboticsSkoltech/RecSync-android) | Apache-2.0 | Multi-Android smartphone synchronized video recording with sub-millisecond LAN clock alignment | Best reference for Samsung/Android multi-cam sync |
-| [RootEncoder](https://github.com/pedroSG94/RootEncoder) | Apache-2.0 | Android Kotlin/Java Camera2 hardware encoder + SRT/RTSP/RTMP/UDP publisher | Potential Android companion streaming dep |
-| [RemoteVideoCam](https://github.com/izivkov/RemoteVideoCam) | MIT | Offline-first Android Kotlin/Jetpack Compose LAN WebRTC camera broadcaster & monitor | Zero-config LAN negotiation reference |
+| [RecSync-android](https://github.com/MobileRoboticsSkoltech/RecSync-android) | Apache-2.0 | Multi-Android smartphone synchronized video recording with sub-millisecond LAN clock alignment | Primary reference for Samsung/Android multi-cam sync |
+| [RootEncoder](https://github.com/pedroSG94/RootEncoder) | Apache-2.0 | Android Kotlin/Java Camera2 hardware encoder plus SRT/RTSP/RTMP/UDP publisher | Potential Android companion streaming dep |
+| [RemoteVideoCam](https://github.com/izivkov/RemoteVideoCam) | MIT | Offline-first Android Kotlin/Jetpack Compose LAN WebRTC camera broadcaster and monitor | Zero-config LAN negotiation reference |
 | [airlive-bridge](https://github.com/airlive-project/airlive-bridge) | GPL-3.0 (ref only) | Open-source multi-iPhone switcher bridging Wi-Fi feeds to NDI/SRT/RTSP | Architecture reference only |
 | [BMCamControl](https://github.com/PVCPC/BMCamControl) | MIT | Lightweight Blackmagic Camera REST API (`/control/api/v1/`) controller | Clean REST reference |
-| [BM-Camera-Control-WebUI](https://github.com/DylanSpeiser/BM-Camera-Control-WebUI) | AGPL-3.0 (ref only) | Web UI exercising Blackmagic Camera Control REST + WebSocket APIs | Reference only |
+| [BM-Camera-Control-WebUI](https://github.com/DylanSpeiser/BM-Camera-Control-WebUI) | AGPL-3.0 (ref only) | Web UI exercising Blackmagic Camera Control REST and WebSocket APIs | Reference only |
 | [blackmagic-camera-protocol](https://github.com/coral/blackmagic-camera-protocol) | Unlicensed (ref only) | Machine-readable `PROTOCOL.json` for Blackmagic BLE/SDI Camera Control Protocol | Reference only |
-| [VDO.Ninja](https://github.com/steveseguin/vdo.ninja) | AGPL-3.0 (ref only) | Browser WebRTC director/multi-cam architecture (zero-install phone preview pattern) | Reference only |
+| [VDO.Ninja](https://github.com/steveseguin/vdo.ninja) | AGPL-3.0 (ref only) | Browser WebRTC director and multi-cam architecture (zero-install phone preview pattern) | Reference only |
 
 ## Useful places in OpenCine (at the pin)
 
-- `Package.swift` header: import rules between modules. Respect them.
-- `docs/dji/README.md`: `DJICameraSessionAdapter`, `DJIControlPort`, Apple transport
-  (`OpenCineDJIApple`: Bluetooth discovery, Wi-Fi join, datalink, `DjiAppleMediaService`), hardware status.
-- `docs/insta360/README.md`: `Insta360Protocol`, `Insta360Apple` (`LunaCameraBackend`, station mode, TCP `6666` preview & media).
+- `Package.swift` header: module import rules to follow.
+- `docs/dji/README.md`: `DJICameraSessionAdapter`, `DJIControlPort`, Apple transport (`OpenCineDJIApple`: Bluetooth discovery, Wi-Fi join, datalink, `DjiAppleMediaService`), hardware status.
+- `docs/insta360/README.md`: `Insta360Protocol`, `Insta360Apple` (`LunaCameraBackend`, station mode, TCP `6666` preview and media).
 - `docs/multicam/README.md`: `MulticamGroup`, `RecordPlan`, `RecordAll`, `TimecodeJam`.
 - `Sources/OpenCineDJI/DJIIntegration.swift`: `DJISighting`, `DJISetup`, `DJIConnection`.
 - `Sources/OpenCineDJI/DJIMediaHTTPSource.swift` and `Sources/OpenCineCameraVocabulary/MediaManifest.swift`: `MediaHTTP.Route` (`/v2?storage=<0|1>&path=<path>`).
 
 ## How OpenPocketCine consumes OpenCine (for comparison)
 
-It uses XcodeGen (`ios/project.yml`) with OpenCine as a sibling checkout pinned in
-`opencine-pins.txt`, Swift 5 language mode for its app shell, `TARGETED_DEVICE_FAMILY 1,2`, and
-Info.plist keys for Bluetooth, local network, camera, location (Wi-Fi name) and microphone. Its
-App ID has the Hotspot Configuration capability enabled. We instead pin by SwiftPM revision and
-add each Info.plist key and capability in the chunk that first needs it.
+OpenPocketCine uses XcodeGen (`ios/project.yml`) with OpenCine as a sibling checkout pinned in `opencine-pins.txt`, Swift 5 language mode for its app shell, `TARGETED_DEVICE_FAMILY 1,2`, and Info.plist keys for Bluetooth, local network, camera, location (Wi-Fi name), and microphone, plus the Hotspot Configuration entitlement. StageCam pins OpenCine by SwiftPM commit SHA in `StageCamKit/Package.swift` and adds each Info.plist key and capability in the chunk that first needs it.
