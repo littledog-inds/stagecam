@@ -2,12 +2,12 @@
 
 ## Supported versions
 
-Security fixes apply to the latest release on `main` (currently `0.1.x`, targeting iOS and iPadOS 26.0 or later).
+Security fixes apply to the latest release on `main` (currently `0.2.x`, targeting iOS and iPadOS 26.0 or later).
 
 | Version | Supported |
 |---|---|
-| `0.1.x` (latest) | Yes |
-| `< 0.1.0` | No |
+| `0.2.x` (latest) | Yes |
+| `< 0.2.0` | No |
 
 ## Reporting a vulnerability
 

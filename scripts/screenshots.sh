@@ -68,6 +68,23 @@ xcrun simctl status_bar "$udid" override \
 xcrun simctl ui "$udid" appearance dark
 xcrun simctl install "$udid" "$app_path"
 
+# Stage AI-generated small-club demo stills into the Debug Simulator container's tmp/demo-stills/
+# so --screenshot-demo woodstock renders realistic multi-angle framing without bundling any demo
+# images into Release builds. Clear stale files first so partial sets fall back cleanly.
+app_data_dir=$(xcrun simctl get_app_container "$udid" "$bundle_id" data)
+rm -rf "$app_data_dir/tmp/demo-stills"
+if [[ -f "$out_dir/demo-stills/cam1-wide.jpg" \
+   && -f "$out_dir/demo-stills/cam2-medium.jpg" \
+   && -f "$out_dir/demo-stills/cam3-stage-right.jpg" \
+   && -f "$out_dir/demo-stills/cam4-stage-left.jpg" ]]; then
+  mkdir -p "$app_data_dir/tmp/demo-stills"
+  cp "$out_dir/demo-stills/cam1-wide.jpg" \
+     "$out_dir/demo-stills/cam2-medium.jpg" \
+     "$out_dir/demo-stills/cam3-stage-right.jpg" \
+     "$out_dir/demo-stills/cam4-stage-left.jpg" \
+     "$app_data_dir/tmp/demo-stills/"
+fi
+
 capture_scene() {
   local scene="$1"
   local file="$2"
