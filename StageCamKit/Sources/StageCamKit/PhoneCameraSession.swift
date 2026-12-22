@@ -67,6 +67,9 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
     public private(set) var commandLog: [CommandTimingEntry] = []
     public private(set) var isCommandInFlight = false
     public private(set) var isTestingCapabilities = false
+    public private(set) var activeShotPresetID: UUID?
+    public private(set) var pendingShotPresetID: UUID?
+    public private(set) var lastShotRecallResult: ShotRecallResult?
     public private(set) var connectionGeneration: UInt64 = 0
     public private(set) var recordingEpoch: UInt64 = 0
     /// Monotonic counter incremented only on genuine confirmed transitions into `.stopped`, so
@@ -93,6 +96,8 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
     @ObservationIgnored private var reconnectTask: Task<Void, Never>?
     @ObservationIgnored private var intentionallyDisconnected = false
     @ObservationIgnored private var generation: Int = 0
+    @ObservationIgnored private var shotRecallToken: UInt64 = 0
+    @ObservationIgnored private var activeShotPresetLens: PhoneCameraLens?
     @ObservationIgnored private var lastInboundAt: MonotonicInstant?
     @ObservationIgnored private var lastStatusAt: MonotonicInstant?
     @ObservationIgnored private var receivedBytesSinceTick = 0
@@ -284,6 +289,7 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
             return false
         }
 
+        let startGen = generation
         let startedAt = now()
         isCommandInFlight = true
         defer { isCommandInFlight = false }
@@ -293,8 +299,15 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
             .selectLens(requestID: reqID, lens: lens),
             requestID: reqID
         ) else {
+            // Preserve disconnect/reconnect errors when teardown resumed the pending reply.
+            guard generation == startGen, linkStatus.isConnected else {
+                return false
+            }
             appendLog(command: "selectLens", stage: "timeout", startedAt: startedAt, detail: lens.displayName)
             lastError = "Timed out switching lens on \(camera.nickname)."
+            return false
+        }
+        guard generation == startGen, linkStatus.isConnected else {
             return false
         }
         guard reply.accepted else {
@@ -304,8 +317,185 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
             return false
         }
         lastError = nil
+        activeShotPresetID = nil
+        activeShotPresetLens = nil
         appendLog(command: "selectLens", stage: "confirmed", startedAt: startedAt, detail: lens.displayName)
         return true
+    }
+
+    /// Hardware-derived Shot Recall capability for this iPhone Camera Node (lens-only while stopped,
+    /// never motorized gimbal).
+    public var shotRecallCapability: ShotRecallCapability {
+        ShotRecallCapability.make(
+            for: camera,
+            phoneAvailableLenses: availableLenses.isEmpty ? nil : availableLenses
+        )
+    }
+
+    public func clearActiveShotPresetIfMatches(_ presetID: UUID? = nil) {
+        if let presetID {
+            if activeShotPresetID == presetID {
+                activeShotPresetID = nil
+                activeShotPresetLens = nil
+            }
+        } else if activeShotPresetID != nil {
+            activeShotPresetID = nil
+            activeShotPresetLens = nil
+        }
+    }
+
+    /// Recalls a lens-only `ShotRecallPreset` on a multi-lens iPhone Camera Node while stopped.
+    /// Rejects gimbal-only presets honestly and never interrupts active recording.
+    @discardableResult
+    public func recallShotPreset(_ preset: ShotRecallPreset) async -> ShotRecallResult {
+        let normalized = preset.normalized()
+        let cap = shotRecallCapability
+
+        func finish(
+            outcome: ShotRecallOutcome,
+            gimbalStage: ShotRecallStageStatus,
+            lensStage: ShotRecallStageStatus,
+            summary: String
+        ) -> ShotRecallResult {
+            let result = ShotRecallResult(
+                presetID: normalized.id,
+                presetName: normalized.name,
+                outcome: outcome,
+                gimbalStage: gimbalStage,
+                lensOrZoomStage: lensStage,
+                summaryMessage: summary
+            )
+            lastShotRecallResult = result
+            if outcome.isSuccess {
+                activeShotPresetID = normalized.id
+            } else {
+                activeShotPresetID = nil
+                if let msg = outcome.errorMessage {
+                    lastError = msg
+                }
+            }
+            return result
+        }
+
+        let gimbalSkipped = ShotRecallStageStatus.skipped(reason: "iPhone Camera Node has no motorized gimbal")
+
+        guard cap.supportsOpticalLens else {
+            return finish(
+                outcome: .blockedUnsupported(cap.summaryReason),
+                gimbalStage: gimbalSkipped,
+                lensStage: .skipped(reason: "Unsupported"),
+                summary: cap.summaryReason
+            )
+        }
+
+        guard let lensID = normalized.opticalLensID else {
+            let reason = "\(camera.nickname) only supports optical lens shot stops (no motorized gimbal)."
+            return finish(
+                outcome: .blockedUnsupported(reason),
+                gimbalStage: gimbalSkipped,
+                lensStage: .skipped(reason: "No optical lens specified"),
+                summary: reason
+            )
+        }
+
+        guard let targetLens = resolvePhoneLens(forOpticalLensID: lensID) else {
+            let reason = "\(camera.nickname) does not have optical lens \(lensID)."
+            return finish(
+                outcome: .failed(reason),
+                gimbalStage: gimbalSkipped,
+                lensStage: .failed(reason: reason),
+                summary: reason
+            )
+        }
+
+        guard linkStatus.isConnected else {
+            let reason = "\(camera.nickname) is not connected."
+            return finish(
+                outcome: .blockedDisconnected(reason),
+                gimbalStage: gimbalSkipped,
+                lensStage: .skipped(reason: "Disconnected"),
+                summary: reason
+            )
+        }
+
+        guard !isCommandInFlight, !isTestingCapabilities, pendingShotPresetID == nil else {
+            let reason = "\(camera.nickname) is busy with another command."
+            return finish(
+                outcome: .blockedBusy(reason),
+                gimbalStage: gimbalSkipped,
+                lensStage: .skipped(reason: "Busy"),
+                summary: reason
+            )
+        }
+
+        guard telemetry.recording.isConfirmedStopped else {
+            let reason = "Stop \(camera.nickname) before switching lenses."
+            return finish(
+                outcome: .blockedWhileRecording(reason),
+                gimbalStage: gimbalSkipped,
+                lensStage: .failed(reason: reason),
+                summary: reason
+            )
+        }
+
+        let startGen = generation
+        shotRecallToken &+= 1
+        let myToken = shotRecallToken
+        pendingShotPresetID = normalized.id
+        defer {
+            if shotRecallToken == myToken && pendingShotPresetID == normalized.id {
+                pendingShotPresetID = nil
+            }
+        }
+
+        let ok = await selectLens(targetLens)
+        // Ignore retired connections so a disconnect during `selectLens` never overwrites the
+        // connection error or publishes a stale failure after `teardownConnection` cleared state.
+        guard generation == startGen, shotRecallToken == myToken, linkStatus.isConnected else {
+            return ShotRecallResult(
+                presetID: normalized.id,
+                presetName: normalized.name,
+                outcome: .failed("Connection changed during lens recall."),
+                gimbalStage: gimbalSkipped,
+                lensOrZoomStage: .failed(reason: "Connection changed"),
+                summaryMessage: "Connection changed during lens recall."
+            )
+        }
+        if ok {
+            activeShotPresetLens = targetLens
+            return finish(
+                outcome: .succeeded,
+                gimbalStage: gimbalSkipped,
+                lensStage: .confirmed(detail: targetLens.shortLabel),
+                summary: "Recalled \(normalized.name) (\(targetLens.shortLabel))"
+            )
+        } else {
+            activeShotPresetLens = nil
+            let reason = lastError ?? "Failed to switch lens on \(camera.nickname)."
+            return finish(
+                outcome: .failed(reason),
+                gimbalStage: gimbalSkipped,
+                lensStage: .failed(reason: reason),
+                summary: reason
+            )
+        }
+    }
+
+    private func resolvePhoneLens(forOpticalLensID lensID: String) -> PhoneCameraLens? {
+        if let direct = PhoneCameraLens(rawValue: lensID) {
+            return direct
+        }
+        for desc in availableLenses {
+            if OpticalLens.defaultID(forZoomFactor: desc.zoomFactor) == lensID {
+                return desc.lens
+            }
+        }
+        let lower = lensID.lowercased()
+        if lower.contains("ultrawide") || lower.contains("0.5x") { return .ultraWide }
+        if lower.contains("wide-1x") || lower == "1x" { return .wide }
+        if lower.contains("5x") || lower.contains("supertele") { return .superTelephoto }
+        if lower.contains("tele") { return .telephoto }
+        return nil
     }
 
     /// Changes video resolution and frame rate when connected and confirmed stopped.
@@ -1036,6 +1226,13 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
             )
         }
         activeLens = status.activeLens
+        if pendingShotPresetID == nil,
+           let expectedLens = activeShotPresetLens,
+           status.activeLens != expectedLens
+        {
+            activeShotPresetID = nil
+            activeShotPresetLens = nil
+        }
         availableLenses = status.availableLenses
         thermalState = status.thermalState
         resolution = status.resolution
@@ -1243,6 +1440,11 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
         linkMetrics = .offline
         latestPreviewJPEG = nil
         previewState = .idle
+        shotRecallToken &+= 1
+        activeShotPresetID = nil
+        activeShotPresetLens = nil
+        pendingShotPresetID = nil
+        lastShotRecallResult = nil
         if resetRecordingToUnknown {
             telemetry.recording = .unknown
             activeTakeID = nil

@@ -237,7 +237,7 @@ struct ControllerView: View {
                 EditCameraSheet(store: store, camera: camera)
             }
             .sheet(item: $inspectorSession) { session in
-                CameraInspectorView(session: session)
+                CameraInspectorView(store: store, session: session)
             }
             .sheet(item: $wireLogTarget) { target in
                 WireLogSheet(target: target)
@@ -822,6 +822,7 @@ private struct WoodstockPhoneCameraTile: View {
     @State private var stopTargetToken: (connection: UInt64, recording: UInt64, takeID: UUID?)?
     @State private var confirmRemove = false
     @State private var showingSinglePreviewSheet = false
+    @State private var showingPhoneShotRecallSheet = false
 
     private var isRecording: Bool { session.telemetry.recording.isConfirmedRecording }
     private var isStopped: Bool { session.telemetry.recording.isConfirmedStopped }
@@ -947,6 +948,13 @@ private struct WoodstockPhoneCameraTile: View {
                         }
                         .disabled(!session.linkStatus.isConnected || !isStopped || isBusy)
                     }
+                    if session.shotRecallCapability.isSupported {
+                        Button {
+                            showingPhoneShotRecallSheet = true
+                        } label: {
+                            Label("Shot Recall Presets", systemImage: "scope")
+                        }
+                    }
                     Menu {
                         ForEach(store.kit.presets) { preset in
                             Button {
@@ -1059,6 +1067,9 @@ private struct WoodstockPhoneCameraTile: View {
         }
         .sheet(isPresented: $showingSinglePreviewSheet) {
             PhoneSinglePreviewSheet(session: session)
+        }
+        .sheet(isPresented: $showingPhoneShotRecallSheet) {
+            PhoneShotRecallSheet(store: store, session: session)
         }
     }
 

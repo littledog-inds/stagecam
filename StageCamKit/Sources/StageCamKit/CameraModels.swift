@@ -468,6 +468,8 @@ public struct KitCamera: Codable, Equatable, Hashable, Identifiable, Sendable {
     public var lastTestedAt: Date?
     /// Per-camera intentional frame-rate override (e.g. a 60 fps slow-mo B-cam alongside 30 fps mains).
     public var allowMixedFrameRateOverride: Bool
+    /// Saved Shot Recall presets for motorized gimbal / multi-lens framing (max 5 per camera).
+    public var shotPresets: [ShotRecallPreset]
 
     public init(
         id: UUID = UUID(),
@@ -486,7 +488,8 @@ public struct KitCamera: Codable, Equatable, Hashable, Identifiable, Sendable {
         capabilities: [CameraCapability: CapabilitySupport] = [:],
         firmwareWhenTested: String? = nil,
         lastTestedAt: Date? = nil,
-        allowMixedFrameRateOverride: Bool = false
+        allowMixedFrameRateOverride: Bool = false,
+        shotPresets: [ShotRecallPreset] = []
     ) {
         self.id = id
         self.nickname = nickname
@@ -505,6 +508,7 @@ public struct KitCamera: Codable, Equatable, Hashable, Identifiable, Sendable {
         self.firmwareWhenTested = firmwareWhenTested
         self.lastTestedAt = lastTestedAt
         self.allowMixedFrameRateOverride = allowMixedFrameRateOverride
+        self.shotPresets = Array(shotPresets.prefix(ShotRecallPreset.maxPresetsPerCamera)).map { $0.normalized() }
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -512,6 +516,7 @@ public struct KitCamera: Codable, Equatable, Hashable, Identifiable, Sendable {
         case bleIdentifier, bleAdvertisedName, stationIdentity, lastKnownHost
         case lastKnownPort, bonjourServiceName, phoneNodeID
         case capabilities, firmwareWhenTested, lastTestedAt, allowMixedFrameRateOverride
+        case shotPresets
     }
 
     public init(from decoder: any Decoder) throws {
@@ -533,6 +538,8 @@ public struct KitCamera: Codable, Equatable, Hashable, Identifiable, Sendable {
         self.firmwareWhenTested = try c.decodeIfPresent(String.self, forKey: .firmwareWhenTested)
         self.lastTestedAt = try c.decodeIfPresent(Date.self, forKey: .lastTestedAt)
         self.allowMixedFrameRateOverride = try c.decodeIfPresent(Bool.self, forKey: .allowMixedFrameRateOverride) ?? false
+        let decodedShotPresets = try c.decodeIfPresent([ShotRecallPreset].self, forKey: .shotPresets) ?? []
+        self.shotPresets = Array(decodedShotPresets.prefix(ShotRecallPreset.maxPresetsPerCamera)).map { $0.normalized() }
     }
 
     public func support(for capability: CameraCapability) -> CapabilitySupport {
