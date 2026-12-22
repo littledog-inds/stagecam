@@ -1,6 +1,6 @@
 import Foundation
 
-/// An iPhone Camera Node discovered over Bonjour (`_stagecam._tcp`) on the local show LAN.
+/// A StageCam Camera Node (iPhone or Android) discovered over mDNS/Bonjour (`_stagecam._tcp`) on the local show LAN.
 public struct PhoneCameraDiscoveredNode: Equatable, Hashable, Identifiable, Sendable {
     public var id: String { serviceName }
     public let serviceName: String
@@ -9,6 +9,7 @@ public struct PhoneCameraDiscoveredNode: Equatable, Hashable, Identifiable, Send
     public let host: String?
     public let port: UInt16?
     public let modelName: String
+    public let platform: PhoneNodePlatform?
 
     public init(
         serviceName: String,
@@ -16,7 +17,8 @@ public struct PhoneCameraDiscoveredNode: Equatable, Hashable, Identifiable, Send
         nodeID: UUID? = nil,
         host: String? = nil,
         port: UInt16? = nil,
-        modelName: String = "iPhone"
+        modelName: String = "iPhone",
+        platform: PhoneNodePlatform? = nil
     ) {
         self.serviceName = serviceName
         self.displayName = displayName ?? serviceName
@@ -24,6 +26,7 @@ public struct PhoneCameraDiscoveredNode: Equatable, Hashable, Identifiable, Send
         self.host = host
         self.port = port
         self.modelName = modelName
+        self.platform = platform
     }
 }
 

@@ -22,6 +22,7 @@ struct ControllerView: View {
     @State private var showingMediaOffloadSheet = false
     @State private var showingAboutSheet = false
     @State private var editingCamera: KitCamera?
+    @State private var inspectorSession: DJIStationSession?
     @State private var wireLogTarget: WireLogTarget?
     private let demoMode: Bool
 
@@ -135,6 +136,9 @@ struct ControllerView: View {
                     if let presetSummary = store.lastPresetSummary {
                         statusBanner(presetSummary, tint: .blue)
                     }
+                    if let stealthSummary = store.lastStealthSummary {
+                        stealthSummaryBanner(stealthSummary)
+                    }
 
                     if store.allOrderedSessions.isEmpty {
                         emptyState
@@ -149,6 +153,7 @@ struct ControllerView: View {
                                         WoodstockManagedCameraTile(
                                             store: store,
                                             managed: managed,
+                                            onInspectDJI: { inspectorSession = $0 },
                                             onEdit: { editingCamera = managed.camera },
                                             onShowWireLog: {
                                                 wireLogTarget = WireLogTarget(
@@ -201,6 +206,14 @@ struct ControllerView: View {
                     }
                     .disabled(store.allOrderedSessions.isEmpty || store.isGroupCommandInFlight)
                     .accessibilityLabel("Apply pre-roll camera preset")
+
+                    Button {
+                        Task { _ = await store.applyAuditoriumStealthMode() }
+                    } label: {
+                        Label("Stealth", systemImage: "moon.fill")
+                    }
+                    .disabled(store.orderedSessions.isEmpty || store.isApplyingStealthMode || store.isGroupCommandInFlight)
+                    .accessibilityLabel("Apply Auditorium Stealth Mode to all idle DJI cameras")
 
                     Button {
                         showingMediaOffloadSheet = true
@@ -259,6 +272,9 @@ struct ControllerView: View {
             }
             .sheet(item: $editingCamera) { camera in
                 EditCameraSheet(store: store, camera: camera)
+            }
+            .sheet(item: $inspectorSession) { session in
+                CameraInspectorView(session: session)
             }
             .sheet(item: $wireLogTarget) { target in
                 WireLogSheet(target: target)
@@ -327,6 +343,7 @@ struct ControllerView: View {
                         WoodstockManagedCameraTile(
                             store: store,
                             managed: row[0],
+                            onInspectDJI: { inspectorSession = $0 },
                             onEdit: { editingCamera = row[0].camera },
                             onShowWireLog: {
                                 wireLogTarget = WireLogTarget(
@@ -339,6 +356,7 @@ struct ControllerView: View {
                         WoodstockManagedCameraTile(
                             store: store,
                             managed: row[1],
+                            onInspectDJI: { inspectorSession = $0 },
                             onEdit: { editingCamera = row[1].camera },
                             onShowWireLog: {
                                 wireLogTarget = WireLogTarget(
@@ -353,6 +371,7 @@ struct ControllerView: View {
                     WoodstockManagedCameraTile(
                         store: store,
                         managed: solo,
+                        onInspectDJI: { inspectorSession = $0 },
                         onEdit: { editingCamera = solo.camera },
                         onShowWireLog: {
                             wireLogTarget = WireLogTarget(
@@ -432,6 +451,35 @@ struct ControllerView: View {
             }
             if !exclusions.isEmpty {
                 Text(exclusions.map { "\($0.nickname): \($0.reason)" }.joined(separator: " · "))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+        }
+        .padding(9)
+        .background(Color(white: 0.11), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    @ViewBuilder
+    private func stealthSummaryBanner(_ summary: AuditoriumStealthSummary) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 8) {
+                Image(systemName: summary.isFullSuccess ? "moon.stars.fill" : "moon.fill")
+                    .foregroundStyle(summary.isFullSuccess ? .green : .orange)
+                Text(summary.summaryText)
+                    .font(.caption.weight(.semibold))
+                Spacer()
+                Button {
+                    store.dismissStealthSummary()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss Auditorium Stealth summary")
+            }
+            if let detail = summary.detailText {
+                Text(detail)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
@@ -672,6 +720,7 @@ private struct WireLogTarget: Identifiable {
 private struct WoodstockManagedCameraTile: View {
     let store: StageControllerStore
     let managed: ManagedCameraSession
+    let onInspectDJI: (DJIStationSession) -> Void
     let onEdit: () -> Void
     let onShowWireLog: () -> Void
 
@@ -681,6 +730,7 @@ private struct WoodstockManagedCameraTile: View {
             WoodstockCameraTile(
                 store: store,
                 session: session,
+                onInspect: { onInspectDJI(session) },
                 onEdit: onEdit,
                 onShowWireLog: onShowWireLog
             )
@@ -1236,6 +1286,7 @@ private struct WoodstockPhoneCameraTile: View {
 private struct WoodstockCameraTile: View {
     let store: StageControllerStore
     let session: DJIStationSession
+    let onInspect: () -> Void
     let onEdit: () -> Void
     let onShowWireLog: () -> Void
 
@@ -1304,6 +1355,10 @@ private struct WoodstockCameraTile: View {
                 }
                 Spacer(minLength: 4)
                 Menu {
+                    Button { onInspect() } label: {
+                        Label("Camera Controls…", systemImage: "dial.medium")
+                    }
+                    .disabled(isRestoring)
                     Button { onEdit() } label: {
                         Label("Edit Name / Role / IP", systemImage: "pencil")
                     }
@@ -1936,6 +1991,7 @@ private struct CameraBrandBadge: View {
         case nanoPill
         case spherical360
         case phone
+        case audioRecorder
     }
 
     private var formFactor: FormFactor {
@@ -1951,6 +2007,8 @@ private struct CameraBrandBadge: View {
             return .pocketGimbal
         case .iPhoneCamera:
             return .phone
+        case .zoomBTA1:
+            return .audioRecorder
         }
     }
 
@@ -1962,6 +2020,8 @@ private struct CameraBrandBadge: View {
             ("360", .yellow)
         case .iPhoneCamera:
             ("iOS", .mint)
+        case .zoomBTA1:
+            ("ZOOM", .orange)
         }
         return VStack(spacing: 2) {
             CameraFormFactorGlyph(formFactor: formFactor)
@@ -2033,6 +2093,9 @@ private struct CameraBrandBadge: View {
                 }
             case .phone:
                 Image(systemName: "iphone")
+                    .font(.caption.weight(.semibold))
+            case .audioRecorder:
+                Image(systemName: "mic.fill")
                     .font(.caption.weight(.semibold))
             }
         }

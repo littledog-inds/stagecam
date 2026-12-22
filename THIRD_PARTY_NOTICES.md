@@ -23,6 +23,9 @@ Linked products: `OpenCineCore`, `OpenCineMulticam`, `OpenCineDJI`, `OpenCineDJI
 - Multicam: Action Cam Remote (https://github.com/dstrat28/action-multicam-remote), MIT License: reference for Insta360 `CE80` GPS Remote BLE peripheral architecture.
 - RideSync (https://github.com/llazzaro/RideSync) and `insta360_ble_esp32` (https://github.com/pchwalek/insta360_ble_esp32), MIT License: clean-room references for Insta360 X3/X4/X5/X6 `CE80` GPS Remote command framing and display parsing.
 - `diamondfsd/luna-ai-cut`, MIT License (Copyright (c) 2026 diamondfsd): upstream Luna protocol research reference documented in OpenCine `THIRD-PARTY-NOTICES.md`. No proprietary Insta360 SDK files are committed or linked.
+- `MobileRoboticsSkoltech/RecSync-android` (https://github.com/MobileRoboticsSkoltech/RecSync-android), Apache License 2.0: architecture reference for 4-timestamp LAN clock-offset alignment (`ping`/`pong`) in `PhoneCameraProtocol` and `AndroidCompanion/`.
+- `pedroSG94/RootEncoder` (https://github.com/pedroSG94/RootEncoder), Apache License 2.0: architecture reference for Android Camera2 hardware `MediaCodec` surface encoding in `AndroidCompanion/`.
+- `AndroidCompanion/` runtime libraries (`androidx.*`, Kotlin stdlib, `kotlinx-coroutines-android`, `kotlinx-serialization-json`): Apache License 2.0. Zero proprietary vendor SDKs are linked.
 
 ## AI-generated documentation demo stills
 

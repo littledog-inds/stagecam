@@ -105,6 +105,7 @@ public final class PhoneCameraServer {
             "name": resolvedName,
             "model": initialStatus.modelName,
             "port": "\(preferredPort)",
+            "platform": (initialStatus.platform ?? .ios).rawValue,
         ]
         do {
             let port = try transport.startListening(
@@ -305,7 +306,15 @@ public final class PhoneCameraServer {
                 sendEvent(.error(code: "unauthenticated", message: "Send hello before ping."), to: context)
                 return
             }
-            sendEvent(.pong(timestampMs: timestampMs), to: context)
+            let nodeNowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            sendEvent(
+                .pong(
+                    timestampMs: timestampMs,
+                    nodeReceiveTimestampMs: nodeNowMs,
+                    nodeTransmitTimestampMs: nodeNowMs
+                ),
+                to: context
+            )
 
         case let .identifyStatus(requestID):
             guard context.isAuthenticated else {

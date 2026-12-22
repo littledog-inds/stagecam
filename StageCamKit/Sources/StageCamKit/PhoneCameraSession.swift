@@ -49,6 +49,10 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
     public private(set) var thermalState: PhoneThermalState?
     public private(set) var resolution: PresetResolution?
     public private(set) var movieFragmentIntervalSeconds: Double?
+    public private(set) var nodePlatform: PhoneNodePlatform?
+    public private(set) var containerFormat: String?
+    public private(set) var videoCodec: String?
+    public private(set) var clockSyncEstimate: PhoneClockSyncEstimate?
     public private(set) var latestPreviewJPEG: Data?
     public private(set) var previewState: LivePreviewState = .idle
     public private(set) var previewFramesReceived: Int = 0
@@ -94,6 +98,7 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
     @ObservationIgnored private var receivedBytesSinceTick = 0
     @ObservationIgnored private var receivedFramesSinceTick = 0
     @ObservationIgnored private var pendingPingSentAt: [Int64: MonotonicInstant] = [:]
+    @ObservationIgnored private var clockSyncEstimator = PhoneClockSyncEstimator()
     @ObservationIgnored private var batteryDrainEstimator = BatteryDrainEstimator()
     @ObservationIgnored private var previewPolicy = PreviewPanePolicy(decodeEnabled: true, keyframeOnly: false)
 
@@ -365,6 +370,23 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
             requestID: reqID
         ) else { return false }
         return reply.accepted
+    }
+
+    /// Sends one LAN clock-sync `ping` carrying the controller's epoch millisecond timestamp (`t1`).
+    /// When the camera node replies with `pong(timestampMs:nodeReceiveTimestampMs:nodeTransmitTimestampMs:)`,
+    /// `clockSyncEstimate` updates using the minimum-RTT 4-timestamp NTP / RecSync offset filter.
+    public func sendClockSyncPing() async {
+        guard linkStatus.isConnected, let handle, !handle.isClosed else { return }
+        let currentNow = now()
+        let pingMs = Int64(dateNow().timeIntervalSince1970 * 1000)
+        pendingPingSentAt[pingMs] = currentNow
+        if pendingPingSentAt.count > 8 {
+            pendingPingSentAt.removeAll()
+            pendingPingSentAt[pingMs] = currentNow
+        }
+        if let pingData = try? PhoneCameraFrameCodec.encodeCommand(.ping(timestampMs: pingMs)) {
+            try? await handle.send(pingData)
+        }
     }
 
     /// Runs a 3-second verification test (start -> hold -> stop), bound to connection generation
@@ -937,11 +959,22 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
                 ))
             }
 
-        case let .pong(timestampMs):
+        case let .pong(timestampMs, nodeReceiveTimestampMs, nodeTransmitTimestampMs):
             if let sentAt = pendingPingSentAt.removeValue(forKey: timestampMs) {
                 let elapsed = instant - sentAt
                 let ms = Int(elapsed.components.seconds * 1000) + Int(elapsed.components.attoseconds / 1_000_000_000_000_000)
                 linkMetrics.lastCommandRTTMs = max(0, ms)
+                if let t2 = nodeReceiveTimestampMs, let t3 = nodeTransmitTimestampMs {
+                    let t4 = Int64(dateNow().timeIntervalSince1970 * 1000)
+                    if let estimate = clockSyncEstimator.recordExchange(
+                        t1ControllerSendMs: timestampMs,
+                        t2NodeReceiveMs: t2,
+                        t3NodeTransmitMs: t3,
+                        t4ControllerReceiveMs: t4
+                    ) {
+                        clockSyncEstimate = estimate
+                    }
+                }
             }
 
         case let .error(code, message):
@@ -1007,6 +1040,28 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
         thermalState = status.thermalState
         resolution = status.resolution
         movieFragmentIntervalSeconds = status.movieFragmentIntervalSeconds
+        if let platform = status.platform {
+            nodePlatform = platform
+        }
+        if let containerFormat = status.containerFormat {
+            self.containerFormat = containerFormat
+        }
+        if let videoCodec = status.videoCodec {
+            self.videoCodec = videoCodec
+        }
+        if clockSyncEstimate == nil,
+           let offsetMs = status.clockOffsetMs,
+           offsetMs.isFinite
+        {
+            let rawUncertainty = status.clockUncertaintyMs ?? 0.0
+            let uncertaintyMs = rawUncertainty.isFinite ? min(max(0.0, rawUncertainty), 60_000.0) : 0.0
+            clockSyncEstimate = PhoneClockSyncEstimate(
+                offsetMs: offsetMs,
+                roundTripMs: Int64((uncertaintyMs * 2.0).rounded()),
+                uncertaintyMs: uncertaintyMs,
+                sampleCount: 1
+            )
+        }
 
         // Clear stale preview frames whenever the phone reports preview streaming has stopped
         // (e.g., thermal pause on the phone) so a frozen image never looks live.
@@ -1180,6 +1235,8 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
             cont.resume(returning: nil)
         }
         pendingPingSentAt.removeAll()
+        clockSyncEstimator.reset()
+        clockSyncEstimate = nil
         handle?.close()
         handle = nil
         decoder.reset()

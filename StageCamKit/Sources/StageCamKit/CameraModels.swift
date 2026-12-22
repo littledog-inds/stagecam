@@ -8,6 +8,7 @@ public enum CameraFamily: String, Codable, Hashable, Sendable {
     case iPhoneCamera
     case djiBluetooth
     case insta360Bluetooth
+    case zoomBTA1
 }
 
 /// Capabilities every driver reports from hardware test evidence, never from model names alone.

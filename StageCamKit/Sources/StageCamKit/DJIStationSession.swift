@@ -30,6 +30,10 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         public var staleLinkTimeout: Duration
         public var reconnectDelays: [Duration]
         public var capabilityTestHold: Duration
+        public var controlReplyTimeout: Duration
+        public var gimbalNudgeDuration: Duration
+        public var trackingAcquireTimeout: Duration
+        public var trackingPollInterval: Duration
 
         public init(
             readbackTimeout: Duration = .seconds(6),
@@ -38,7 +42,11 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             keepaliveInterval: Duration = .seconds(1),
             staleLinkTimeout: Duration = .seconds(10),
             reconnectDelays: [Duration] = [.seconds(1), .seconds(2), .seconds(4), .seconds(8)],
-            capabilityTestHold: Duration = .seconds(3)
+            capabilityTestHold: Duration = .seconds(3),
+            controlReplyTimeout: Duration = .seconds(2),
+            gimbalNudgeDuration: Duration = .milliseconds(250),
+            trackingAcquireTimeout: Duration = .milliseconds(1200),
+            trackingPollInterval: Duration = .milliseconds(200)
         ) {
             self.readbackTimeout = readbackTimeout
             self.wireTimeout = wireTimeout
@@ -47,6 +55,10 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             self.staleLinkTimeout = staleLinkTimeout
             self.reconnectDelays = reconnectDelays
             self.capabilityTestHold = capabilityTestHold
+            self.controlReplyTimeout = controlReplyTimeout
+            self.gimbalNudgeDuration = gimbalNudgeDuration
+            self.trackingAcquireTimeout = trackingAcquireTimeout
+            self.trackingPollInterval = trackingPollInterval
         }
     }
 
@@ -63,6 +75,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     public private(set) var lastError: String?
     public private(set) var commandLog: [CommandTimingEntry] = []
     public private(set) var isCommandInFlight = false
+    public private(set) var isControlCommandInFlight = false
     public private(set) var isTestingCapabilities = false
     public private(set) var isLivePreviewRequested = false
     public private(set) var currentZoomFactor: Double = 1.0
@@ -71,6 +84,12 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     public private(set) var pendingOpticalLensID: String?
     public private(set) var isZoomCommandInFlight = false
     public private(set) var lastAppliedPresetName: String?
+    /// Isolated camera-control snapshot for `CameraInspectorView` (never observed by main tiles).
+    public private(set) var controlState = DJICameraControlState()
+    /// Isolated ACK-verified stealth state (tally LED & system beep mute) for `CameraInspectorView`.
+    public private(set) var stealthState = DJIStealthState()
+    /// Inspector-scoped control error message, cleared on successful control writes or disconnect.
+    public private(set) var controlError: String?
     public let liveVideo = LiveVideoStreamController()
     /// Monotonic token bumped on each connection lifecycle change; used to bind Stop dialogs.
     public private(set) var connectionGeneration: UInt64 = 0
@@ -95,6 +114,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     @ObservationIgnored private let sleep: @Sendable (Duration) async throws -> Void
     @ObservationIgnored private let logStore: SessionLogStore?
     @ObservationIgnored private let opticalLensProfileOverride: OpticalLensProfile?
+    @ObservationIgnored private let stealthWireProfileOverride: DJIStealthWireProfile?
 
     @ObservationIgnored private var datalink: (any DJIDatalinkHandle)?
     @ObservationIgnored private var controlPort: PortBridge!
@@ -128,7 +148,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     @ObservationIgnored private var warmNeedsPrime = false
     @ObservationIgnored private var warmPrimeAttempts = 0
     @ObservationIgnored private var awaitingSettingKeys: Set<PendingSettingKey> = []
-    @ObservationIgnored private var receivedSettingReplies: [PendingSettingKey: CameraReply] = [:]
+    @ObservationIgnored private var receivedSettingReplies: [PendingSettingKey: PendingSettingReply] = [:]
     @ObservationIgnored private var awaitingMediaReplyKeys: Set<PendingMediaReplyKey> = []
     @ObservationIgnored private var receivedMediaReplies: [PendingMediaReplyKey: Duml.Frame] = [:]
     @ObservationIgnored private var zoomTelemetryRevision: UInt64 = 0
@@ -141,16 +161,54 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     @ObservationIgnored public var onRecordingStateChanged: (@MainActor (RecordingState) -> Void)?
     /// Hook invoked on `0x00/0x27` DUML media manifest chunks while media browse is active (macOS fallback).
     @ObservationIgnored public var onMediaChunkFrame: (@MainActor (Duml.Frame) -> Void)?
+    @ObservationIgnored private var trackingBoxSequence: UInt16 = 1
+    @ObservationIgnored private var lastObservedGimbalModeFamily: GimbalModeFamily?
+    @ObservationIgnored private var lastTrackingPushAt: Date?
+    @ObservationIgnored private var trackingClearedAt: Date?
+    @ObservationIgnored private var trackingRequestedBox: TrackingBox?
+    @ObservationIgnored private var trackingRequestedAt: Date?
+    @ObservationIgnored private var activeTrackingPollDeadlines: [UInt16: MonotonicInstant] = [:]
+    @ObservationIgnored internal var gimbalStickMapping = GimbalStickMapping()
+    @ObservationIgnored internal var hasActiveGimbalNudge = false
+    @ObservationIgnored internal var lastGimbalYawDeg: Double?
+    @ObservationIgnored internal var lastGimbalNativePitchDeg: Double?
+    @ObservationIgnored internal var lastGimbalNativePitchWire: GimbalNativePitchWire?
+    @ObservationIgnored internal var lastGimbalAttitudeAt: MonotonicInstant?
 
     private struct PendingSettingKey: Hashable {
+        let cmdSet: UInt8
         let cmdId: UInt8
         let seq: UInt16
+    }
+
+    private struct PendingSettingReply {
+        let reply: CameraReply
+        let payload: [UInt8]
+        let frame: Duml.Frame
     }
 
     private struct PendingMediaReplyKey: Hashable {
         let cmdSet: UInt8
         let cmdId: UInt8
         let seq: UInt16
+    }
+
+    /// Capability-gated DJI camera controls facade for this session.
+    public var controls: DJICameraControls {
+        DJICameraControls(session: self)
+    }
+
+    /// Model-gated DJI control capabilities derived from OpenCine's `CameraCaptureProfile`.
+    public var controlCapabilities: DJICameraControlCapabilities {
+        DJICameraControlCapabilities.make(for: resolvedModel)
+    }
+
+    /// Model-gated Auditorium Stealth capabilities derived strictly from verified DUML wire bindings.
+    public var stealthCapability: DJIStealthCapability {
+        DJIStealthCapability.make(
+            for: resolvedModel,
+            verifiedProfileOverride: stealthWireProfileOverride
+        )
     }
 
     /// Connected station LAN IPv4 host when `linkStatus` is `.connected`, otherwise `nil`.
@@ -302,7 +360,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         // Swift 6.2 cross-module async context size mismatch (swiftlang/swift#92017).
         sleep: @escaping @Sendable (Duration) async throws -> Void = hostSleep(for:),
         logStore: SessionLogStore? = SessionLogStore.shared,
-        opticalLensProfileOverride: OpticalLensProfile? = nil
+        opticalLensProfileOverride: OpticalLensProfile? = nil,
+        stealthWireProfileOverride: DJIStealthWireProfile? = nil
     ) {
         self.cameraID = camera.id
         self.camera = camera
@@ -318,6 +377,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         self.sleep = sleep
         self.logStore = logStore
         self.opticalLensProfileOverride = opticalLensProfileOverride
+        self.stealthWireProfileOverride = stealthWireProfileOverride
 
         let bridge = PortBridge(session: self)
         self.controlPort = bridge
@@ -325,6 +385,14 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         sessionAdapter.readbackTimeout = timing.readbackTimeout
         sessionAdapter.wireTimeout = timing.wireTimeout
         self.adapter = sessionAdapter
+        self.controlState = DJICameraControlState.from(
+            status: bridge.rawStatus,
+            model: CameraModel.resolve(
+                modelId: camera.modelId,
+                name: camera.bleAdvertisedName ?? camera.modelName
+            ),
+            previous: DJICameraControlState()
+        )
     }
 
     /// Updates editable metadata (nickname, role, host) in place without resetting an active link.
@@ -334,6 +402,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         if verifiedChanged {
             admissionRevision &+= 1
         }
+        syncControlStateFromRawStatus()
     }
 
     /// Resolved DJI `CameraModel` for OpenCine wire framing/decoding.
@@ -722,6 +791,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         controlPort.link = .ready
         controlPort.connectedCameraID = camera.id.uuidString
         controlPort.connectedModel = resolvedModel
+        syncControlStateFromRawStatus()
         adapter.sessionDidChange()
         adapter.linkDidChange()
         refreshAdmissionRevision()
@@ -973,7 +1043,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             lastError = "\(camera.nickname) is not connected."
             return false
         }
-        guard !isCommandInFlight, !isTestingCapabilities else {
+        guard !isCommandInFlight, !isControlCommandInFlight, !isTestingCapabilities else {
             lastError = "\(camera.nickname) is busy with another command."
             return false
         }
@@ -1057,7 +1127,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             lastError = "\(camera.nickname) is not connected."
             return false
         }
-        guard !isCommandInFlight, !isTestingCapabilities else {
+        guard !isCommandInFlight, !isControlCommandInFlight, !isTestingCapabilities else {
             lastError = "\(camera.nickname) is busy with another command."
             return false
         }
@@ -1321,8 +1391,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         return !handle.isClosed && handle.isFlowHealthy
     }
 
-    private enum SettingReplyOutcome {
-        case accepted
+    internal enum SettingReplyOutcome {
+        case accepted(payload: [UInt8])
         case refused(String)
         case timedOut
         case notSent
@@ -1337,26 +1407,568 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         }
     }
 
+    internal var currentGeneration: Int { generation }
+    internal var hasOpenDatalinkForControls: Bool { hasOpenDatalink }
+    internal var hasHealthyDatalinkForControls: Bool { hasHealthyDatalink }
+    internal var controlReplyTimeout: Duration { timing.controlReplyTimeout }
+    internal var gimbalNudgeDuration: Duration { timing.gimbalNudgeDuration }
+    internal var trackingAcquireTimeout: Duration { timing.trackingAcquireTimeout }
+    internal var trackingPollInterval: Duration { timing.trackingPollInterval }
+
+    internal var rawCameraStatus: CameraStatus {
+        get { controlPort.rawStatus }
+        set { controlPort.rawStatus = newValue }
+    }
+
+    internal func setControlCommandInFlight(_ inFlight: Bool) {
+        isControlCommandInFlight = inFlight
+    }
+
+    internal func beginControlExecution(holdsRecordingLock: Bool) {
+        isControlCommandInFlight = true
+        if holdsRecordingLock {
+            isCommandInFlight = true
+        }
+    }
+
+    internal func endControlExecution(holdsRecordingLock: Bool) {
+        isControlCommandInFlight = false
+        if holdsRecordingLock {
+            isCommandInFlight = false
+        }
+    }
+
+    internal func recordControlError(_ message: String?) {
+        controlError = message
+    }
+
+    internal func clearControlError() {
+        controlError = nil
+    }
+
+    internal func nextTrackingBoxID() -> UInt16 {
+        let id = trackingBoxSequence
+        trackingBoxSequence = trackingBoxSequence == UInt16.max ? 1 : trackingBoxSequence + 1
+        return id
+    }
+
+    internal func setConfirmedTracking(active: Bool, box: TrackingBox?) {
+        var next = controlState
+        next.trackingActive = active
+        next.trackingSearching = false
+        next.trackingBox = active ? box : nil
+        if next != controlState {
+            controlState = next
+        }
+    }
+
+    internal func beginTrackingSearch(requestedBox: TrackingBox) {
+        activeTrackingPollDeadlines.removeAll()
+        trackingClearedAt = nil
+        lastTrackingPushAt = nil
+        trackingRequestedBox = requestedBox
+        trackingRequestedAt = dateNow()
+        var next = controlState
+        next.trackingSearching = true
+        next.trackingActive = false
+        next.trackingBox = nil
+        if next != controlState {
+            controlState = next
+        }
+    }
+
+    internal func markTrackingLockedFromPoll(box: TrackingBox?) {
+        let nowDate = dateNow()
+        guard TrackingClearPolicy.shouldApplyLivePush(operatorClearedAt: trackingClearedAt, now: nowDate) else {
+            return
+        }
+        if let box, let requested = trackingRequestedBox {
+            let elapsed = trackingRequestedAt.map { nowDate.timeIntervalSince($0) }
+            guard TrackingStartPolicy.accepts(box, requested: requested, secondsSinceRequest: elapsed) else {
+                return
+            }
+        }
+        let resolvedBox = box ?? trackingRequestedBox ?? controlState.trackingBox
+        // Keep `lastTrackingPushAt` reserved strictly for live `0x02/0x89` pushes so poll-only
+        // locks are not falsely dropped by `TrackingClearPolicy.pushSilence` between keepalives.
+        // Keep `trackingRequestedBox` / `trackingRequestedAt` active until `TrackingStartPolicy.settle`.
+        trackingClearedAt = nil
+        setConfirmedTracking(active: true, box: resolvedBox)
+        confirmCapability(.builtInTracking)
+    }
+
+    internal func markTrackingClearedByOperator() {
+        activeTrackingPollDeadlines.removeAll()
+        trackingClearedAt = dateNow()
+        lastTrackingPushAt = nil
+        trackingRequestedBox = nil
+        trackingRequestedAt = nil
+        setConfirmedTracking(active: false, box: nil)
+    }
+
+    internal func markTrackingIdle() {
+        activeTrackingPollDeadlines.removeAll()
+        lastTrackingPushAt = nil
+        trackingRequestedBox = nil
+        trackingRequestedAt = nil
+        setConfirmedTracking(active: false, box: nil)
+    }
+
+    /// Drops an active tracking lock if `0x02/0x89` pushes have gone silent past
+    /// `TrackingClearPolicy.pushSilence`.
+    internal func expireStaleTrackingIfNeeded() {
+        guard controlState.trackingActive,
+              TrackingClearPolicy.shouldDropForSilence(lastPush: lastTrackingPushAt, now: dateNow())
+        else { return }
+        markTrackingIdle()
+    }
+
+    internal func setConfirmedFOV(_ fov: FovSetting) {
+        var next = controlState
+        next.fov = fov
+        if next != controlState {
+            controlState = next
+        }
+    }
+
+    internal func setConfirmedGimbalMode(_ mode: GimbalMode) {
+        switch mode {
+        case .follow:
+            controlPort.rawStatus.gimbalModeFamily = .follow
+            controlPort.rawStatus.gimbalParams = GimbalParamState(
+                tiltLock: .unlocked,
+                speed: controlPort.rawStatus.gimbalParams?.speed ?? controlState.gimbalSpeed
+            )
+        case .tiltLocked:
+            controlPort.rawStatus.gimbalModeFamily = .follow
+            controlPort.rawStatus.gimbalParams = GimbalParamState(
+                tiltLock: .locked,
+                speed: controlPort.rawStatus.gimbalParams?.speed ?? controlState.gimbalSpeed
+            )
+        case .fpv:
+            controlPort.rawStatus.gimbalModeFamily = .fpv
+        case .directionLock:
+            controlPort.rawStatus.gimbalModeFamily = .directionLock
+        }
+        lastObservedGimbalModeFamily = controlPort.rawStatus.gimbalModeFamily
+        var next = controlState
+        next.gimbalMode = mode
+        if next != controlState {
+            controlState = next
+        }
+    }
+
+    internal func setConfirmedGimbalSpeed(_ speed: GimbalSpeed) {
+        let tilt = controlPort.rawStatus.gimbalParams?.tiltLock
+            ?? (controlState.gimbalMode == .tiltLocked ? .locked : .unlocked)
+        controlPort.rawStatus.gimbalParams = GimbalParamState(tiltLock: tilt, speed: speed)
+        var next = controlState
+        next.gimbalSpeed = speed
+        if next != controlState {
+            controlState = next
+        }
+    }
+
+    internal func confirmCapability(_ capability: CameraCapability) {
+        if camera.capabilities[capability] != .confirmed {
+            camera.capabilities[capability] = .confirmed
+            onCameraUpdated(camera)
+        }
+    }
+
+    internal func syncControlStateFromRawStatus() {
+        let next = DJICameraControlState.from(
+            status: controlPort.rawStatus,
+            model: resolvedModel,
+            previous: controlState
+        )
+        if next != controlState {
+            controlState = next
+        }
+    }
+
+    internal func sendControlFrameNoAck(_ frame: Duml.Frame, expectedGeneration: Int) -> UInt16? {
+        guard generation == expectedGeneration else { return nil }
+        return datalink?.send(frame)
+    }
+
+    internal func sendControlFrameAndAwaitReply(
+        _ frame: Duml.Frame,
+        expectedGeneration: Int,
+        timeout: Duration? = nil
+    ) async -> SettingReplyOutcome {
+        await sendSettingAndAwaitReply(
+            frame,
+            expectedGeneration: expectedGeneration,
+            timeout: timeout ?? timing.controlReplyTimeout
+        )
+    }
+
+    internal func appendControlLog(
+        command: String,
+        stage: String,
+        startedAt: MonotonicInstant,
+        detail: String? = nil
+    ) {
+        appendLog(command: command, stage: stage, startedAt: startedAt, detail: detail)
+    }
+
+    internal func controlNow() -> MonotonicInstant { now() }
+
+    internal func controlSleep(_ duration: Duration) async throws {
+        try await sleep(duration)
+    }
+
+    // MARK: - Auditorium Stealth Mode (Tally LED & System Beep Mute — pre-roll only)
+
+    /// Sets camera-body Tally LED state (`Off` / `On`) over verified DJI DUML bytes.
+    /// Strictly pre-roll only (`telemetry.recording == .stopped`); never emits unverified bytes.
+    @discardableResult
+    public func setTallyLED(_ state: DJITallyLEDState) async -> DJIStealthOutcome {
+        await applyStealthSetting(.tallyLED(state))
+    }
+
+    /// Sets camera-body system beep / prompt volume over verified DJI DUML bytes.
+    /// Strictly pre-roll only (`telemetry.recording == .stopped`); never emits unverified bytes.
+    @discardableResult
+    public func setBeepVolume(_ state: DJIBeepVolumeState) async -> DJIStealthOutcome {
+        await applyStealthSetting(.beepVolume(state))
+    }
+
+    /// Applies one stealth setting with strict capability gating, pre-roll safety, command
+    /// serialization, and positive `0x00` ACK verification before confirming `stealthState`.
+    @discardableResult
+    public func applyStealthSetting(_ setting: DJIStealthSetting) async -> DJIStealthOutcome {
+        let capability = stealthCapability
+        guard capability.isSupportedBody,
+              let command = capability.wireProfile.setCommand(for: setting)
+        else {
+            let reason = capability.statusExplanation
+            recordControlError(reason)
+            return .unsupported(reason)
+        }
+        if let blocked = checkStealthPreconditions() {
+            recordControlError(blocked.userMessage)
+            return blocked
+        }
+
+        let startGen = generation
+        beginControlExecution(holdsRecordingLock: true)
+        defer { endControlExecution(holdsRecordingLock: true) }
+
+        return await executeVerifiedStealthCommand(
+            setting: setting,
+            command: command,
+            expectedGeneration: startGen
+        )
+    }
+
+    /// Applies Auditorium Stealth Mode (Tally LED Off + System Beeps Muted) to this camera if
+    /// connected, idle, confirmed stopped, and backed by verified DUML wire bytes.
+    /// Never stops recording, never interferes with active capture, and reports partial/unsupported
+    /// outcomes honestly.
+    @discardableResult
+    public func applyAuditoriumStealthMode() async -> DJIStealthCameraResult {
+        let capability = stealthCapability
+        guard capability.isSupportedBody, capability.supportsAuditoriumStealth else {
+            return DJIStealthCameraResult(
+                cameraID: cameraID,
+                nickname: camera.nickname,
+                modelName: camera.modelName,
+                status: .unsupported(capability.statusExplanation)
+            )
+        }
+
+        if let blocked = checkStealthPreconditions() {
+            let status: DJIStealthCameraResult.Status
+            switch blocked {
+            case .skippedRecording:
+                status = .skippedRecording
+            case .skippedRecordingStateUnknown:
+                status = .skippedRecordingStateUnknown
+            case .skippedDisconnected:
+                status = .skippedDisconnected
+            case .skippedBusy:
+                status = .skippedBusy
+            default:
+                status = .failed(blocked.userMessage ?? "Unavailable")
+            }
+            return DJIStealthCameraResult(
+                cameraID: cameraID,
+                nickname: camera.nickname,
+                modelName: camera.modelName,
+                status: status
+            )
+        }
+
+        var targets: [(setting: DJIStealthSetting, command: DJIStealthWireCommand)] = []
+        if let ledCmd = capability.wireProfile.setCommand(for: .tallyLED(.off)) {
+            targets.append((.tallyLED(.off), ledCmd))
+        }
+        if let beepCmd = capability.wireProfile.setCommand(for: .beepVolume(.muted)) {
+            targets.append((.beepVolume(.muted), beepCmd))
+        }
+        guard !targets.isEmpty else {
+            return DJIStealthCameraResult(
+                cameraID: cameraID,
+                nickname: camera.nickname,
+                modelName: camera.modelName,
+                status: .unsupported(capability.statusExplanation)
+            )
+        }
+
+        let startGen = generation
+        beginControlExecution(holdsRecordingLock: true)
+        defer { endControlExecution(holdsRecordingLock: true) }
+
+        var applied: [DJIStealthSetting] = []
+        var unsupportedReasons: [String] = []
+        var failureReason: String?
+
+        for (index, item) in targets.enumerated() {
+            if index > 0 {
+                // Re-verify link generation and pre-roll stopped state before the second write
+                // in case the operator pressed the physical REC button between packets.
+                guard generation == startGen, hasHealthyDatalinkForControls else {
+                    failureReason = "Connection changed during Auditorium Stealth."
+                    break
+                }
+                guard telemetry.recording.isConfirmedStopped else {
+                    failureReason = telemetry.recording.isConfirmedRecording
+                        ? "Recording started before all stealth settings completed."
+                        : "Recording state became unknown before all stealth settings completed."
+                    break
+                }
+            }
+
+            let outcome = await executeVerifiedStealthCommand(
+                setting: item.setting,
+                command: item.command,
+                expectedGeneration: startGen
+            )
+            switch outcome {
+            case .confirmed(let confirmedSetting):
+                applied.append(confirmedSetting)
+            case .unsupported(let reason):
+                unsupportedReasons.append(reason)
+            default:
+                failureReason = outcome.userMessage ?? "Command failed."
+            }
+            if failureReason != nil {
+                break
+            }
+        }
+
+        let status: DJIStealthCameraResult.Status
+        let ledConfirmed = applied.contains(.tallyLED(.off))
+        let beepConfirmed = applied.contains(.beepVolume(.muted))
+        let sameGeneration = (generation == startGen)
+        if applied.count == targets.count {
+            if ledConfirmed && beepConfirmed {
+                status = .applied(tallyLEDConfirmed: true, beepMutedConfirmed: true)
+                if sameGeneration { clearControlError() }
+            } else {
+                // Single-setting profile: report explicitly which half remains unverified.
+                let unverifiedHalf = ledConfirmed ? "system beep mute" : "tally LED"
+                let note = "Applied \(applied.map(\.label).joined(separator: ", ")); \(unverifiedHalf) is unverified on \(camera.modelName)."
+                status = .applied(tallyLEDConfirmed: ledConfirmed, beepMutedConfirmed: beepConfirmed)
+                if sameGeneration { recordControlError(note) }
+            }
+        } else if !applied.isEmpty {
+            let reason = failureReason ?? unsupportedReasons.first ?? "Incomplete"
+            let done = applied.map(\.label).joined(separator: ", ")
+            status = .partial(applied: applied, failedReason: reason)
+            if sameGeneration { recordControlError("Partial stealth (\(done)); \(reason)") }
+        } else if !unsupportedReasons.isEmpty && failureReason == nil {
+            let reason = unsupportedReasons.joined(separator: " ")
+            status = .unsupported(reason)
+            if sameGeneration { recordControlError(reason) }
+        } else {
+            let reason = failureReason ?? "Stealth command failed."
+            status = .failed(reason)
+            if sameGeneration { recordControlError(reason) }
+        }
+
+        return DJIStealthCameraResult(
+            cameraID: cameraID,
+            nickname: camera.nickname,
+            modelName: camera.modelName,
+            status: status
+        )
+    }
+
+    private func checkStealthPreconditions() -> DJIStealthOutcome? {
+        guard linkStatus.isConnected, hasHealthyDatalinkForControls else {
+            return .skippedDisconnected("\(camera.nickname) is not connected.")
+        }
+        guard !isCommandInFlight, !isControlCommandInFlight, !isTestingCapabilities else {
+            return .skippedBusy("\(camera.nickname) is busy with another command.")
+        }
+        switch telemetry.recording {
+        case .stopped:
+            return nil
+        case .recording:
+            return .skippedRecording("Stop \(camera.nickname) before changing tally LED or beep settings.")
+        case .unknown:
+            return .skippedRecordingStateUnknown("\(camera.nickname) recording state is unknown; wait for camera status before changing stealth settings.")
+        }
+    }
+
+    private func executeVerifiedStealthCommand(
+        setting: DJIStealthSetting,
+        command: DJIStealthWireCommand,
+        expectedGeneration startGen: Int
+    ) async -> DJIStealthOutcome {
+        guard let frame = command.makeSetFrame() else {
+            let msg = "Malformed stealth wire specification for \(setting.label)."
+            recordControlError(msg)
+            return .notSent(msg)
+        }
+        let startedAt = now()
+        guard generation == startGen,
+              let seq = datalink?.send(frame)
+        else {
+            let msg = "Unable to send \(setting.commandName) to \(camera.nickname)."
+            if generation == startGen { recordControlError(msg) }
+            appendLog(command: setting.commandName, stage: "notSent", startedAt: startedAt, detail: setting.detail)
+            return .notSent(msg)
+        }
+
+        let key = PendingSettingKey(cmdSet: frame.cmdSet, cmdId: frame.cmdId, seq: seq)
+        awaitingSettingKeys.insert(key)
+        defer {
+            awaitingSettingKeys.remove(key)
+            receivedSettingReplies.removeValue(forKey: key)
+        }
+
+        let deadline = now() + timing.controlReplyTimeout
+        var matchedReplyFrame: Duml.Frame?
+
+        while !Task.isCancelled {
+            guard generation == startGen, datalink != nil else {
+                appendLog(command: setting.commandName, stage: "notSent", startedAt: startedAt, detail: "connection changed")
+                return .notSent("Connection changed before \(setting.label) completed.")
+            }
+            if let entry = receivedSettingReplies.removeValue(forKey: key) {
+                matchedReplyFrame = entry.frame
+                break
+            }
+            if now() >= deadline {
+                clearConfirmedStealthField(for: setting)
+                appendLog(command: setting.commandName, stage: "timedOut", startedAt: startedAt, detail: setting.detail)
+                if generation == startGen {
+                    recordControlError(DJIStealthOutcome.timedOut.userMessage)
+                }
+                return .timedOut
+            }
+            do {
+                try await Task.sleep(for: .milliseconds(10))
+            } catch {
+                clearConfirmedStealthField(for: setting)
+                appendLog(command: setting.commandName, stage: "timedOut", startedAt: startedAt, detail: "cancelled")
+                return .timedOut
+            }
+        }
+
+        guard let replyFrame = matchedReplyFrame else {
+            clearConfirmedStealthField(for: setting)
+            appendLog(command: setting.commandName, stage: "timedOut", startedAt: startedAt, detail: setting.detail)
+            if generation == startGen {
+                recordControlError(DJIStealthOutcome.timedOut.userMessage)
+            }
+            return .timedOut
+        }
+        guard generation == startGen else {
+            return .notSent("Connection changed before \(setting.label) completed.")
+        }
+
+        let decoded = DJIStealthWireCodec.decodeAckReply(
+            replyFrame,
+            expectedCommand: command,
+            expectedSeq: seq
+        )
+        switch decoded {
+        case .accepted:
+            var next = stealthState
+            switch setting {
+            case .tallyLED(let state): next.tallyLED = state
+            case .beepVolume(let state): next.beepVolume = state
+            }
+            if next != stealthState {
+                stealthState = next
+            }
+            clearControlError()
+            appendLog(command: setting.commandName, stage: "confirmed", startedAt: startedAt, detail: setting.detail)
+            return .confirmed(setting)
+        case .unsupportedByFirmware:
+            clearConfirmedStealthField(for: setting)
+            let msg = "\(camera.nickname) firmware does not support remote \(setting.label.lowercased()) (0xE0)."
+            recordControlError(msg)
+            appendLog(command: setting.commandName, stage: "unsupported", startedAt: startedAt, detail: "\(setting.detail): 0xE0")
+            return .unsupported(msg)
+        case .rejected(let code, let reason):
+            let msg = "\(camera.nickname) refused \(setting.label) (\(reason))."
+            recordControlError(msg)
+            appendLog(
+                command: setting.commandName,
+                stage: "refused",
+                startedAt: startedAt,
+                detail: String(format: "%@: 0x%02X (%@)", setting.detail, code, reason)
+            )
+            return .refused(msg)
+        case .malformed(let reason):
+            clearConfirmedStealthField(for: setting)
+            let msg = "\(camera.nickname) returned a malformed ACK for \(setting.label): \(reason)"
+            recordControlError(msg)
+            appendLog(command: setting.commandName, stage: "malformedReply", startedAt: startedAt, detail: reason)
+            return .malformedReply(msg)
+        case .unmatched:
+            clearConfirmedStealthField(for: setting)
+            let msg = "\(camera.nickname) returned an unmatched reply for \(setting.label)."
+            recordControlError(msg)
+            appendLog(command: setting.commandName, stage: "malformedReply", startedAt: startedAt, detail: "unmatched")
+            return .malformedReply(msg)
+        }
+    }
+
+    private func clearConfirmedStealthField(for setting: DJIStealthSetting) {
+        var next = stealthState
+        switch setting {
+        case .tallyLED: next.tallyLED = nil
+        case .beepVolume: next.beepVolume = nil
+        }
+        if next != stealthState {
+            stealthState = next
+        }
+    }
+
     private func sendSettingAndAwaitReply(
         _ frame: Duml.Frame,
         expectedGeneration: Int,
-        timeout: Duration = .seconds(2)
+        timeout: Duration? = nil
     ) async -> SettingReplyOutcome {
+        let resolvedTimeout = timeout ?? timing.controlReplyTimeout
         guard generation == expectedGeneration,
               let seq = datalink?.send(frame)
         else { return .notSent }
 
-        let key = PendingSettingKey(cmdId: frame.cmdId, seq: seq)
+        let isTrackingPoll = (frame.cmdSet == 0x02 && frame.cmdId == 0xA5)
+        let deadline = now() + resolvedTimeout
+        if isTrackingPoll {
+            activeTrackingPollDeadlines[seq] = deadline
+        }
+        let key = PendingSettingKey(cmdSet: frame.cmdSet, cmdId: frame.cmdId, seq: seq)
         awaitingSettingKeys.insert(key)
-        let deadline = now() + timeout
         var result: SettingReplyOutcome = .timedOut
         while !Task.isCancelled {
             guard generation == expectedGeneration, datalink != nil else {
                 result = .notSent
                 break
             }
-            if let reply = receivedSettingReplies.removeValue(forKey: key) {
-                result = reply.isSuccess ? .accepted : .refused(reply.message)
+            if let entry = receivedSettingReplies.removeValue(forKey: key) {
+                result = entry.reply.isSuccess
+                    ? .accepted(payload: entry.payload)
+                    : .refused(entry.reply.message)
                 break
             }
             if now() >= deadline {
@@ -1372,6 +1984,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         }
         awaitingSettingKeys.remove(key)
         receivedSettingReplies.removeValue(forKey: key)
+        if isTrackingPoll {
+            activeTrackingPollDeadlines.removeValue(forKey: seq)
+        }
         return result
     }
 
@@ -1570,6 +2185,16 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                     self.onRecordingStateChanged?(.unknown)
                     self.log("0x02/0x80 recording telemetry stale -> UNKNOWN (no stop sent)")
                 }
+                self.expireStaleTrackingIfNeeded()
+                self.pruneExpiredTrackingPolls(at: currentNow)
+                if self.controlState.trackingActive || self.controlState.trackingSearching,
+                   self.hasHealthyDatalink
+                {
+                    if let seq = handle.send(Commands.pollTracking()) {
+                        let pollTTL = min(self.timing.controlReplyTimeout, .seconds(2))
+                        self.activeTrackingPollDeadlines[seq] = currentNow + pollTTL
+                    }
+                }
                 self.sampleLinkMetrics(handle: handle)
                 // Detect silent stalls of a hidden warm decoder while Woodstock is closed so
                 // Pocket 3 re-primes safely before recording starts.
@@ -1724,12 +2349,27 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         if opticalCaptureContext != OpticalCaptureContext() {
             opticalCaptureContext = OpticalCaptureContext()
         }
+        lastObservedGimbalModeFamily = nil
+        lastTrackingPushAt = nil
+        trackingClearedAt = nil
+        trackingRequestedBox = nil
+        trackingRequestedAt = nil
+        activeTrackingPollDeadlines.removeAll()
+        gimbalStickMapping = GimbalStickMapping()
+        lastGimbalYawDeg = nil
+        lastGimbalNativePitchDeg = nil
+        lastGimbalNativePitchWire = nil
+        lastGimbalAttitudeAt = nil
         liveVideo.onFirstPictureRendered = nil
         liveVideo.onWarmDecoderFirstOutput = nil
         liveVideo.onWarmDecoderFailure = nil
         liveVideo.onWarmDecoderReset = nil
         liveVideo.stopWarmDecoding()
         if let handle = datalink {
+            if hasActiveGimbalNudge, !handle.isClosed {
+                _ = handle.send(Commands.gimbalStick(axis0: GimbalStick.center, axis1: GimbalStick.center))
+            }
+            hasActiveGimbalNudge = false
             datalink = nil
             handle.setVideoCallbacks(onAccessUnit: nil, onDiscontinuity: nil)
             #if os(iOS)
@@ -1737,8 +2377,24 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             #endif
             // Hard rule: close() never sends recordStop.
             handle.close()
+        } else {
+            hasActiveGimbalNudge = false
         }
         controlPort.rawStatus = CameraStatus()
+        let resetControlState = DJICameraControlState.from(
+            status: controlPort.rawStatus,
+            model: resolvedModel,
+            previous: DJICameraControlState()
+        )
+        if controlState != resetControlState {
+            controlState = resetControlState
+        }
+        if stealthState != DJIStealthState() {
+            stealthState = DJIStealthState()
+        }
+        if controlError != nil {
+            controlError = nil
+        }
         if linkMetrics != .offline {
             linkMetrics = .offline
         }
@@ -2001,11 +2657,74 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             }
         }
 
-        // Capture camera ACK replies for pending setting commands (0x02/0x18, 0x02/0x42, 0x02/0xB8).
-        if frame.cmdSet == 0x02, Duml.isCommandReply(frame.flags) {
-            let settingKey = PendingSettingKey(cmdId: frame.cmdId, seq: frame.seq)
+        // Capture camera and gimbal ACK replies for pending setting and inspector commands
+        // (0x02/* uses flags 0xC0; 0x04/* gimbal replies use flags 0x80).
+        var matchedPendingControlReply = false
+        if (frame.cmdSet == 0x02 || frame.cmdSet == 0x04), Duml.isCommandReply(frame.flags) {
+            let settingKey = PendingSettingKey(cmdSet: frame.cmdSet, cmdId: frame.cmdId, seq: frame.seq)
             if awaitingSettingKeys.contains(settingKey) {
-                receivedSettingReplies[settingKey] = CameraReply.parse(frame.payload)
+                matchedPendingControlReply = true
+                receivedSettingReplies[settingKey] = PendingSettingReply(
+                    reply: CameraReply.parse(frame.payload),
+                    payload: frame.payload,
+                    frame: frame
+                )
+            }
+        }
+
+        // Capture live ActiveTrack box pushes (0x02/0x89) and sequence/freshness-matched tracking
+        // poll replies (0x02/0xA5), enforcing `TrackingClearPolicy` and `TrackingStartPolicy`.
+        if frame.cmdSet == 0x02 && frame.cmdId == 0x89,
+           let liveBox = TrackingBox.parseLivePush(frame.payload)
+        {
+            let nowDate = dateNow()
+            let allowedAfterClear = TrackingClearPolicy.shouldApplyLivePush(
+                operatorClearedAt: trackingClearedAt,
+                now: nowDate
+            )
+            let matchesRequested = TrackingStartPolicy.accepts(
+                liveBox,
+                requested: trackingRequestedBox,
+                secondsSinceRequest: trackingRequestedAt.map { nowDate.timeIntervalSince($0) }
+            )
+            if allowedAfterClear && matchesRequested {
+                lastTrackingPushAt = nowDate
+                trackingClearedAt = nil
+                // Retain `trackingRequestedBox` / `trackingRequestedAt` until `TrackingStartPolicy.settle`
+                // expires naturally so delayed pushes for a prior subject cannot slip past afterwards.
+                let shouldUpdate: Bool
+                if !controlState.trackingActive || controlState.trackingSearching {
+                    shouldUpdate = true
+                } else if let prev = controlState.trackingBox {
+                    shouldUpdate = abs(prev.centerX - liveBox.centerX) >= 0.02
+                        || abs(prev.centerY - liveBox.centerY) >= 0.02
+                        || abs(prev.width - liveBox.width) >= 0.02
+                        || abs(prev.height - liveBox.height) >= 0.02
+                } else {
+                    shouldUpdate = true
+                }
+                if shouldUpdate {
+                    setConfirmedTracking(active: true, box: liveBox)
+                }
+                confirmCapability(.builtInTracking)
+            }
+        } else if frame.cmdSet == 0x02 && frame.cmdId == 0xA5,
+                  Duml.isCommandReply(frame.flags)
+        {
+            pruneExpiredTrackingPolls(at: currentNow)
+            if let deadline = activeTrackingPollDeadlines.removeValue(forKey: frame.seq),
+               currentNow <= deadline,
+               let poll = TrackingPoll.parse(frame.payload)
+            {
+                switch poll {
+                case .locked(let box):
+                    markTrackingLockedFromPoll(box: box)
+                case .idle:
+                    // During an active acquisition search, keep searching until the bounded window ends.
+                    if !controlState.trackingSearching {
+                        markTrackingIdle()
+                    }
+                }
             }
         }
 
@@ -2057,7 +2776,15 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             }
         }
 
-        if CameraStatusDecoder.apply(frame, to: &controlPort.rawStatus, model: resolvedModel) {
+        // Reject stale/unmatched command replies for inspector GET opcodes (`0x02/0x8E`, `0x02/0xA0`,
+        // `0x04/0x50`) so a timed-out refresh cannot overwrite a newer confirmed setting.
+        let isInspectorGetReply = Duml.isCommandReply(frame.flags) && (
+            (frame.cmdSet == 0x02 && (frame.cmdId == 0x8E || frame.cmdId == 0xA0))
+                || (frame.cmdSet == 0x04 && frame.cmdId == 0x50)
+        )
+        let allowStatusDecode = !isInspectorGetReply || matchedPendingControlReply
+
+        if allowStatusDecode && CameraStatusDecoder.apply(frame, to: &controlPort.rawStatus, model: resolvedModel) {
             if frame.cmdSet == 0x02 && frame.cmdId == 0x80 && controlPort.rawStatus.recordingReported {
                 lastRecordingStatusAt = currentNow
                 if !controlPort.rawStatus.inPlayback && isPlaybackExitUncertain {
@@ -2069,19 +2796,40 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                     commandStatusMessage = nil
                 }
             }
+            if frame.cmdSet == 0x04 && frame.cmdId == 0x27 {
+                gimbalStickMapping.noteBodyFace(controlPort.rawStatus.gimbalFace)
+            }
             let isBatteryFrame = (frame.cmdSet == 0x0D && frame.cmdId == 0x02)
             let isZoomFrame = Self.carriesFreshZoomTelemetry(
                 frame,
                 hasCachedLensPosition: controlPort.rawStatus.zoomLens != nil
             )
-            // Skip display telemetry diffing on 20-50 Hz pure gimbal attitude heartbeats.
-            if !(frame.cmdSet == 0x04 && frame.cmdId == 0x05) {
+            // Skip display telemetry diffing on 20-50 Hz pure gimbal attitude heartbeats,
+            // updating only the @ObservationIgnored pose cache and rare mode-family transitions.
+            if frame.cmdSet == 0x04 && frame.cmdId == 0x05 {
+                gimbalStickMapping.applyAttitude(frame.payload)
+                if let layout = GimbalStick.AttitudeLayout(frame.payload) {
+                    lastGimbalNativePitchWire = layout.nativePitch
+                    if let yaw = GimbalStick.yawTenthDeg(frame.payload) {
+                        lastGimbalYawDeg = Double(yaw) / 10.0
+                    }
+                    if let pitch = GimbalStick.nativePitchTenthDeg(frame.payload) {
+                        lastGimbalNativePitchDeg = Double(pitch) / 10.0
+                    }
+                    lastGimbalAttitudeAt = currentNow
+                }
+                if controlPort.rawStatus.gimbalModeFamily != lastObservedGimbalModeFamily {
+                    lastObservedGimbalModeFamily = controlPort.rawStatus.gimbalModeFamily
+                    syncControlStateFromRawStatus()
+                }
+            } else {
                 syncTelemetry(
                     from: controlPort.rawStatus,
                     isBatteryUpdate: isBatteryFrame,
                     isZoomUpdate: isZoomFrame,
                     at: currentNow
                 )
+                syncControlStateFromRawStatus()
             }
             if let attempt = activeRecordAttempt,
                 controlPort.rawStatus.recordingReported,
@@ -2103,6 +2851,10 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             adapter.sessionDidChange()
             refreshAdmissionRevision()
         }
+    }
+
+    private func pruneExpiredTrackingPolls(at currentNow: MonotonicInstant) {
+        activeTrackingPollDeadlines = activeTrackingPollDeadlines.filter { $0.value >= currentNow }
     }
 
     private func refreshAdmissionRevision() {

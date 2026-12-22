@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">StageCam Node</string>
+    <string name="notification_channel_name">StageCam Camera Node</string>
+    <string name="notification_channel_description">Keeps local camera recording and LAN telemetry active during live shoots.</string>
+</resources>
