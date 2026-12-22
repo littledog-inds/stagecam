@@ -80,8 +80,16 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     public private(set) var isLivePreviewRequested = false
     public private(set) var currentZoomFactor: Double = 1.0
     public private(set) var hasReportedZoomFactor = false
+    /// Live zoom factor reported (or confirmed via `setZoom`) on the current connection; `nil`
+    /// until fresh feedback arrives after connect/reconnect so UI never cycles from stale state.
+    public private(set) var reportedZoomFactor: Double?
+    /// Most recent acknowledged zoom request on the current connection, used to avoid getting stuck
+    /// when older camera firmware clamps an accepted higher stop to a lower ceiling (e.g. 18x -> 12x).
+    public private(set) var lastAcceptedZoomRequest: AcceptedZoomRequest?
     public private(set) var opticalCaptureContext: OpticalCaptureContext = OpticalCaptureContext()
     public private(set) var pendingOpticalLensID: String?
+    /// Separate serialization flag for live zoom (`0x02/0xB8`) so concurrent zoom taps across
+    /// pill/overflow/Woodstock controls never race while never blocking recording commands.
     public private(set) var isZoomCommandInFlight = false
     public private(set) var lastAppliedPresetName: String?
     /// Currently active recalled Shot Recall preset ID, cleared on disconnect or manual gimbal/lens move.
@@ -107,6 +115,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     public private(set) var confirmedStopCount: UInt64 = 0
     /// Monotonic token bumped whenever admission-relevant state (mode/recording/link/capabilities) changes.
     public private(set) var admissionRevision: UInt64 = 0
+    /// Observed revision bumped whenever `supportedZoomStops` changes due to mode/resolution updates.
+    private var zoomStopsRevision: UInt64 = 0
 
     @ObservationIgnored private let transport: any DJIStationTransport
     @ObservationIgnored private let bluetoothGate: BluetoothSerialGate
@@ -145,6 +155,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     @ObservationIgnored private var batteryDrainEstimator = BatteryDrainEstimator()
     @ObservationIgnored private var lastBatteryFrameAt: MonotonicInstant?
     @ObservationIgnored private var lastObservedAdmissionFingerprint: AdmissionFingerprint?
+    @ObservationIgnored private var lastObservedZoomStops: [Double] = []
+    @ObservationIgnored private var zoomFeedbackSequence: UInt64 = 0
     @ObservationIgnored private var lastLiveViewEnableAt: MonotonicInstant?
     @ObservationIgnored private var liveViewRecoveryAttempts = 0
     @ObservationIgnored private var loggedFirstLiveAU = false
@@ -1001,17 +1013,73 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         return factorMatches
     }
 
+    /// Clears `activeShotPresetID` if live zoom telemetry disagrees with the recalled preset's lens
+    /// or zoom stop (e.g. older firmware clamping 18x -> 12x or physical lens dial changes on body).
+    private func clearActiveShotPresetIfZoomDisagrees(_ reportedZoom: Double) {
+        guard let activeID = activeShotPresetID,
+              let activePreset = camera.shotPresets.first(where: { $0.id == activeID })
+        else { return }
+        let profile = opticalLensProfile
+        let expectedLens = activePreset.opticalLensID.flatMap { id in
+            profile.lenses.first(where: { $0.id == id })
+        }
+        let expectedFactor: Double? = {
+            switch (expectedLens?.zoomFactor, activePreset.zoomFactor) {
+            case let (l?, z?): return max(l, z)
+            case let (l?, nil): return l
+            case let (nil, z?): return z
+            case (nil, nil): return nil
+            }
+        }()
+        if let expectedFactor,
+           !doesReportedZoom(reportedZoom, matchTargetFactor: expectedFactor, targetLens: expectedLens)
+        {
+            activeShotPresetID = nil
+        }
+    }
+
     /// Optical/digital zoom stops supported by this camera model in its current resolution and
     /// shooting mode (uses OpenCine's `DJICaptureCapabilityProfile` mode and resolution ceilings;
     /// empty on non-zoom bodies like Nano/Action 6 or restricted shooting modes).
     public var supportedZoomStops: [Double] {
+        _ = zoomStopsRevision
+        return computeSupportedZoomStops()
+    }
+
+    private func computeSupportedZoomStops() -> [Double] {
         if opticalLensProfileOverride == nil {
             guard resolvedModel.supportsZoom else { return [] }
+        }
+        guard opticalLensProfile.zoomWriteBlockReason(in: opticalCaptureContext) == nil else {
+            return []
         }
         let stops = opticalLensProfile
             .legalZoomStops(in: opticalCaptureContext)
             .filter { $0 >= 1.0 }
         return stops.count > 1 ? stops : []
+    }
+
+    private func refreshZoomStopsObservation() {
+        let next = computeSupportedZoomStops()
+        if next != lastObservedZoomStops {
+            lastObservedZoomStops = next
+            if lastAcceptedZoomRequest != nil {
+                lastAcceptedZoomRequest = nil
+            }
+            // Invalidate cached zoom feedback if the new format/mode lowers or removes the
+            // zoom ceiling (e.g., Pocket 3 switching from 1080p at 4x to 4K [1, 2]), clearing
+            // raw status fields so unrelated telemetry frames cannot restore the stale reading.
+            let maxStop = next.max()
+            if maxStop == nil || (reportedZoomFactor.map { $0 > maxStop! + 0.05 } ?? false) {
+                controlPort.rawStatus.zoomFactorRaw = 0
+                controlPort.rawStatus.zoomLens = nil
+                controlPort.rawStatus.zoomFactorOverride = nil
+                if reportedZoomFactor != nil {
+                    reportedZoomFactor = nil
+                }
+            }
+            zoomStopsRevision &+= 1
+        }
     }
 
     private struct ActiveRecordAttempt {
@@ -1074,6 +1142,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             ),
             previous: DJICameraControlState()
         )
+        self.lastObservedZoomStops = computeSupportedZoomStops()
     }
 
     /// Updates editable metadata (nickname, role, host) in place without resetting an active link.
@@ -1084,6 +1153,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             admissionRevision &+= 1
         }
         syncControlStateFromRawStatus()
+        refreshZoomStopsObservation()
     }
 
     /// Resolved DJI `CameraModel` for OpenCine wire framing/decoding.
@@ -2028,6 +2098,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         }
         guard factor.isFinite else { return false }
         let clamped = min(maxAllowed, max(1.0, factor))
+        let baselineZoom = reportedZoomFactor
+        let feedbackSeqBeforeSend = zoomFeedbackSequence
         let startedAt = now()
 
         zoomCommandToken &+= 1
@@ -2056,13 +2128,34 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             lastError = "\(camera.nickname) zoom failed (\(reason))."
             return false
         }
-        if zoomTelemetryRevision != priorZoomRevision, let reported = controlPort.rawStatus.zoomFactor {
+        // Keep `reportedZoomFactor` strictly tied to live camera feedback (`cam_fov`/`cam_lens_state`)
+        // within active format limits so an acknowledged request that older firmware clamps
+        // (e.g. 18x -> 12x) is never shown as confirmed lens feedback before the body reports.
+        let currentMaxAllowed = supportedZoomStops.max()
+        if zoomTelemetryRevision != priorZoomRevision,
+           let reported = controlPort.rawStatus.zoomFactor,
+           let currentMaxAllowed,
+           reported <= currentMaxAllowed + 0.05
+        {
             currentZoomFactor = reported
+            reportedZoomFactor = reported
         } else {
             currentZoomFactor = clamped
         }
         hasReportedZoomFactor = true
         activeShotPresetID = nil
+        if let baselineZoom, generation == startGen {
+            let sawFreshFeedback = zoomFeedbackSequence > feedbackSeqBeforeSend
+            if sawFreshFeedback, let live = reportedZoomFactor, abs(live - baselineZoom) >= 0.25 {
+                lastAcceptedZoomRequest = nil
+            } else {
+                lastAcceptedZoomRequest = AcceptedZoomRequest(
+                    baselineFactor: baselineZoom,
+                    requestedFactor: clamped,
+                    observedFeedbackAfterAck: sawFreshFeedback
+                )
+            }
+        }
         lastError = nil
         if camera.capabilities[.switchLensOrZoom] != .confirmed {
             camera.capabilities[.switchLensOrZoom] = .confirmed
@@ -3100,7 +3193,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         }
         if resetRecordingToUnknown {
             // Clear connection-scoped telemetry so reconnecting never surfaces stale low-battery
-            // alerts or firmware strings from a previous link before fresh reports land.
+            // alerts, zoom factors, or firmware strings from a previous link before fresh reports land.
             let cleared = CameraTelemetry(recording: .unknown)
             if cleared != telemetry {
                 telemetry = cleared
@@ -3118,7 +3211,18 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                 hasReportedZoomFactor = false
             }
         }
+        if currentZoomFactor != 1.0 {
+            currentZoomFactor = 1.0
+        }
+        if reportedZoomFactor != nil {
+            reportedZoomFactor = nil
+        }
+        if lastAcceptedZoomRequest != nil {
+            lastAcceptedZoomRequest = nil
+        }
+        zoomFeedbackSequence = 0
         refreshAdmissionRevision()
+        refreshZoomStopsObservation()
     }
 
     private func submitRecordingCommand(start: Bool) async -> CameraCommandOutcome {
@@ -3484,7 +3588,45 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         )
         let allowStatusDecode = !isInspectorGetReply || matchedPendingControlReply
 
-        if allowStatusDecode && CameraStatusDecoder.apply(frame, to: &controlPort.rawStatus, model: resolvedModel) {
+        // Clear stale colorMode or zoomLens when an explicit subscribe push carries an
+        // unrecognized/invalid value (OpenCine's decoder leaves prior fields intact on nil).
+        // Count only valid measurements that actually supply the effective zoom factor
+        // (`cam_lens_state` valid lens, or `cam_fov` non-zero raw when no lens is cached).
+        var clearedStaleSubscribeField = false
+        var isEffectiveZoomFeedback = false
+        if allowStatusDecode,
+           frame.cmdSet == 0x00,
+           frame.cmdId == 0x99,
+           let item = SubscribePush.parse(frame.payload)
+        {
+            if item.name == "cam_image_effect",
+               item.value.count > 2,
+               ColorMode.parseImageEffect(item.value, model: resolvedModel) == nil,
+               controlPort.rawStatus.colorMode != nil
+            {
+                controlPort.rawStatus.colorMode = nil
+                clearedStaleSubscribeField = true
+            }
+            if item.name == "cam_lens_state", item.value.count >= 16 {
+                if CamFov.lensAt14(item.value) != nil {
+                    // Clear obsolete cam_fov raw so a later invalid lens push cannot revert to an older FOV value.
+                    controlPort.rawStatus.zoomFactorRaw = 0
+                    isEffectiveZoomFeedback = true
+                } else if controlPort.rawStatus.zoomLens != nil {
+                    controlPort.rawStatus.zoomLens = nil
+                    clearedStaleSubscribeField = true
+                }
+            } else if item.name == "cam_fov",
+                      let raw = CamFov.rawAt0(item.value),
+                      raw > 0,
+                      controlPort.rawStatus.zoomLens == nil
+            {
+                isEffectiveZoomFeedback = true
+            }
+        }
+
+        let statusApplied = allowStatusDecode && CameraStatusDecoder.apply(frame, to: &controlPort.rawStatus, model: resolvedModel)
+        if statusApplied || clearedStaleSubscribeField {
             if frame.cmdSet == 0x02 && frame.cmdId == 0x80 && controlPort.rawStatus.recordingReported {
                 lastRecordingStatusAt = currentNow
                 if !controlPort.rawStatus.inPlayback && isPlaybackExitUncertain {
@@ -3530,6 +3672,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                     from: controlPort.rawStatus,
                     isBatteryUpdate: isBatteryFrame,
                     isZoomUpdate: isZoomFrame,
+                    isZoomFeedbackUpdate: isEffectiveZoomFeedback,
                     at: currentNow
                 )
                 syncControlStateFromRawStatus()
@@ -3591,6 +3734,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         from status: CameraStatus,
         isBatteryUpdate: Bool,
         isZoomUpdate: Bool,
+        isZoomFeedbackUpdate: Bool,
         at currentNow: MonotonicInstant
     ) {
         let previousRecording = telemetry.recording
@@ -3669,48 +3813,6 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             isInPlaybackMode = status.inPlayback
         }
 
-        // Only apply zoom telemetry on genuine `cam_fov` / `cam_lens_state` frames so unrelated
-        // battery/status heartbeats never revert an ACK-confirmed switch, while fresh zoom reports
-        // (including repeated clamped values on older firmware or 650->651 sensor threshold crossings)
-        // always update live readout and active optical lens accurately.
-        if isZoomUpdate {
-            zoomTelemetryRevision &+= 1
-            if let reportedZoom = status.zoomFactor {
-                let hadReported = hasReportedZoomFactor
-                let lensChanged = !hadReported
-                    || opticalLensProfile.activeLens(forZoomFactor: reportedZoom)
-                        != opticalLensProfile.activeLens(forZoomFactor: currentZoomFactor)
-                hasReportedZoomFactor = true
-                if lensChanged || abs(reportedZoom - currentZoomFactor) >= 0.02 {
-                    currentZoomFactor = reportedZoom
-                }
-                // Clear active shot preset highlight if live zoom telemetry disagrees with the
-                // recalled preset's lens or zoom stop (e.g. older firmware clamping 18x -> 12x or
-                // physical lens dial changes on the camera body).
-                if let activeID = activeShotPresetID,
-                   let activePreset = camera.shotPresets.first(where: { $0.id == activeID })
-                {
-                    let profile = opticalLensProfile
-                    let expectedLens = activePreset.opticalLensID.flatMap { id in
-                        profile.lenses.first(where: { $0.id == id })
-                    }
-                    let expectedFactor: Double? = {
-                        switch (expectedLens?.zoomFactor, activePreset.zoomFactor) {
-                        case let (l?, z?): return max(l, z)
-                        case let (l?, nil): return l
-                        case let (nil, z?): return z
-                        case (nil, nil): return nil
-                        }
-                    }()
-                    if let expectedFactor,
-                       !doesReportedZoom(reportedZoom, matchTargetFactor: expectedFactor, targetLens: expectedLens)
-                    {
-                        activeShotPresetID = nil
-                    }
-                }
-            }
-        }
-
         let nextOpticalContext = OpticalCaptureContext(
             djiRawShootingMode: status.shootingMode,
             djiResolution: status.videoFormat?.resolution ?? status.videoResolution,
@@ -3718,6 +3820,89 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         )
         if nextOpticalContext != opticalCaptureContext {
             opticalCaptureContext = nextOpticalContext
+        }
+
+        // Only apply zoom telemetry on genuine `cam_fov` / `cam_lens_state` frames so unrelated
+        // battery/status heartbeats never revert an ACK-confirmed switch, while fresh zoom reports
+        // (including repeated clamped values on older firmware or 650->651 sensor threshold crossings)
+        // always update live readout and active optical lens accurately.
+        let activeZoomMax = computeSupportedZoomStops().max()
+        if isZoomUpdate {
+            zoomTelemetryRevision &+= 1
+            if let reportedZoom = status.zoomFactor {
+                if let activeZoomMax, reportedZoom <= activeZoomMax + 0.05 {
+                    if isZoomFeedbackUpdate {
+                        zoomFeedbackSequence &+= 1
+                    }
+                    if reportedZoomFactor == nil || abs(reportedZoom - (reportedZoomFactor ?? 0)) >= 0.02 {
+                        reportedZoomFactor = reportedZoom
+                    }
+                    let hadReported = hasReportedZoomFactor
+                    let lensChanged = !hadReported
+                        || opticalLensProfile.activeLens(forZoomFactor: reportedZoom)
+                            != opticalLensProfile.activeLens(forZoomFactor: currentZoomFactor)
+                    hasReportedZoomFactor = true
+                    if lensChanged || abs(reportedZoom - currentZoomFactor) >= 0.02 {
+                        currentZoomFactor = reportedZoom
+                    }
+                    clearActiveShotPresetIfZoomDisagrees(reportedZoom)
+                    if isZoomFeedbackUpdate, let req = lastAcceptedZoomRequest {
+                        if abs(reportedZoom - req.baselineFactor) >= 0.25 {
+                            lastAcceptedZoomRequest = nil
+                        } else if !req.observedFeedbackAfterAck {
+                            lastAcceptedZoomRequest = AcceptedZoomRequest(
+                                baselineFactor: req.baselineFactor,
+                                requestedFactor: req.requestedFactor,
+                                observedFeedbackAfterAck: true
+                            )
+                        }
+                    }
+                } else if activeZoomMax == nil, reportedZoom <= 1.05 {
+                    // Single-lens or color-restricted (e.g. D-Log2) body reporting 1x still updates
+                    // optical lens readout without exposing interactive zoom stops.
+                    let hadReported = hasReportedZoomFactor
+                    let lensChanged = !hadReported
+                        || opticalLensProfile.activeLens(forZoomFactor: reportedZoom)
+                            != opticalLensProfile.activeLens(forZoomFactor: currentZoomFactor)
+                    hasReportedZoomFactor = true
+                    if lensChanged || abs(reportedZoom - currentZoomFactor) >= 0.02 {
+                        currentZoomFactor = reportedZoom
+                    }
+                    clearActiveShotPresetIfZoomDisagrees(reportedZoom)
+                    if reportedZoomFactor != nil {
+                        reportedZoomFactor = nil
+                    }
+                    if lastAcceptedZoomRequest != nil {
+                        lastAcceptedZoomRequest = nil
+                    }
+                } else {
+                    // Reject delayed or out-of-range lens feedback (e.g., 4x arriving after switching
+                    // Pocket 3 to 4K [1, 2]) and clear cached raw zoom fields so it cannot stick.
+                    controlPort.rawStatus.zoomFactorRaw = 0
+                    controlPort.rawStatus.zoomLens = nil
+                    controlPort.rawStatus.zoomFactorOverride = nil
+                    if reportedZoomFactor != nil {
+                        reportedZoomFactor = nil
+                    }
+                    if lastAcceptedZoomRequest != nil {
+                        lastAcceptedZoomRequest = nil
+                    }
+                }
+            } else {
+                if reportedZoomFactor != nil {
+                    reportedZoomFactor = nil
+                }
+                if lastAcceptedZoomRequest != nil {
+                    lastAcceptedZoomRequest = nil
+                }
+            }
+        } else if status.zoomFactor == nil {
+            if reportedZoomFactor != nil {
+                reportedZoomFactor = nil
+            }
+            if lastAcceptedZoomRequest != nil {
+                lastAcceptedZoomRequest = nil
+            }
         }
 
         let reportedFrameRate: Double?
@@ -3733,6 +3918,14 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
 
         let previousFirmware = telemetry.firmware
         let nextFirmware = status.firmware ?? telemetry.firmware
+        let reportedResolution = status.videoFormat?.resolution ?? status.videoResolution
+        let videoResolutionLabel: String? = reportedResolution.flatMap { res in
+            let label = res.label
+            return label.hasPrefix("0x") ? nil : label
+        }
+        let profile = resolvedModel.captureProfile ?? DJICaptureCapabilityProfile.make(for: resolvedModel)
+        let colorModeLabel = status.colorMode?.label(in: profile.labels)
+
         let next = CameraTelemetry(
             recording: recording,
             batteryPercent: battery,
@@ -3743,7 +3936,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             storageTotalMB: storageTotal,
             recordRemainingSeconds: remainSec,
             firmware: nextFirmware,
-            frameRate: reportedFrameRate
+            frameRate: reportedFrameRate,
+            videoResolutionLabel: videoResolutionLabel,
+            colorModeLabel: colorModeLabel
         )
         if next != telemetry {
             telemetry = next
@@ -3751,6 +3946,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         if let reportedFW = status.firmware, !reportedFW.isEmpty, reportedFW != previousFirmware {
             onFirmwareObserved?(cameraID, reportedFW)
         }
+        refreshZoomStopsObservation()
         // Only advance `recordingEpoch` when entering `.recording` from stopped/unknown — never
         // on elapsed-second jitter between 0x02/0x80 and 0x00/0x99 cam_record_time pushes.
         if !previousRecording.isConfirmedRecording && recording.isConfirmedRecording {
@@ -3907,17 +4103,54 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
 
 #if DEBUG
 extension DJIStationSession {
-    /// Seeds realistic link, audio, and battery-ETA telemetry for automated simulator screenshots.
+    /// Seeds realistic link, audio, format, color, zoom, and battery-ETA telemetry for automated simulator screenshots.
     func applyDemoOverlay(
         audioLevels: AudioChannelLevel?,
         linkMetrics: CameraLinkMetrics,
-        estimatedBatteryMinutes: Int?
+        estimatedBatteryMinutes: Int?,
+        videoResolution: VideoResolution? = nil,
+        frameRate: Double? = nil,
+        colorMode: ColorMode? = nil,
+        colorModeLabel: String? = nil,
+        zoomFactor: Double? = nil
     ) {
         self.audioLevels = audioLevels
         self.linkMetrics = linkMetrics
+        if let videoResolution {
+            controlPort.rawStatus.videoResolution = videoResolution
+        }
+        if let colorMode {
+            controlPort.rawStatus.colorMode = colorMode
+        }
+        let nextOpticalContext = OpticalCaptureContext(
+            djiRawShootingMode: controlPort.rawStatus.shootingMode,
+            djiResolution: controlPort.rawStatus.videoFormat?.resolution ?? controlPort.rawStatus.videoResolution,
+            djiColorMode: controlPort.rawStatus.colorMode
+        )
+        if nextOpticalContext != opticalCaptureContext {
+            opticalCaptureContext = nextOpticalContext
+        }
         var updated = telemetry
         updated.batteryEstimatedMinutesRemaining = estimatedBatteryMinutes
+        if let videoResolution {
+            updated.videoResolutionLabel = videoResolution.label
+        }
+        if let frameRate {
+            updated.frameRate = frameRate
+        }
+        if let colorModeLabel {
+            updated.colorModeLabel = colorModeLabel
+        } else if let colorMode {
+            let profile = resolvedModel.captureProfile ?? DJICaptureCapabilityProfile.make(for: resolvedModel)
+            updated.colorModeLabel = colorMode.label(in: profile.labels)
+        }
         telemetry = updated
+        if let zoomFactor {
+            currentZoomFactor = zoomFactor
+            reportedZoomFactor = zoomFactor
+            hasReportedZoomFactor = true
+        }
+        refreshZoomStopsObservation()
     }
 }
 #endif

@@ -1,5 +1,6 @@
 #if DEBUG
 import Foundation
+import OpenCineCameraVocabulary
 import OpenCineCore
 import OpenCineDJI
 
@@ -39,6 +40,10 @@ public enum ScreenshotDemoBootstrap {
         let rttMs: Int
         let audioLeftDB: Double
         let audioRightDB: Double
+        let videoResolution: VideoResolution
+        let frameRate: Double
+        let colorMode: ColorMode
+        let zoomFactor: Double?
     }
 
     private static let fixtures: [CameraFixture] = [
@@ -59,7 +64,11 @@ public enum ScreenshotDemoBootstrap {
             bytesPerSecond: 43_008,
             rttMs: 14,
             audioLeftDB: -18.0,
-            audioRightDB: -16.5
+            audioRightDB: -16.5,
+            videoResolution: .p4K,
+            frameRate: 30,
+            colorMode: .dLog,
+            zoomFactor: 1.0
         ),
         CameraFixture(
             nickname: "Pocket 3",
@@ -78,7 +87,11 @@ public enum ScreenshotDemoBootstrap {
             bytesPerSecond: 38_912,
             rttMs: 18,
             audioLeftDB: -21.0,
-            audioRightDB: -20.0
+            audioRightDB: -20.0,
+            videoResolution: .p4K,
+            frameRate: 30,
+            colorMode: .dLogM,
+            zoomFactor: 2.0
         ),
         CameraFixture(
             nickname: "Osmo Nano",
@@ -97,7 +110,11 @@ public enum ScreenshotDemoBootstrap {
             bytesPerSecond: 31_744,
             rttMs: 22,
             audioLeftDB: -25.0,
-            audioRightDB: -24.0
+            audioRightDB: -24.0,
+            videoResolution: .p4K,
+            frameRate: 30,
+            colorMode: .normal,
+            zoomFactor: nil
         ),
         CameraFixture(
             nickname: "Action 6",
@@ -116,7 +133,11 @@ public enum ScreenshotDemoBootstrap {
             bytesPerSecond: 28_672,
             rttMs: 36,
             audioLeftDB: -19.5,
-            audioRightDB: -18.5
+            audioRightDB: -18.5,
+            videoResolution: .p4K,
+            frameRate: 30,
+            colorMode: .dLogM,
+            zoomFactor: nil
         ),
     ]
 
@@ -217,7 +238,11 @@ public enum ScreenshotDemoBootstrap {
                         lastCommandRTTMs: fixture.rttMs,
                         receiveErrors: 0
                     ),
-                    estimatedBatteryMinutes: fixture.estimatedMinutes
+                    estimatedBatteryMinutes: fixture.estimatedMinutes,
+                    videoResolution: fixture.videoResolution,
+                    frameRate: fixture.frameRate,
+                    colorMode: fixture.colorMode,
+                    zoomFactor: fixture.zoomFactor
                 )
             }
         }
