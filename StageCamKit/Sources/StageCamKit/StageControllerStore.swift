@@ -29,6 +29,7 @@ public final class StageControllerStore {
     public private(set) var lastPresetSummary: String?
     public private(set) var lastPresetOutcomeSucceeded = true
     public private(set) var activeTake: ShowTakeSidecar?
+    private var activeTakeGlobalOverrideAtStart = false
     public private(set) var recentTakes: [ShowTakeSidecar] = []
     public var firmwareCatalog: FirmwareCatalog = .bundled
 
@@ -166,7 +167,9 @@ public final class StageControllerStore {
                     startLocation: nil,
                     locationTrack: [],
                     cameras: take.cameras,
-                    markers: take.markers
+                    markers: take.markers,
+                    frameRateAuditStatus: take.frameRateAuditStatus,
+                    mixedFrameRateOverrideActive: take.mixedFrameRateOverrideActive
                 )
                 activeTake = take
                 guard persistActiveTake() else {
@@ -355,6 +358,7 @@ public final class StageControllerStore {
     /// Finalizes the active take sidecar (called automatically when all cameras stop, or manually).
     public func finalizeActiveTake(confirmedStopIDs: Set<UUID> = []) {
         guard var take = activeTake else { return }
+        activeTakeGlobalOverrideAtStart = false
         let stopDate = dateNow()
         take.stoppedAtUTC = stopDate
         for idx in take.cameras.indices {
@@ -427,6 +431,8 @@ public final class StageControllerStore {
                         existing.cameras[idx].startedAtUTC = anchoredStartUTC
                         existing.cameras[idx].confirmedStop = false
                         existing.cameras[idx].stoppedAtUTC = nil
+                        existing.cameras[idx].frameRate = session.telemetry.frameRate
+                        existing.cameras[idx].mixedFrameRateOverride = session.camera.allowMixedFrameRateOverride
                         existing.cameras[idx].timecodeAtStart = session.timecode
                     } else {
                         existing.cameras.append(
@@ -436,6 +442,8 @@ public final class StageControllerStore {
                                 role: session.camera.role,
                                 modelName: session.camera.modelName,
                                 firmwareVersion: session.telemetry.firmware ?? session.camera.firmwareWhenTested,
+                                frameRate: session.telemetry.frameRate,
+                                mixedFrameRateOverride: session.camera.allowMixedFrameRateOverride,
                                 timecodeAtStart: session.timecode,
                                 startedAtUTC: anchoredStartUTC,
                                 confirmedStart: true
@@ -443,6 +451,20 @@ public final class StageControllerStore {
                         )
                     }
                 }
+                let takeAudit = FrameRateAudit.evaluate(
+                    samples: existing.cameras.map { record in
+                        FrameRateCameraSample(
+                            cameraID: record.cameraID,
+                            nickname: record.nickname,
+                            fps: record.frameRate,
+                            isConnected: true,
+                            isOverrideAllowed: record.mixedFrameRateOverride
+                        )
+                    },
+                    globalOverrideEnabled: activeTakeGlobalOverrideAtStart || kit.preferences.allowMixedFrameRates
+                )
+                existing.frameRateAuditStatus = takeAudit.sidecarStatusTag
+                existing.mixedFrameRateOverrideActive = takeAudit.isOverrideActive
                 activeTake = existing
                 _ = persistActiveTake()
                 return
@@ -453,6 +475,7 @@ public final class StageControllerStore {
 
         let optIn = kit.preferences.locationTaggingEnabled
         let initialLocation = freshOptInLocationSample(at: anchoredStartUTC)
+        activeTakeGlobalOverrideAtStart = kit.preferences.allowMixedFrameRates
         let cameraRecords: [TakeCameraRecord] = orderedSessions
             .filter { confirmedStartIDs.contains($0.cameraID) || $0.telemetry.recording.isConfirmedRecording }
             .map { session in
@@ -462,11 +485,25 @@ public final class StageControllerStore {
                     role: session.camera.role,
                     modelName: session.camera.modelName,
                     firmwareVersion: session.telemetry.firmware ?? session.camera.firmwareWhenTested,
+                    frameRate: session.telemetry.frameRate,
+                    mixedFrameRateOverride: session.camera.allowMixedFrameRateOverride,
                     timecodeAtStart: session.timecode,
                     startedAtUTC: anchoredStartUTC,
                     confirmedStart: confirmedStartIDs.contains(session.cameraID)
                 )
             }
+        let takeAudit = FrameRateAudit.evaluate(
+            samples: cameraRecords.map { record in
+                FrameRateCameraSample(
+                    cameraID: record.cameraID,
+                    nickname: record.nickname,
+                    fps: record.frameRate,
+                    isConnected: true,
+                    isOverrideAllowed: record.mixedFrameRateOverride
+                )
+            },
+            globalOverrideEnabled: kit.preferences.allowMixedFrameRates
+        )
         let take = ShowTakeSidecar(
             showTitle: kit.preferences.showTitle,
             startedAtUTC: anchoredStartUTC,
@@ -474,7 +511,9 @@ public final class StageControllerStore {
             startLocation: initialLocation,
             locationTrack: initialLocation.map { [$0] } ?? [],
             cameras: cameraRecords,
-            markers: []
+            markers: [],
+            frameRateAuditStatus: takeAudit.sidecarStatusTag,
+            mixedFrameRateOverrideActive: takeAudit.isOverrideActive
         )
         activeTake = take
         _ = persistActiveTake()
@@ -761,7 +800,8 @@ public final class StageControllerStore {
         _ id: UUID,
         nickname: String,
         role: String,
-        host: String?
+        host: String?,
+        allowMixedFrameRateOverride: Bool? = nil
     ) -> Bool {
         guard !restoringCameraIDs.contains(id) else {
             lastError = "Wait for AP restoration to finish before editing this camera."
@@ -775,6 +815,9 @@ public final class StageControllerStore {
             updated.nickname = cleanName
         }
         updated.role = role.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let allowMixedFrameRateOverride {
+            updated.allowMixedFrameRateOverride = allowMixedFrameRateOverride
+        }
         if let host {
             let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty {
@@ -947,6 +990,132 @@ public final class StageControllerStore {
             let policy = PreviewThermalPolicy.policy(for: level, paneIndex: index)
             session.applyPreviewPolicy(policy)
         }
+    }
+
+    /// Evaluates frame rate consistency across all connected cameras, respecting global and
+    /// per-camera intentional overrides. Advisory only — never blocks recording.
+    public var frameRateAudit: FrameRateAudit {
+        let samples = orderedSessions.map { session in
+            FrameRateCameraSample(
+                cameraID: session.cameraID,
+                nickname: session.camera.nickname,
+                fps: session.telemetry.frameRate,
+                isConnected: session.linkStatus.isConnected,
+                isOverrideAllowed: session.camera.allowMixedFrameRateOverride
+            )
+        }
+        return FrameRateAudit.evaluate(
+            samples: samples,
+            globalOverrideEnabled: kit.preferences.allowMixedFrameRates
+        )
+    }
+
+    /// Toggles the show-level intentional mixed frame-rate override and persists to `ShowKit`.
+    @discardableResult
+    public func setGlobalMixedFrameRateOverride(_ allow: Bool) -> Bool {
+        let ok = updatePreferences { prefs in
+            prefs.allowMixedFrameRates = allow
+        }
+        if ok {
+            SessionLogStore.shared.append("fps", "globalMixedFPSOverride=\(allow)")
+        }
+        return ok
+    }
+
+    /// Toggles a per-camera intentional mixed frame-rate override (e.g., slow-mo B-cam) and persists.
+    @discardableResult
+    public func setCameraMixedFrameRateOverride(_ id: UUID, allow: Bool) -> Bool {
+        guard let idx = kit.cameras.firstIndex(where: { $0.id == id }) else { return false }
+        let previous = kit.cameras[idx]
+        var updated = previous
+        updated.allowMixedFrameRateOverride = allow
+        kit.cameras[idx] = updated
+        guard persistKit() else {
+            kit.cameras[idx] = previous
+            return false
+        }
+        sessions[id]?.applyMetadataUpdate(updated)
+        SessionLogStore.shared.append("fps", "cameraOverride \(updated.nickname)=\(allow)")
+        return true
+    }
+
+    /// Clears both the global and all per-camera mixed frame-rate overrides.
+    @discardableResult
+    public func resetAllMixedFrameRateOverrides() -> Bool {
+        let previousKit = kit
+        kit.preferences.allowMixedFrameRates = false
+        for idx in kit.cameras.indices {
+            kit.cameras[idx].allowMixedFrameRateOverride = false
+        }
+        guard persistKit() else {
+            kit = previousKit
+            return false
+        }
+        for cam in kit.cameras {
+            sessions[cam.id]?.applyMetadataUpdate(cam)
+        }
+        SessionLogStore.shared.append("fps", "resetAllMixedFPSOverrides")
+        return true
+    }
+
+    /// One-tap pre-roll alignment: updates ONLY frame rate (`0x02/0x18`) while preserving each
+    /// camera's current resolution and color profile. Touches only connected, confirmed-stopped,
+    /// idle cameras whose known reported FPS differs from `targetFPS` and that do not have a
+    /// per-camera intentional override enabled.
+    @discardableResult
+    public func alignIdleCamerasToFrameRate(_ targetFPS: PresetFrameRate) async -> PresetBatchResult {
+        var eligible: [DJIStationSession] = []
+        var skipped: [String] = []
+        for session in orderedSessions {
+            guard session.linkStatus.isConnected else { continue }
+            if session.camera.allowMixedFrameRateOverride {
+                skipped.append("\(session.camera.nickname): override")
+                continue
+            }
+            guard let currentFPS = session.telemetry.frameRate else {
+                skipped.append("\(session.camera.nickname): FPS unknown")
+                continue
+            }
+            if abs(currentFPS - Double(targetFPS.rawValue)) <= FrameRateAudit.matchTolerance {
+                continue
+            }
+            guard !session.isCommandInFlight && !session.isTestingCapabilities && !isRestoringCamera(session.cameraID) else {
+                skipped.append("\(session.camera.nickname): busy")
+                continue
+            }
+            guard session.telemetry.recording.isConfirmedStopped else {
+                let reason = session.telemetry.recording.isConfirmedRecording ? "recording" : "state unknown"
+                skipped.append("\(session.camera.nickname): \(reason)")
+                continue
+            }
+            eligible.append(session)
+        }
+
+        let tasks = eligible.map { session in
+            Task { @MainActor in
+                let ok = await session.setFrameRate(targetFPS)
+                return (session.camera.nickname, ok, session.lastError)
+            }
+        }
+        var applied: [String] = []
+        for task in tasks {
+            let (name, ok, error) = await task.value
+            if ok {
+                applied.append(name)
+            } else {
+                skipped.append("\(name): \(error ?? "rejected")")
+            }
+        }
+
+        let result = PresetBatchResult(
+            presetName: "Align \(targetFPS.label)",
+            appliedCameraNames: applied,
+            skippedReasons: skipped
+        )
+        lastPresetSummary = result.summary
+        lastPresetOutcomeSucceeded = result.skippedReasons.isEmpty && !result.appliedCameraNames.isEmpty
+        SessionLogStore.shared.append("fps", result.summary)
+        return result
     }
 
     /// Pushes a pre-roll camera preset concurrently to every connected, confirmed-stopped, idle

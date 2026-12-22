@@ -86,6 +86,19 @@ struct PreferencesView: View {
         )
     }
 
+    private var allowMixedFPSBinding: Binding<Bool> {
+        Binding(
+            get: { store.kit.preferences.allowMixedFrameRates },
+            set: { newValue in
+                _ = store.setGlobalMixedFrameRateOverride(newValue)
+            }
+        )
+    }
+
+    private var perCameraOverrideCount: Int {
+        store.kit.cameras.filter(\.allowMixedFrameRateOverride).count
+    }
+
     private var displayNetworkName: String {
         let trimmed = store.kit.showNetworkSSID.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? "Not configured" : trimmed
@@ -148,10 +161,16 @@ struct PreferencesView: View {
                     TextField("Show Title (optional)", text: showTitleBinding)
                         .autocorrectionDisabled()
                     Toggle("Tag Takes with GPS Location", isOn: locationTaggingBinding)
+                    Toggle("Allow Mixed Frame Rates (Intentional Override)", isOn: allowMixedFPSBinding)
+                    if store.kit.preferences.allowMixedFrameRates || perCameraOverrideCount > 0 {
+                        Button("Reset All Frame-Rate Overrides", role: .destructive) {
+                            _ = store.resetAllMixedFrameRateOverrides()
+                        }
+                    }
                 } header: {
-                    Text("Show Metadata & Location")
+                    Text("Show Metadata & Frame Rate")
                 } footer: {
-                    Text("Off by default. When enabled, StageCam requests When In Use location and writes local coordinates to show-take.json and track.gpx sidecars for lossless tagging and Final Cut Pro export. Data never leaves your device.")
+                    Text("GPS tagging is off by default and stays local. Frame-rate warnings are always advisory and never block recording; intentional overrides are recorded in show-take.json.")
                 }
 
                 if !store.recentTakes.isEmpty {

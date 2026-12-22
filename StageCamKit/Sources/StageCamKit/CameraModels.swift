@@ -180,6 +180,9 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
     /// Strictly opt-in (default `false`). When `false`, CoreLocation is never requested and zero
     /// GPS coordinates are written to sidecars or exported media.
     public var locationTaggingEnabled: Bool
+    /// Explicit intentional override allowing mixed frame rates across connected cameras without
+    /// amber mismatch warnings (default `false`). Recorded in `show-take.json` for Phase 2a sync.
+    public var allowMixedFrameRates: Bool
 
     public init(
         lowBatteryWarningPercent: Int = 25,
@@ -188,7 +191,8 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
         keepScreenAwake: Bool = true,
         woodstockAsymmetricLayout: Bool = true,
         showTitle: String = "",
-        locationTaggingEnabled: Bool = false
+        locationTaggingEnabled: Bool = false,
+        allowMixedFrameRates: Bool = false
     ) {
         self.lowBatteryWarningPercent = lowBatteryWarningPercent
         self.lowBatteryCriticalPercent = lowBatteryCriticalPercent
@@ -197,6 +201,7 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
         self.woodstockAsymmetricLayout = woodstockAsymmetricLayout
         self.showTitle = showTitle
         self.locationTaggingEnabled = locationTaggingEnabled
+        self.allowMixedFrameRates = allowMixedFrameRates
         self.normalize()
     }
 
@@ -221,6 +226,7 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
         case woodstockAsymmetricLayout
         case showTitle
         case locationTaggingEnabled
+        case allowMixedFrameRates
     }
 
     public init(from decoder: any Decoder) throws {
@@ -232,6 +238,7 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
         let asymmetric = try c.decodeIfPresent(Bool.self, forKey: .woodstockAsymmetricLayout) ?? true
         let title = try c.decodeIfPresent(String.self, forKey: .showTitle) ?? ""
         let locTagging = try c.decodeIfPresent(Bool.self, forKey: .locationTaggingEnabled) ?? false
+        let mixedFPS = try c.decodeIfPresent(Bool.self, forKey: .allowMixedFrameRates) ?? false
         self.init(
             lowBatteryWarningPercent: warn,
             lowBatteryCriticalPercent: crit,
@@ -239,7 +246,8 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
             keepScreenAwake: awake,
             woodstockAsymmetricLayout: asymmetric,
             showTitle: title,
-            locationTaggingEnabled: locTagging
+            locationTaggingEnabled: locTagging,
+            allowMixedFrameRates: mixedFPS
         )
     }
 }
@@ -257,6 +265,8 @@ public struct CameraTelemetry: Equatable, Hashable, Sendable {
     public var storageTotalMB: Int?
     public var recordRemainingSeconds: Int?
     public var firmware: String?
+    /// Camera-reported recording frame rate (e.g., `24.0`, `29.97`, `30.0`, `60.0`), `nil` when unknown.
+    public var frameRate: Double?
 
     public init(
         recording: RecordingState = .unknown,
@@ -267,7 +277,8 @@ public struct CameraTelemetry: Equatable, Hashable, Sendable {
         storageFreeMB: Int? = nil,
         storageTotalMB: Int? = nil,
         recordRemainingSeconds: Int? = nil,
-        firmware: String? = nil
+        firmware: String? = nil,
+        frameRate: Double? = nil
     ) {
         self.recording = recording
         self.batteryPercent = batteryPercent
@@ -278,6 +289,12 @@ public struct CameraTelemetry: Equatable, Hashable, Sendable {
         self.storageTotalMB = storageTotalMB
         self.recordRemainingSeconds = recordRemainingSeconds
         self.firmware = firmware
+        self.frameRate = frameRate
+    }
+
+    public var formattedFrameRate: String? {
+        guard let frameRate, frameRate.isFinite, frameRate > 0 else { return nil }
+        return FrameRateAudit.formatFPS(frameRate)
     }
 
     /// Evaluates low-battery severity against `preferences`, suppressing alarms while charging.
@@ -343,6 +360,8 @@ public struct KitCamera: Codable, Equatable, Hashable, Identifiable, Sendable {
     public var capabilities: [CameraCapability: CapabilitySupport]
     public var firmwareWhenTested: String?
     public var lastTestedAt: Date?
+    /// Per-camera intentional frame-rate override (e.g. a 60 fps slow-mo B-cam alongside 30 fps mains).
+    public var allowMixedFrameRateOverride: Bool
 
     public init(
         id: UUID = UUID(),
@@ -357,7 +376,8 @@ public struct KitCamera: Codable, Equatable, Hashable, Identifiable, Sendable {
         lastKnownHost: String? = nil,
         capabilities: [CameraCapability: CapabilitySupport] = [:],
         firmwareWhenTested: String? = nil,
-        lastTestedAt: Date? = nil
+        lastTestedAt: Date? = nil,
+        allowMixedFrameRateOverride: Bool = false
     ) {
         self.id = id
         self.nickname = nickname
@@ -372,6 +392,31 @@ public struct KitCamera: Codable, Equatable, Hashable, Identifiable, Sendable {
         self.capabilities = capabilities
         self.firmwareWhenTested = firmwareWhenTested
         self.lastTestedAt = lastTestedAt
+        self.allowMixedFrameRateOverride = allowMixedFrameRateOverride
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, nickname, role, family, modelName, modelId
+        case bleIdentifier, bleAdvertisedName, stationIdentity, lastKnownHost
+        case capabilities, firmwareWhenTested, lastTestedAt, allowMixedFrameRateOverride
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(UUID.self, forKey: .id)
+        self.nickname = try c.decode(String.self, forKey: .nickname)
+        self.role = try c.decodeIfPresent(String.self, forKey: .role) ?? ""
+        self.family = try c.decode(CameraFamily.self, forKey: .family)
+        self.modelName = try c.decode(String.self, forKey: .modelName)
+        self.modelId = try c.decodeIfPresent(Int.self, forKey: .modelId)
+        self.bleIdentifier = try c.decodeIfPresent(UUID.self, forKey: .bleIdentifier)
+        self.bleAdvertisedName = try c.decodeIfPresent(String.self, forKey: .bleAdvertisedName)
+        self.stationIdentity = try c.decodeIfPresent(Data.self, forKey: .stationIdentity)
+        self.lastKnownHost = try c.decodeIfPresent(String.self, forKey: .lastKnownHost)
+        self.capabilities = try c.decodeIfPresent([CameraCapability: CapabilitySupport].self, forKey: .capabilities) ?? [:]
+        self.firmwareWhenTested = try c.decodeIfPresent(String.self, forKey: .firmwareWhenTested)
+        self.lastTestedAt = try c.decodeIfPresent(Date.self, forKey: .lastTestedAt)
+        self.allowMixedFrameRateOverride = try c.decodeIfPresent(Bool.self, forKey: .allowMixedFrameRateOverride) ?? false
     }
 
     public func support(for capability: CameraCapability) -> CapabilitySupport {

@@ -269,6 +269,61 @@ struct WoodstockMosaicView: View {
                 .padding(.horizontal, 16)
             }
 
+            let fpsAudit = store.frameRateAudit
+            if fpsAudit.isWarning || fpsAudit.isInfoNotice {
+                let tint: Color = fpsAudit.isWarning ? .orange : .teal
+                let suggestedFPS = fpsAudit.suggestedAlignmentFPS ?? .fps30
+                HStack(spacing: 10) {
+                    Image(systemName: fpsAudit.isWarning ? "exclamationmark.triangle.fill" : "info.circle.fill")
+                        .foregroundStyle(tint)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(fpsAudit.isWarning ? "FPS mismatch" : fpsAudit.harmonicBadgeLabel)
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white)
+                        Text(fpsAudit.breakdownSummary)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.8))
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    Button("Align \(suggestedFPS.label)") {
+                        Task { _ = await store.alignIdleCamerasToFrameRate(suggestedFPS) }
+                        scheduleHUDAutoHide()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(tint.opacity(0.85))
+                    .controlSize(.mini)
+                    .disabled(store.isGroupCommandInFlight)
+
+                    Button("Override") {
+                        _ = store.setGlobalMixedFrameRateOverride(true)
+                        scheduleHUDAutoHide()
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.white)
+                    .controlSize(.mini)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(Color.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 10))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10)
+                        .strokeBorder(tint.opacity(0.55), lineWidth: 1)
+                )
+                .padding(.horizontal, 16)
+            } else if fpsAudit.isOverrideActive {
+                HStack(spacing: 6) {
+                    Image(systemName: "film.stack")
+                        .foregroundStyle(.white.opacity(0.7))
+                    Text("Mixed FPS (Override)")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.8))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(Color.black.opacity(0.72), in: Capsule())
+            }
+
             Spacer()
 
             let eligibility = store.groupEligibility
