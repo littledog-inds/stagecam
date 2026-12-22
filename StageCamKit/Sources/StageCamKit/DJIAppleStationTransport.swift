@@ -3,6 +3,7 @@ import Foundation
 import OpenCineCore
 import OpenCineDJI
 import OpenCineDJIApple
+import OpenCineMedia
 
 /// Read-only `StationHostPath` over the device's active Wi-Fi interface (`en0`).
 /// Does not call `NEHotspotConfigurationManager` because the iPad is already on the `SHOW` Wi-Fi.
@@ -29,10 +30,18 @@ private final class LocalWiFiStationHostPath: StationHostPath {
 private final class DJIAppleDatalinkHandle: DJIDatalinkHandle {
     let host: String
     private let datalink: DjiAppleDatalink
+    private var initialParameterSets: [UInt8]?
 
-    init(host: String, datalink: DjiAppleDatalink) {
+    init(host: String, datalink: DjiAppleDatalink, initialParameterSets: [UInt8]? = nil) {
         self.host = host
         self.datalink = datalink
+        self.initialParameterSets = initialParameterSets
+    }
+
+    func consumeInitialParameterSets() -> [UInt8]? {
+        let captured = initialParameterSets
+        initialParameterSets = nil
+        return captured
     }
 
     var commandOwner: DJICommandOwner { datalink.commandOwner }
@@ -124,8 +133,6 @@ private final class DJIAppleDatalinkHandle: DJIDatalinkHandle {
     }
 
     func stopLiveView(model: CameraModel) {
-        datalink.onAccessUnit = nil
-        datalink.onVideoDiscontinuity = nil
         guard !datalink.isClosed else { return }
         if model.usesNanoLiveViewGate {
             _ = datalink.send(Commands.nanoLiveViewGate(start: false))
@@ -209,6 +216,15 @@ public final class DJIAppleStationTransport: DJIStationTransport {
             stationLocalAddress: { [weak hostPath] hotspot in hostPath?.address(hotspot: hotspot) }
         )
 
+        // Capture any VPS/SPS/PPS sent right after UDP 9004 handshake while verifyIdentity()
+        // is still waiting for 07/07 (critical on Osmo Pocket 3, which emits parameter sets once).
+        var handshakeParamSets: [UInt8]?
+        datalink.onAccessUnit = { annexB in
+            if let params = LiveVideo.parameterSetAnnexB(annexB) {
+                handshakeParamSets = params
+            }
+        }
+
         if let expectedIdentity, !expectedIdentity.isEmpty {
             do {
                 let matched = try await verifyIdentity(
@@ -216,6 +232,7 @@ public final class DJIAppleStationTransport: DJIStationTransport {
                     expectedIdentity: [UInt8](expectedIdentity)
                 )
                 guard matched else {
+                    datalink.onAccessUnit = nil
                     datalink.close()
                     throw DJIStationError.identityMismatch(remoteHost)
                 }
@@ -223,6 +240,7 @@ public final class DJIAppleStationTransport: DJIStationTransport {
                 datalink.onStatusFrame = onFrame
                 datalink.completeRegistration()
             } catch {
+                datalink.onAccessUnit = nil
                 datalink.close()
                 throw error
             }
@@ -231,11 +249,16 @@ public final class DJIAppleStationTransport: DJIStationTransport {
             do {
                 try await datalink.open(identityOnly: false)
             } catch {
+                datalink.onAccessUnit = nil
                 datalink.close()
                 throw error
             }
         }
-        return DJIAppleDatalinkHandle(host: remoteHost, datalink: datalink)
+        return DJIAppleDatalinkHandle(
+            host: remoteHost,
+            datalink: datalink,
+            initialParameterSets: handshakeParamSets
+        )
     }
 
     public func scanBLE() -> AsyncStream<DJIBLEScanEvent> {

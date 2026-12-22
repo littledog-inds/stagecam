@@ -84,6 +84,74 @@ public struct LiveVideoFrameParser: Sendable {
         awaitingKeyframe = true
     }
 
+    /// Passively extracts and caches codec + parameter sets (`VPS`/`SPS`/`PPS`) from an Annex-B
+    /// access unit using zero-copy `Hevc.nalRanges` (never copies slice/picture bytes on A12).
+    /// Used while Woodstock preview is closed or thermally paused so cameras like Osmo Pocket 3
+    /// that send parameter sets once at handshake decode immediately on the next keyframe.
+    @discardableResult
+    public mutating func latchParameterSets(from annexB: [UInt8]) -> Bool {
+        let ranges = Hevc.nalRanges(annexB)
+        guard !ranges.isEmpty else { return false }
+
+        if codec == nil {
+            var detected: LiveVideoCodec?
+            for range in ranges {
+                if let candidate = LiveVideo.codec(ofNAL: annexB[range.lowerBound]) {
+                    detected = candidate
+                    break
+                }
+            }
+            switch detected {
+            case .hevc: codec = .hevc
+            case .avc: codec = .avc
+            case nil: return false
+            }
+        }
+        guard let activeCodec = codec else { return false }
+
+        var changed = false
+        switch activeCodec {
+        case .hevc:
+            for range in ranges {
+                switch Hevc.nalType(annexB[range.lowerBound]) {
+                case Hevc.vps:
+                    let nal = Array(annexB[range])
+                    if vps != nal { vps = nal; changed = true }
+                case Hevc.sps:
+                    let nal = Array(annexB[range])
+                    if sps != nal { sps = nal; changed = true }
+                case Hevc.pps:
+                    let nal = Array(annexB[range])
+                    if pps != nal { pps = nal; changed = true }
+                default:
+                    break
+                }
+            }
+        case .avc:
+            for range in ranges {
+                switch Avc.nalType(annexB[range.lowerBound]) {
+                case 7:
+                    let nal = Array(annexB[range])
+                    if sps != nal { sps = nal; changed = true }
+                case 8:
+                    let nal = Array(annexB[range])
+                    if pps != nal { pps = nal; changed = true }
+                default:
+                    break
+                }
+            }
+        }
+        return changed
+    }
+
+    public var hasCompleteParameterSets: Bool {
+        switch codec {
+        case .hevc: vps != nil && sps != nil && pps != nil
+        case .avc: sps != nil && pps != nil
+        case nil: false
+        }
+    }
+
     /// Parses one Annex-B access unit. Returns `nil` until parameter sets and the first IRAP/IDR
     /// keyframe arrive, or when `keyframeOnly` is true and this unit is an inter-frame.
     public mutating func parse(_ annexB: [UInt8], keyframeOnly: Bool = false) -> ParsedAccessUnit? {
@@ -265,8 +333,24 @@ public final class LiveVideoStreamController {
     }
     #endif
 
+    /// Passively latches codec + parameter sets (`VPS`/`SPS`/`PPS`) while preview decoding is
+    /// inactive (zero `AVSampleBufferDisplayLayer` allocation or VideoToolbox CPU/GPU work).
+    @discardableResult
+    public func latchParameterSetsOnly(_ annexB: [UInt8]) -> Bool {
+        let changed = parser.latchParameterSets(from: annexB)
+        if let detected = parser.codec?.rawValue, codecLabel != detected {
+            codecLabel = detected
+        }
+        return changed
+    }
+
+    public var hasLatchedParameterSets: Bool {
+        parser.hasCompleteParameterSets
+    }
+
     public func activate() {
         active = true
+        parser.resetForDiscontinuity()
         if !policy.decodeEnabled {
             state = .pausedForThermal
             return
@@ -276,16 +360,20 @@ public final class LiveVideoStreamController {
         }
     }
 
-    public func deactivate() {
+    public func deactivate(preserveParameterSets: Bool = false) {
         active = false
-        parser.resetAll()
+        if preserveParameterSets {
+            parser.resetForDiscontinuity()
+        } else {
+            parser.resetAll()
+            codecLabel = nil
+        }
         frameIndex = 0
         enqueuedFrames = 0
         decodedFrames = 0
         hasRenderedPicture = false
         didNotifyFirstPicture = false
         lastFrameAt = nil
-        codecLabel = nil
         state = .idle
         #if canImport(AVFoundation) && canImport(CoreMedia)
         formatDescription = nil
@@ -364,6 +452,8 @@ public final class LiveVideoStreamController {
     public func ingestAccessUnit(_ annexB: [UInt8], at now: MonotonicInstant) -> Bool {
         guard active else { return false }
         guard policy.decodeEnabled else {
+            // Still passively latch one-time parameter sets during thermal pause so resume decodes cleanly.
+            _ = latchParameterSetsOnly(annexB)
             state = .pausedForThermal
             droppedFrames += 1
             return false

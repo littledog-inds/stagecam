@@ -269,15 +269,35 @@ struct WoodstockMosaicView: View {
                 .padding(.horizontal, 16)
             }
 
+            if let subnetWarning = store.showSubnetAudit.warningMessage(showSSID: store.kit.showNetworkSSID) {
+                HStack(spacing: 8) {
+                    Image(systemName: "wifi.exclamationmark")
+                        .foregroundStyle(.orange)
+                    Text(subnetWarning)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.white)
+                        .lineLimit(2)
+                    Spacer()
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 10))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10)
+                        .strokeBorder(Color.orange.opacity(0.55), lineWidth: 1)
+                )
+                .padding(.horizontal, 16)
+            }
+
             let fpsAudit = store.frameRateAudit
-            if fpsAudit.isWarning || fpsAudit.isInfoNotice {
-                let tint: Color = fpsAudit.isWarning ? .orange : .teal
+            if fpsAudit.isWarning {
+                let tint: Color = .orange
                 let suggestedFPS = fpsAudit.suggestedAlignmentFPS ?? .fps30
                 HStack(spacing: 10) {
-                    Image(systemName: fpsAudit.isWarning ? "exclamationmark.triangle.fill" : "info.circle.fill")
+                    Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(tint)
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(fpsAudit.isWarning ? "FPS mismatch" : fpsAudit.harmonicBadgeLabel)
+                        Text("FPS mismatch")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(.white)
                         Text(fpsAudit.breakdownSummary)

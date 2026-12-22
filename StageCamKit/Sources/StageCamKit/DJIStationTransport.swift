@@ -69,6 +69,9 @@ public protocol DJIDatalinkHandle: AnyObject {
         onAccessUnit: (@MainActor ([UInt8]) -> Void)?,
         onDiscontinuity: (@MainActor () -> Void)?
     )
+    /// Returns any parameter-set Annex-B bytes (`VPS`/`SPS`/`PPS`) captured during datalink
+    /// handshake / identity verification before `adoptDatalink` attached live video callbacks.
+    func consumeInitialParameterSets() -> [UInt8]?
 }
 
 public extension DJIDatalinkHandle {
@@ -79,6 +82,7 @@ public extension DJIDatalinkHandle {
         onAccessUnit: (@MainActor ([UInt8]) -> Void)?,
         onDiscontinuity: (@MainActor () -> Void)?
     ) {}
+    func consumeInitialParameterSets() -> [UInt8]? { nil }
 }
 
 /// Transport seam separating platform-neutral DJI session logic from CoreBluetooth/Network on iOS.

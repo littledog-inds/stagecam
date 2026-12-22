@@ -1,5 +1,8 @@
 import Foundation
 import Observation
+#if canImport(Network)
+import Network
+#endif
 import OpenCineCore
 import OpenCineMulticam
 
@@ -34,6 +37,7 @@ public final class StageControllerStore {
     public var firmwareCatalog: FirmwareCatalog = .bundled
 
     @ObservationIgnored private let transport: any DJIStationTransport
+    @ObservationIgnored private let bluetoothGate = BluetoothSerialGate()
     @ObservationIgnored private let persistence: any ShowKitPersistence
     @ObservationIgnored private let secrets: any SecretStore
     @ObservationIgnored private let takeSidecars: any ShowTakeSidecarPersistence
@@ -42,6 +46,9 @@ public final class StageControllerStore {
     @ObservationIgnored private var locationEnabledAt: Date?
     @ObservationIgnored private let timing: DJIStationSession.TimingPolicy
     @ObservationIgnored private var bleScanTask: Task<Void, Never>?
+    #if canImport(Network)
+    @ObservationIgnored private var pathMonitor: NWPathMonitor?
+    #endif
 
     public init(
         transport: any DJIStationTransport,
@@ -85,6 +92,26 @@ public final class StageControllerStore {
         for saved in kit.cameras where saved.family == .djiStation {
             sessions[saved.id] = makeSession(for: saved)
         }
+        startNetworkPathMonitor()
+    }
+
+    deinit {
+        #if canImport(Network)
+        pathMonitor?.cancel()
+        #endif
+    }
+
+    private func startNetworkPathMonitor() {
+        #if canImport(Network)
+        let monitor = NWPathMonitor(requiredInterfaceType: .wifi)
+        monitor.pathUpdateHandler = { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshLocalStationIP()
+            }
+        }
+        monitor.start(queue: DispatchQueue(label: "com.littledoginds.stagecam.wifi-monitor"))
+        pathMonitor = monitor
+        #endif
     }
 
     public var isCommissioning: Bool {
@@ -649,9 +676,8 @@ public final class StageControllerStore {
             lastError = "Configure your Show Wi-Fi network name (SSID) first."
             return nil
         }
-        let password: String
         do {
-            password = try loadShowNetworkPassword() ?? ""
+            _ = try loadShowNetworkPassword()
         } catch {
             lastError = "Could not read show network password from Keychain: \(error.localizedDescription)"
             return nil
@@ -672,16 +698,28 @@ public final class StageControllerStore {
                 return nil
             }
         }
-        let excludedHosts = claimedHosts(excludingCameraID: existingMatch?.id)
-
         do {
-            let result = try await transport.commissionToStation(
-                camera: discovered,
-                ssid: ssid,
-                password: password,
-                excludingHosts: excludedHosts,
-                progress: { [weak self] step in
-                    self?.commissioningStatus = step
+            let result = try await bluetoothGate.withExclusiveAccess(
+                onWaiting: { [weak self] in
+                    self?.commissioningStatus = "Waiting for Bluetooth…"
+                },
+                operation: {
+                    let freshSSID = self.kit.showNetworkSSID.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !freshSSID.isEmpty else {
+                        throw DJIStationError.noLocalStationNetwork
+                    }
+                    let freshPassword = try self.loadShowNetworkPassword() ?? ""
+                    let freshExcluded = self.claimedHosts(excludingCameraID: existingMatch?.id)
+                    self.commissioningStatus = "Pairing with \(discovered.name) over Bluetooth — tap Accept on the camera screen if prompted…"
+                    return try await self.transport.commissionToStation(
+                        camera: discovered,
+                        ssid: freshSSID,
+                        password: freshPassword,
+                        excludingHosts: freshExcluded,
+                        progress: { [weak self] step in
+                            self?.commissioningStatus = step
+                        }
+                    )
                 }
             )
 
@@ -845,6 +883,7 @@ public final class StageControllerStore {
     }
 
     public func connectCamera(_ id: UUID) async {
+        refreshLocalStationIP()
         guard !restoringCameraIDs.contains(id) else {
             lastError = "Wait for AP restoration to finish before connecting."
             return
@@ -872,11 +911,18 @@ public final class StageControllerStore {
         sessions[id]?.disconnect()
 
         if restoreAccessPoint, let bleID = saved.bleIdentifier {
-            let restored = await transport.restoreAccessPoint(
-                bleIdentifier: bleID,
-                name: saved.bleAdvertisedName ?? saved.modelName,
-                modelId: saved.modelId
-            )
+            let restored: Bool
+            do {
+                restored = try await bluetoothGate.withExclusiveAccess {
+                    await self.transport.restoreAccessPoint(
+                        bleIdentifier: bleID,
+                        name: saved.bleAdvertisedName ?? saved.modelName,
+                        modelId: saved.modelId
+                    )
+                }
+            } catch {
+                restored = false
+            }
             if !restored {
                 lastError = "Could not restore \(saved.nickname)'s Wi-Fi AP over Bluetooth. Camera was kept so you can retry or remove without AP restore."
                 return false
@@ -912,11 +958,18 @@ public final class StageControllerStore {
         defer { restoringCameraIDs.remove(id) }
 
         sessions[id]?.disconnect()
-        let ok = await transport.restoreAccessPoint(
-            bleIdentifier: bleID,
-            name: saved.bleAdvertisedName ?? saved.modelName,
-            modelId: saved.modelId
-        )
+        let ok: Bool
+        do {
+            ok = try await bluetoothGate.withExclusiveAccess {
+                await self.transport.restoreAccessPoint(
+                    bleIdentifier: bleID,
+                    name: saved.bleAdvertisedName ?? saved.modelName,
+                    modelId: saved.modelId
+                )
+            }
+        } catch {
+            ok = false
+        }
         if !ok {
             lastError = "Could not restore \(saved.nickname) to its own Wi-Fi AP."
         }
@@ -929,6 +982,7 @@ public final class StageControllerStore {
     /// 2. Serial Bluetooth-to-Wi-Fi fallback (`allowBLEFallback: true`) one camera at a time for
     ///    any camera that still needs commissioning after a power cycle.
     public func connectAllOffline() async {
+        refreshLocalStationIP()
         guard !isConnectingAll, commissioningStatus == nil else { return }
         let candidates = orderedSessions.filter {
             !$0.linkStatus.isConnected
@@ -990,6 +1044,20 @@ public final class StageControllerStore {
             let policy = PreviewThermalPolicy.policy(for: level, paneIndex: index)
             session.applyPreviewPolicy(policy)
         }
+    }
+
+    /// Evaluates whether the iPad's active Wi-Fi IPv4 `/24` subnet matches saved cameras' last-known
+    /// show subnet. Advisory only — clears automatically once any camera connects on the active router.
+    public var showSubnetAudit: ShowSubnetAudit {
+        ShowSubnetAudit.evaluate(
+            localStationIP: localStationIP,
+            cameras: orderedSessions.map {
+                SubnetCameraHost(
+                    lastKnownHost: $0.camera.lastKnownHost,
+                    isConnected: $0.linkStatus.isConnected
+                )
+            }
+        )
     }
 
     /// Evaluates frame rate consistency across all connected cameras, respecting global and
@@ -1234,6 +1302,7 @@ public final class StageControllerStore {
         DJIStationSession(
             camera: saved,
             transport: transport,
+            bluetoothGate: bluetoothGate,
             claimedHosts: { [weak self] in self?.claimedHosts(excludingCameraID: saved.id) ?? [] },
             showNetworkCredentials: { [weak self] in
                 guard let self else { return nil }
