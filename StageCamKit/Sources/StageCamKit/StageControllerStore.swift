@@ -50,6 +50,7 @@ public final class StageControllerStore {
     #if canImport(Network)
     @ObservationIgnored private var pathMonitor: NWPathMonitor?
     #endif
+    @ObservationIgnored nonisolated(unsafe) private var thermalObserverToken: NSObjectProtocol?
 
     public init(
         transport: any DJIStationTransport,
@@ -108,12 +109,29 @@ public final class StageControllerStore {
             sessions[saved.id] = makeSession(for: saved)
         }
         startNetworkPathMonitor()
+        startThermalMonitor()
+        applyThermalLevel(.current)
     }
 
     deinit {
         #if canImport(Network)
         pathMonitor?.cancel()
         #endif
+        if let thermalObserverToken {
+            NotificationCenter.default.removeObserver(thermalObserverToken)
+        }
+    }
+
+    private func startThermalMonitor() {
+        thermalObserverToken = NotificationCenter.default.addObserver(
+            forName: ProcessInfo.thermalStateDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.applyThermalLevel(.current)
+            }
+        }
     }
 
     private func startNetworkPathMonitor() {
@@ -1048,7 +1066,11 @@ public final class StageControllerStore {
         }
         let ordered = orderedSessions
         for (index, session) in ordered.enumerated() {
-            let policy = PreviewThermalPolicy.policy(for: thermalLevel, paneIndex: index)
+            let policy = PreviewThermalPolicy.policy(
+                for: thermalLevel,
+                paneIndex: index,
+                continuousDecode: session.usesContinuousWarmPreview
+            )
             session.applyPreviewPolicy(policy)
             session.setLivePreviewActive(active)
         }
@@ -1059,7 +1081,11 @@ public final class StageControllerStore {
         thermalLevel = level
         let ordered = orderedSessions
         for (index, session) in ordered.enumerated() {
-            let policy = PreviewThermalPolicy.policy(for: level, paneIndex: index)
+            let policy = PreviewThermalPolicy.policy(
+                for: level,
+                paneIndex: index,
+                continuousDecode: session.usesContinuousWarmPreview
+            )
             session.applyPreviewPolicy(policy)
         }
     }
@@ -1347,6 +1373,14 @@ public final class StageControllerStore {
                 self.mediaOffload.cancelActiveTransfersForRecording()
             }
         }
+        let paneIndex = kit.cameras.firstIndex(where: { $0.id == saved.id }) ?? sessions.count
+        session.applyPreviewPolicy(
+            PreviewThermalPolicy.policy(
+                for: thermalLevel,
+                paneIndex: paneIndex,
+                continuousDecode: session.usesContinuousWarmPreview
+            )
+        )
         return session
     }
 

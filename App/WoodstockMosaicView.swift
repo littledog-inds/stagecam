@@ -465,12 +465,17 @@ struct WoodstockMosaicView: View {
 }
 
 /// One pure-video pane in the Woodstock mosaic. No buttons or control chrome — only the live
-/// hardware-decoded video layer plus a minimal 7 pt red tally dot when actively recording.
+/// hardware-decoded video layer, a subtle persistent view + camera label, a red tally dot when
+/// actively recording, and critical/full storage alerts.
 private struct WoodstockVideoPane: View {
     let session: DJIStationSession
     let paneIndex: Int
     let showLabel: Bool
     let demoMode: Bool
+
+    private var trimmedRole: String {
+        session.camera.role.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
     var body: some View {
         ZStack {
@@ -493,26 +498,61 @@ private struct WoodstockVideoPane: View {
         .clipped()
         .overlay(alignment: .topLeading) {
             let isUnknownState = session.linkStatus.isConnected && session.telemetry.recording == .unknown
-            if session.telemetry.recording.isConfirmedRecording || isUnknownState || showLabel {
-                HStack(spacing: 5) {
-                    if session.telemetry.recording.isConfirmedRecording {
-                        Circle()
-                            .fill(Color.red)
-                            .frame(width: 7, height: 7)
-                    } else if isUnknownState {
-                        Text("?")
-                            .font(.caption2.weight(.heavy))
-                            .foregroundStyle(.orange)
-                    }
-                    if showLabel {
-                        Text(session.camera.nickname)
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.white.opacity(0.9))
-                    }
+            HStack(spacing: 5) {
+                if session.telemetry.recording.isConfirmedRecording {
+                    Circle()
+                        .fill(Color.red)
+                        .frame(width: 7, height: 7)
+                } else if isUnknownState {
+                    Text("?")
+                        .font(.caption2.weight(.heavy))
+                        .foregroundStyle(.orange)
+                } else if !session.linkStatus.isConnected {
+                    Circle()
+                        .fill(Color.secondary.opacity(0.65))
+                        .frame(width: 6, height: 6)
                 }
-                .padding(.horizontal, showLabel ? 7 : 6)
+                if !trimmedRole.isEmpty {
+                    Text(trimmedRole)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.95))
+                    Text("·")
+                        .font(.caption2)
+                        .foregroundStyle(.white.opacity(0.45))
+                    Text(session.camera.nickname)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.white.opacity(0.75))
+                } else {
+                    Text(session.camera.nickname)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.92))
+                }
+            }
+            .lineLimit(1)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Color.black.opacity(showLabel || isUnknownState ? 0.72 : 0.52), in: Capsule())
+            .padding(8)
+        }
+        .overlay(alignment: .topTrailing) {
+            let storageAlert = session.telemetry.storageAlertLevel
+            let shouldShowStorage = session.linkStatus.isConnected
+                && (storageAlert >= .critical || (showLabel && session.telemetry.formattedStorageCompact != nil) || storageAlert == .warning)
+            if shouldShowStorage, let summary = session.telemetry.formattedStorageCompact {
+                let tint: Color = switch storageAlert {
+                case .full, .critical: .red
+                case .warning: .orange
+                case .normal: .white.opacity(0.85)
+                }
+                HStack(spacing: 4) {
+                    Image(systemName: storageAlert == .full ? "internaldrive.fill" : "internaldrive")
+                    Text(storageAlert == .full ? "FULL" : summary)
+                }
+                .font(.caption2.monospacedDigit().weight(storageAlert >= .warning ? .bold : .medium))
+                .foregroundStyle(tint)
+                .padding(.horizontal, 7)
                 .padding(.vertical, 4)
-                .background(Color.black.opacity(showLabel || isUnknownState ? 0.6 : 0.35), in: Capsule())
+                .background(Color.black.opacity(storageAlert >= .critical ? 0.78 : 0.55), in: Capsule())
                 .padding(8)
             }
         }

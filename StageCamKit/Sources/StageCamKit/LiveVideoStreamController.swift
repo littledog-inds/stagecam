@@ -6,8 +6,11 @@ import OpenCineMedia
 import AVFoundation
 import CoreMedia
 #endif
+#if canImport(VideoToolbox)
+import VideoToolbox
+#endif
 
-/// Pure thermal degradation policy for running 4 simultaneous HEVC previews on A12 iPads
+/// Pure thermal degradation policy for running 4 simultaneous HEVC/AVC previews on A12 iPads
 /// without ever starving recording control.
 public struct PreviewPanePolicy: Equatable, Sendable {
     public let decodeEnabled: Bool
@@ -22,20 +25,34 @@ public struct PreviewPanePolicy: Equatable, Sendable {
 public enum PreviewThermalPolicy {
     /// Decides whether pane `paneIndex` should decode full framerate, keyframes only, or pause.
     /// Never disconnects datalinks or affects recording commands.
-    public static func policy(for thermal: PreviewThermalLevel, paneIndex: Int) -> PreviewPanePolicy {
+    ///
+    /// When `continuousDecode` is true (cameras without periodic GOPs such as Osmo Pocket 3),
+    /// `.serious` thermal load keeps full-frame hardware decode active so the reference chain is
+    /// not broken while secondary periodic-GOP panes drop to keyframes; `.critical` pauses all
+    /// preview decoders to protect recording control.
+    public static func policy(
+        for thermal: PreviewThermalLevel,
+        paneIndex: Int,
+        continuousDecode: Bool = false
+    ) -> PreviewPanePolicy {
         switch thermal {
         case .nominal, .fair:
             PreviewPanePolicy(decodeEnabled: true, keyframeOnly: false)
         case .serious:
-            // Keep the primary hero pane smooth; drop non-keyframes on secondary panes.
-            PreviewPanePolicy(decodeEnabled: true, keyframeOnly: paneIndex > 0)
+            if continuousDecode {
+                PreviewPanePolicy(decodeEnabled: true, keyframeOnly: false)
+            } else {
+                // Keep the primary hero pane smooth; drop non-keyframes on secondary panes.
+                PreviewPanePolicy(decodeEnabled: true, keyframeOnly: paneIndex > 0)
+            }
         case .critical:
             PreviewPanePolicy(decodeEnabled: false, keyframeOnly: true)
         }
     }
 }
 
-/// Platform-neutral Annex-B HEVC/AVC parser and keyframe gate (unit-testable on macOS host).
+/// Platform-neutral Annex-B HEVC/AVC parser and strict random-access keyframe gate
+/// (unit-testable on macOS host).
 public struct LiveVideoFrameParser: Sendable {
     public enum Codec: String, Equatable, Sendable {
         case hevc = "HEVC"
@@ -62,6 +79,20 @@ public struct LiveVideoFrameParser: Sendable {
         public let formatChanged: Bool
         public let isKeyframe: Bool
         public let vclNALs: [[UInt8]]
+
+        public init(
+            codec: Codec,
+            parameterSets: ParameterSets,
+            formatChanged: Bool,
+            isKeyframe: Bool,
+            vclNALs: [[UInt8]]
+        ) {
+            self.codec = codec
+            self.parameterSets = parameterSets
+            self.formatChanged = formatChanged
+            self.isKeyframe = isKeyframe
+            self.vclNALs = vclNALs
+        }
     }
 
     public private(set) var codec: Codec?
@@ -86,8 +117,6 @@ public struct LiveVideoFrameParser: Sendable {
 
     /// Passively extracts and caches codec + parameter sets (`VPS`/`SPS`/`PPS`) from an Annex-B
     /// access unit using zero-copy `Hevc.nalRanges` (never copies slice/picture bytes on A12).
-    /// Used while Woodstock preview is closed or thermally paused so cameras like Osmo Pocket 3
-    /// that send parameter sets once at handshake decode immediately on the next keyframe.
     @discardableResult
     public mutating func latchParameterSets(from annexB: [UInt8]) -> Bool {
         let ranges = Hevc.nalRanges(annexB)
@@ -152,8 +181,9 @@ public struct LiveVideoFrameParser: Sendable {
         }
     }
 
-    /// Parses one Annex-B access unit. Returns `nil` until parameter sets and the first IRAP/IDR
-    /// keyframe arrive, or when `keyframeOnly` is true and this unit is an inter-frame.
+    /// Parses one Annex-B access unit with strict random-access gating.
+    /// Returns `nil` until parameter sets and a genuine IRAP/IDR keyframe arrive, or when
+    /// `keyframeOnly` is true and this unit is an inter-frame.
     public mutating func parse(_ annexB: [UInt8], keyframeOnly: Bool = false) -> ParsedAccessUnit? {
         let nals = Hevc.nalUnits(annexB)
         guard !nals.isEmpty else { return nil }
@@ -240,6 +270,142 @@ public struct LiveVideoFrameParser: Sendable {
         )
     }
 
+    /// Decodes `slice_type` from an H.264 NAL type 1/5 slice header (ITU-T H.264 §7.3.1 / §7.3.3),
+    /// stripping `0x00 0x00 0x03` emulation-prevention bytes before reading `first_mb_in_slice`
+    /// and `slice_type` via unsigned Exp-Golomb (`ue(v)`). Used for wire diagnostics.
+    public static func avcSliceType(_ nal: [UInt8]) -> UInt32? {
+        guard nal.count >= 2 else { return nil }
+        let type = Avc.nalType(nal[0])
+        guard type == 1 || type == 5 else { return nil }
+
+        var rbsp: [UInt8] = []
+        rbsp.reserveCapacity(12)
+        var zeroCount = 0
+        let limit = min(nal.count, 20)
+        for i in 1..<limit {
+            let byte = nal[i]
+            if zeroCount >= 2 && byte == 0x03 {
+                zeroCount = 0
+                continue
+            }
+            rbsp.append(byte)
+            if rbsp.count >= 12 { break }
+            zeroCount = (byte == 0x00) ? (zeroCount + 1) : 0
+        }
+
+        var bitOffset = 0
+        let totalBits = rbsp.count * 8
+        func readBit() -> UInt32? {
+            guard bitOffset < totalBits else { return nil }
+            let byte = rbsp[bitOffset >> 3]
+            let shift = 7 - (bitOffset & 7)
+            bitOffset += 1
+            return UInt32((byte >> shift) & 1)
+        }
+        func readUE() -> UInt32? {
+            var leadingZeros = 0
+            while let bit = readBit(), bit == 0 {
+                leadingZeros += 1
+                if leadingZeros > 31 { return nil }
+            }
+            if bitOffset > totalBits { return nil }
+            if leadingZeros == 0 { return 0 }
+            var suffix: UInt32 = 0
+            for _ in 0..<leadingZeros {
+                guard let bit = readBit() else { return nil }
+                suffix = (suffix << 1) | bit
+            }
+            let base = UInt32(1) << leadingZeros
+            return (base &- 1) &+ suffix
+        }
+
+        guard readUE() != nil else { return nil }
+        return readUE()
+    }
+
+    /// Diagnostic NAL summary aware of the already-latched codec (unlike `LiveVideo.nalTypeSummary`,
+    /// which falls back to HEVC NAL numbering when an AVC AU carries only AUD `0x09` + slice `0x61`).
+    public static func diagnosticNALSummary(_ annexB: [UInt8], knownCodec: Codec?) -> String {
+        let ranges = Hevc.nalRanges(annexB)
+        guard !ranges.isEmpty else { return "" }
+        let activeCodec: Codec
+        if let knownCodec {
+            activeCodec = knownCodec
+        } else {
+            let detected = LiveVideo.detect(annexB: annexB)
+            activeCodec = (detected == .avc) ? .avc : .hevc
+        }
+        var labels: Set<String> = []
+        for range in ranges {
+            let first = annexB[range.lowerBound]
+            switch activeCodec {
+            case .hevc:
+                labels.insert(String(Hevc.nalType(first)))
+            case .avc:
+                let type = Avc.nalType(first)
+                if type == 1 {
+                    let end = min(range.upperBound, range.lowerBound + 20)
+                    let slice = Array(annexB[range.lowerBound..<end])
+                    let tag: String
+                    if let st = avcSliceType(slice), st <= 9 {
+                        switch st % 5 {
+                        case 0: tag = "P"
+                        case 1: tag = "B"
+                        case 2: tag = "I"
+                        case 3: tag = "SP"
+                        case 4: tag = "SI"
+                        default: tag = "?"
+                        }
+                    } else {
+                        tag = "?"
+                    }
+                    labels.insert("1(\(tag))")
+                } else {
+                    labels.insert(String(type))
+                }
+            }
+        }
+        return labels.sorted().joined(separator: ",")
+    }
+
+    /// Detects whether an Annex-B access unit explicitly declares HEVC or AVC via parameter sets
+    /// or codec-specific NAL headers.
+    public static func detectCodec(in annexB: [UInt8]) -> Codec? {
+        let nals = Hevc.nalUnits(annexB)
+        guard !nals.isEmpty else { return nil }
+        switch LiveVideo.detect(nals: nals) {
+        case .hevc: return .hevc
+        case .avc: return .avc
+        case nil: return nil
+        }
+    }
+
+    /// Returns true if `annexB` contains an actual random-access IDR/IRAP slice, using `knownCodec`
+    /// when the access unit carries no inline parameter sets (e.g. a standalone AVC `0x65` IDR).
+    public static func containsRandomAccessKeyframe(_ annexB: [UInt8], knownCodec: Codec?) -> Bool {
+        let nals = Hevc.nalUnits(annexB)
+        guard !nals.isEmpty else { return false }
+        let detected: Codec? = switch LiveVideo.detect(nals: nals) {
+        case .hevc: .hevc
+        case .avc: .avc
+        case nil: nil
+        }
+        guard let resolved = detected ?? knownCodec else { return false }
+        switch resolved {
+        case .hevc:
+            return nals.contains { nal in
+                guard !nal.isEmpty else { return false }
+                let type = Hevc.nalType(nal[0])
+                return (16...21).contains(type)
+            }
+        case .avc:
+            return nals.contains { nal in
+                guard !nal.isEmpty else { return false }
+                return Avc.nalType(nal[0]) == 5
+            }
+        }
+    }
+
     /// Packs NAL units with 4-byte big-endian length prefixes (HVCC/AVCC sample buffer layout).
     public static func lengthPrefixedBytes(from nals: [[UInt8]]) -> [UInt8] {
         let total = nals.reduce(0) { $0 + 4 + $1.count }
@@ -254,8 +420,382 @@ public struct LiveVideoFrameParser: Sendable {
     }
 }
 
-/// Per-camera live video controller bridging OpenCine's Annex-B HEVC/AVC access units directly
-/// into a retained `AVSampleBufferDisplayLayer` (zero-copy hardware decode on Apple silicon / A12).
+/// Clean abstraction for warm continuous decoding so unit tests can verify decoded output
+/// callbacks, presentation toggles, and stall detection deterministically without requiring
+/// real hardware H.264 fixtures.
+public protocol WarmVideoDecoding: AnyObject, Sendable {
+    var onDeliverOutput: (@MainActor @Sendable (Bool) -> Void)? { get set }
+    var onFirstOutput: (@MainActor @Sendable (Bool) -> Void)? { get set }
+    var onDecodeError: (@MainActor @Sendable (Int32) -> Void)? { get set }
+    func setPresenting(_ active: Bool)
+    func reset()
+    func submit(_ parsed: LiveVideoFrameParser.ParsedAccessUnit)
+}
+
+#if canImport(VideoToolbox) && canImport(AVFoundation) && canImport(CoreMedia)
+/// Persistent hardware-accelerated `VTDecompressionSession` owned by `LiveVideoStreamController`
+/// for cameras without periodic GOPs (Osmo Pocket 3).
+///
+/// Decodes compressed Annex-B AUs continuously on a dedicated serial queue from the first IDR
+/// onward so VideoToolbox retains its internal DPB reference chain even while Woodstock is closed.
+/// Decoded `CVPixelBuffer`s are released immediately while presentation is inactive, and only the
+/// newest decoded frame is delivered to `AVSampleBufferDisplayLayer` when presentation is active.
+private final class WarmHardwareVideoDecoder: WarmVideoDecoding, @unchecked Sendable {
+    private static let maxPendingSubmissions = 64
+    private static let maxPendingBytes = 8 * 1024 * 1024
+
+    private let decodeQueue = DispatchQueue(
+        label: "com.littledoginds.stagecam.warm-vt",
+        qos: .userInitiated
+    )
+    private let lock = NSLock()
+    private var generation: UInt64 = 0
+    private var presenting = false
+    private var pendingSubmissions = 0
+    private var pendingBytes = 0
+    private var lastHiddenHeartbeatUptime: TimeInterval = 0
+    private var latestPendingPixelBuffer: CVPixelBuffer?
+    private var pendingDeliveryScheduled = false
+
+    // Accessed strictly on `decodeQueue`:
+    private var session: VTDecompressionSession?
+    private var activeParameterSets: LiveVideoFrameParser.ParameterSets?
+    private var formatDescription: CMVideoFormatDescription?
+    private var frameCounter: Int64 = 0
+    private var reportedFirstOutputForSession = false
+    private var sessionUsingHardware = false
+
+    var onDeliverPixelBuffer: (@MainActor @Sendable (CVPixelBuffer) -> Void)?
+    var onDeliverOutput: (@MainActor @Sendable (Bool) -> Void)?
+    var onFirstOutput: (@MainActor @Sendable (Bool) -> Void)?
+    var onDecodeError: (@MainActor @Sendable (Int32) -> Void)?
+
+    func setPresenting(_ active: Bool) {
+        lock.lock()
+        presenting = active
+        if !active {
+            latestPendingPixelBuffer = nil
+        }
+        lock.unlock()
+    }
+
+    func reset() {
+        lock.lock()
+        generation &+= 1
+        pendingSubmissions = 0
+        pendingBytes = 0
+        lastHiddenHeartbeatUptime = 0
+        latestPendingPixelBuffer = nil
+        pendingDeliveryScheduled = false
+        lock.unlock()
+        decodeQueue.async { [weak self] in
+            self?.teardownSessionOnQueue()
+        }
+    }
+
+    func submit(_ parsed: LiveVideoFrameParser.ParsedAccessUnit) {
+        let byteCount = parsed.vclNALs.reduce(0) { $0 + $1.count }
+        lock.lock()
+        if pendingSubmissions >= Self.maxPendingSubmissions
+            || (pendingBytes + byteCount) > Self.maxPendingBytes
+        {
+            generation &+= 1
+            let overflowGen = generation
+            pendingSubmissions = 0
+            pendingBytes = 0
+            latestPendingPixelBuffer = nil
+            pendingDeliveryScheduled = false
+            lock.unlock()
+            decodeQueue.async { [weak self] in
+                self?.teardownSessionOnQueue()
+            }
+            notifyError(kVTVideoDecoderMalfunctionErr, generation: overflowGen)
+            return
+        }
+        pendingSubmissions += 1
+        pendingBytes += byteCount
+        let expectedGen = generation
+        lock.unlock()
+
+        decodeQueue.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let matches = (self.generation == expectedGen)
+            if matches {
+                self.pendingSubmissions = max(0, self.pendingSubmissions - 1)
+                self.pendingBytes = max(0, self.pendingBytes - byteCount)
+            }
+            self.lock.unlock()
+            guard matches else { return }
+            self.decodeOnQueue(parsed, generation: expectedGen)
+        }
+    }
+
+    deinit {
+        if let session {
+            VTDecompressionSessionInvalidate(session)
+        }
+    }
+
+    private func isCurrentGeneration(_ expected: UInt64) -> Bool {
+        lock.lock()
+        let matches = (generation == expected)
+        lock.unlock()
+        return matches
+    }
+
+    private func teardownSessionOnQueue() {
+        if let existing = session {
+            VTDecompressionSessionInvalidate(existing)
+            session = nil
+        }
+        activeParameterSets = nil
+        formatDescription = nil
+        frameCounter = 0
+        reportedFirstOutputForSession = false
+        sessionUsingHardware = false
+    }
+
+    private func decodeOnQueue(
+        _ parsed: LiveVideoFrameParser.ParsedAccessUnit,
+        generation expectedGen: UInt64
+    ) {
+        if session == nil || activeParameterSets != parsed.parameterSets {
+            teardownSessionOnQueue()
+            guard let format = LiveVideoStreamController.makeFormatDescription(from: parsed.parameterSets) else {
+                notifyError(kVTParameterErr, generation: expectedGen)
+                return
+            }
+            guard openHardwareSessionOnQueue(format: format, parameterSets: parsed.parameterSets) else {
+                notifyError(kVTVideoDecoderNotAvailableNowErr, generation: expectedGen)
+                return
+            }
+        }
+        guard let session, let format = formatDescription else { return }
+
+        let bytes = LiveVideoFrameParser.lengthPrefixedBytes(from: parsed.vclNALs)
+        guard !bytes.isEmpty else { return }
+
+        var blockBuffer: CMBlockBuffer?
+        let blockStatus = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault,
+            memoryBlock: nil,
+            blockLength: bytes.count,
+            blockAllocator: kCFAllocatorDefault,
+            customBlockSource: nil,
+            offsetToData: 0,
+            dataLength: bytes.count,
+            flags: 0,
+            blockBufferOut: &blockBuffer
+        )
+        guard blockStatus == kCMBlockBufferNoErr, let blockBuffer else { return }
+
+        let copyStatus = bytes.withUnsafeBytes { raw in
+            CMBlockBufferReplaceDataBytes(
+                with: raw.baseAddress!,
+                blockBuffer: blockBuffer,
+                offsetIntoDestination: 0,
+                dataLength: bytes.count
+            )
+        }
+        guard copyStatus == kCMBlockBufferNoErr else { return }
+
+        frameCounter &+= 1
+        var timing = CMSampleTimingInfo(
+            duration: CMTime(value: 1, timescale: 30),
+            presentationTimeStamp: CMTime(value: frameCounter, timescale: 30),
+            decodeTimeStamp: .invalid
+        )
+        var sampleSize = bytes.count
+        var sampleBuffer: CMSampleBuffer?
+        let sampleStatus = CMSampleBufferCreateReady(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: blockBuffer,
+            formatDescription: format,
+            sampleCount: 1,
+            sampleTimingEntryCount: 1,
+            sampleTimingArray: &timing,
+            sampleSizeEntryCount: 1,
+            sampleSizeArray: &sampleSize,
+            sampleBufferOut: &sampleBuffer
+        )
+        guard sampleStatus == noErr, let sampleBuffer else { return }
+
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: true) as? [NSMutableDictionary],
+           let first = attachments.first,
+           !parsed.isKeyframe
+        {
+            first[kCMSampleAttachmentKey_NotSync as String] = kCFBooleanTrue
+        }
+
+        let usingHW = sessionUsingHardware
+        let decodeStatus = VTDecompressionSessionDecodeFrame(
+            session,
+            sampleBuffer: sampleBuffer,
+            flags: [._EnableAsynchronousDecompression],
+            infoFlagsOut: nil
+        ) { [weak self] status, _, imageBuffer, _, _ in
+            guard let self else { return }
+            guard self.isCurrentGeneration(expectedGen) else { return }
+            guard status == noErr else {
+                self.notifyError(status, generation: expectedGen)
+                return
+            }
+            // VideoToolbox permits `status == noErr` with a nil `imageBuffer` when a frame is
+            // intentionally dropped or interrupted (`kVTDecodeInfo_FrameDropped` /
+            // `kVTDecodeInfo_FrameInterrupted`). Preserve the active session and H.264 DPB
+            // reference chain instead of resetting the decoder mid-recording.
+            guard let pixelBuffer = imageBuffer else { return }
+            self.handleDecodedOutput(pixelBuffer, usingHardware: usingHW, generation: expectedGen)
+        }
+
+        if decodeStatus != noErr {
+            teardownSessionOnQueue()
+            notifyError(decodeStatus, generation: expectedGen)
+        }
+    }
+
+    private func openHardwareSessionOnQueue(
+        format: CMVideoFormatDescription,
+        parameterSets: LiveVideoFrameParser.ParameterSets
+    ) -> Bool {
+        var specification: [CFString: Any] = [:]
+        #if os(iOS) || os(macOS)
+        if #available(iOS 17.0, macOS 10.13, *) {
+            specification[kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder] = true
+        }
+        #endif
+        let attributes: [CFString: Any] = [
+            kCVPixelBufferPixelFormatTypeKey: Int(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+            kCVPixelBufferMetalCompatibilityKey: true,
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any],
+        ]
+
+        var created: VTDecompressionSession?
+        let status = VTDecompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            formatDescription: format,
+            decoderSpecification: specification.isEmpty ? nil : (specification as CFDictionary),
+            imageBufferAttributes: attributes as CFDictionary,
+            outputCallback: nil,
+            decompressionSessionOut: &created
+        )
+        guard status == noErr, let created else {
+            return false
+        }
+        _ = VTSessionSetProperty(created, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+
+        var usingHW: Unmanaged<CFBoolean>?
+        let propStatus = withUnsafeMutablePointer(to: &usingHW) { ptr in
+            VTSessionCopyProperty(
+                created,
+                key: kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
+                allocator: kCFAllocatorDefault,
+                valueOut: ptr
+            )
+        }
+        let isHW: Bool
+        if propStatus == noErr, let cfBool = usingHW?.takeRetainedValue() {
+            isHW = CFBooleanGetValue(cfBool)
+        } else {
+            isHW = false
+        }
+
+        self.session = created
+        self.formatDescription = format
+        self.activeParameterSets = parameterSets
+        self.sessionUsingHardware = isHW
+        self.reportedFirstOutputForSession = false
+        return true
+    }
+
+    private func handleDecodedOutput(
+        _ pixelBuffer: CVPixelBuffer,
+        usingHardware: Bool,
+        generation expectedGen: UInt64
+    ) {
+        var shouldNotifyFirst = false
+        var shouldScheduleDeliver = false
+        var shouldNotifyHiddenHeartbeat = false
+        let uptimeNow = ProcessInfo.processInfo.systemUptime
+
+        lock.lock()
+        guard generation == expectedGen else {
+            lock.unlock()
+            return
+        }
+        if !reportedFirstOutputForSession {
+            reportedFirstOutputForSession = true
+            shouldNotifyFirst = true
+        }
+        if presenting {
+            // Coalesce so we always present only the newest decoded frame without backlog.
+            latestPendingPixelBuffer = pixelBuffer
+            if !pendingDeliveryScheduled {
+                pendingDeliveryScheduled = true
+                shouldScheduleDeliver = true
+            }
+        } else if (uptimeNow - lastHiddenHeartbeatUptime) >= 0.5 {
+            lastHiddenHeartbeatUptime = uptimeNow
+            shouldNotifyHiddenHeartbeat = true
+        }
+        // When `presenting == false`, `pixelBuffer` goes out of scope immediately (zero retained RAM)
+        // while VideoToolbox retains its internal DPB reference chain for future P-frames.
+        lock.unlock()
+
+        if shouldNotifyFirst {
+            let cb = onFirstOutput
+            Task { @MainActor [weak self] in
+                guard let self, self.isCurrentGeneration(expectedGen) else { return }
+                cb?(usingHardware)
+            }
+        }
+        if shouldScheduleDeliver {
+            let deliver = onDeliverPixelBuffer
+            Task { @MainActor [weak self] in
+                guard let self, let frame = self.takePendingPixelBuffer(expectedGeneration: expectedGen) else {
+                    return
+                }
+                deliver?(frame)
+            }
+        } else if shouldNotifyHiddenHeartbeat {
+            let outputCb = onDeliverOutput
+            Task { @MainActor [weak self] in
+                guard let self, self.isCurrentGeneration(expectedGen) else { return }
+                outputCb?(false)
+            }
+        }
+    }
+
+    private func takePendingPixelBuffer(expectedGeneration expectedGen: UInt64) -> CVPixelBuffer? {
+        lock.withLock {
+            let stillCurrent = (generation == expectedGen) && presenting
+            let frame = stillCurrent ? latestPendingPixelBuffer : nil
+            latestPendingPixelBuffer = nil
+            pendingDeliveryScheduled = false
+            return frame
+        }
+    }
+
+    private func notifyError(_ status: OSStatus, generation expectedGen: UInt64) {
+        let cb = onDecodeError
+        Task { @MainActor [weak self] in
+            guard let self, self.isCurrentGeneration(expectedGen) else { return }
+            cb?(status)
+        }
+    }
+}
+#endif
+
+/// Per-camera live video controller bridging OpenCine's Annex-B HEVC/AVC access units into
+/// a retained `AVSampleBufferDisplayLayer` (zero-copy hardware decode on Apple silicon / A12).
+///
+/// Supports two lifecycles:
+/// 1. **On-demand compressed decode** (`activate()` / `deactivate()`) for periodic-GOP cameras
+///    (Pocket 4 Pro, Action 6, Osmo Nano).
+/// 2. **Warm continuous hardware decode** (`startWarmDecoding()` / `setPresentationActive(_:)` /
+///    `stopWarmDecoding()`) for no-periodic-GOP cameras (Osmo Pocket 3) so closing or delaying
+///    Woodstock never discards the camera's initial IDR and H.264 reference chain.
 @MainActor
 @Observable
 public final class LiveVideoStreamController {
@@ -267,8 +807,17 @@ public final class LiveVideoStreamController {
     public private(set) var codecLabel: String?
     public private(set) var lastFrameAt: MonotonicInstant?
     public private(set) var policy = PreviewPanePolicy(decodeEnabled: true, keyframeOnly: false)
+    public private(set) var isWarmDecodingActive: Bool = false
+    public private(set) var isPresentationActive: Bool = false
+    public private(set) var hasWarmDecodedOutput: Bool = false
 
     @ObservationIgnored public var onFirstPictureRendered: (@MainActor () -> Void)?
+    @ObservationIgnored public var onWarmDecoderFirstOutput: (@MainActor (Bool) -> Void)?
+    @ObservationIgnored public var onWarmDecoderFailure: (@MainActor (Int32) -> Void)?
+    @ObservationIgnored public var onWarmDecoderReset: (@MainActor () -> Void)?
+    @ObservationIgnored private let now: @MainActor () -> MonotonicInstant
+    @ObservationIgnored private let warmDecoderFactory: (@MainActor () -> any WarmVideoDecoding)?
+    @ObservationIgnored private var warmDecoder: (any WarmVideoDecoding)?
     @ObservationIgnored private var parser = LiveVideoFrameParser()
     @ObservationIgnored private var frameIndex: Int64 = 0
     @ObservationIgnored private var active = false
@@ -286,7 +835,13 @@ public final class LiveVideoStreamController {
     @ObservationIgnored nonisolated(unsafe) private var notificationTokens: [NSObjectProtocol] = []
     #endif
 
-    public init() {}
+    public init(
+        now: @escaping @MainActor () -> MonotonicInstant = { .now() },
+        warmDecoderFactory: (@MainActor () -> any WarmVideoDecoding)? = nil
+    ) {
+        self.now = now
+        self.warmDecoderFactory = warmDecoderFactory
+    }
 
     deinit {
         #if canImport(AVFoundation) && canImport(CoreMedia)
@@ -348,8 +903,91 @@ public final class LiveVideoStreamController {
         parser.hasCompleteParameterSets
     }
 
+    public var detectedCodec: LiveVideoFrameParser.Codec? {
+        parser.codec
+    }
+
+    /// Starts continuous hardware decoding (without displaying yet) so cameras without periodic
+    /// GOPs (Osmo Pocket 3) retain their initial IDR and reference chain across Woodstock toggles.
+    public func startWarmDecoding() {
+        isWarmDecodingActive = true
+        hasWarmDecodedOutput = false
+        parser.resetForDiscontinuity()
+        if warmDecoder == nil {
+            let decoder: (any WarmVideoDecoding)?
+            if let factory = warmDecoderFactory {
+                decoder = factory()
+            } else {
+                #if canImport(VideoToolbox) && canImport(AVFoundation) && canImport(CoreMedia)
+                let hw = WarmHardwareVideoDecoder()
+                hw.onDeliverPixelBuffer = { [weak self] pixelBuffer in
+                    self?.presentDecodedPixelBuffer(pixelBuffer)
+                }
+                decoder = hw
+                #else
+                decoder = nil
+                #endif
+            }
+            if let decoder {
+                decoder.onFirstOutput = { [weak self] usingHardware in
+                    guard let self, self.isWarmDecodingActive, self.policy.decodeEnabled else { return }
+                    self.hasWarmDecodedOutput = true
+                    self.lastFrameAt = self.now()
+                    self.onWarmDecoderFirstOutput?(usingHardware)
+                }
+                decoder.onDeliverOutput = { [weak self] presented in
+                    guard let self, self.isWarmDecodingActive, self.policy.decodeEnabled else { return }
+                    self.lastFrameAt = self.now()
+                    if presented && self.isPresentationActive {
+                        self.confirmRenderedPicture()
+                    }
+                }
+                decoder.onDecodeError = { [weak self] status in
+                    self?.handleWarmDecodeError(status)
+                }
+                warmDecoder = decoder
+            }
+        }
+        warmDecoder?.setPresenting(isPresentationActive && policy.decodeEnabled)
+    }
+
+    /// Toggles on-screen presentation for a warm continuous decoder WITHOUT flushing VideoToolbox
+    /// or resetting the compressed reference chain.
+    public func setPresentationActive(_ presenting: Bool) {
+        isPresentationActive = presenting
+        active = presenting
+        warmDecoder?.setPresenting(presenting && policy.decodeEnabled)
+        if presenting {
+            didNotifyFirstPicture = false
+            hasRenderedPicture = false
+            if !policy.decodeEnabled {
+                state = .pausedForThermal
+            } else {
+                state = .waitingForKeyframe
+            }
+        } else {
+            hasRenderedPicture = false
+            didNotifyFirstPicture = false
+            state = .idle
+            #if canImport(AVFoundation) && canImport(CoreMedia)
+            _displayLayer?.sampleBufferRenderer.flush(removingDisplayedImage: true)
+            #endif
+        }
+    }
+
+    /// Stops warm continuous decoding completely (used on camera disconnect).
+    public func stopWarmDecoding() {
+        isWarmDecodingActive = false
+        isPresentationActive = false
+        hasWarmDecodedOutput = false
+        warmDecoder?.reset()
+        warmDecoder = nil
+        deactivate(preserveParameterSets: false)
+    }
+
     public func activate() {
         active = true
+        isPresentationActive = true
         parser.resetForDiscontinuity()
         if !policy.decodeEnabled {
             state = .pausedForThermal
@@ -362,6 +1000,7 @@ public final class LiveVideoStreamController {
 
     public func deactivate(preserveParameterSets: Bool = false) {
         active = false
+        isPresentationActive = false
         if preserveParameterSets {
             parser.resetForDiscontinuity()
         } else {
@@ -387,17 +1026,25 @@ public final class LiveVideoStreamController {
         let leavingKeyframeOnly = policy.keyframeOnly && !next.keyframeOnly
         policy = next
         if !next.decodeEnabled {
+            let wasWarm = isWarmDecodingActive
             parser.resetForDiscontinuity()
-            if active {
+            hasWarmDecodedOutput = false
+            warmDecoder?.setPresenting(false)
+            warmDecoder?.reset()
+            if active || isPresentationActive {
                 state = .pausedForThermal
             }
             #if canImport(AVFoundation) && canImport(CoreMedia)
             _displayLayer?.sampleBufferRenderer.flush(removingDisplayedImage: false)
             #endif
-        } else if active && state == .pausedForThermal {
+            if wasWarm {
+                onWarmDecoderReset?()
+            }
+        } else if (active || isPresentationActive) && state == .pausedForThermal {
             parser.resetForDiscontinuity()
+            warmDecoder?.setPresenting(isPresentationActive)
             state = .waitingForKeyframe
-        } else if leavingKeyframeOnly {
+        } else if leavingKeyframeOnly && !isWarmDecodingActive {
             // Inter-frames arriving after keyframe-only throttling may reference discarded frames.
             parser.resetForDiscontinuity()
             if active && state == .streaming {
@@ -408,16 +1055,30 @@ public final class LiveVideoStreamController {
 
     public func noteDiscontinuity() {
         parser.resetForDiscontinuity()
+        hasWarmDecodedOutput = false
+        warmDecoder?.reset()
         #if canImport(AVFoundation) && canImport(CoreMedia)
         _displayLayer?.sampleBufferRenderer.flush(removingDisplayedImage: false)
         #endif
-        if active && policy.decodeEnabled {
+        if (active || isPresentationActive) && policy.decodeEnabled {
             state = .waitingForKeyframe
+        }
+        if isWarmDecodingActive {
+            onWarmDecoderReset?()
         }
     }
 
     public func markStalledIfNeeded(now: MonotonicInstant, stallThreshold: Duration = .seconds(5)) -> Bool {
-        guard active, policy.decodeEnabled else { return false }
+        guard policy.decodeEnabled else { return false }
+        if isWarmDecodingActive && !isPresentationActive {
+            guard hasWarmDecodedOutput, let last = lastFrameAt else { return false }
+            if (now - last) >= stallThreshold {
+                hasWarmDecodedOutput = false
+                return true
+            }
+            return false
+        }
+        guard (active || isPresentationActive) else { return false }
         if !hasRenderedPicture {
             if let last = lastFrameAt, (now - last) >= stallThreshold, state != .stalled {
                 state = .stalled
@@ -437,32 +1098,73 @@ public final class LiveVideoStreamController {
     /// Invoked when the hardware display layer reports an asynchronous decode failure.
     public func handleDecodeFailure() {
         parser.resetForDiscontinuity()
+        hasWarmDecodedOutput = false
         hasRenderedPicture = false
         decodedFrames = 0
         droppedFrames += 1
+        warmDecoder?.reset()
         #if canImport(AVFoundation) && canImport(CoreMedia)
         _displayLayer?.sampleBufferRenderer.flush(removingDisplayedImage: false)
         #endif
-        if active && policy.decodeEnabled {
+        if (active || isPresentationActive) && policy.decodeEnabled {
             state = .stalled
+        }
+        if isWarmDecodingActive {
+            onWarmDecoderReset?()
+        }
+    }
+
+    private func handleWarmDecodeError(_ status: Int32) {
+        parser.resetForDiscontinuity()
+        hasWarmDecodedOutput = false
+        hasRenderedPicture = false
+        droppedFrames += 1
+        warmDecoder?.reset()
+        if isPresentationActive && policy.decodeEnabled {
+            state = .stalled
+        }
+        onWarmDecoderFailure?(status)
+        if isWarmDecodingActive {
+            onWarmDecoderReset?()
         }
     }
 
     @discardableResult
     public func ingestAccessUnit(_ annexB: [UInt8], at now: MonotonicInstant) -> Bool {
-        guard active else { return false }
+        guard isWarmDecodingActive || active else { return false }
         guard policy.decodeEnabled else {
             // Still passively latch one-time parameter sets during thermal pause so resume decodes cleanly.
             _ = latchParameterSetsOnly(annexB)
-            state = .pausedForThermal
+            if active || isPresentationActive {
+                state = .pausedForThermal
+            }
             droppedFrames += 1
             return false
         }
-        guard let parsed = parser.parse(annexB, keyframeOnly: policy.keyframeOnly) else {
+
+        let effectiveKeyframeOnly = isWarmDecodingActive ? false : policy.keyframeOnly
+        guard let parsed = parser.parse(annexB, keyframeOnly: effectiveKeyframeOnly) else {
             droppedFrames += 1
             return false
         }
         codecLabel = parsed.codec.rawValue
+
+        if isWarmDecodingActive {
+            if let warmDecoder {
+                // Do NOT refresh `lastFrameAt` on submission alone — `lastFrameAt` updates only on
+                // real decoded output/presentation so a frozen VT session is detected as stalled.
+                warmDecoder.submit(parsed)
+                enqueuedFrames += 1
+                return true
+            }
+            enqueuedFrames += 1
+            lastFrameAt = now
+            hasWarmDecodedOutput = true
+            if isPresentationActive {
+                confirmRenderedPicture()
+            }
+            return true
+        }
 
         #if canImport(AVFoundation) && canImport(CoreMedia)
         guard enqueueToDisplayLayer(parsed) else {
@@ -488,9 +1190,60 @@ public final class LiveVideoStreamController {
         #endif
     }
 
+    #if canImport(AVFoundation) && canImport(CoreMedia)
+    private func presentDecodedPixelBuffer(_ pixelBuffer: CVPixelBuffer) {
+        guard isWarmDecodingActive, isPresentationActive, policy.decodeEnabled else { return }
+        let renderer = displayLayer.sampleBufferRenderer
+        if renderer.status == .failed {
+            renderer.flush(removingDisplayedImage: false)
+        }
+        guard renderer.isReadyForMoreMediaData else { return }
+
+        var imageFormat: CMVideoFormatDescription?
+        guard CMVideoFormatDescriptionCreateForImageBuffer(
+            allocator: kCFAllocatorDefault,
+            imageBuffer: pixelBuffer,
+            formatDescriptionOut: &imageFormat
+        ) == noErr, let imageFormat else {
+            return
+        }
+
+        frameIndex &+= 1
+        var timing = CMSampleTimingInfo(
+            duration: CMTime(value: 1, timescale: 30),
+            presentationTimeStamp: CMTime(value: frameIndex, timescale: 30),
+            decodeTimeStamp: .invalid
+        )
+        var sampleBuffer: CMSampleBuffer?
+        guard CMSampleBufferCreateReadyWithImageBuffer(
+            allocator: kCFAllocatorDefault,
+            imageBuffer: pixelBuffer,
+            formatDescription: imageFormat,
+            sampleTiming: &timing,
+            sampleBufferOut: &sampleBuffer
+        ) == noErr, let sampleBuffer else {
+            return
+        }
+
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: true) as? [NSMutableDictionary],
+           let first = attachments.first
+        {
+            first[kCMSampleAttachmentKey_DisplayImmediately as String] = kCFBooleanTrue
+        }
+
+        renderer.enqueue(sampleBuffer)
+        lastFrameAt = now()
+        if #available(macOS 14.4, iOS 17.4, *) {
+            if displayLayer.isReadyForDisplay && renderer.status != .failed {
+                confirmRenderedPicture()
+            }
+        }
+    }
+    #endif
+
     private func handleDisplayLayerReadyChanged() {
         #if canImport(AVFoundation) && canImport(CoreMedia)
-        guard active, policy.decodeEnabled, enqueuedFrames > 0 else { return }
+        guard (active || isPresentationActive), policy.decodeEnabled, enqueuedFrames > 0 else { return }
         if #available(macOS 14.4, iOS 17.4, *) {
             if displayLayer.isReadyForDisplay && displayLayer.sampleBufferRenderer.status != .failed {
                 confirmRenderedPicture()
@@ -598,7 +1351,7 @@ public final class LiveVideoStreamController {
         return false
     }
 
-    private static func makeFormatDescription(
+    nonisolated static func makeFormatDescription(
         from params: LiveVideoFrameParser.ParameterSets
     ) -> CMVideoFormatDescription? {
         var fmt: CMVideoFormatDescription?

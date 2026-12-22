@@ -252,7 +252,11 @@ struct LiveVideoAndPresetsTests {
 
         store.setWoodstockPreviewActive(true)
         #expect(transport.handlesByHost["192.168.8.101"]?.startLiveViewCount == 1)
-        #expect(transport.handlesByHost["192.168.8.102"]?.startLiveViewCount == 1)
+        // Pocket 3 runs a warm continuous VideoToolbox decoder from connect; opening Woodstock
+        // while recording must send ZERO live-view commands to Pocket 3.
+        #expect(transport.handlesByHost["192.168.8.102"]?.startLiveViewCount == 0)
+        #expect(secondarySession.liveVideo.isWarmDecodingActive)
+        #expect(secondarySession.liveVideo.isPresentationActive)
         // Offline camera stays `.idle` (shows Offline instead of infinite spinner).
         #expect(offlineSession.liveVideo.state == .idle)
 

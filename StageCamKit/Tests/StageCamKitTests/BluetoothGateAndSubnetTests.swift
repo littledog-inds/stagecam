@@ -303,4 +303,173 @@ struct BluetoothGateAndSubnetTests {
         #expect(controller.hasLatchedParameterSets)
         #expect(controller.codecLabel == "HEVC")
     }
+
+    @Test("Warm continuous decoder preserves strict IDR gating and reference chain across Woodstock toggles")
+    @MainActor
+    func warmContinuousDecodeAndStrictIDRGating() async {
+        let sps: [UInt8] = [0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x28]
+        let pps: [UInt8] = [0x00, 0x00, 0x00, 0x01, 0x68, 0xEE, 0x3C, 0x80]
+        let aud: [UInt8] = [0x00, 0x00, 0x00, 0x01, 0x09, 0x10]
+        let idrAU: [UInt8] = sps + pps + [0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x00]
+        // H.264 NAL 1 (0x61): first_mb_in_slice=0 (1), slice_type=0 P-slice (1) -> 0xC0
+        let pSliceAU: [UInt8] = aud + [0x00, 0x00, 0x00, 0x01, 0x61, 0xC0, 0x00]
+        // H.264 NAL 1 (0x61): first_mb_in_slice=0 (1), slice_type=2 I-slice (011) -> 0xB0
+        let iSliceAU: [UInt8] = aud + [0x00, 0x00, 0x00, 0x01, 0x61, 0xB0, 0x00]
+
+        // 1. Diagnostic summary reports accurate AVC NAL types and slice types (never HEVC 4,48).
+        #expect(LiveVideoFrameParser.diagnosticNALSummary(pSliceAU, knownCodec: .avc) == "1(P),9")
+        #expect(LiveVideoFrameParser.diagnosticNALSummary(iSliceAU, knownCodec: .avc) == "1(I),9")
+        // Emulation-prevention byte (0x00 0x00 0x03) inside RBSP decodes slice_type=2 cleanly.
+        let epbSlice: [UInt8] = [0x61, 0x00, 0x00, 0x03, 0x80, 0x00, 0x30]
+        #expect(LiveVideoFrameParser.avcSliceType(epbSlice) == 2)
+
+        // 2. Strict random-access gating never admits P-frames or non-IDR slices before a real IDR.
+        var strictParser = LiveVideoFrameParser()
+        let latched = strictParser.latchParameterSets(from: sps + pps)
+        #expect(latched)
+        for _ in 0..<30 {
+            let pResult = strictParser.parse(pSliceAU)
+            #expect(pResult == nil)
+        }
+        let nonIDRResult = strictParser.parse(iSliceAU)
+        #expect(nonIDRResult == nil)
+        let idrResult = strictParser.parse(idrAU)
+        #expect(idrResult?.isKeyframe == true)
+        let followUpP = strictParser.parse(pSliceAU)
+        #expect(followUpP != nil)
+        #expect(followUpP?.isKeyframe == false)
+
+        // 3. Warm continuous decoder accepts the opening IDR + P-frames BEFORE Woodstock opens,
+        // delivers decoded output across Woodstock off/on toggles without another IDR, and measures
+        // stalls strictly from real decoded output (not submission alone).
+        final class FakeWarmDecoder: WarmVideoDecoding, @unchecked Sendable {
+            var onDeliverOutput: (@MainActor @Sendable (Bool) -> Void)?
+            var onFirstOutput: (@MainActor @Sendable (Bool) -> Void)?
+            var onDecodeError: (@MainActor @Sendable (Int32) -> Void)?
+            var presenting = false
+            var emitOutput = true
+            var resetCount = 0
+            var submittedKeyframes = 0
+            var submittedInterFrames = 0
+            private var emittedFirst = false
+
+            func setPresenting(_ active: Bool) { presenting = active }
+            func reset() { resetCount += 1; emittedFirst = false }
+            func submit(_ parsed: LiveVideoFrameParser.ParsedAccessUnit) {
+                if parsed.isKeyframe { submittedKeyframes += 1 } else { submittedInterFrames += 1 }
+                guard emitOutput else { return }
+                let first = !emittedFirst
+                emittedFirst = true
+                let isPresentingNow = presenting
+                if first {
+                    MainActor.assumeIsolated { onFirstOutput?(true) }
+                }
+                MainActor.assumeIsolated { onDeliverOutput?(isPresentingNow) }
+            }
+        }
+
+        // Standalone AVC IDR (`0x65` without inline SPS/PPS) is recognized once AVC codec is known.
+        let standaloneAVCIDR: [UInt8] = [0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84]
+        #expect(LiveVideoFrameParser.detectCodec(in: sps + pps) == .avc)
+        #expect(LiveVideoFrameParser.containsRandomAccessKeyframe(standaloneAVCIDR, knownCodec: .avc))
+        #expect(!LiveVideoFrameParser.containsRandomAccessKeyframe(pSliceAU, knownCodec: .avc))
+
+        @MainActor final class TestClock { var now = MonotonicInstant.now() }
+        let clock = TestClock()
+        let fakeDecoder = FakeWarmDecoder()
+        let controller = LiveVideoStreamController(
+            now: { clock.now },
+            warmDecoderFactory: { fakeDecoder }
+        )
+        var resetCallbacks = 0
+        controller.onWarmDecoderReset = { resetCallbacks += 1 }
+        controller.startWarmDecoding()
+        #expect(controller.isWarmDecodingActive)
+        #expect(!controller.isPresentationActive)
+        #expect(controller.ingestAccessUnit(idrAU, at: clock.now))
+        #expect(controller.ingestAccessUnit(pSliceAU, at: clock.now))
+        #expect(controller.hasWarmDecodedOutput)
+        #expect(!controller.hasRenderedPicture)
+        #expect(fakeDecoder.submittedKeyframes == 1)
+        #expect(fakeDecoder.submittedInterFrames == 1)
+
+        // Open Woodstock mid-recording -> next P-frame renders immediately with ZERO new IDR!
+        controller.setPresentationActive(true)
+        #expect(controller.ingestAccessUnit(pSliceAU, at: clock.now))
+        #expect(controller.hasRenderedPicture)
+        #expect(controller.state == .streaming)
+
+        // Close and reopen Woodstock -> ZERO decoder resets, next P-frame renders again!
+        controller.setPresentationActive(false)
+        #expect(!controller.hasRenderedPicture)
+        #expect(fakeDecoder.resetCount == 0)
+        #expect(controller.ingestAccessUnit(pSliceAU, at: clock.now))
+        controller.setPresentationActive(true)
+        #expect(controller.ingestAccessUnit(pSliceAU, at: clock.now))
+        #expect(controller.hasRenderedPicture)
+        #expect(fakeDecoder.submittedKeyframes == 1)
+        #expect(fakeDecoder.resetCount == 0)
+
+        // Stalled VideoToolbox (submissions continue but no decoded output arrives) triggers `.stalled`.
+        fakeDecoder.emitOutput = false
+        clock.now = clock.now + .seconds(6)
+        #expect(controller.ingestAccessUnit(pSliceAU, at: clock.now))
+        #expect(controller.markStalledIfNeeded(now: clock.now, stallThreshold: .seconds(5)))
+        #expect(controller.state == .stalled)
+
+        // 4. Thermal policy: continuousDecode keeps full frames on .serious and pauses on .critical.
+        let seriousContinuous = PreviewThermalPolicy.policy(for: .serious, paneIndex: 2, continuousDecode: true)
+        #expect(seriousContinuous == PreviewPanePolicy(decodeEnabled: true, keyframeOnly: false))
+        let seriousPeriodic = PreviewThermalPolicy.policy(for: .serious, paneIndex: 2, continuousDecode: false)
+        #expect(seriousPeriodic == PreviewPanePolicy(decodeEnabled: true, keyframeOnly: true))
+        let criticalContinuous = PreviewThermalPolicy.policy(for: .critical, paneIndex: 0, continuousDecode: true)
+        #expect(criticalContinuous == PreviewPanePolicy(decodeEnabled: false, keyframeOnly: true))
+
+        controller.applyPolicy(criticalContinuous)
+        #expect(!controller.ingestAccessUnit(pSliceAU, at: clock.now))
+        #expect(controller.state == .pausedForThermal)
+        #expect(fakeDecoder.resetCount == 1)
+        #expect(resetCallbacks == 1)
+
+        // Newly added Pocket 3 session during `.critical` immediately inherits `.critical` pause.
+        let thermalStore = StageControllerStore(
+            transport: GateTestTransport(),
+            persistence: InMemoryShowKitStore(initial: ShowKit(showNetworkSSID: "SHOW", cameras: [])),
+            secrets: InMemorySecretStore(),
+            takeSidecars: InMemoryShowTakeSidecarStore(),
+            locationProvider: NullLocationTaggingProvider(),
+            timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
+        )
+        thermalStore.applyThermalLevel(.critical)
+        let addedOutcome = await thermalStore.addCameraByManualIP(
+            host: "192.168.8.120",
+            nickname: "Pocket 3",
+            role: "FOH",
+            modelName: "Osmo Pocket 3"
+        )
+        #expect(addedOutcome != nil)
+        #expect(addedOutcome.flatMap { thermalStore.sessions[$0.camera.id]?.liveVideo.policy.decodeEnabled } == false)
+
+        // Full disconnect (`stopWarmDecoding`) tears down warm mode cleanly.
+        controller.stopWarmDecoding()
+        #expect(!controller.isWarmDecodingActive)
+        #expect(!controller.hasLatchedParameterSets)
+    }
+
+    @Test("Storage alert levels classify full/critical/warning cleanly, keep sub-minute seconds, and map 0xD8")
+    func storageAlertsAndRefusalMapping() {
+        #expect(CameraTelemetry(storageFreeMB: 20_480, storageTotalMB: 65_536, recordRemainingSeconds: 3600).storageAlertLevel == .normal)
+        #expect(CameraTelemetry(storageFreeMB: 3000, storageTotalMB: 65_536, recordRemainingSeconds: 1200).storageAlertLevel == .warning)
+        #expect(CameraTelemetry(storageFreeMB: 800, storageTotalMB: 65_536, recordRemainingSeconds: 600).storageAlertLevel == .critical)
+        #expect(CameraTelemetry(storageFreeMB: 100, storageTotalMB: 65_536, recordRemainingSeconds: 120).storageAlertLevel == .full)
+        #expect(CameraTelemetry(storageFreeMB: 0, storageTotalMB: 65_536, recordRemainingSeconds: 0).storageAlertLevel == .full)
+        #expect(CameraTelemetry(recordRemainingSeconds: 0).storageAlertLevel == .full)
+        #expect(CameraTelemetry(storageFreeMB: 2048, storageTotalMB: 8192).storageUsedFraction == 0.75)
+        #expect(CameraTelemetry(storageFreeMB: 0, recordRemainingSeconds: 0).formattedStorageCompact == "0 MB · 0s")
+        #expect(CameraTelemetry(storageFreeMB: 300, recordRemainingSeconds: 45).formattedStorageCompact == "300 MB · 45s")
+        #expect(CameraTelemetry(storageFreeMB: 2048, recordRemainingSeconds: 90).formattedStorageCompact == "2.0 GB · 1m")
+
+        #expect(DJIStationSession.describeRecordRefusal(.other(0xD8)).contains("Storage full"))
+        #expect(DJIStationSession.describeRecordRefusal(.wrongState).contains("0xD9"))
+    }
 }

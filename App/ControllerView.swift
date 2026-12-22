@@ -62,6 +62,29 @@ struct ControllerView: View {
         }.count
     }
 
+    private var lowStorageSessions: [DJIStationSession] {
+        store.orderedSessions.filter {
+            $0.linkStatus.isConnected && $0.telemetry.storageAlertLevel != .normal
+        }
+    }
+
+    private var criticalStorageBannerMessage: String? {
+        let urgent = lowStorageSessions.filter { $0.telemetry.storageAlertLevel >= .critical }
+        guard !urgent.isEmpty else { return nil }
+        let full = urgent.filter { $0.telemetry.storageAlertLevel == .full }
+        if !full.isEmpty {
+            let names = full.map(\.camera.nickname).joined(separator: ", ")
+            return "\(names): storage full — swap SD card or free space before recording."
+        }
+        let details = urgent.map { session in
+            if let summary = session.telemetry.formattedStorageCompact {
+                return "\(session.camera.nickname) (\(summary))"
+            }
+            return session.camera.nickname
+        }.joined(separator: ", ")
+        return "Low camera storage: \(details)."
+    }
+
     private var displayNetworkName: String {
         let trimmed = store.kit.showNetworkSSID.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? "Set Show Wi-Fi" : trimmed
@@ -84,6 +107,10 @@ struct ControllerView: View {
                     compactTopBar
                     if let subnetWarning = store.showSubnetAudit.warningMessage(showSSID: store.kit.showNetworkSSID) {
                         statusBanner(subnetWarning, tint: .orange)
+                    }
+                    if let storageWarning = criticalStorageBannerMessage {
+                        let hasFull = lowStorageSessions.contains { $0.telemetry.storageAlertLevel == .full }
+                        statusBanner(storageWarning, tint: hasFull ? .red : .orange)
                     }
                     frameRateAuditBanner
                     if let status = store.commissioningStatus {
@@ -445,6 +472,20 @@ struct ControllerView: View {
                     Label("\(lowBatteryCount) low batt", systemImage: "battery.25")
                         .font(.caption2.weight(.bold).monospacedDigit())
                         .foregroundStyle(.orange)
+                }
+                if !lowStorageSessions.isEmpty {
+                    let fullCount = lowStorageSessions.filter { $0.telemetry.storageAlertLevel == .full }.count
+                    let lowOnlyCount = lowStorageSessions.count - fullCount
+                    if fullCount > 0 {
+                        Label("\(fullCount) card full", systemImage: "internaldrive.fill")
+                            .font(.caption2.weight(.bold).monospacedDigit())
+                            .foregroundStyle(.red)
+                    }
+                    if lowOnlyCount > 0 {
+                        Label("\(lowOnlyCount) low card", systemImage: "internaldrive")
+                            .font(.caption2.weight(.bold).monospacedDigit())
+                            .foregroundStyle(.orange)
+                    }
                 }
                 let audit = store.frameRateAudit
                 if audit.isWarning {
@@ -1015,29 +1056,49 @@ private struct WoodstockCameraTile: View {
 
     @ViewBuilder
     private var storageTelemetryView: some View {
-        if let free = session.telemetry.storageFreeMB {
-            let storageText = free < 1024
-                ? "\(free) MB"
-                : String(format: "%.1f GB", Double(free) / 1024.0)
-            let storageColor: Color = free < 1024 ? .red : (free < 5120 ? .orange : .secondary)
-            HStack(spacing: 3) {
-                Image(systemName: "internaldrive")
-                if let remain = session.telemetry.recordRemainingSeconds {
-                    Text("\(storageText) · \(Self.formatRemainingSeconds(remain))")
-                } else {
-                    Text(storageText)
+        if let summary = session.telemetry.formattedStorageCompact {
+            let alert = session.telemetry.storageAlertLevel
+            let storageColor: Color = switch alert {
+            case .full, .critical: .red
+            case .warning: .orange
+            case .normal: .secondary
+            }
+            HStack(spacing: 4) {
+                Image(systemName: alert == .full ? "internaldrive.fill" : "internaldrive")
+                Text(summary)
+                if let usedFraction = session.telemetry.storageUsedFraction {
+                    GeometryReader { proxy in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Color.white.opacity(0.14))
+                            Capsule()
+                                .fill(storageColor == .secondary ? Color.white.opacity(0.55) : storageColor)
+                                .frame(width: max(2, proxy.size.width * CGFloat(usedFraction)))
+                        }
+                    }
+                    .frame(width: 24, height: 4)
+                }
+                if alert == .full {
+                    Text("FULL")
+                        .font(.system(size: 9, weight: .heavy))
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(Color.red.opacity(0.28), in: Capsule())
+                } else if alert == .critical {
+                    Text("LOW")
+                        .font(.system(size: 9, weight: .heavy))
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(Color.red.opacity(0.24), in: Capsule())
+                } else if alert == .warning {
+                    Text("LOW")
+                        .font(.system(size: 9, weight: .bold))
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(Color.orange.opacity(0.22), in: Capsule())
                 }
             }
             .font(.caption.monospacedDigit())
             .foregroundStyle(storageColor)
-            .lineLimit(1)
-        } else if let remain = session.telemetry.recordRemainingSeconds {
-            HStack(spacing: 3) {
-                Image(systemName: "internaldrive")
-                Text(Self.formatRemainingSeconds(remain))
-            }
-            .font(.caption.monospacedDigit())
-            .foregroundStyle(.secondary)
             .lineLimit(1)
         }
     }
