@@ -136,6 +136,9 @@ struct ControllerView: View {
                     if let presetSummary = store.lastPresetSummary {
                         statusBanner(presetSummary, tint: .blue)
                     }
+                    if let stealthSummary = store.lastStealthSummary {
+                        stealthSummaryBanner(stealthSummary)
+                    }
 
                     if store.allOrderedSessions.isEmpty {
                         emptyState
@@ -203,6 +206,14 @@ struct ControllerView: View {
                     }
                     .disabled(store.allOrderedSessions.isEmpty || store.isGroupCommandInFlight)
                     .accessibilityLabel("Apply pre-roll camera preset")
+
+                    Button {
+                        Task { _ = await store.applyAuditoriumStealthMode() }
+                    } label: {
+                        Label("Stealth", systemImage: "moon.fill")
+                    }
+                    .disabled(store.orderedSessions.isEmpty || store.isApplyingStealthMode || store.isGroupCommandInFlight)
+                    .accessibilityLabel("Apply Auditorium Stealth Mode to all idle DJI cameras")
 
                     Button {
                         showingMediaOffloadSheet = true
@@ -455,6 +466,35 @@ struct ControllerView: View {
             }
             if !exclusions.isEmpty {
                 Text(exclusions.map { "\($0.nickname): \($0.reason)" }.joined(separator: " · "))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+        }
+        .padding(9)
+        .background(Color(white: 0.11), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    @ViewBuilder
+    private func stealthSummaryBanner(_ summary: AuditoriumStealthSummary) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 8) {
+                Image(systemName: summary.isFullSuccess ? "moon.stars.fill" : "moon.fill")
+                    .foregroundStyle(summary.isFullSuccess ? .green : .orange)
+                Text(summary.summaryText)
+                    .font(.caption.weight(.semibold))
+                Spacer()
+                Button {
+                    store.dismissStealthSummary()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss Auditorium Stealth summary")
+            }
+            if let detail = summary.detailText {
+                Text(detail)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)

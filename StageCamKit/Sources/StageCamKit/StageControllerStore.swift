@@ -147,6 +147,8 @@ public final class StageControllerStore {
     public private(set) var thermalLevel: PreviewThermalLevel = .current
     public private(set) var lastPresetSummary: String?
     public private(set) var lastPresetOutcomeSucceeded = true
+    public private(set) var lastStealthSummary: AuditoriumStealthSummary?
+    public private(set) var isApplyingStealthMode = false
     public private(set) var activeTake: ShowTakeSidecar?
     private var activeTakeGlobalOverrideAtStart = false
     private var activeTakeHasKnownRecordingStart = false
@@ -172,6 +174,7 @@ public final class StageControllerStore {
     @ObservationIgnored private var locationEnabledAt: Date?
     @ObservationIgnored private let timing: DJIStationSession.TimingPolicy
     @ObservationIgnored private let phoneTiming: PhoneCameraSession.TimingPolicy
+    @ObservationIgnored private let stealthWireProfileProvider: (@Sendable (KitCamera) -> DJIStealthWireProfile?)?
     @ObservationIgnored private let controllerID = UUID()
     @ObservationIgnored private var bleScanTask: Task<Void, Never>?
     @ObservationIgnored private var phoneBrowseTask: Task<Void, Never>?
@@ -193,7 +196,8 @@ public final class StageControllerStore {
         availableStorageProvider: (@Sendable () -> UInt64?)? = nil,
         dateNow: @escaping @Sendable () -> Date = Date.init,
         timing: DJIStationSession.TimingPolicy = .init(),
-        phoneTiming: PhoneCameraSession.TimingPolicy = .init()
+        phoneTiming: PhoneCameraSession.TimingPolicy = .init(),
+        stealthWireProfileProvider: (@Sendable (KitCamera) -> DJIStealthWireProfile?)? = nil
     ) {
         self.transport = transport
         #if canImport(Network)
@@ -226,6 +230,7 @@ public final class StageControllerStore {
         self.dateNow = dateNow
         self.timing = timing
         self.phoneTiming = phoneTiming
+        self.stealthWireProfileProvider = stealthWireProfileProvider
         self.localStationIP = transport.localStationAddress()
 
         do {
@@ -2119,6 +2124,113 @@ public final class StageControllerStore {
         lastPresetOutcomeSucceeded = true
     }
 
+    public func dismissStealthSummary() {
+        lastStealthSummary = nil
+    }
+
+    /// One-tap Auditorium Stealth Mode across all DJI station cameras in the kit.
+    ///
+    /// Targets only connected, idle, confirmed-stopped cameras that declare hardware-verified
+    /// DUML stealth capabilities. Cameras that are recording, in unknown recording state,
+    /// disconnected, busy, or lack verified DUML wire bytes are never sent speculative packets
+    /// and are reported honestly in `AuditoriumStealthSummary`.
+    @discardableResult
+    public func applyAuditoriumStealthMode() async -> AuditoriumStealthSummary {
+        let djiSessions = orderedSessions
+        guard !isApplyingStealthMode else {
+            let busyResults = djiSessions.map {
+                DJIStealthCameraResult(
+                    cameraID: $0.cameraID,
+                    nickname: $0.camera.nickname,
+                    modelName: $0.camera.modelName,
+                    status: .skippedBusy
+                )
+            }
+            return AuditoriumStealthSummary(results: busyResults)
+        }
+
+        isApplyingStealthMode = true
+        defer { isApplyingStealthMode = false }
+
+        var preclassified: [UUID: DJIStealthCameraResult] = [:]
+        var eligible: [DJIStationSession] = []
+
+        for session in djiSessions {
+            if !session.linkStatus.isConnected {
+                preclassified[session.cameraID] = DJIStealthCameraResult(
+                    cameraID: session.cameraID,
+                    nickname: session.camera.nickname,
+                    modelName: session.camera.modelName,
+                    status: .skippedDisconnected
+                )
+                continue
+            }
+            if session.isCommandInFlight
+                || session.isControlCommandInFlight
+                || session.isTestingCapabilities
+                || isRestoringCamera(session.cameraID)
+            {
+                preclassified[session.cameraID] = DJIStealthCameraResult(
+                    cameraID: session.cameraID,
+                    nickname: session.camera.nickname,
+                    modelName: session.camera.modelName,
+                    status: .skippedBusy
+                )
+                continue
+            }
+            switch session.telemetry.recording {
+            case .recording:
+                preclassified[session.cameraID] = DJIStealthCameraResult(
+                    cameraID: session.cameraID,
+                    nickname: session.camera.nickname,
+                    modelName: session.camera.modelName,
+                    status: .skippedRecording
+                )
+                continue
+            case .unknown:
+                preclassified[session.cameraID] = DJIStealthCameraResult(
+                    cameraID: session.cameraID,
+                    nickname: session.camera.nickname,
+                    modelName: session.camera.modelName,
+                    status: .skippedRecordingStateUnknown
+                )
+                continue
+            case .stopped:
+                break
+            }
+            let cap = session.stealthCapability
+            guard cap.isSupportedBody, cap.supportsAuditoriumStealth else {
+                preclassified[session.cameraID] = DJIStealthCameraResult(
+                    cameraID: session.cameraID,
+                    nickname: session.camera.nickname,
+                    modelName: session.camera.modelName,
+                    status: .unsupported(cap.statusExplanation)
+                )
+                continue
+            }
+            eligible.append(session)
+        }
+
+        let tasks = eligible.map { session in
+            Task { @MainActor in
+                await session.applyAuditoriumStealthMode()
+            }
+        }
+        var executed: [UUID: DJIStealthCameraResult] = [:]
+        for task in tasks {
+            let result = await task.value
+            executed[result.cameraID] = result
+        }
+
+        let orderedResults: [DJIStealthCameraResult] = djiSessions.compactMap { session in
+            executed[session.cameraID] ?? preclassified[session.cameraID]
+        }
+        let summary = AuditoriumStealthSummary(results: orderedResults)
+        lastStealthSummary = summary
+        SessionLogStore.shared.append("stealth", summary.summaryText)
+        return summary
+    }
+
     @discardableResult
     public func savePreset(_ preset: CameraPreset) -> Bool {
         let trimmed = preset.name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2243,7 +2355,8 @@ public final class StageControllerStore {
             onFirmwareObserved: { [weak self] _, _ in
                 _ = self?.reconcileGearInventory()
             },
-            timing: timing
+            timing: timing,
+            stealthWireProfileOverride: stealthWireProfileProvider?(saved)
         )
         session.onRecordingWillStart = { [weak self] in
             await self?.mediaOffload.cancelAndDrainForRecording()
