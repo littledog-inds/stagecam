@@ -114,6 +114,15 @@ struct PreferencesView: View {
         )
     }
 
+    private var rememberInlinePreviewBinding: Binding<Bool> {
+        Binding(
+            get: { store.kit.preferences.rememberInlinePreviewPerCamera },
+            set: { newValue in
+                _ = store.setRememberInlinePreviewPerCamera(newValue)
+            }
+        )
+    }
+
     private var showTitleBinding: Binding<String> {
         Binding(
             get: { store.kit.preferences.showTitle },
@@ -249,10 +258,11 @@ struct PreferencesView: View {
                     Toggle("Auditorium Dim Mode", isOn: auditoriumDimModeBinding)
                     Toggle("Keep Screen Awake During Show", isOn: keepAwakeBinding)
                     Toggle("Woodstock Corner REC Timer", isOn: cornerRecTimerBinding)
+                    Toggle("Remember Inline Previews per Camera", isOn: rememberInlinePreviewBinding)
                 } header: {
                     Text("Auditorium Display")
                 } footer: {
-                    Text("Controls Layout switches camera tiles on the Controls screen between Asymmetric proportions and a single-column List (independent of the full-screen Woodstock video view). Auditorium Dim Mode lowers bright accents and hides non-essential badges while rolling, preserving REC tally, battery alerts, and Stop safety. Corner REC Timer shows a dim elapsed runtime badge when the Woodstock HUD auto-hides.")
+                    Text("Controls Layout switches camera tiles on the Controls screen between Asymmetric proportions and a single-column List (independent of the full-screen Woodstock video view). Auditorium Dim Mode lowers bright accents and hides non-essential badges while rolling, preserving REC tally, battery alerts, and Stop safety. Corner REC Timer shows a dim elapsed runtime badge when the Woodstock HUD auto-hides. Inline previews stay off by default and never auto-restore under elevated thermal load.")
                 }
 
                 Section {
