@@ -307,6 +307,10 @@ public struct TakeCameraRecord: Codable, Equatable, Hashable, Identifiable, Send
     public var mixedFrameRateOverride: Bool
     public var timecodeAtStart: String?
     public var timecodeAtStop: String?
+    /// Exact UTC instant when `timecodeAtStart` was sampled (avoids Start All latency skew in drift math).
+    public var timecodeAtStartCapturedAtUTC: Date?
+    /// Exact UTC instant when `timecodeAtStop` was sampled (avoids staggered-stop skew in drift math).
+    public var timecodeAtStopCapturedAtUTC: Date?
     public var startedAtUTC: Date?
     public var stoppedAtUTC: Date?
     public var confirmedStart: Bool
@@ -322,6 +326,8 @@ public struct TakeCameraRecord: Codable, Equatable, Hashable, Identifiable, Send
         mixedFrameRateOverride: Bool = false,
         timecodeAtStart: String? = nil,
         timecodeAtStop: String? = nil,
+        timecodeAtStartCapturedAtUTC: Date? = nil,
+        timecodeAtStopCapturedAtUTC: Date? = nil,
         startedAtUTC: Date? = nil,
         stoppedAtUTC: Date? = nil,
         confirmedStart: Bool = false,
@@ -336,6 +342,8 @@ public struct TakeCameraRecord: Codable, Equatable, Hashable, Identifiable, Send
         self.mixedFrameRateOverride = mixedFrameRateOverride
         self.timecodeAtStart = timecodeAtStart
         self.timecodeAtStop = timecodeAtStop
+        self.timecodeAtStartCapturedAtUTC = timecodeAtStartCapturedAtUTC
+        self.timecodeAtStopCapturedAtUTC = timecodeAtStopCapturedAtUTC
         self.startedAtUTC = startedAtUTC
         self.stoppedAtUTC = stoppedAtUTC
         self.confirmedStart = confirmedStart
@@ -345,7 +353,9 @@ public struct TakeCameraRecord: Codable, Equatable, Hashable, Identifiable, Send
     private enum CodingKeys: String, CodingKey {
         case cameraID, nickname, role, modelName, firmwareVersion
         case frameRate, mixedFrameRateOverride
-        case timecodeAtStart, timecodeAtStop, startedAtUTC, stoppedAtUTC
+        case timecodeAtStart, timecodeAtStop
+        case timecodeAtStartCapturedAtUTC, timecodeAtStopCapturedAtUTC
+        case startedAtUTC, stoppedAtUTC
         case confirmedStart, confirmedStop
     }
 
@@ -360,6 +370,8 @@ public struct TakeCameraRecord: Codable, Equatable, Hashable, Identifiable, Send
         self.mixedFrameRateOverride = try c.decodeIfPresent(Bool.self, forKey: .mixedFrameRateOverride) ?? false
         self.timecodeAtStart = try c.decodeIfPresent(String.self, forKey: .timecodeAtStart)
         self.timecodeAtStop = try c.decodeIfPresent(String.self, forKey: .timecodeAtStop)
+        self.timecodeAtStartCapturedAtUTC = try c.decodeIfPresent(Date.self, forKey: .timecodeAtStartCapturedAtUTC)
+        self.timecodeAtStopCapturedAtUTC = try c.decodeIfPresent(Date.self, forKey: .timecodeAtStopCapturedAtUTC)
         self.startedAtUTC = try c.decodeIfPresent(Date.self, forKey: .startedAtUTC)
         self.stoppedAtUTC = try c.decodeIfPresent(Date.self, forKey: .stoppedAtUTC)
         self.confirmedStart = try c.decodeIfPresent(Bool.self, forKey: .confirmedStart) ?? false
@@ -392,6 +404,12 @@ public struct ShowTakeSidecar: Codable, Equatable, Identifiable, Sendable {
     public var frameRateAuditStatus: String?
     /// True when the operator explicitly enabled a global or per-camera mixed frame-rate override for this take.
     public var mixedFrameRateOverrideActive: Bool
+    /// Optional pre-roll OpenCine `TimecodeJam` snapshot and verified per-camera offsets.
+    public var timecodeJam: TimecodeJamSidecarRecord?
+    /// Optional timecode drift measurements captured across the take.
+    public var timecodeDrift: TimecodeDriftSummary?
+    /// Optional live angle-switching cues logged by `LiveDirectorService`.
+    public var directorCues: [LiveDirectorCue]?
 
     public init(
         schemaVersion: Int = ShowTakeSidecar.currentSchemaVersion,
@@ -405,7 +423,10 @@ public struct ShowTakeSidecar: Codable, Equatable, Identifiable, Sendable {
         cameras: [TakeCameraRecord] = [],
         markers: [ShowCueMarker] = [],
         frameRateAuditStatus: String? = nil,
-        mixedFrameRateOverrideActive: Bool = false
+        mixedFrameRateOverrideActive: Bool = false,
+        timecodeJam: TimecodeJamSidecarRecord? = nil,
+        timecodeDrift: TimecodeDriftSummary? = nil,
+        directorCues: [LiveDirectorCue]? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.id = id
@@ -425,12 +446,16 @@ public struct ShowTakeSidecar: Codable, Equatable, Identifiable, Sendable {
         self.markers = markers
         self.frameRateAuditStatus = frameRateAuditStatus
         self.mixedFrameRateOverrideActive = mixedFrameRateOverrideActive
+        self.timecodeJam = timecodeJam
+        self.timecodeDrift = timecodeDrift
+        self.directorCues = directorCues
     }
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, id, showTitle, startedAtUTC, stoppedAtUTC
         case locationTaggingEnabled, startLocation, locationTrack
         case cameras, markers, frameRateAuditStatus, mixedFrameRateOverrideActive
+        case timecodeJam, timecodeDrift, directorCues
     }
 
     public init(from decoder: any Decoder) throws {
@@ -447,6 +472,9 @@ public struct ShowTakeSidecar: Codable, Equatable, Identifiable, Sendable {
         let markers = try c.decodeIfPresent([ShowCueMarker].self, forKey: .markers) ?? []
         let frameRateAuditStatus = try c.decodeIfPresent(String.self, forKey: .frameRateAuditStatus)
         let mixedFrameRateOverrideActive = try c.decodeIfPresent(Bool.self, forKey: .mixedFrameRateOverrideActive) ?? false
+        let timecodeJam = try c.decodeIfPresent(TimecodeJamSidecarRecord.self, forKey: .timecodeJam)
+        let timecodeDrift = try c.decodeIfPresent(TimecodeDriftSummary.self, forKey: .timecodeDrift)
+        let directorCues = try c.decodeIfPresent([LiveDirectorCue].self, forKey: .directorCues)
         self.init(
             schemaVersion: schemaVersion,
             id: id,
@@ -459,7 +487,33 @@ public struct ShowTakeSidecar: Codable, Equatable, Identifiable, Sendable {
             cameras: cameras,
             markers: markers,
             frameRateAuditStatus: frameRateAuditStatus,
-            mixedFrameRateOverrideActive: mixedFrameRateOverrideActive
+            mixedFrameRateOverrideActive: mixedFrameRateOverrideActive,
+            timecodeJam: timecodeJam,
+            timecodeDrift: timecodeDrift,
+            directorCues: directorCues
+        )
+    }
+
+    /// Returns a copy with the opt-in GPS privacy invariant re-enforced while preserving all
+    /// non-location metadata fields (timecode jam, drift, director cues, markers, cameras).
+    public func sanitizedForPrivacy(locationTaggingEnabled overrideEnabled: Bool? = nil) -> ShowTakeSidecar {
+        let enabled = overrideEnabled ?? locationTaggingEnabled
+        return ShowTakeSidecar(
+            schemaVersion: schemaVersion,
+            id: id,
+            showTitle: showTitle,
+            startedAtUTC: startedAtUTC,
+            stoppedAtUTC: stoppedAtUTC,
+            locationTaggingEnabled: enabled,
+            startLocation: enabled ? startLocation : nil,
+            locationTrack: enabled ? locationTrack : [],
+            cameras: cameras,
+            markers: markers,
+            frameRateAuditStatus: frameRateAuditStatus,
+            mixedFrameRateOverrideActive: mixedFrameRateOverrideActive,
+            timecodeJam: timecodeJam,
+            timecodeDrift: timecodeDrift,
+            directorCues: directorCues
         )
     }
 
@@ -614,6 +668,18 @@ public enum FCPXMLTakeExporter {
     /// if malformed JSON carries absurd finite values like `1e20`.
     private static let maxExportSeconds: Double = 10_000_000
 
+    /// Resolves the nominal integer base frame rate for a take from its recorded camera frame rates
+    /// or pre-roll timecode jam record, falling back to `30` fps when unknown.
+    public static func resolvedFPS(for take: ShowTakeSidecar) -> Int {
+        if let camRate = take.cameras.compactMap(\.frameRate).filter({ $0.isFinite && $0 >= 1 && $0 <= 1000 }).min() {
+            return max(1, Int(camRate.rounded()))
+        }
+        if let jamRate = take.timecodeJam?.cameras.compactMap(\.framesPerSecond).filter({ $0 >= 1 && $0 <= 1000 }).min() {
+            return jamRate
+        }
+        return 30
+    }
+
     public static func render(_ take: ShowTakeSidecar, fps: Int = 30) -> String {
         let safeFPS = min(max(1, fps), 1000)
         let frameDuration = "1/\(safeFPS)s"
@@ -629,8 +695,11 @@ public enum FCPXMLTakeExporter {
             }
             return pointEnd
         }.max() ?? 0
+        let maxDirectorCueEnd = (take.directorCues ?? []).map {
+            clampSeconds($0.elapsedSeconds) + oneFrameSec
+        }.max() ?? 0
         let safeTakeDuration = take.durationSeconds.map(clampSeconds)
-        let spanSec = clampSeconds(max(safeTakeDuration ?? 0, maxMarkerEnd))
+        let spanSec = clampSeconds(max(safeTakeDuration ?? 0, max(maxMarkerEnd, maxDirectorCueEnd)))
         let durationSec = max(1, Int(spanSec.rounded(.up)))
         let totalFrames = durationSec * safeFPS
         let iso = ISO8601DateFormatter()
@@ -706,12 +775,39 @@ public enum FCPXMLTakeExporter {
             )
         }
 
+        // Emit live director switching cues as FCPXML markers on the take spine.
+        for cue in take.directorCues ?? [] {
+            let safeElapsed = clampSeconds(cue.elapsedSeconds)
+            let startFrame = min(
+                max(0, Int((safeElapsed * Double(safeFPS)).rounded())),
+                max(0, totalFrames - 1)
+            )
+            let noteText = cue.fcpxmlMarkerNote
+            let noteAttr = noteText.isEmpty ? "" : #" note="\#(xmlEscape(noteText))""#
+            lines.append(
+                #"              <marker start="\#(startFrame)/\#(safeFPS)s" duration="\#(frameDuration)" value="\#(xmlEscape(cue.fcpxmlMarkerValue))"\#(noteAttr)/>"#
+            )
+        }
+
         // Emit per-camera angle metadata as connected metadata markers / notes.
         // GPS coordinates stay strictly in show-take.json and track.gpx (never embedded in FCPXML).
         for (idx, cam) in take.cameras.enumerated() {
             var parts = [cam.angleDisplayName, cam.modelName]
             if let fw = cam.firmwareVersion { parts.append("FW \(fw)") }
             if let tc = cam.timecodeAtStart { parts.append("TC \(tc)") }
+            if let jamCam = take.timecodeJam?.record(for: cam.cameraID), let offset = jamCam.offsetFrames {
+                let sign = offset >= 0 ? "+" : ""
+                parts.append("TC Offset \(sign)\(offset)f")
+            }
+            if let driftCam = take.timecodeDrift?.record(for: cam.cameraID) {
+                parts.append(
+                    String(
+                        format: "TC Drift %+.2ff",
+                        locale: Locale(identifier: "en_US_POSIX"),
+                        driftCam.driftFrames
+                    )
+                )
+            }
             lines.append(
                 #"              <keyword start="0s" duration="\#(totalFrames)/\#(safeFPS)s" value="\#(xmlEscape("Angle \(idx + 1): \(cam.angleDisplayName)"))" note="\#(xmlEscape(parts.joined(separator: " | ")))"/>"#
             )
@@ -845,20 +941,7 @@ public final class FileShowTakeSidecarStore: ShowTakeSidecarPersistence, @unchec
     @discardableResult
     public func save(_ take: ShowTakeSidecar) throws -> URL {
         // Re-enforce privacy invariant before writing to disk.
-        let sanitized = ShowTakeSidecar(
-            schemaVersion: take.schemaVersion,
-            id: take.id,
-            showTitle: take.showTitle,
-            startedAtUTC: take.startedAtUTC,
-            stoppedAtUTC: take.stoppedAtUTC,
-            locationTaggingEnabled: take.locationTaggingEnabled,
-            startLocation: take.startLocation,
-            locationTrack: take.locationTrack,
-            cameras: take.cameras,
-            markers: take.markers,
-            frameRateAuditStatus: take.frameRateAuditStatus,
-            mixedFrameRateOverrideActive: take.mixedFrameRateOverrideActive
-        )
+        let sanitized = take.sanitizedForPrivacy()
         let dir = takeDirectory(for: sanitized)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
@@ -882,7 +965,10 @@ public final class FileShowTakeSidecarStore: ShowTakeSidecarPersistence, @unchec
         }
 
         let fcpxmlURL = dir.appendingPathComponent("take.fcpxml")
-        let fcpxml = FCPXMLTakeExporter.render(sanitized)
+        let fcpxml = FCPXMLTakeExporter.render(
+            sanitized,
+            fps: FCPXMLTakeExporter.resolvedFPS(for: sanitized)
+        )
         try Data(fcpxml.utf8).write(to: fcpxmlURL, options: [.atomic])
 
         return jsonURL
@@ -953,20 +1039,7 @@ public final class InMemoryShowTakeSidecarStore: ShowTakeSidecarPersistence, @un
 
     @discardableResult
     public func save(_ take: ShowTakeSidecar) throws -> URL {
-        let sanitized = ShowTakeSidecar(
-            schemaVersion: take.schemaVersion,
-            id: take.id,
-            showTitle: take.showTitle,
-            startedAtUTC: take.startedAtUTC,
-            stoppedAtUTC: take.stoppedAtUTC,
-            locationTaggingEnabled: take.locationTaggingEnabled,
-            startLocation: take.startLocation,
-            locationTrack: take.locationTrack,
-            cameras: take.cameras,
-            markers: take.markers,
-            frameRateAuditStatus: take.frameRateAuditStatus,
-            mixedFrameRateOverrideActive: take.mixedFrameRateOverrideActive
-        )
+        let sanitized = take.sanitizedForPrivacy()
         lock.withLock { storage[sanitized.id] = sanitized }
         return URL(fileURLWithPath: "/memory/\(sanitized.folderName)/show-take.json")
     }

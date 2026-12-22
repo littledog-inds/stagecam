@@ -161,6 +161,8 @@ public final class StageControllerStore {
     /// Non-nil when `gear-inventory.json` failed to load; locks persistence until reloaded or explicitly reset
     /// so corrupt/unreadable saved gear data is never silently overwritten.
     public private(set) var gearInventoryLoadError: String?
+    public private(set) var timecodeJam: TimecodeJamService!
+    public private(set) var liveDirector: LiveDirectorService!
 
     @ObservationIgnored private let transport: any DJIStationTransport
     @ObservationIgnored private let phoneTransport: (any PhoneCameraTransport)?
@@ -252,6 +254,35 @@ public final class StageControllerStore {
                 return self.recentTakes
             },
             availableStorageProvider: availableStorageProvider
+        )
+        self.timecodeJam = TimecodeJamService(
+            endpointsProvider: { [weak self] in
+                guard let self else { return [] }
+                return self.orderedSessions.map { session in
+                    let id = session.cameraID
+                    return DJIStationNativeTimecodeEndpoint(
+                        session: session,
+                        extraBusyCheck: { [weak self] in
+                            guard let self else { return false }
+                            return self.isGroupCommandInFlight || self.isRestoringCamera(id)
+                        }
+                    )
+                }
+            },
+            clock: HostClock(now: MonotonicInstant.now, date: dateNow, sleep: hostSleep(for:))
+        )
+        self.liveDirector = LiveDirectorService(
+            endpointsProvider: { [weak self] in
+                guard let self else { return [] }
+                return self.orderedSessions.map { DJIStationDirectorEndpoint(session: $0) }
+            },
+            activeTakeStartProvider: { [weak self] in
+                self?.activeTake?.startedAtUTC
+            },
+            onCueLogged: { [weak self] cue in
+                self?.recordLiveDirectorCue(cue)
+            },
+            dateNow: dateNow
         )
         self.locationProvider.onSample = { [weak self] sample in
             self?.recordLocationSample(sample)
@@ -446,23 +477,9 @@ public final class StageControllerStore {
         if previous.locationTaggingEnabled != next.locationTaggingEnabled {
             locationEnabledAt = next.locationTaggingEnabled ? dateNow() : nil
             locationProvider.setEnabled(next.locationTaggingEnabled)
-            if !next.locationTaggingEnabled, var take = activeTake {
+            if !next.locationTaggingEnabled, let take = activeTake {
                 // Immediately strip GPS from any in-flight take if the user disables location tagging.
-                take = ShowTakeSidecar(
-                    schemaVersion: take.schemaVersion,
-                    id: take.id,
-                    showTitle: take.showTitle,
-                    startedAtUTC: take.startedAtUTC,
-                    stoppedAtUTC: take.stoppedAtUTC,
-                    locationTaggingEnabled: false,
-                    startLocation: nil,
-                    locationTrack: [],
-                    cameras: take.cameras,
-                    markers: take.markers,
-                    frameRateAuditStatus: take.frameRateAuditStatus,
-                    mixedFrameRateOverrideActive: take.mixedFrameRateOverrideActive
-                )
-                activeTake = take
+                activeTake = take.sanitizedForPrivacy(locationTaggingEnabled: false)
                 guard persistActiveTake() else {
                     // Preserve the save/cleanup error so the operator knows stale GPS files remain.
                     return false
@@ -883,6 +900,17 @@ public final class StageControllerStore {
         )
     }
 
+    /// Appends a guardrailed `LiveDirectorCue` to the active take (when rolling) and atomically
+    /// updates `show-take.json` and `take.fcpxml`.
+    public func recordLiveDirectorCue(_ cue: LiveDirectorCue) {
+        guard var take = activeTake else { return }
+        var cues = take.directorCues ?? []
+        cues.append(cue)
+        take.directorCues = cues
+        activeTake = take
+        _ = persistActiveTake()
+    }
+
     /// Updates per-camera stop records on the active take and finalizes it ONLY when no camera is
     /// still confirmed recording or in an unknown state.
     private func handleStopResultsForActiveTake(confirmedStopIDs: Set<UUID>) {
@@ -890,10 +918,16 @@ public final class StageControllerStore {
         let stopDate = dateNow()
         for idx in take.cameras.indices {
             let camID = take.cameras[idx].cameraID
+            let wasAlreadyStopped = take.cameras[idx].stoppedAtUTC != nil
             if let session = managedSession(for: camID) {
-                take.cameras[idx].timecodeAtStop = session.timecode
                 if let fw = session.telemetry.firmware {
                     take.cameras[idx].firmwareVersion = fw
+                }
+                if !wasAlreadyStopped || take.cameras[idx].timecodeAtStop == nil,
+                   let liveTC = session.timecode
+                {
+                    take.cameras[idx].timecodeAtStop = liveTC
+                    take.cameras[idx].timecodeAtStopCapturedAtUTC = stopDate
                 }
             }
             if confirmedStopIDs.contains(camID) || managedSession(for: camID)?.telemetry.recording.isConfirmedStopped == true {
@@ -927,10 +961,16 @@ public final class StageControllerStore {
         take.stoppedAtUTC = stopDate
         for idx in take.cameras.indices {
             let camID = take.cameras[idx].cameraID
+            let wasAlreadyStopped = take.cameras[idx].stoppedAtUTC != nil
             if let session = managedSession(for: camID) {
-                take.cameras[idx].timecodeAtStop = session.timecode
                 if let fw = session.telemetry.firmware {
                     take.cameras[idx].firmwareVersion = fw
+                }
+                if !wasAlreadyStopped || take.cameras[idx].timecodeAtStop == nil,
+                   let liveTC = session.timecode
+                {
+                    take.cameras[idx].timecodeAtStop = liveTC
+                    take.cameras[idx].timecodeAtStopCapturedAtUTC = stopDate
                 }
             }
             if confirmedStopIDs.contains(camID) || managedSession(for: camID)?.telemetry.recording.isConfirmedStopped == true {
@@ -943,6 +983,10 @@ public final class StageControllerStore {
         if let fix = freshOptInLocationSample(at: stopDate) {
             take.appendLocation(fix)
         }
+        if let drift = timecodeJam.evaluateTakeDrift(for: take, measuredAtUTC: stopDate) {
+            take.timecodeDrift = drift
+        }
+        timecodeJam.invalidatePreRollJam()
         activeTake = nil
         do {
             _ = try takeSidecars.save(take)
@@ -999,6 +1043,7 @@ public final class StageControllerStore {
                     activeTakeHasKnownRecordingStart = false
                     activeTakeParticipantTokens.removeAll()
                 }
+                let tcSampledAt = dateNow()
                 for session in allOrderedSessions where confirmedStartIDs.contains(session.cameraID) {
                     if existingTimerValid {
                         let expectedStops = stopCountsAtDispatch[session.cameraID] ?? session.confirmedStopCount
@@ -1018,6 +1063,7 @@ public final class StageControllerStore {
                         existing.cameras[idx].frameRate = session.telemetry.frameRate
                         existing.cameras[idx].mixedFrameRateOverride = session.camera.allowMixedFrameRateOverride
                         existing.cameras[idx].timecodeAtStart = session.timecode
+                        existing.cameras[idx].timecodeAtStartCapturedAtUTC = session.timecode != nil ? tcSampledAt : nil
                     } else {
                         existing.cameras.append(
                             TakeCameraRecord(
@@ -1029,6 +1075,7 @@ public final class StageControllerStore {
                                 frameRate: session.telemetry.frameRate,
                                 mixedFrameRateOverride: session.camera.allowMixedFrameRateOverride,
                                 timecodeAtStart: session.timecode,
+                                timecodeAtStartCapturedAtUTC: session.timecode != nil ? tcSampledAt : nil,
                                 startedAtUTC: anchoredStartUTC,
                                 confirmedStart: true
                             )
@@ -1059,9 +1106,11 @@ public final class StageControllerStore {
 
         let optIn = kit.preferences.locationTaggingEnabled
         let initialLocation = freshOptInLocationSample(at: anchoredStartUTC)
+        let tcSampledAt = dateNow()
         activeTakeGlobalOverrideAtStart = kit.preferences.allowMixedFrameRates
         activeTakeHasKnownRecordingStart = hasKnownRecordingStart
         activeTakeParticipantTokens.removeAll()
+        liveDirector.clearCueLog()
         let participatingSessions = allOrderedSessions.filter {
             confirmedStartIDs.contains($0.cameraID) || $0.telemetry.recording.isConfirmedRecording
         }
@@ -1086,6 +1135,7 @@ public final class StageControllerStore {
                     frameRate: session.telemetry.frameRate,
                     mixedFrameRateOverride: session.camera.allowMixedFrameRateOverride,
                     timecodeAtStart: session.timecode,
+                    timecodeAtStartCapturedAtUTC: session.timecode != nil ? tcSampledAt : nil,
                     startedAtUTC: anchoredStartUTC,
                     confirmedStart: confirmedStartIDs.contains(session.cameraID)
                 )
@@ -1111,7 +1161,8 @@ public final class StageControllerStore {
             cameras: cameraRecords,
             markers: [],
             frameRateAuditStatus: takeAudit.sidecarStatusTag,
-            mixedFrameRateOverrideActive: takeAudit.isOverrideActive
+            mixedFrameRateOverrideActive: takeAudit.isOverrideActive,
+            timecodeJam: timecodeJam.activePreRollJamRecord
         )
         activeTake = take
         _ = persistActiveTake()
@@ -1699,6 +1750,7 @@ public final class StageControllerStore {
     public func disconnectCamera(_ id: UUID) {
         sessions[id]?.disconnect()
         phoneSessions[id]?.disconnect()
+        timecodeJam.invalidatePreRollJam()
     }
 
     /// Removes a camera from the kit without stopping any active recording.
@@ -1758,6 +1810,8 @@ public final class StageControllerStore {
         if isWoodstockPreviewActive {
             refreshWoodstockPreviewPolicies()
         }
+        timecodeJam.invalidatePreRollJam()
+        liveDirector.handleCameraRemoved(id)
         lastError = nil
         return true
     }

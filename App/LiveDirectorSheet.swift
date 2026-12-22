@@ -1,0 +1,271 @@
+import OpenCineMulticam
+import StageCamKit
+import SwiftUI
+
+/// Standalone dark-auditorium sheet for Phase 3 pre-roll OpenCine `TimecodeJam` and the
+/// guardrailed `LiveDirectorService`. Never exposes any stop-recording control.
+struct LiveDirectorSheet: View {
+    let store: StageControllerStore
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var selectedMode: TimecodeJamMode = .freeRun
+    @State private var selectedStartIndex: Int = TimecodeJamStart.presets.count - 1
+    @State private var switchReason: String = "Stage cue"
+
+    private var jamService: TimecodeJamService { store.timecodeJam }
+    private var director: LiveDirectorService { store.liveDirector }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                timecodeJamSection
+                liveDirectorSection
+                if !director.loggedCues.isEmpty {
+                    cueLogSection
+                }
+            }
+            .navigationTitle("Timecode & Live Director")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+            .task {
+                selectedMode = jamService.mode
+                if let idx = TimecodeJamStart.presets.firstIndex(of: jamService.start) {
+                    selectedStartIndex = idx
+                }
+                await jamService.refreshReadiness()
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+
+    private var timecodeJamSection: some View {
+        Section {
+            Picker("Run Mode", selection: $selectedMode) {
+                ForEach(TimecodeJamMode.allCases, id: \.self) { mode in
+                    Text(mode.label).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            Picker("Start Origin", selection: $selectedStartIndex) {
+                ForEach(Array(TimecodeJamStart.presets.enumerated()), id: \.offset) { idx, preset in
+                    Text(preset.label).tag(idx)
+                }
+            }
+
+            if !jamService.lastReadiness.isEmpty {
+                ForEach(jamService.lastReadiness) { snapshot in
+                    HStack {
+                        Text(snapshot.camera.name)
+                            .font(.caption.weight(.medium))
+                        Spacer()
+                        Text(snapshot.detail ?? (snapshot.camera.readiness.reason ?? "Ready"))
+                            .font(.caption2)
+                            .foregroundStyle(snapshot.camera.readiness == .ready ? .green : .secondary)
+                    }
+                }
+            }
+
+            Button {
+                let chosenStart = TimecodeJamStart.presets[selectedStartIndex]
+                Task {
+                    jamService.mode = selectedMode
+                    jamService.start = chosenStart
+                    _ = await jamService.jamAllReady(mode: selectedMode, start: chosenStart)
+                }
+            } label: {
+                HStack {
+                    Spacer()
+                    Label(
+                        jamService.isJamming ? "Jamming Cameras…" : "Pre-Roll Timecode Jam",
+                        systemImage: "clock.arrow.2.circlepath"
+                    )
+                    .font(.headline)
+                    Spacer()
+                }
+                .padding(.vertical, 4)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(jamService.isJamming)
+
+            if let record = jamService.lastSidecarRecord {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(record.summary)
+                        .font(.subheadline.weight(.semibold))
+                    ForEach(record.cameras) { cam in
+                        HStack {
+                            Text(cam.nickname)
+                                .font(.caption.weight(.medium))
+                            Spacer()
+                            Text(cam.detail)
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(cam.status == .verified ? .green : .secondary)
+                        }
+                    }
+                }
+            }
+
+            if let drift = jamService.lastDriftSummary {
+                HStack {
+                    Label("Drift", systemImage: "waveform.path.ecg")
+                        .font(.caption.weight(.semibold))
+                    Spacer()
+                    Text(drift.summaryLine)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(drift.worstSeverity == .nominal ? .green : .orange)
+                }
+            }
+        } header: {
+            Text("Pre-Roll Timecode Jam (OpenCine)")
+        } footer: {
+            Text("Blocked automatically on recording, unknown-state, offline, or unverified cameras.")
+        }
+    }
+
+    private var liveDirectorSection: some View {
+        Section {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(director.isActive ? (director.isPaused ? "Paused" : "Active") : "Standby")
+                        .font(.headline)
+                        .foregroundStyle(director.isActive ? (director.isPaused ? .orange : .green) : .secondary)
+                    if let safety = director.safetyWideEndpoint {
+                        Text("Safety Wide Lock: \(safety.angleDisplayName)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("Designate a healthy wide safety angle before enabling.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                if director.isActive {
+                    Button(director.isPaused ? "Resume" : "Pause") {
+                        if director.isPaused {
+                            director.resume()
+                        } else {
+                            director.pause()
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    Button("Disable") {
+                        director.deactivate()
+                    }
+                    .buttonStyle(.bordered)
+                } else {
+                    Button("Enable") {
+                        _ = director.activate()
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            }
+
+            if !director.endpoints.isEmpty {
+                Picker(
+                    "Wide Safety Angle",
+                    selection: Binding<UUID?>(
+                        get: { director.safetyWideCameraID },
+                        set: { newID in
+                            _ = director.setSafetyWideCamera(newID)
+                        }
+                    )
+                ) {
+                    if !director.isActive {
+                        Text("Auto-select Wide").tag(Optional<UUID>.none)
+                    }
+                    ForEach(director.endpoints, id: \.cameraID) { endpoint in
+                        Text(endpoint.angleDisplayName).tag(Optional(endpoint.cameraID))
+                    }
+                }
+            }
+
+            if director.isActive {
+                Toggle(
+                    "Hold on Wide Safety Angle",
+                    isOn: Binding(
+                        get: { director.isSafetyLockEngaged },
+                        set: { engaged in
+                            _ = director.setSafetyLockEngaged(engaged)
+                        }
+                    )
+                )
+
+                TextField("Cue Reason", text: $switchReason)
+
+                ForEach(director.endpoints, id: \.cameraID) { endpoint in
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(endpoint.angleDisplayName)
+                                    .font(.subheadline.weight(.medium))
+                                if endpoint.cameraID == director.safetyWideCameraID {
+                                    Text("SAFETY")
+                                        .font(.caption2.weight(.bold))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.blue.opacity(0.25), in: Capsule())
+                                }
+                                if endpoint.cameraID == director.activeProgramCameraID {
+                                    Text("PGM")
+                                        .font(.caption2.weight(.bold))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.green.opacity(0.25), in: Capsule())
+                                }
+                            }
+                            Text(endpoint.linkStatus.isConnected ? "Connected · \(endpoint.linkHealth.rawValue)" : "Offline")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Cut") {
+                            Task {
+                                _ = await director.requestAngleSwitch(
+                                    to: endpoint.cameraID,
+                                    reason: switchReason
+                                )
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(director.isPaused || director.isSwitchInFlight)
+                    }
+                }
+            }
+
+            if let outcome = director.lastOutcome, let reason = outcome.blockReason {
+                Text(reason.summary)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+        } header: {
+            Text("Guardrailed Live Director")
+        } footer: {
+            Text("Structurally incapable of stopping recording. Keeps a locked wide safety angle and logs every cut to take.fcpxml.")
+        }
+    }
+
+    private var cueLogSection: some View {
+        Section("Logged Switching Cues (\(director.loggedCues.count))") {
+            ForEach(director.loggedCues.reversed()) { cue in
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack {
+                        Text(cue.fcpxmlMarkerValue)
+                            .font(.caption.weight(.semibold))
+                        Spacer()
+                        Text(String(format: "%.1fs", cue.elapsedSeconds))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    Text(cue.reason)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+}

@@ -20,6 +20,7 @@ struct ControllerView: View {
     @State private var showingWoodstockMosaic: Bool
     @State private var showingAddCameraSheet = false
     @State private var showingMediaOffloadSheet = false
+    @State private var showingLiveDirectorSheet = false
     @State private var showingAboutSheet = false
     @State private var editingCamera: KitCamera?
     @State private var inspectorSession: DJIStationSession?
@@ -185,60 +186,7 @@ struct ControllerView: View {
                     }
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
-                    Button {
-                        showingWoodstockMosaic = true
-                    } label: {
-                        Label("Woodstock", systemImage: "rectangle.split.2x2.fill")
-                    }
-                    .disabled(store.allOrderedSessions.isEmpty)
-                    .accessibilityLabel("Open pure-video Woodstock mosaic")
-
-                    Menu {
-                        ForEach(store.kit.presets) { preset in
-                            Button {
-                                Task { _ = await store.applyPresetToAllIdle(preset) }
-                            } label: {
-                                Text("\(preset.name) (\(preset.summary))")
-                            }
-                        }
-                    } label: {
-                        Label("Presets", systemImage: "slider.horizontal.3")
-                    }
-                    .disabled(store.allOrderedSessions.isEmpty || store.isGroupCommandInFlight)
-                    .accessibilityLabel("Apply pre-roll camera preset")
-
-                    Button {
-                        Task { _ = await store.applyAuditoriumStealthMode() }
-                    } label: {
-                        Label("Stealth", systemImage: "moon.fill")
-                    }
-                    .disabled(store.orderedSessions.isEmpty || store.isApplyingStealthMode || store.isGroupCommandInFlight)
-                    .accessibilityLabel("Apply Auditorium Stealth Mode to all idle DJI cameras")
-
-                    Button {
-                        showingMediaOffloadSheet = true
-                    } label: {
-                        Label("Clips", systemImage: "tray.and.arrow.down")
-                    }
-                    .disabled(store.orderedSessions.isEmpty)
-                    .accessibilityLabel("Wireless clip and proxy offload")
-
-                    Button {
-                        showingPreferencesSheet = true
-                    } label: {
-                        Label("Preferences", systemImage: "gearshape")
-                    }
-                    Button {
-                        showingAboutSheet = true
-                    } label: {
-                        Label("About StageCam", systemImage: "info.circle")
-                    }
-                    .accessibilityLabel("About StageCam")
-                    Button {
-                        showingAddCameraSheet = true
-                    } label: {
-                        Label("Add Camera", systemImage: "plus")
-                    }
+                    trailingToolbarButtons
                 }
             }
             .fullScreenCover(isPresented: $showingWoodstockMosaic) {
@@ -259,6 +207,9 @@ struct ControllerView: View {
             }
             .sheet(isPresented: $showingMediaOffloadSheet) {
                 MediaOffloadView(store: store)
+            }
+            .sheet(isPresented: $showingLiveDirectorSheet) {
+                LiveDirectorSheet(store: store)
             }
             .sheet(isPresented: $showingAddCameraSheet, onDismiss: { store.refreshLocalStationIP() }) {
                 AddCameraSheet(store: store)
@@ -315,6 +266,72 @@ struct ControllerView: View {
     private var stopAllDialogTitle: String {
         let count = store.pendingStopAllPlan?.targetCameraIDs.count ?? 0
         return "Stop recording on \(count) camera\(count == 1 ? "" : "s")?"
+    }
+
+    @ViewBuilder
+    private var trailingToolbarButtons: some View {
+        Button {
+            showingWoodstockMosaic = true
+        } label: {
+            Label("Woodstock", systemImage: "rectangle.split.2x2.fill")
+        }
+        .disabled(store.allOrderedSessions.isEmpty)
+        .accessibilityLabel("Open pure-video Woodstock mosaic")
+
+        Menu {
+            ForEach(store.kit.presets) { preset in
+                Button {
+                    Task { _ = await store.applyPresetToAllIdle(preset) }
+                } label: {
+                    Text("\(preset.name) (\(preset.summary))")
+                }
+            }
+        } label: {
+            Label("Presets", systemImage: "slider.horizontal.3")
+        }
+        .disabled(store.allOrderedSessions.isEmpty || store.isGroupCommandInFlight)
+        .accessibilityLabel("Apply pre-roll camera preset")
+
+        Button {
+            Task { _ = await store.applyAuditoriumStealthMode() }
+        } label: {
+            Label("Stealth", systemImage: "moon.fill")
+        }
+        .disabled(store.orderedSessions.isEmpty || store.isApplyingStealthMode || store.isGroupCommandInFlight)
+        .accessibilityLabel("Apply Auditorium Stealth Mode to all idle DJI cameras")
+
+        Button {
+            showingLiveDirectorSheet = true
+        } label: {
+            Label("Director", systemImage: "clock.arrow.2.circlepath")
+        }
+        .disabled(store.orderedSessions.isEmpty)
+        .accessibilityLabel("Open Pre-Roll Timecode Jam and Live Director")
+
+        Button {
+            showingMediaOffloadSheet = true
+        } label: {
+            Label("Clips", systemImage: "tray.and.arrow.down")
+        }
+        .disabled(store.orderedSessions.isEmpty)
+        .accessibilityLabel("Wireless clip and proxy offload")
+
+        Button {
+            showingPreferencesSheet = true
+        } label: {
+            Label("Preferences", systemImage: "gearshape")
+        }
+        Button {
+            showingAboutSheet = true
+        } label: {
+            Label("About StageCam", systemImage: "info.circle")
+        }
+        .accessibilityLabel("About StageCam")
+        Button {
+            showingAddCameraSheet = true
+        } label: {
+            Label("Add Camera", systemImage: "plus")
+        }
     }
 
     private var stopAllDialogMessage: String {
