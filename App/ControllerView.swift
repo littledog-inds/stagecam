@@ -1951,6 +1951,7 @@ private struct CameraBrandBadge: View {
         case nanoPill
         case spherical360
         case phone
+        case audioRecorder
     }
 
     private var formFactor: FormFactor {
@@ -1966,6 +1967,8 @@ private struct CameraBrandBadge: View {
             return .pocketGimbal
         case .iPhoneCamera:
             return .phone
+        case .zoomBTA1:
+            return .audioRecorder
         }
     }
 
@@ -1977,6 +1980,8 @@ private struct CameraBrandBadge: View {
             ("360", .yellow)
         case .iPhoneCamera:
             ("iOS", .mint)
+        case .zoomBTA1:
+            ("ZOOM", .orange)
         }
         return VStack(spacing: 2) {
             CameraFormFactorGlyph(formFactor: formFactor)
@@ -2048,6 +2053,9 @@ private struct CameraBrandBadge: View {
                 }
             case .phone:
                 Image(systemName: "iphone")
+                    .font(.caption.weight(.semibold))
+            case .audioRecorder:
+                Image(systemName: "mic.fill")
                     .font(.caption.weight(.semibold))
             }
         }
