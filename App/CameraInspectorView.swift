@@ -15,6 +15,8 @@ struct CameraInspectorView: View {
     private var controls: DJICameraControls { session.controls }
     private var capabilities: DJICameraControlCapabilities { session.controlCapabilities }
     private var state: DJICameraControlState { session.controlState }
+    private var stealthCapability: DJIStealthCapability { session.stealthCapability }
+    private var stealthState: DJIStealthState { session.stealthState }
     private var isConnected: Bool { session.linkStatus.isConnected }
     private var isRecording: Bool { session.telemetry.recording.isConfirmedRecording }
     private var isStopped: Bool { session.telemetry.recording.isConfirmedStopped }
@@ -45,6 +47,7 @@ struct CameraInspectorView: View {
                     if capabilities.supportsGimbal {
                         gimbalSection
                     }
+                    auditoriumStealthSection
                 }
             }
             .navigationTitle(session.camera.nickname)
@@ -798,6 +801,148 @@ struct CameraInspectorView: View {
         .accessibilityLabel(direction.label)
     }
 
+    // MARK: - Section 4: Auditorium Stealth (LEDs & Sounds)
+
+    @ViewBuilder
+    private var auditoriumStealthSection: some View {
+        Section {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("DUML Verification")
+                        .font(.subheadline)
+                    Text(stealthCapability.statusExplanation)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 6)
+                stealthVerificationBadge
+            }
+
+            stealthTallyLEDRow
+            stealthBeepVolumeRow
+
+            if stealthCapability.supportsAuditoriumStealth {
+                stealthOneTapRow
+            } else {
+                noticeRow(
+                    stealthCapability.onboardGuidance,
+                    icon: "hand.tap",
+                    tint: .secondary
+                )
+            }
+        } header: {
+            Text("Auditorium Stealth (LEDs & Sounds)")
+        } footer: {
+            Text("Strictly pre-roll only (requires confirmed STOPPED). StageCam never sends unverified DUML bytes and only confirms stealth state after a positive camera ACK.")
+        }
+    }
+
+    @ViewBuilder
+    private var stealthVerificationBadge: some View {
+        let tint: Color = switch stealthCapability.overallStatus {
+        case .verified: .green
+        case .unverifiedDUML: .orange
+        case .unsupported: .secondary
+        }
+        Text(stealthCapability.statusBadgeText)
+            .font(.caption2.weight(.bold))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(tint.opacity(0.22), in: Capsule())
+            .foregroundStyle(tint)
+    }
+
+    @ViewBuilder
+    private var stealthTallyLEDRow: some View {
+        let enabled = stealthCapability.supportsTallyLED && canPreRoll
+        let detail = stealthCapability.supportsTallyLED
+            ? (stealthState.tallyLED?.label ?? "—")
+            : stealthCapability.tallyLEDStatus.badgeLabel
+        VStack(alignment: .leading, spacing: 6) {
+            rowHeader("Tally / Status LEDs", preRollLocked: true, detail: detail)
+            HStack(spacing: 8) {
+                ForEach(DJITallyLEDState.allCases, id: \.rawValue) { ledState in
+                    choiceButton(
+                        ledState.label,
+                        selected: stealthState.tallyLED == ledState,
+                        disabled: !enabled
+                    ) {
+                        runStealth("Tally LED \(ledState.label)") {
+                            await session.setTallyLED(ledState)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var stealthBeepVolumeRow: some View {
+        let enabled = stealthCapability.supportsBeepVolume && canPreRoll
+        let detail = stealthCapability.supportsBeepVolume
+            ? (stealthState.beepVolume?.label ?? "—")
+            : stealthCapability.beepVolumeStatus.badgeLabel
+        let choices = stealthCapability.supportsBeepVolume
+            ? stealthCapability.offeredBeepVolumes
+            : [.muted, .high]
+        VStack(alignment: .leading, spacing: 6) {
+            rowHeader("System Beeps / Sounds", preRollLocked: true, detail: detail)
+            HStack(spacing: 6) {
+                ForEach(choices, id: \.rawValue) { volume in
+                    choiceButton(
+                        volume.label,
+                        selected: stealthState.beepVolume == volume,
+                        disabled: !enabled
+                    ) {
+                        runStealth("Beep \(volume.label)") {
+                            await session.setBeepVolume(volume)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var stealthOneTapRow: some View {
+        let hasLED = stealthCapability.wireProfile.setCommand(for: .tallyLED(.off)) != nil
+        let hasBeep = stealthCapability.wireProfile.setCommand(for: .beepVolume(.muted)) != nil
+        let fullConfirmed = stealthState.isAuditoriumStealthConfirmed(for: stealthCapability)
+        let title: String = {
+            if fullConfirmed {
+                return "Auditorium Stealth Confirmed"
+            }
+            switch (hasLED, hasBeep) {
+            case (true, true):
+                return "Apply Stealth (LEDs Off + Mute)"
+            case (true, false):
+                return stealthState.tallyLED == .off
+                    ? "Tally LEDs Off (Beeps Unverified)"
+                    : "Turn Tally LEDs Off"
+            case (false, true):
+                return stealthState.beepVolume == .muted
+                    ? "Beeps Muted (LEDs Unverified)"
+                    : "Mute System Beeps"
+            case (false, false):
+                return "Auditorium Stealth"
+            }
+        }()
+        Button {
+            runCameraStealthPreset()
+        } label: {
+            Label(
+                title,
+                systemImage: fullConfirmed ? "moon.stars.fill" : "moon.fill"
+            )
+            .font(.subheadline.weight(.semibold))
+            .frame(maxWidth: .infinity, minHeight: 38)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(fullConfirmed ? Color.green.opacity(0.75) : Color.indigo.opacity(0.85))
+        .disabled(!canPreRoll)
+        .accessibilityLabel("Apply Auditorium Stealth Mode to \(session.camera.nickname)")
+    }
+
     // MARK: - Helpers
 
     private func rowTitle(_ title: String, preRollLocked: Bool) -> some View {
@@ -864,6 +1009,33 @@ struct CameraInspectorView: View {
                 lastActionNote = nil
             }
             onComplete?(outcome)
+        }
+    }
+
+    private func runStealth(
+        _ label: String,
+        operation: @escaping () async -> DJIStealthOutcome
+    ) {
+        Task {
+            let outcome = await operation()
+            if outcome.isSuccess {
+                lastActionNote = label
+            } else {
+                lastActionNote = nil
+            }
+        }
+    }
+
+    private func runCameraStealthPreset() {
+        Task {
+            let result = await session.applyAuditoriumStealthMode()
+            if result.status.isFullSuccess {
+                lastActionNote = "Auditorium Stealth (\(result.status.shortDescription))"
+            } else {
+                // `applyAuditoriumStealthMode()` records partial/unverified/failure explanations
+                // into `session.controlError`, which takes precedence in the status header.
+                lastActionNote = nil
+            }
         }
     }
 }

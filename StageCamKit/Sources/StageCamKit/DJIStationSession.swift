@@ -86,6 +86,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     public private(set) var lastAppliedPresetName: String?
     /// Isolated camera-control snapshot for `CameraInspectorView` (never observed by main tiles).
     public private(set) var controlState = DJICameraControlState()
+    /// Isolated ACK-verified stealth state (tally LED & system beep mute) for `CameraInspectorView`.
+    public private(set) var stealthState = DJIStealthState()
     /// Inspector-scoped control error message, cleared on successful control writes or disconnect.
     public private(set) var controlError: String?
     public let liveVideo = LiveVideoStreamController()
@@ -112,6 +114,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     @ObservationIgnored private let sleep: @Sendable (Duration) async throws -> Void
     @ObservationIgnored private let logStore: SessionLogStore?
     @ObservationIgnored private let opticalLensProfileOverride: OpticalLensProfile?
+    @ObservationIgnored private let stealthWireProfileOverride: DJIStealthWireProfile?
 
     @ObservationIgnored private var datalink: (any DJIDatalinkHandle)?
     @ObservationIgnored private var controlPort: PortBridge!
@@ -181,6 +184,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     private struct PendingSettingReply {
         let reply: CameraReply
         let payload: [UInt8]
+        let frame: Duml.Frame
     }
 
     private struct PendingMediaReplyKey: Hashable {
@@ -197,6 +201,14 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     /// Model-gated DJI control capabilities derived from OpenCine's `CameraCaptureProfile`.
     public var controlCapabilities: DJICameraControlCapabilities {
         DJICameraControlCapabilities.make(for: resolvedModel)
+    }
+
+    /// Model-gated Auditorium Stealth capabilities derived strictly from verified DUML wire bindings.
+    public var stealthCapability: DJIStealthCapability {
+        DJIStealthCapability.make(
+            for: resolvedModel,
+            verifiedProfileOverride: stealthWireProfileOverride
+        )
     }
 
     /// Connected station LAN IPv4 host when `linkStatus` is `.connected`, otherwise `nil`.
@@ -348,7 +360,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         // Swift 6.2 cross-module async context size mismatch (swiftlang/swift#92017).
         sleep: @escaping @Sendable (Duration) async throws -> Void = hostSleep(for:),
         logStore: SessionLogStore? = SessionLogStore.shared,
-        opticalLensProfileOverride: OpticalLensProfile? = nil
+        opticalLensProfileOverride: OpticalLensProfile? = nil,
+        stealthWireProfileOverride: DJIStealthWireProfile? = nil
     ) {
         self.cameraID = camera.id
         self.camera = camera
@@ -364,6 +377,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         self.sleep = sleep
         self.logStore = logStore
         self.opticalLensProfileOverride = opticalLensProfileOverride
+        self.stealthWireProfileOverride = stealthWireProfileOverride
 
         let bridge = PortBridge(session: self)
         self.controlPort = bridge
@@ -1605,6 +1619,329 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         try await sleep(duration)
     }
 
+    // MARK: - Auditorium Stealth Mode (Tally LED & System Beep Mute — pre-roll only)
+
+    /// Sets camera-body Tally LED state (`Off` / `On`) over verified DJI DUML bytes.
+    /// Strictly pre-roll only (`telemetry.recording == .stopped`); never emits unverified bytes.
+    @discardableResult
+    public func setTallyLED(_ state: DJITallyLEDState) async -> DJIStealthOutcome {
+        await applyStealthSetting(.tallyLED(state))
+    }
+
+    /// Sets camera-body system beep / prompt volume over verified DJI DUML bytes.
+    /// Strictly pre-roll only (`telemetry.recording == .stopped`); never emits unverified bytes.
+    @discardableResult
+    public func setBeepVolume(_ state: DJIBeepVolumeState) async -> DJIStealthOutcome {
+        await applyStealthSetting(.beepVolume(state))
+    }
+
+    /// Applies one stealth setting with strict capability gating, pre-roll safety, command
+    /// serialization, and positive `0x00` ACK verification before confirming `stealthState`.
+    @discardableResult
+    public func applyStealthSetting(_ setting: DJIStealthSetting) async -> DJIStealthOutcome {
+        let capability = stealthCapability
+        guard capability.isSupportedBody,
+              let command = capability.wireProfile.setCommand(for: setting)
+        else {
+            let reason = capability.statusExplanation
+            recordControlError(reason)
+            return .unsupported(reason)
+        }
+        if let blocked = checkStealthPreconditions() {
+            recordControlError(blocked.userMessage)
+            return blocked
+        }
+
+        let startGen = generation
+        beginControlExecution(holdsRecordingLock: true)
+        defer { endControlExecution(holdsRecordingLock: true) }
+
+        return await executeVerifiedStealthCommand(
+            setting: setting,
+            command: command,
+            expectedGeneration: startGen
+        )
+    }
+
+    /// Applies Auditorium Stealth Mode (Tally LED Off + System Beeps Muted) to this camera if
+    /// connected, idle, confirmed stopped, and backed by verified DUML wire bytes.
+    /// Never stops recording, never interferes with active capture, and reports partial/unsupported
+    /// outcomes honestly.
+    @discardableResult
+    public func applyAuditoriumStealthMode() async -> DJIStealthCameraResult {
+        let capability = stealthCapability
+        guard capability.isSupportedBody, capability.supportsAuditoriumStealth else {
+            return DJIStealthCameraResult(
+                cameraID: cameraID,
+                nickname: camera.nickname,
+                modelName: camera.modelName,
+                status: .unsupported(capability.statusExplanation)
+            )
+        }
+
+        if let blocked = checkStealthPreconditions() {
+            let status: DJIStealthCameraResult.Status
+            switch blocked {
+            case .skippedRecording:
+                status = .skippedRecording
+            case .skippedRecordingStateUnknown:
+                status = .skippedRecordingStateUnknown
+            case .skippedDisconnected:
+                status = .skippedDisconnected
+            case .skippedBusy:
+                status = .skippedBusy
+            default:
+                status = .failed(blocked.userMessage ?? "Unavailable")
+            }
+            return DJIStealthCameraResult(
+                cameraID: cameraID,
+                nickname: camera.nickname,
+                modelName: camera.modelName,
+                status: status
+            )
+        }
+
+        var targets: [(setting: DJIStealthSetting, command: DJIStealthWireCommand)] = []
+        if let ledCmd = capability.wireProfile.setCommand(for: .tallyLED(.off)) {
+            targets.append((.tallyLED(.off), ledCmd))
+        }
+        if let beepCmd = capability.wireProfile.setCommand(for: .beepVolume(.muted)) {
+            targets.append((.beepVolume(.muted), beepCmd))
+        }
+        guard !targets.isEmpty else {
+            return DJIStealthCameraResult(
+                cameraID: cameraID,
+                nickname: camera.nickname,
+                modelName: camera.modelName,
+                status: .unsupported(capability.statusExplanation)
+            )
+        }
+
+        let startGen = generation
+        beginControlExecution(holdsRecordingLock: true)
+        defer { endControlExecution(holdsRecordingLock: true) }
+
+        var applied: [DJIStealthSetting] = []
+        var unsupportedReasons: [String] = []
+        var failureReason: String?
+
+        for (index, item) in targets.enumerated() {
+            if index > 0 {
+                // Re-verify link generation and pre-roll stopped state before the second write
+                // in case the operator pressed the physical REC button between packets.
+                guard generation == startGen, hasHealthyDatalinkForControls else {
+                    failureReason = "Connection changed during Auditorium Stealth."
+                    break
+                }
+                guard telemetry.recording.isConfirmedStopped else {
+                    failureReason = telemetry.recording.isConfirmedRecording
+                        ? "Recording started before all stealth settings completed."
+                        : "Recording state became unknown before all stealth settings completed."
+                    break
+                }
+            }
+
+            let outcome = await executeVerifiedStealthCommand(
+                setting: item.setting,
+                command: item.command,
+                expectedGeneration: startGen
+            )
+            switch outcome {
+            case .confirmed(let confirmedSetting):
+                applied.append(confirmedSetting)
+            case .unsupported(let reason):
+                unsupportedReasons.append(reason)
+            default:
+                failureReason = outcome.userMessage ?? "Command failed."
+            }
+            if failureReason != nil {
+                break
+            }
+        }
+
+        let status: DJIStealthCameraResult.Status
+        let ledConfirmed = applied.contains(.tallyLED(.off))
+        let beepConfirmed = applied.contains(.beepVolume(.muted))
+        let sameGeneration = (generation == startGen)
+        if applied.count == targets.count {
+            if ledConfirmed && beepConfirmed {
+                status = .applied(tallyLEDConfirmed: true, beepMutedConfirmed: true)
+                if sameGeneration { clearControlError() }
+            } else {
+                // Single-setting profile: report explicitly which half remains unverified.
+                let unverifiedHalf = ledConfirmed ? "system beep mute" : "tally LED"
+                let note = "Applied \(applied.map(\.label).joined(separator: ", ")); \(unverifiedHalf) is unverified on \(camera.modelName)."
+                status = .applied(tallyLEDConfirmed: ledConfirmed, beepMutedConfirmed: beepConfirmed)
+                if sameGeneration { recordControlError(note) }
+            }
+        } else if !applied.isEmpty {
+            let reason = failureReason ?? unsupportedReasons.first ?? "Incomplete"
+            let done = applied.map(\.label).joined(separator: ", ")
+            status = .partial(applied: applied, failedReason: reason)
+            if sameGeneration { recordControlError("Partial stealth (\(done)); \(reason)") }
+        } else if !unsupportedReasons.isEmpty && failureReason == nil {
+            let reason = unsupportedReasons.joined(separator: " ")
+            status = .unsupported(reason)
+            if sameGeneration { recordControlError(reason) }
+        } else {
+            let reason = failureReason ?? "Stealth command failed."
+            status = .failed(reason)
+            if sameGeneration { recordControlError(reason) }
+        }
+
+        return DJIStealthCameraResult(
+            cameraID: cameraID,
+            nickname: camera.nickname,
+            modelName: camera.modelName,
+            status: status
+        )
+    }
+
+    private func checkStealthPreconditions() -> DJIStealthOutcome? {
+        guard linkStatus.isConnected, hasHealthyDatalinkForControls else {
+            return .skippedDisconnected("\(camera.nickname) is not connected.")
+        }
+        guard !isCommandInFlight, !isControlCommandInFlight, !isTestingCapabilities else {
+            return .skippedBusy("\(camera.nickname) is busy with another command.")
+        }
+        switch telemetry.recording {
+        case .stopped:
+            return nil
+        case .recording:
+            return .skippedRecording("Stop \(camera.nickname) before changing tally LED or beep settings.")
+        case .unknown:
+            return .skippedRecordingStateUnknown("\(camera.nickname) recording state is unknown; wait for camera status before changing stealth settings.")
+        }
+    }
+
+    private func executeVerifiedStealthCommand(
+        setting: DJIStealthSetting,
+        command: DJIStealthWireCommand,
+        expectedGeneration startGen: Int
+    ) async -> DJIStealthOutcome {
+        guard let frame = command.makeSetFrame() else {
+            let msg = "Malformed stealth wire specification for \(setting.label)."
+            recordControlError(msg)
+            return .notSent(msg)
+        }
+        let startedAt = now()
+        guard generation == startGen,
+              let seq = datalink?.send(frame)
+        else {
+            let msg = "Unable to send \(setting.commandName) to \(camera.nickname)."
+            if generation == startGen { recordControlError(msg) }
+            appendLog(command: setting.commandName, stage: "notSent", startedAt: startedAt, detail: setting.detail)
+            return .notSent(msg)
+        }
+
+        let key = PendingSettingKey(cmdSet: frame.cmdSet, cmdId: frame.cmdId, seq: seq)
+        awaitingSettingKeys.insert(key)
+        defer {
+            awaitingSettingKeys.remove(key)
+            receivedSettingReplies.removeValue(forKey: key)
+        }
+
+        let deadline = now() + timing.controlReplyTimeout
+        var matchedReplyFrame: Duml.Frame?
+
+        while !Task.isCancelled {
+            guard generation == startGen, datalink != nil else {
+                appendLog(command: setting.commandName, stage: "notSent", startedAt: startedAt, detail: "connection changed")
+                return .notSent("Connection changed before \(setting.label) completed.")
+            }
+            if let entry = receivedSettingReplies.removeValue(forKey: key) {
+                matchedReplyFrame = entry.frame
+                break
+            }
+            if now() >= deadline {
+                clearConfirmedStealthField(for: setting)
+                appendLog(command: setting.commandName, stage: "timedOut", startedAt: startedAt, detail: setting.detail)
+                if generation == startGen {
+                    recordControlError(DJIStealthOutcome.timedOut.userMessage)
+                }
+                return .timedOut
+            }
+            do {
+                try await Task.sleep(for: .milliseconds(10))
+            } catch {
+                clearConfirmedStealthField(for: setting)
+                appendLog(command: setting.commandName, stage: "timedOut", startedAt: startedAt, detail: "cancelled")
+                return .timedOut
+            }
+        }
+
+        guard let replyFrame = matchedReplyFrame else {
+            clearConfirmedStealthField(for: setting)
+            appendLog(command: setting.commandName, stage: "timedOut", startedAt: startedAt, detail: setting.detail)
+            if generation == startGen {
+                recordControlError(DJIStealthOutcome.timedOut.userMessage)
+            }
+            return .timedOut
+        }
+        guard generation == startGen else {
+            return .notSent("Connection changed before \(setting.label) completed.")
+        }
+
+        let decoded = DJIStealthWireCodec.decodeAckReply(
+            replyFrame,
+            expectedCommand: command,
+            expectedSeq: seq
+        )
+        switch decoded {
+        case .accepted:
+            var next = stealthState
+            switch setting {
+            case .tallyLED(let state): next.tallyLED = state
+            case .beepVolume(let state): next.beepVolume = state
+            }
+            if next != stealthState {
+                stealthState = next
+            }
+            clearControlError()
+            appendLog(command: setting.commandName, stage: "confirmed", startedAt: startedAt, detail: setting.detail)
+            return .confirmed(setting)
+        case .unsupportedByFirmware:
+            clearConfirmedStealthField(for: setting)
+            let msg = "\(camera.nickname) firmware does not support remote \(setting.label.lowercased()) (0xE0)."
+            recordControlError(msg)
+            appendLog(command: setting.commandName, stage: "unsupported", startedAt: startedAt, detail: "\(setting.detail): 0xE0")
+            return .unsupported(msg)
+        case .rejected(let code, let reason):
+            let msg = "\(camera.nickname) refused \(setting.label) (\(reason))."
+            recordControlError(msg)
+            appendLog(
+                command: setting.commandName,
+                stage: "refused",
+                startedAt: startedAt,
+                detail: String(format: "%@: 0x%02X (%@)", setting.detail, code, reason)
+            )
+            return .refused(msg)
+        case .malformed(let reason):
+            clearConfirmedStealthField(for: setting)
+            let msg = "\(camera.nickname) returned a malformed ACK for \(setting.label): \(reason)"
+            recordControlError(msg)
+            appendLog(command: setting.commandName, stage: "malformedReply", startedAt: startedAt, detail: reason)
+            return .malformedReply(msg)
+        case .unmatched:
+            clearConfirmedStealthField(for: setting)
+            let msg = "\(camera.nickname) returned an unmatched reply for \(setting.label)."
+            recordControlError(msg)
+            appendLog(command: setting.commandName, stage: "malformedReply", startedAt: startedAt, detail: "unmatched")
+            return .malformedReply(msg)
+        }
+    }
+
+    private func clearConfirmedStealthField(for setting: DJIStealthSetting) {
+        var next = stealthState
+        switch setting {
+        case .tallyLED: next.tallyLED = nil
+        case .beepVolume: next.beepVolume = nil
+        }
+        if next != stealthState {
+            stealthState = next
+        }
+    }
+
     private func sendSettingAndAwaitReply(
         _ frame: Duml.Frame,
         expectedGeneration: Int,
@@ -2052,6 +2389,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         if controlState != resetControlState {
             controlState = resetControlState
         }
+        if stealthState != DJIStealthState() {
+            stealthState = DJIStealthState()
+        }
         if controlError != nil {
             controlError = nil
         }
@@ -2326,7 +2666,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                 matchedPendingControlReply = true
                 receivedSettingReplies[settingKey] = PendingSettingReply(
                     reply: CameraReply.parse(frame.payload),
-                    payload: frame.payload
+                    payload: frame.payload,
+                    frame: frame
                 )
             }
         }
