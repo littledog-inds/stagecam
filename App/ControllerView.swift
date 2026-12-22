@@ -875,45 +875,7 @@ private struct WoodstockPhoneCameraTile: View {
                 }
             }
 
-            VStack(spacing: 7) {
-                phoneRecordingBanner
-                phoneWifiRow
-                phoneTelemetryRow
-                if session.linkStatus.isConnected {
-                    phoneInlinePreviewSection
-                }
-                if session.linkStatus.isConnected && session.availableLenses.count > 1 && isStopped {
-                    HStack(spacing: 6) {
-                        ForEach(session.availableLenses) { descriptor in
-                            let selected = session.activeLens == descriptor.lens
-                            Button(descriptor.displayLabel) {
-                                Task { _ = await session.selectLens(descriptor.lens) }
-                            }
-                            .font(.caption2.weight(.bold).monospacedDigit())
-                            .buttonStyle(.borderedProminent)
-                            .tint(selected ? .mint.opacity(0.65) : Color(white: 0.18))
-                            .controlSize(.mini)
-                            .disabled(isBusy)
-                        }
-                        Spacer(minLength: 0)
-                        if let frag = session.movieFragmentIntervalSeconds {
-                            Text("\(Int(frag))s frag")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-            }
-            .padding(10)
-            .frame(maxWidth: .infinity, minHeight: 112)
-            .background(
-                isRecording ? Color.red.opacity(0.12) : Color.black.opacity(0.75),
-                in: RoundedRectangle(cornerRadius: 10)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 10)
-                    .strokeBorder(isRecording ? Color.red.opacity(0.65) : Color.white.opacity(0.08), lineWidth: 1)
-            )
+            phoneTelemetryBox
 
             if let message = session.commandStatusMessage ?? session.lastError {
                 Text(message)
@@ -977,6 +939,54 @@ private struct WoodstockPhoneCameraTile: View {
         }
         .sheet(isPresented: $showingSinglePreviewSheet) {
             PhoneSinglePreviewSheet(session: session)
+        }
+    }
+
+    @ViewBuilder
+    private var phoneTelemetryBox: some View {
+        VStack(spacing: 7) {
+            phoneRecordingBanner
+            phoneWifiRow
+            phoneTelemetryRow
+            if session.linkStatus.isConnected {
+                phoneInlinePreviewSection
+            }
+            if session.linkStatus.isConnected && session.availableLenses.count > 1 && isStopped {
+                phoneLensRow
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, minHeight: 112)
+        .background(
+            isRecording ? Color.red.opacity(0.12) : Color.black.opacity(0.75),
+            in: RoundedRectangle(cornerRadius: 10)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(isRecording ? Color.red.opacity(0.65) : Color.white.opacity(0.08), lineWidth: 1)
+        )
+    }
+
+    @ViewBuilder
+    private var phoneLensRow: some View {
+        HStack(spacing: 6) {
+            ForEach(session.availableLenses) { descriptor in
+                let selected = session.activeLens == descriptor.lens
+                Button(descriptor.displayLabel) {
+                    Task { _ = await session.selectLens(descriptor.lens) }
+                }
+                .font(.caption2.weight(.bold).monospacedDigit())
+                .buttonStyle(.borderedProminent)
+                .tint(selected ? .mint.opacity(0.65) : Color(white: 0.18))
+                .controlSize(.mini)
+                .disabled(isBusy)
+            }
+            Spacer(minLength: 0)
+            if let frag = session.movieFragmentIntervalSeconds {
+                Text("\(Int(frag))s frag")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 
