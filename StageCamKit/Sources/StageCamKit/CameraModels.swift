@@ -183,6 +183,9 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
     /// Explicit intentional override allowing mixed frame rates across connected cameras without
     /// amber mismatch warnings (default `false`). Recorded in `show-take.json` for Phase 2a sync.
     public var allowMixedFrameRates: Bool
+    /// Optional low-luminance corner REC runtime indicator shown in Woodstock mode when the HUD
+    /// auto-hides (default `false` so pure video stays chrome-free until enabled).
+    public var woodstockCornerRecTimerEnabled: Bool
 
     public init(
         lowBatteryWarningPercent: Int = 25,
@@ -192,7 +195,8 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
         woodstockAsymmetricLayout: Bool = true,
         showTitle: String = "",
         locationTaggingEnabled: Bool = false,
-        allowMixedFrameRates: Bool = false
+        allowMixedFrameRates: Bool = false,
+        woodstockCornerRecTimerEnabled: Bool = false
     ) {
         self.lowBatteryWarningPercent = lowBatteryWarningPercent
         self.lowBatteryCriticalPercent = lowBatteryCriticalPercent
@@ -202,6 +206,7 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
         self.showTitle = showTitle
         self.locationTaggingEnabled = locationTaggingEnabled
         self.allowMixedFrameRates = allowMixedFrameRates
+        self.woodstockCornerRecTimerEnabled = woodstockCornerRecTimerEnabled
         self.normalize()
     }
 
@@ -227,6 +232,7 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
         case showTitle
         case locationTaggingEnabled
         case allowMixedFrameRates
+        case woodstockCornerRecTimerEnabled
     }
 
     public init(from decoder: any Decoder) throws {
@@ -239,6 +245,7 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
         let title = try c.decodeIfPresent(String.self, forKey: .showTitle) ?? ""
         let locTagging = try c.decodeIfPresent(Bool.self, forKey: .locationTaggingEnabled) ?? false
         let mixedFPS = try c.decodeIfPresent(Bool.self, forKey: .allowMixedFrameRates) ?? false
+        let cornerRecTimer = try c.decodeIfPresent(Bool.self, forKey: .woodstockCornerRecTimerEnabled) ?? false
         self.init(
             lowBatteryWarningPercent: warn,
             lowBatteryCriticalPercent: crit,
@@ -247,7 +254,8 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
             woodstockAsymmetricLayout: asymmetric,
             showTitle: title,
             locationTaggingEnabled: locTagging,
-            allowMixedFrameRates: mixedFPS
+            allowMixedFrameRates: mixedFPS,
+            woodstockCornerRecTimerEnabled: cornerRecTimer
         )
     }
 }
@@ -638,17 +646,22 @@ public struct ShowKit: Codable, Equatable, Hashable, Sendable {
     public var cameras: [KitCamera]
     public var preferences: ControllerPreferences
     public var presets: [CameraPreset]
+    /// Saved pane order for Woodstock full-screen mosaic (index 0 is the 62% hero top-left box).
+    /// Empty or missing in legacy `show-kit.json` files defaults to `cameras` order.
+    public var woodstockPaneOrder: [UUID]
 
     public init(
         showNetworkSSID: String = "",
         cameras: [KitCamera] = [],
         preferences: ControllerPreferences = ControllerPreferences(),
-        presets: [CameraPreset] = CameraPreset.defaults
+        presets: [CameraPreset] = CameraPreset.defaults,
+        woodstockPaneOrder: [UUID] = []
     ) {
         self.showNetworkSSID = showNetworkSSID
         self.cameras = cameras
         self.preferences = preferences.normalized()
         self.presets = presets.isEmpty ? CameraPreset.defaults : presets
+        self.woodstockPaneOrder = woodstockPaneOrder
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -656,6 +669,7 @@ public struct ShowKit: Codable, Equatable, Hashable, Sendable {
         case cameras
         case preferences
         case presets
+        case woodstockPaneOrder
     }
 
     public init(from decoder: any Decoder) throws {
@@ -665,6 +679,7 @@ public struct ShowKit: Codable, Equatable, Hashable, Sendable {
         self.preferences = (try c.decodeIfPresent(ControllerPreferences.self, forKey: .preferences) ?? ControllerPreferences()).normalized()
         let decodedPresets = try c.decodeIfPresent([CameraPreset].self, forKey: .presets) ?? CameraPreset.defaults
         self.presets = decodedPresets.isEmpty ? CameraPreset.defaults : decodedPresets
+        self.woodstockPaneOrder = try c.decodeIfPresent([UUID].self, forKey: .woodstockPaneOrder) ?? []
     }
 }
 

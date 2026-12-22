@@ -5,7 +5,14 @@ import UIKit
 
 /// Pure full-screen Woodstock cinema split-screen mosaic.
 /// Shows all live camera video feeds edge-to-edge in asymmetric boxes separated only by thin
-/// black gutters, with zero permanent control chrome. Tap anywhere to toggle a temporary HUD.
+/// black gutters, with zero permanent control chrome:
+/// - Single-tap toggles the auto-hiding HUD (or dismisses an open inline zoom pill).
+/// - Double-tap any pane expands it to full-screen solo view; double-tap again returns to mosaic.
+/// - Pinch or long-press on zoom-capable panes (gated by `DJICaptureCapabilityProfile`) adjusts
+///   live zoom inline without opening a half-screen modal sheet.
+/// - Drag any pane onto another pane to swap positions (including promoting to the 62% hero box),
+///   persisted in `ShowKit.woodstockPaneOrder`.
+/// - Optional low-luminance corner REC runtime indicator remains glanceable when the HUD hides.
 struct WoodstockMosaicView: View {
     let store: StageControllerStore
     var demoMode: Bool = false
@@ -14,14 +21,68 @@ struct WoodstockMosaicView: View {
     @State private var hudVisible = false
     @State private var showSubtleLabels = false
     @State private var hudAutoHideTask: Task<Void, Never>?
-    @State private var showingZoomSheet = false
+    @State private var interaction = WoodstockInteractionState()
+    @State private var soloHintVisible = false
+    @State private var soloHintTask: Task<Void, Never>?
+    @State private var swapErrorMessage: String?
+    @State private var swapErrorTask: Task<Void, Never>?
+    @State private var zoomPillAutoHideTask: Task<Void, Never>?
+    @State private var suppressTapUntil: Date = .distantPast
+    @State private var isDismissing = false
+
+    // Drag-to-swap geometry and transient drag overlay state.
+    @State private var paneFrames: [UUID: CGRect] = [:]
+    @GestureState private var activeDrag: ActivePaneDrag?
+    @State private var cleanDragSourceID: UUID?
+    @State private var suppressDragUntil: Date = .distantPast
+
+    // Direct pinch-to-zoom state & serialized live zoom command queue (shared by pinch + quick pill).
+    @GestureState private var isTwoFingerPinching = false
+    @GestureState private var activePinch: ActivePanePinch?
+    @State private var activePinchBase: [UUID: Double] = [:]
+    @State private var lastPinchEnqueuedTarget: [UUID: Double] = [:]
+    @State private var lastZoomFailedCameras: Set<UUID> = []
+    @State private var pinchFeedback: [UUID: ZoomBadgeFeedback] = [:]
+    @State private var pinchBadgeHideTasks: [UUID: Task<Void, Never>] = [:]
+    @State private var zoomSendTasks: [UUID: Task<Void, Never>] = [:]
+    @State private var pendingZoomTargets: [UUID: Double] = [:]
+    @State private var inFlightZoomTargets: [UUID: Double] = [:]
+
+    private struct ActivePaneDrag: Equatable {
+        let sourceID: UUID
+        let targetID: UUID?
+        let location: CGPoint
+        let isBlockedByPinch: Bool
+    }
+
+    private struct ActivePanePinch: Equatable {
+        let cameraID: UUID
+        let baseZoom: Double
+        let targetZoom: Double
+    }
+
+    private enum ZoomBadgeFeedback: Equatable {
+        case active(Double)
+        case rejected(confirmed: Double)
+    }
+
+    private var orderedSessions: [DJIStationSession] {
+        store.woodstockOrderedSessions
+    }
+
+    private var visibleSessions: [DJIStationSession] {
+        let ordered = orderedSessions
+        let visibleIDs = interaction.visibleCameraIDs(orderedIDs: ordered.map(\.cameraID))
+        let byID = Dictionary(uniqueKeysWithValues: ordered.map { ($0.cameraID, $0) })
+        return visibleIDs.compactMap { byID[$0] }
+    }
 
     private var recordingCount: Int {
-        store.orderedSessions.filter { $0.telemetry.recording.isConfirmedRecording }.count
+        orderedSessions.filter { $0.telemetry.recording.isConfirmedRecording }.count
     }
 
     private var streamingCount: Int {
-        store.orderedSessions.filter {
+        orderedSessions.filter {
             $0.liveVideo.state == .streaming || (demoMode && $0.linkStatus.isConnected)
         }.count
     }
@@ -36,10 +97,14 @@ struct WoodstockMosaicView: View {
     }
 
     var body: some View {
+        let sessions = orderedSessions
+        let shownSessions = visibleSessions
+        let sessionIDs = sessions.map(\.cameraID)
+
         ZStack {
             Color.black.ignoresSafeArea()
 
-            if store.orderedSessions.isEmpty {
+            if sessions.isEmpty {
                 VStack(spacing: 12) {
                     Image(systemName: "video.slash")
                         .font(.system(size: 36))
@@ -51,21 +116,85 @@ struct WoodstockMosaicView: View {
                         .buttonStyle(.borderedProminent)
                 }
             } else {
-                WoodstockCinemaLayout(gutter: 2) {
-                    ForEach(Array(store.orderedSessions.enumerated()), id: \.element.cameraID) { index, session in
-                        WoodstockVideoPane(
-                            session: session,
-                            paneIndex: index,
-                            showLabel: showSubtleLabels,
-                            demoMode: demoMode
+                ZStack {
+                    WoodstockCinemaLayout(gutter: 2) {
+                        ForEach(Array(shownSessions.enumerated()), id: \.element.cameraID) { index, session in
+                            paneContainer(
+                                session: session,
+                                paneIndex: index,
+                                totalCount: sessions.count,
+                                orderedIDs: sessionIDs
+                            )
+                        }
+                    }
+                    .ignoresSafeArea()
+
+                    if let drag = activeDrag,
+                       !drag.isBlockedByPinch,
+                       let sourceSession = sessions.first(where: { $0.cameraID == drag.sourceID })
+                    {
+                        HStack(spacing: 6) {
+                            Image(systemName: "arrow.left.arrow.right")
+                                .font(.caption2.weight(.semibold))
+                            Text(sourceSession.camera.nickname)
+                                .font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(.white.opacity(0.92))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.black.opacity(0.78), in: Capsule())
+                        .overlay(
+                            Capsule().strokeBorder(Color.white.opacity(0.35), lineWidth: 1)
                         )
+                        .position(x: drag.location.x, y: max(36, drag.location.y - 36))
+                        .allowsHitTesting(false)
                     }
                 }
-                .ignoresSafeArea()
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    toggleHUD()
+                .coordinateSpace(name: "woodstockMosaic")
+            }
+
+            if let swapErrorMessage {
+                VStack {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text(swapErrorMessage)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.white.opacity(0.9))
+                            .lineLimit(2)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Color.black.opacity(0.8), in: Capsule())
+                    .overlay(
+                        Capsule().strokeBorder(Color.orange.opacity(0.65), lineWidth: 1)
+                    )
+                    .padding(.top, 14)
+                    Spacer()
                 }
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            } else if soloHintVisible,
+               !hudVisible,
+               let soloID = interaction.soloCameraID,
+               let soloSession = sessions.first(where: { $0.cameraID == soloID })
+            {
+                VStack {
+                    Text("Solo · \(soloSession.camera.nickname) · Double-tap to return")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.white.opacity(0.75))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
+                        .background(Color.black.opacity(0.55), in: Capsule())
+                        .padding(.top, 14)
+                    Spacer()
+                }
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            }
+
+            if store.kit.preferences.woodstockCornerRecTimerEnabled && !hudVisible && recordingCount > 0 {
+                cornerRecRuntimeOverlay(sessions: sessions)
             }
 
             if demoMode {
@@ -86,7 +215,7 @@ struct WoodstockMosaicView: View {
             }
 
             if hudVisible {
-                floatingHUD
+                floatingHUD(sessions: sessions, shownSessions: shownSessions)
                     .transition(.opacity)
             } else if let alertBanner = persistentWarningBanner {
                 // Always surface partial Start/Stop All or preset failures even while HUD is hidden.
@@ -100,24 +229,72 @@ struct WoodstockMosaicView: View {
         }
         .statusBarHidden(!hudVisible)
         .persistentSystemOverlays(hudVisible ? .automatic : .hidden)
+        .onChange(of: sessionIDs) { _, newIDs in
+            let validSet = Set(newIDs)
+            paneFrames = paneFrames.filter { validSet.contains($0.key) }
+            interaction.reconcile(availableIDs: newIDs)
+            if interaction.soloCameraID == nil {
+                soloHintVisible = false
+            }
+            store.setWoodstockSoloCamera(interaction.soloCameraID)
+        }
+        .onChange(of: activeDrag) { previous, current in
+            if let current {
+                if previous == nil && !current.isBlockedByPinch && !isTwoFingerPinching && activePinch == nil && Date() >= suppressDragUntil {
+                    cleanDragSourceID = current.sourceID
+                } else if current.isBlockedByPinch {
+                    cleanDragSourceID = nil
+                }
+            } else {
+                cleanDragSourceID = nil
+            }
+        }
+        .onChange(of: isTwoFingerPinching) { _, pinching in
+            // Block drag-to-swap across ALL panes (including non-zoom/disconnected panes) whenever
+            // a two-finger pinch gesture is recognized or just completed.
+            cleanDragSourceID = nil
+            suppressDragUntil = Date().addingTimeInterval(0.45)
+            if !pinching {
+                cleanDragSourceID = nil
+            }
+        }
+        .onChange(of: activePinch) { previous, current in
+            if let current {
+                // Any touch sequence that includes a pinch cannot become a pane swap when one finger lifts.
+                cleanDragSourceID = nil
+                suppressDragUntil = Date().addingTimeInterval(0.45)
+                if previous == nil || previous?.cameraID != current.cameraID {
+                    lastPinchEnqueuedTarget[current.cameraID] = nil
+                    lastZoomFailedCameras.remove(current.cameraID)
+                }
+                activePinchBase[current.cameraID] = current.baseZoom
+                handlePinchStateUpdated(current)
+            } else if let previous {
+                // Fires on both normal pinch end and system gesture cancellation so transient
+                // zoom feedback and cached base factors never stick.
+                cleanDragSourceID = nil
+                suppressDragUntil = Date().addingTimeInterval(0.45)
+                activePinchBase[previous.cameraID] = nil
+                lastPinchEnqueuedTarget[previous.cameraID] = nil
+                schedulePinchBadgeHide(for: previous.cameraID)
+            }
+        }
         .onAppear {
+            isDismissing = false
             if !demoMode {
                 store.setWoodstockPreviewActive(true)
             }
         }
         .onDisappear {
-            hudAutoHideTask?.cancel()
-            hudAutoHideTask = nil
+            isDismissing = true
+            cancelAllTransientTasks()
             if !demoMode {
+                store.setWoodstockSoloCamera(nil)
                 store.setWoodstockPreviewActive(false)
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)) { _ in
             store.applyThermalLevel(.current)
-        }
-        .sheet(isPresented: $showingZoomSheet, onDismiss: { scheduleHUDAutoHide() }) {
-            WoodstockQuickZoomSheet(store: store)
-                .presentationDetents([.medium])
         }
         .confirmationDialog(
             "Stop \(store.pendingStopAllPlan?.targetCameraIDs.count ?? 0) Recording Camera\(store.pendingStopAllPlan?.targetCameraIDs.count == 1 ? "" : "s")?",
@@ -135,6 +312,317 @@ struct WoodstockMosaicView: View {
             }
         } message: {
             Text(stopDialogMessage)
+        }
+    }
+
+    @ViewBuilder
+    private func paneContainer(
+        session: DJIStationSession,
+        paneIndex: Int,
+        totalCount: Int,
+        orderedIDs: [UUID]
+    ) -> some View {
+        let canZoom = WoodstockZoomGestureMath.isZoomSupported(supportedStops: session.supportedZoomStops)
+        let canPinchZoom = canZoom && session.linkStatus.isConnected
+        let isDraggedSource = activeDrag?.isBlockedByPinch == false && activeDrag?.sourceID == session.cameraID
+        let isDropTarget = activeDrag?.isBlockedByPinch == false && activeDrag?.targetID == session.cameraID
+        let canDragSwap = !interaction.isSoloActive && totalCount > 1 && interaction.zoomPillCameraID == nil
+        let isZoomPillOpen = interaction.zoomPillCameraID == session.cameraID && canZoom
+        let activeFeedback = pinchFeedback[session.cameraID]
+
+        let tapGestures = TapGesture(count: 2)
+            .onEnded {
+                handleDoubleTap(on: session.cameraID, orderedIDs: orderedIDs)
+            }
+            .exclusively(
+                before: TapGesture(count: 1).onEnded {
+                    handleSingleTap()
+                }
+            )
+
+        let longPressGesture = LongPressGesture(minimumDuration: 0.4, maximumDistance: 10)
+            .onEnded { _ in
+                guard canZoom, activeDrag == nil, !isTwoFingerPinching, activePinch == nil else { return }
+                openQuickZoomPill(for: session)
+            }
+
+        let dragSwapGesture = DragGesture(minimumDistance: 24, coordinateSpace: .named("woodstockMosaic"))
+            .updating($activeDrag) { value, state, _ in
+                guard canDragSwap else { return }
+                let blocked = (state?.isBlockedByPinch == true)
+                    || isTwoFingerPinching
+                    || activePinch != nil
+                    || Date() < suppressDragUntil
+                if blocked {
+                    state = ActivePaneDrag(
+                        sourceID: session.cameraID,
+                        targetID: nil,
+                        location: value.location,
+                        isBlockedByPinch: true
+                    )
+                    return
+                }
+                let target = WoodstockPaneOrdering.hitTestTargetPane(
+                    at: value.location,
+                    paneFrames: paneFrames,
+                    excluding: session.cameraID
+                )
+                state = ActivePaneDrag(
+                    sourceID: session.cameraID,
+                    targetID: target,
+                    location: value.location,
+                    isBlockedByPinch: false
+                )
+            }
+            .onEnded { value in
+                let allowSwap = canDragSwap
+                    && cleanDragSourceID == session.cameraID
+                    && !isTwoFingerPinching
+                    && activePinch == nil
+                    && Date() >= suppressDragUntil
+                cleanDragSourceID = nil
+                guard allowSwap else { return }
+                suppressTapUntil = Date().addingTimeInterval(0.35)
+                if let target = WoodstockPaneOrdering.hitTestTargetPane(
+                    at: value.location,
+                    paneFrames: paneFrames,
+                    excluding: session.cameraID
+                ) {
+                    let swapped = withAnimation(.easeInOut(duration: 0.22)) {
+                        store.swapWoodstockPanes(session.cameraID, with: target)
+                    }
+                    if swapped {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    } else {
+                        UINotificationFeedbackGenerator().notificationOccurred(.error)
+                        showSwapError(store.lastError ?? "Could not save pane order.")
+                    }
+                }
+            }
+
+        let pinchZoomGesture = MagnifyGesture()
+            .updating($isTwoFingerPinching) { _, state, _ in
+                state = true
+            }
+            .updating($activePinch) { value, state, _ in
+                guard canPinchZoom else { return }
+                let base = (state?.cameraID == session.cameraID ? state?.baseZoom : nil)
+                    ?? pendingZoomTargets[session.cameraID]
+                    ?? inFlightZoomTargets[session.cameraID]
+                    ?? session.currentZoomFactor
+                guard let target = WoodstockZoomGestureMath.clampedPinchFactor(
+                    baseFactor: base,
+                    magnification: Double(value.magnification),
+                    supportedStops: session.supportedZoomStops
+                ) else {
+                    return
+                }
+                state = ActivePanePinch(
+                    cameraID: session.cameraID,
+                    baseZoom: base,
+                    targetZoom: target
+                )
+            }
+            .onEnded { value in
+                suppressDragUntil = Date().addingTimeInterval(0.45)
+                cleanDragSourceID = nil
+                guard canPinchZoom else { return }
+                let cameraID = session.cameraID
+                let base = activePinchBase.removeValue(forKey: cameraID)
+                    ?? pendingZoomTargets[cameraID]
+                    ?? inFlightZoomTargets[cameraID]
+                    ?? session.currentZoomFactor
+                let lastEnqueued = lastPinchEnqueuedTarget.removeValue(forKey: cameraID)
+                if let target = WoodstockZoomGestureMath.clampedPinchFactor(
+                    baseFactor: base,
+                    magnification: Double(value.magnification),
+                    supportedStops: session.supportedZoomStops
+                ) {
+                    let reference = lastEnqueued
+                        ?? pendingZoomTargets[cameraID]
+                        ?? inFlightZoomTargets[cameraID]
+                        ?? session.currentZoomFactor
+                    if abs(target - reference) >= 0.05 {
+                        lastZoomFailedCameras.remove(cameraID)
+                        pinchFeedback[cameraID] = .active(target)
+                        enqueueZoomSend(for: cameraID, factor: target)
+                    } else if lastZoomFailedCameras.contains(cameraID) {
+                        pinchFeedback[cameraID] = .rejected(confirmed: session.currentZoomFactor)
+                    } else if case .rejected = pinchFeedback[cameraID] {
+                        // Preserve rejection feedback instead of overwriting with an unapplied target.
+                    } else {
+                        pinchFeedback[cameraID] = .active(target)
+                    }
+                }
+                if case .rejected = pinchFeedback[cameraID] {
+                    schedulePinchBadgeHide(for: cameraID, delay: .seconds(1.5))
+                } else {
+                    schedulePinchBadgeHide(for: cameraID)
+                }
+            }
+
+        ZStack {
+            WoodstockVideoPane(
+                session: session,
+                paneIndex: paneIndex,
+                showLabel: showSubtleLabels,
+                demoMode: demoMode
+            )
+            .opacity(isDraggedSource ? 0.58 : 1.0)
+            .overlay {
+                if isDraggedSource {
+                    Rectangle()
+                        .strokeBorder(Color.white.opacity(0.55), style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+                        .allowsHitTesting(false)
+                } else if isDropTarget {
+                    Rectangle()
+                        .strokeBorder(Color.blue.opacity(0.9), lineWidth: 3)
+                        .background(Color.blue.opacity(0.14))
+                        .overlay {
+                            Text(paneIndex == 0 ? "Swap with Hero" : "Swap Pane")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Color.black.opacity(0.75), in: Capsule())
+                        }
+                        .allowsHitTesting(false)
+                }
+            }
+            .contentShape(Rectangle())
+            .gesture(tapGestures)
+            .simultaneousGesture(longPressGesture)
+            .simultaneousGesture(dragSwapGesture)
+            .simultaneousGesture(pinchZoomGesture)
+
+            if let feedback = activeFeedback {
+                VStack {
+                    Spacer()
+                    Group {
+                        switch feedback {
+                        case .active(let zoomValue):
+                            Text(WoodstockZoomGestureMath.formatZoom(zoomValue))
+                                .foregroundStyle(.white.opacity(0.9))
+                        case .rejected(let confirmed):
+                            Text("Zoom failed · \(WoodstockZoomGestureMath.formatZoom(confirmed))")
+                                .foregroundStyle(.orange.opacity(0.95))
+                        }
+                    }
+                    .font(.caption.monospacedDigit().weight(.semibold))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.black.opacity(0.72), in: Capsule())
+                    .padding(.bottom, isZoomPillOpen ? 56 : 14)
+                }
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            }
+
+            if isZoomPillOpen {
+                VStack {
+                    Spacer()
+                    inlineQuickZoomPill(for: session)
+                        .padding(.horizontal, 10)
+                        .padding(.bottom, 12)
+                }
+                .transition(.opacity.combined(with: .scale(scale: 0.95)))
+            }
+        }
+        .onGeometryChange(for: CGRect.self) { proxy in
+            proxy.frame(in: .named("woodstockMosaic"))
+        } action: { rect in
+            paneFrames[session.cameraID] = rect
+        }
+    }
+
+    /// Compact inline zoom stop pill anchored inside a zoom-capable pane (never a modal sheet).
+    private func inlineQuickZoomPill(for session: DJIStationSession) -> some View {
+        let stops = session.supportedZoomStops
+        let canSend = session.linkStatus.isConnected
+            && !session.isInPlaybackMode
+            && !session.isPlaybackExitUncertain
+            && session.opticalLensProfile.zoomWriteBlockReason(in: session.opticalCaptureContext) == nil
+        return HStack(spacing: 6) {
+            Text(session.camera.nickname)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.white.opacity(0.75))
+                .lineLimit(1)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
+                    ForEach(stops, id: \.self) { stop in
+                        let isSelected = abs(session.currentZoomFactor - stop) < 0.05
+                        Button {
+                            scheduleZoomPillAutoHide()
+                            enqueueZoomSend(for: session.cameraID, factor: stop)
+                        } label: {
+                            Text(WoodstockZoomGestureMath.formatZoom(stop))
+                                .font(.caption.monospacedDigit().weight(.semibold))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 4)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(isSelected ? .blue : Color.white.opacity(0.18))
+                        .foregroundStyle(.white)
+                        .controlSize(.mini)
+                        .disabled(!canSend)
+                    }
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+
+            Button {
+                dismissQuickZoomPill()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.white.opacity(0.75))
+                    .padding(4)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss quick zoom controls")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color.black.opacity(0.82), in: Capsule())
+        .overlay(
+            Capsule().strokeBorder(Color.white.opacity(0.2), lineWidth: 1)
+        )
+    }
+
+    /// Optional low-luminance corner REC runtime indicator shown only when enabled and HUD hides.
+    private func cornerRecRuntimeOverlay(sessions: [DJIStationSession]) -> some View {
+        TimelineView(.periodic(from: .now, by: 1.0)) { context in
+            let elapsedSamples = sessions.compactMap { session -> Int? in
+                if case .recording(let sec) = session.telemetry.recording { return sec }
+                return nil
+            }
+            let elapsed = WoodstockRecTimerFormatting.resolvedElapsedSeconds(
+                recordingElapsedSamples: elapsedSamples,
+                activeTakeStartUTC: store.currentTakeStartUTCForActiveRecording,
+                now: context.date,
+                hasConfirmedRecording: recordingCount > 0
+            )
+            VStack {
+                Spacer()
+                HStack {
+                    Spacer()
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(Color.red.opacity(0.65))
+                            .frame(width: 6, height: 6)
+                        Text(elapsed.map(WoodstockRecTimerFormatting.formatElapsed) ?? "REC")
+                            .font(.caption2.monospacedDigit().weight(.medium))
+                            .foregroundStyle(.white.opacity(0.58))
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.black.opacity(0.48), in: Capsule())
+                    .padding(.trailing, 12)
+                    .padding(.bottom, 12)
+                }
+            }
+            .allowsHitTesting(false)
         }
     }
 
@@ -207,9 +695,12 @@ struct WoodstockMosaicView: View {
         return nil
     }
 
-    private var floatingHUD: some View {
+    private func floatingHUD(
+        sessions: [DJIStationSession],
+        shownSessions: [DJIStationSession]
+    ) -> some View {
         VStack {
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
                 Button {
                     dismiss()
                 } label: {
@@ -219,10 +710,27 @@ struct WoodstockMosaicView: View {
                 .buttonStyle(.bordered)
                 .tint(.white)
 
+                if interaction.isSoloActive {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.22)) {
+                            interaction.exitSolo()
+                        }
+                        soloHintTask?.cancel()
+                        soloHintVisible = false
+                        store.setWoodstockSoloCamera(nil)
+                        scheduleHUDAutoHide()
+                    } label: {
+                        Label("Mosaic", systemImage: "square.grid.2x2")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.blue)
+                }
+
                 Spacer()
 
                 HStack(spacing: 10) {
-                    Text("\(streamingCount)/\(store.orderedSessions.count) live")
+                    Text("\(streamingCount)/\(sessions.count) live")
                         .font(.caption.monospacedDigit().weight(.medium))
                         .foregroundStyle(.white.opacity(0.85))
                     if recordingCount > 0 {
@@ -244,6 +752,27 @@ struct WoodstockMosaicView: View {
                 }
 
                 Spacer()
+
+                Button {
+                    _ = store.updatePreferences { prefs in
+                        prefs.woodstockCornerRecTimerEnabled.toggle()
+                    }
+                    scheduleHUDAutoHide()
+                } label: {
+                    Image(
+                        systemName: store.kit.preferences.woodstockCornerRecTimerEnabled
+                            ? "timer.circle.fill"
+                            : "timer"
+                    )
+                    .font(.subheadline)
+                }
+                .buttonStyle(.bordered)
+                .tint(store.kit.preferences.woodstockCornerRecTimerEnabled ? .red : .white)
+                .accessibilityLabel(
+                    store.kit.preferences.woodstockCornerRecTimerEnabled
+                        ? "Hide corner REC timer"
+                        : "Show corner REC timer"
+                )
 
                 Button {
                     showSubtleLabels.toggle()
@@ -363,7 +892,7 @@ struct WoodstockMosaicView: View {
 
             Spacer()
 
-            let multiLensSessions = store.orderedSessions.filter { $0.availableOpticalLenses.count > 1 }
+            let multiLensSessions = shownSessions.filter { $0.availableOpticalLenses.count > 1 }
             if !multiLensSessions.isEmpty {
                 VStack(spacing: 6) {
                     if let failedSession = multiLensSessions.first(where: { $0.lastError != nil }),
@@ -415,6 +944,9 @@ struct WoodstockMosaicView: View {
             }
 
             let eligibility = store.groupEligibility
+            let zoomSessions = shownSessions.filter {
+                WoodstockZoomGestureMath.isZoomSupported(supportedStops: $0.supportedZoomStops)
+            }
             HStack(spacing: 10) {
                 if store.disconnectedCount > 0 || store.isConnectingAll {
                     Button {
@@ -485,10 +1017,24 @@ struct WoodstockMosaicView: View {
                 .tint(.white)
                 .disabled(store.isGroupCommandInFlight)
 
-                if store.orderedSessions.contains(where: { !$0.supportedZoomStops.isEmpty }) {
+                if zoomSessions.count == 1, let singleZoom = zoomSessions.first {
                     Button {
-                        hudAutoHideTask?.cancel()
-                        showingZoomSheet = true
+                        openQuickZoomPill(for: singleZoom)
+                    } label: {
+                        Label("Zoom", systemImage: "plus.magnifyingglass")
+                            .font(.subheadline.weight(.medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.white)
+                } else if zoomSessions.count > 1 {
+                    Menu {
+                        ForEach(zoomSessions, id: \.cameraID) { session in
+                            Button {
+                                openQuickZoomPill(for: session)
+                            } label: {
+                                Text("\(session.camera.nickname) (\(WoodstockZoomGestureMath.formatZoom(session.currentZoomFactor)))")
+                            }
+                        }
                     } label: {
                         Label("Zoom", systemImage: "plus.magnifyingglass")
                             .font(.subheadline.weight(.medium))
@@ -502,6 +1048,179 @@ struct WoodstockMosaicView: View {
             .background(.ultraThinMaterial.opacity(0.9), in: Capsule())
             .padding(.horizontal, 16)
             .padding(.bottom, 16)
+        }
+    }
+
+    // MARK: - Interaction Handlers
+
+    private func handleSingleTap() {
+        guard Date() >= suppressTapUntil else { return }
+        if interaction.zoomPillCameraID != nil {
+            dismissQuickZoomPill()
+            return
+        }
+        toggleHUD()
+    }
+
+    private func handleDoubleTap(on cameraID: UUID, orderedIDs: [UUID]) {
+        guard Date() >= suppressTapUntil else { return }
+        dismissQuickZoomPill()
+        if !interaction.isSoloActive && orderedIDs.count <= 1 {
+            return
+        }
+        withAnimation(.easeInOut(duration: 0.22)) {
+            interaction.toggleSolo(for: cameraID, availableIDs: orderedIDs)
+        }
+        store.setWoodstockSoloCamera(interaction.soloCameraID)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+
+        soloHintTask?.cancel()
+        if interaction.isSoloActive {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                soloHintVisible = true
+            }
+            soloHintTask = Task {
+                try? await Task.sleep(for: .seconds(2.2))
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    withAnimation(.easeInOut(duration: 0.3)) {
+                        soloHintVisible = false
+                    }
+                }
+            }
+        } else {
+            withAnimation(.easeInOut(duration: 0.15)) {
+                soloHintVisible = false
+            }
+        }
+    }
+
+    private func openQuickZoomPill(for session: DJIStationSession) {
+        let opened = withAnimation(.easeInOut(duration: 0.18)) {
+            interaction.openZoomPill(
+                for: session.cameraID,
+                supportedStops: session.supportedZoomStops
+            )
+        }
+        guard opened else { return }
+        suppressTapUntil = Date().addingTimeInterval(0.6)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        if hudVisible {
+            hudAutoHideTask?.cancel()
+            hudAutoHideTask = nil
+            withAnimation(.easeInOut(duration: 0.18)) {
+                hudVisible = false
+            }
+        }
+        scheduleZoomPillAutoHide()
+    }
+
+    private func dismissQuickZoomPill() {
+        zoomPillAutoHideTask?.cancel()
+        zoomPillAutoHideTask = nil
+        guard interaction.zoomPillCameraID != nil else { return }
+        withAnimation(.easeInOut(duration: 0.18)) {
+            interaction.dismissZoomPill()
+        }
+    }
+
+    private func scheduleZoomPillAutoHide() {
+        zoomPillAutoHideTask?.cancel()
+        zoomPillAutoHideTask = Task {
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    interaction.dismissZoomPill()
+                }
+            }
+        }
+    }
+
+    private func handlePinchStateUpdated(_ pinch: ActivePanePinch) {
+        let cameraID = pinch.cameraID
+        pinchBadgeHideTasks[cameraID]?.cancel()
+        pinchBadgeHideTasks[cameraID] = nil
+        pinchFeedback[cameraID] = .active(pinch.targetZoom)
+
+        let baseline = lastPinchEnqueuedTarget[cameraID]
+            ?? pendingZoomTargets[cameraID]
+            ?? inFlightZoomTargets[cameraID]
+            ?? store.sessions[cameraID]?.currentZoomFactor
+            ?? pinch.baseZoom
+        if abs(pinch.targetZoom - baseline) >= 0.1 {
+            lastPinchEnqueuedTarget[cameraID] = pinch.targetZoom
+            enqueueZoomSend(for: cameraID, factor: pinch.targetZoom)
+        }
+    }
+
+    private func enqueueZoomSend(for cameraID: UUID, factor: Double) {
+        guard !isDismissing else { return }
+        pendingZoomTargets[cameraID] = factor
+        guard zoomSendTasks[cameraID] == nil else { return }
+        zoomSendTasks[cameraID] = Task {
+            defer {
+                inFlightZoomTargets[cameraID] = nil
+                zoomSendTasks[cameraID] = nil
+            }
+            while !isDismissing, let next = pendingZoomTargets.removeValue(forKey: cameraID) {
+                guard let session = store.sessions[cameraID], session.linkStatus.isConnected else {
+                    pendingZoomTargets[cameraID] = nil
+                    let confirmed = store.sessions[cameraID]?.currentZoomFactor ?? 1.0
+                    pinchFeedback[cameraID] = .rejected(confirmed: confirmed)
+                    schedulePinchBadgeHide(for: cameraID, delay: .seconds(1.5))
+                    break
+                }
+                inFlightZoomTargets[cameraID] = next
+                let ok = await store.setZoom(for: cameraID, factor: next)
+                inFlightZoomTargets[cameraID] = nil
+                guard !isDismissing else { break }
+                if ok {
+                    lastZoomFailedCameras.remove(cameraID)
+                    if let confirmed = store.sessions[cameraID]?.currentZoomFactor,
+                       pinchFeedback[cameraID] != nil
+                    {
+                        pinchFeedback[cameraID] = .active(confirmed)
+                    }
+                } else {
+                    lastZoomFailedCameras.insert(cameraID)
+                    let confirmed = store.sessions[cameraID]?.currentZoomFactor ?? 1.0
+                    pinchFeedback[cameraID] = .rejected(confirmed: confirmed)
+                    schedulePinchBadgeHide(for: cameraID, delay: .seconds(1.5))
+                }
+                if pendingZoomTargets[cameraID] != nil {
+                    try? await Task.sleep(for: .milliseconds(120))
+                }
+            }
+        }
+    }
+
+    private func showSwapError(_ message: String) {
+        swapErrorTask?.cancel()
+        withAnimation(.easeInOut(duration: 0.2)) {
+            swapErrorMessage = message
+        }
+        swapErrorTask = Task {
+            try? await Task.sleep(for: .seconds(3.0))
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    swapErrorMessage = nil
+                }
+            }
+        }
+    }
+
+    private func schedulePinchBadgeHide(for cameraID: UUID, delay: Duration = .seconds(1.2)) {
+        pinchBadgeHideTasks[cameraID]?.cancel()
+        pinchBadgeHideTasks[cameraID] = Task {
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    pinchFeedback[cameraID] = nil
+                }
+            }
         }
     }
 
@@ -522,13 +1241,33 @@ struct WoodstockMosaicView: View {
         hudAutoHideTask = Task {
             try? await Task.sleep(for: .seconds(5))
             guard !Task.isCancelled else { return }
-            guard store.pendingStopAllPlan == nil, !showingZoomSheet else { return }
+            guard store.pendingStopAllPlan == nil else { return }
             await MainActor.run {
                 withAnimation(.easeInOut(duration: 0.25)) {
                     hudVisible = false
                 }
             }
         }
+    }
+
+    private func cancelAllTransientTasks() {
+        hudAutoHideTask?.cancel()
+        hudAutoHideTask = nil
+        soloHintTask?.cancel()
+        soloHintTask = nil
+        swapErrorTask?.cancel()
+        swapErrorTask = nil
+        zoomPillAutoHideTask?.cancel()
+        zoomPillAutoHideTask = nil
+        for task in pinchBadgeHideTasks.values { task.cancel() }
+        pinchBadgeHideTasks.removeAll()
+        // Drop queued follow-up zoom commands while letting any already-transmitted zoom command
+        // finish awaiting its camera ACK instead of spuriously reporting a timeout.
+        pendingZoomTargets.removeAll()
+        activePinchBase.removeAll()
+        lastPinchEnqueuedTarget.removeAll()
+        lastZoomFailedCameras.removeAll()
+        cleanDragSourceID = nil
     }
 }
 
@@ -877,84 +1616,5 @@ struct WoodstockCinemaLayout: Layout {
                 }
             }
         }
-    }
-}
-
-/// Compact live zoom sheet accessible from the Woodstock HUD (safe while recording; shows only
-/// cameras whose hardware profile supports remote zoom).
-private struct WoodstockQuickZoomSheet: View {
-    let store: StageControllerStore
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        NavigationStack {
-            List {
-                let zoomSessions = store.orderedSessions.filter { !$0.supportedZoomStops.isEmpty }
-                ForEach(zoomSessions, id: \.cameraID) { session in
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text(session.camera.nickname)
-                                .font(.headline)
-                            Spacer()
-                            Text(String(format: "%.1fx", session.currentZoomFactor))
-                                .font(.subheadline.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                        if session.availableOpticalLenses.count > 1 {
-                            OpticalLensPillBar(
-                                cameraName: session.camera.nickname,
-                                options: session.opticalLensOptions,
-                                activeLens: session.activeOpticalLens,
-                                pendingLensID: session.pendingOpticalLensID,
-                                isZoomBusy: session.isZoomCommandInFlight,
-                                zoomWriteBlockReason: session.opticalLensProfile.zoomWriteBlockReason(in: session.opticalCaptureContext),
-                                currentZoomFactor: session.currentZoomFactor,
-                                isInteractive: session.linkStatus.isConnected
-                                    && !session.isInPlaybackMode
-                                    && !session.isPlaybackExitUncertain,
-                                showCameraLabel: false,
-                                onSelect: { lens in
-                                    Task { _ = await session.selectOpticalLens(lens) }
-                                }
-                            )
-                        }
-                        HStack(spacing: 8) {
-                            ForEach(session.supportedZoomStops, id: \.self) { stop in
-                                Button {
-                                    Task { _ = await session.setZoom(factor: stop) }
-                                } label: {
-                                    Text(stop == floor(stop) ? "\(Int(stop))x" : String(format: "%.1fx", stop))
-                                        .font(.subheadline.weight(.semibold).monospacedDigit())
-                                        .frame(maxWidth: .infinity)
-                                }
-                                .buttonStyle(.bordered)
-                                .tint(abs(session.currentZoomFactor - stop) < 0.05 ? .blue : .secondary)
-                                .disabled(
-                                    !session.linkStatus.isConnected
-                                        || session.isZoomCommandInFlight
-                                        || session.isInPlaybackMode
-                                        || session.isPlaybackExitUncertain
-                                )
-                            }
-                        }
-                        if let error = session.lastError {
-                            Text(error)
-                                .font(.caption2)
-                                .foregroundStyle(.orange)
-                                .lineLimit(2)
-                        }
-                    }
-                    .padding(.vertical, 4)
-                }
-            }
-            .navigationTitle("Live Zoom")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
-                }
-            }
-        }
-        .preferredColorScheme(.dark)
     }
 }

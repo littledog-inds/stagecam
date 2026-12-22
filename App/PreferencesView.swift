@@ -64,6 +64,17 @@ struct PreferencesView: View {
         )
     }
 
+    private var cornerRecTimerBinding: Binding<Bool> {
+        Binding(
+            get: { store.kit.preferences.woodstockCornerRecTimerEnabled },
+            set: { newValue in
+                _ = store.updatePreferences { prefs in
+                    prefs.woodstockCornerRecTimerEnabled = newValue
+                }
+            }
+        )
+    }
+
     private var showTitleBinding: Binding<String> {
         Binding(
             get: { store.kit.preferences.showTitle },
@@ -187,10 +198,11 @@ struct PreferencesView: View {
                 Section {
                     Toggle("Keep Screen Awake During Show", isOn: keepAwakeBinding)
                     Toggle("Woodstock Asymmetric Mosaic", isOn: asymmetricLayoutBinding)
+                    Toggle("Woodstock Corner REC Timer", isOn: cornerRecTimerBinding)
                 } header: {
                     Text("Auditorium Display")
                 } footer: {
-                    Text("Keep Screen Awake prevents auto-lock whenever at least one camera is connected or recording. Asymmetric Mosaic frames 3–4 cameras in editorial split-screen proportions.")
+                    Text("Keep Screen Awake prevents auto-lock whenever at least one camera is connected or recording. Asymmetric Mosaic frames 3–4 cameras in editorial split-screen proportions. Corner REC Timer shows a dim elapsed runtime badge when the Woodstock HUD auto-hides.")
                 }
 
                 Section {
