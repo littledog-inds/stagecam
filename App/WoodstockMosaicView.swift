@@ -66,11 +66,11 @@ struct WoodstockMosaicView: View {
         case rejected(confirmed: Double)
     }
 
-    private var orderedSessions: [DJIStationSession] {
-        store.woodstockOrderedSessions
+    private var orderedSessions: [ManagedCameraSession] {
+        store.woodstockAllOrderedSessions
     }
 
-    private var visibleSessions: [DJIStationSession] {
+    private var visibleSessions: [ManagedCameraSession] {
         let ordered = orderedSessions
         let visibleIDs = interaction.visibleCameraIDs(orderedIDs: ordered.map(\.cameraID))
         let byID = Dictionary(uniqueKeysWithValues: ordered.map { ($0.cameraID, $0) })
@@ -82,8 +82,13 @@ struct WoodstockMosaicView: View {
     }
 
     private var streamingCount: Int {
-        orderedSessions.filter {
-            $0.liveVideo.state == .streaming || (demoMode && $0.linkStatus.isConnected)
+        orderedSessions.filter { managed in
+            switch managed {
+            case .dji(let s):
+                s.liveVideo.state == .streaming || (demoMode && s.linkStatus.isConnected)
+            case .phone(let s):
+                s.previewState == .streaming || (demoMode && s.linkStatus.isConnected)
+            }
         }.count
     }
 
@@ -118,9 +123,9 @@ struct WoodstockMosaicView: View {
             } else {
                 ZStack {
                     WoodstockCinemaLayout(gutter: 2) {
-                        ForEach(Array(shownSessions.enumerated()), id: \.element.cameraID) { index, session in
+                        ForEach(Array(shownSessions.enumerated()), id: \.element.cameraID) { index, managed in
                             paneContainer(
-                                session: session,
+                                managed: managed,
                                 paneIndex: index,
                                 totalCount: sessions.count,
                                 orderedIDs: sessionIDs
@@ -317,22 +322,27 @@ struct WoodstockMosaicView: View {
 
     @ViewBuilder
     private func paneContainer(
-        session: DJIStationSession,
+        managed: ManagedCameraSession,
         paneIndex: Int,
         totalCount: Int,
         orderedIDs: [UUID]
     ) -> some View {
-        let canZoom = WoodstockZoomGestureMath.isZoomSupported(supportedStops: session.supportedZoomStops)
-        let canPinchZoom = canZoom && session.linkStatus.isConnected
-        let isDraggedSource = activeDrag?.isBlockedByPinch == false && activeDrag?.sourceID == session.cameraID
-        let isDropTarget = activeDrag?.isBlockedByPinch == false && activeDrag?.targetID == session.cameraID
+        let djiSession: DJIStationSession? = {
+            if case .dji(let s) = managed { return s }
+            return nil
+        }()
+        let supportedStops = djiSession?.supportedZoomStops ?? []
+        let canZoom = djiSession != nil && WoodstockZoomGestureMath.isZoomSupported(supportedStops: supportedStops)
+        let canPinchZoom = canZoom && managed.linkStatus.isConnected
+        let isDraggedSource = activeDrag?.isBlockedByPinch == false && activeDrag?.sourceID == managed.cameraID
+        let isDropTarget = activeDrag?.isBlockedByPinch == false && activeDrag?.targetID == managed.cameraID
         let canDragSwap = !interaction.isSoloActive && totalCount > 1 && interaction.zoomPillCameraID == nil
-        let isZoomPillOpen = interaction.zoomPillCameraID == session.cameraID && canZoom
-        let activeFeedback = pinchFeedback[session.cameraID]
+        let isZoomPillOpen = interaction.zoomPillCameraID == managed.cameraID && canZoom
+        let activeFeedback = pinchFeedback[managed.cameraID]
 
         let tapGestures = TapGesture(count: 2)
             .onEnded {
-                handleDoubleTap(on: session.cameraID, orderedIDs: orderedIDs)
+                handleDoubleTap(on: managed.cameraID, orderedIDs: orderedIDs)
             }
             .exclusively(
                 before: TapGesture(count: 1).onEnded {
@@ -342,8 +352,8 @@ struct WoodstockMosaicView: View {
 
         let longPressGesture = LongPressGesture(minimumDuration: 0.4, maximumDistance: 10)
             .onEnded { _ in
-                guard canZoom, activeDrag == nil, !isTwoFingerPinching, activePinch == nil else { return }
-                openQuickZoomPill(for: session)
+                guard let djiSession, canZoom, activeDrag == nil, !isTwoFingerPinching, activePinch == nil else { return }
+                openQuickZoomPill(for: djiSession)
             }
 
         let dragSwapGesture = DragGesture(minimumDistance: 24, coordinateSpace: .named("woodstockMosaic"))
@@ -355,7 +365,7 @@ struct WoodstockMosaicView: View {
                     || Date() < suppressDragUntil
                 if blocked {
                     state = ActivePaneDrag(
-                        sourceID: session.cameraID,
+                        sourceID: managed.cameraID,
                         targetID: nil,
                         location: value.location,
                         isBlockedByPinch: true
@@ -365,10 +375,10 @@ struct WoodstockMosaicView: View {
                 let target = WoodstockPaneOrdering.hitTestTargetPane(
                     at: value.location,
                     paneFrames: paneFrames,
-                    excluding: session.cameraID
+                    excluding: managed.cameraID
                 )
                 state = ActivePaneDrag(
-                    sourceID: session.cameraID,
+                    sourceID: managed.cameraID,
                     targetID: target,
                     location: value.location,
                     isBlockedByPinch: false
@@ -376,7 +386,7 @@ struct WoodstockMosaicView: View {
             }
             .onEnded { value in
                 let allowSwap = canDragSwap
-                    && cleanDragSourceID == session.cameraID
+                    && cleanDragSourceID == managed.cameraID
                     && !isTwoFingerPinching
                     && activePinch == nil
                     && Date() >= suppressDragUntil
@@ -386,10 +396,10 @@ struct WoodstockMosaicView: View {
                 if let target = WoodstockPaneOrdering.hitTestTargetPane(
                     at: value.location,
                     paneFrames: paneFrames,
-                    excluding: session.cameraID
+                    excluding: managed.cameraID
                 ) {
                     let swapped = withAnimation(.easeInOut(duration: 0.22)) {
-                        store.swapWoodstockPanes(session.cameraID, with: target)
+                        store.swapWoodstockPanes(managed.cameraID, with: target)
                     }
                     if swapped {
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -405,20 +415,20 @@ struct WoodstockMosaicView: View {
                 state = true
             }
             .updating($activePinch) { value, state, _ in
-                guard canPinchZoom else { return }
-                let base = (state?.cameraID == session.cameraID ? state?.baseZoom : nil)
-                    ?? pendingZoomTargets[session.cameraID]
-                    ?? inFlightZoomTargets[session.cameraID]
-                    ?? session.currentZoomFactor
+                guard let djiSession, canPinchZoom else { return }
+                let base = (state?.cameraID == djiSession.cameraID ? state?.baseZoom : nil)
+                    ?? pendingZoomTargets[djiSession.cameraID]
+                    ?? inFlightZoomTargets[djiSession.cameraID]
+                    ?? djiSession.currentZoomFactor
                 guard let target = WoodstockZoomGestureMath.clampedPinchFactor(
                     baseFactor: base,
                     magnification: Double(value.magnification),
-                    supportedStops: session.supportedZoomStops
+                    supportedStops: djiSession.supportedZoomStops
                 ) else {
                     return
                 }
                 state = ActivePanePinch(
-                    cameraID: session.cameraID,
+                    cameraID: djiSession.cameraID,
                     baseZoom: base,
                     targetZoom: target
                 )
@@ -426,28 +436,28 @@ struct WoodstockMosaicView: View {
             .onEnded { value in
                 suppressDragUntil = Date().addingTimeInterval(0.45)
                 cleanDragSourceID = nil
-                guard canPinchZoom else { return }
-                let cameraID = session.cameraID
+                guard let djiSession, canPinchZoom else { return }
+                let cameraID = djiSession.cameraID
                 let base = activePinchBase.removeValue(forKey: cameraID)
                     ?? pendingZoomTargets[cameraID]
                     ?? inFlightZoomTargets[cameraID]
-                    ?? session.currentZoomFactor
+                    ?? djiSession.currentZoomFactor
                 let lastEnqueued = lastPinchEnqueuedTarget.removeValue(forKey: cameraID)
                 if let target = WoodstockZoomGestureMath.clampedPinchFactor(
                     baseFactor: base,
                     magnification: Double(value.magnification),
-                    supportedStops: session.supportedZoomStops
+                    supportedStops: djiSession.supportedZoomStops
                 ) {
                     let reference = lastEnqueued
                         ?? pendingZoomTargets[cameraID]
                         ?? inFlightZoomTargets[cameraID]
-                        ?? session.currentZoomFactor
+                        ?? djiSession.currentZoomFactor
                     if abs(target - reference) >= 0.05 {
                         lastZoomFailedCameras.remove(cameraID)
                         pinchFeedback[cameraID] = .active(target)
                         enqueueZoomSend(for: cameraID, factor: target)
                     } else if lastZoomFailedCameras.contains(cameraID) {
-                        pinchFeedback[cameraID] = .rejected(confirmed: session.currentZoomFactor)
+                        pinchFeedback[cameraID] = .rejected(confirmed: djiSession.currentZoomFactor)
                     } else if case .rejected = pinchFeedback[cameraID] {
                         // Preserve rejection feedback instead of overwriting with an unapplied target.
                     } else {
@@ -462,12 +472,24 @@ struct WoodstockMosaicView: View {
             }
 
         ZStack {
-            WoodstockVideoPane(
-                session: session,
-                paneIndex: paneIndex,
-                showLabel: showSubtleLabels,
-                demoMode: demoMode
-            )
+            Group {
+                switch managed {
+                case .dji(let session):
+                    WoodstockVideoPane(
+                        session: session,
+                        paneIndex: paneIndex,
+                        showLabel: showSubtleLabels,
+                        demoMode: demoMode
+                    )
+                case .phone(let session):
+                    WoodstockPhoneVideoPane(
+                        session: session,
+                        paneIndex: paneIndex,
+                        showLabel: showSubtleLabels,
+                        demoMode: demoMode
+                    )
+                }
+            }
             .opacity(isDraggedSource ? 0.58 : 1.0)
             .overlay {
                 if isDraggedSource {
@@ -518,10 +540,10 @@ struct WoodstockMosaicView: View {
                 .transition(.opacity)
             }
 
-            if isZoomPillOpen {
+            if isZoomPillOpen, let djiSession {
                 VStack {
                     Spacer()
-                    inlineQuickZoomPill(for: session)
+                    inlineQuickZoomPill(for: djiSession)
                         .padding(.horizontal, 10)
                         .padding(.bottom, 12)
                 }
@@ -531,7 +553,7 @@ struct WoodstockMosaicView: View {
         .onGeometryChange(for: CGRect.self) { proxy in
             proxy.frame(in: .named("woodstockMosaic"))
         } action: { rect in
-            paneFrames[session.cameraID] = rect
+            paneFrames[managed.cameraID] = rect
         }
     }
 
@@ -591,7 +613,7 @@ struct WoodstockMosaicView: View {
     }
 
     /// Optional low-luminance corner REC runtime indicator shown only when enabled and HUD hides.
-    private func cornerRecRuntimeOverlay(sessions: [DJIStationSession]) -> some View {
+    private func cornerRecRuntimeOverlay(sessions: [ManagedCameraSession]) -> some View {
         TimelineView(.periodic(from: .now, by: 1.0)) { context in
             let elapsedSamples = sessions.compactMap { session -> Int? in
                 if case .recording(let sec) = session.telemetry.recording { return sec }
@@ -696,10 +718,14 @@ struct WoodstockMosaicView: View {
     }
 
     private func floatingHUD(
-        sessions: [DJIStationSession],
-        shownSessions: [DJIStationSession]
+        sessions: [ManagedCameraSession],
+        shownSessions: [ManagedCameraSession]
     ) -> some View {
-        VStack {
+        let shownDJISessions: [DJIStationSession] = shownSessions.compactMap {
+            if case .dji(let s) = $0 { return s }
+            return nil
+        }
+        return VStack {
             HStack(spacing: 10) {
                 Button {
                     dismiss()
@@ -892,7 +918,7 @@ struct WoodstockMosaicView: View {
 
             Spacer()
 
-            let multiLensSessions = shownSessions.filter { $0.availableOpticalLenses.count > 1 }
+            let multiLensSessions = shownDJISessions.filter { $0.availableOpticalLenses.count > 1 }
             if !multiLensSessions.isEmpty {
                 VStack(spacing: 6) {
                     if let failedSession = multiLensSessions.first(where: { $0.lastError != nil }),
@@ -944,7 +970,7 @@ struct WoodstockMosaicView: View {
             }
 
             let eligibility = store.groupEligibility
-            let zoomSessions = shownSessions.filter {
+            let zoomSessions = shownDJISessions.filter {
                 WoodstockZoomGestureMath.isZoomSupported(supportedStops: $0.supportedZoomStops)
             }
             HStack(spacing: 10) {
@@ -1268,6 +1294,132 @@ struct WoodstockMosaicView: View {
         lastPinchEnqueuedTarget.removeAll()
         lastZoomFailedCameras.removeAll()
         cleanDragSourceID = nil
+    }
+}
+
+/// One pure-video pane in the Woodstock mosaic for an iPhone Camera Node receiving low-bitrate
+/// JPEG preview frames over LAN.
+private struct WoodstockPhoneVideoPane: View {
+    let session: PhoneCameraSession
+    let paneIndex: Int
+    let showLabel: Bool
+    let demoMode: Bool
+
+    private var trimmedRole: String {
+        session.camera.role.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        ZStack {
+            Color(white: 0.05)
+
+            if demoMode {
+                DemoStageAnglePreview(
+                    paneIndex: paneIndex,
+                    cameraName: session.camera.nickname,
+                    role: session.camera.role
+                )
+            } else if session.previewState == .streaming,
+                      let jpeg = session.latestPreviewJPEG,
+                      let image = UIImage(data: jpeg)
+            {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                placeholderOverlay
+            }
+        }
+        .clipped()
+        .overlay(alignment: .topLeading) {
+            let isUnknownState = session.linkStatus.isConnected && session.telemetry.recording == .unknown
+            let lensSuffix = session.activeLens.map { " · \($0.shortLabel)" } ?? ""
+            HStack(spacing: 5) {
+                if session.telemetry.recording.isConfirmedRecording {
+                    Circle()
+                        .fill(Color.red)
+                        .frame(width: 7, height: 7)
+                } else if isUnknownState {
+                    Text("?")
+                        .font(.caption2.weight(.heavy))
+                        .foregroundStyle(.orange)
+                } else if !session.linkStatus.isConnected {
+                    Circle()
+                        .fill(Color.secondary.opacity(0.65))
+                        .frame(width: 6, height: 6)
+                }
+                if !trimmedRole.isEmpty {
+                    Text(trimmedRole)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.95))
+                    Text("·")
+                        .font(.caption2)
+                        .foregroundStyle(.white.opacity(0.45))
+                    Text("\(session.camera.nickname)\(lensSuffix)")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.white.opacity(0.75))
+                } else {
+                    Text("\(session.camera.nickname)\(lensSuffix)")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.92))
+                }
+            }
+            .lineLimit(1)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Color.black.opacity(showLabel || isUnknownState ? 0.72 : 0.52), in: Capsule())
+            .padding(8)
+        }
+        .overlay(alignment: .topTrailing) {
+            let storageAlert = session.telemetry.storageAlertLevel
+            let shouldShowStorage = session.linkStatus.isConnected
+                && (storageAlert >= .critical || (showLabel && session.telemetry.formattedStorageCompact != nil) || storageAlert == .warning)
+            if shouldShowStorage, let summary = session.telemetry.formattedStorageCompact {
+                let tint: Color = switch storageAlert {
+                case .full, .critical: .red
+                case .warning: .orange
+                case .normal: .white.opacity(0.85)
+                }
+                HStack(spacing: 4) {
+                    Image(systemName: storageAlert == .full ? "internaldrive.fill" : "internaldrive")
+                    Text(storageAlert == .full ? "FULL" : summary)
+                }
+                .font(.caption2.monospacedDigit().weight(storageAlert >= .warning ? .bold : .medium))
+                .foregroundStyle(tint)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 4)
+                .background(Color.black.opacity(storageAlert >= .critical ? 0.78 : 0.55), in: Capsule())
+                .padding(8)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var placeholderOverlay: some View {
+        VStack(spacing: 6) {
+            switch session.previewState {
+            case .pausedForThermal:
+                Image(systemName: "thermometer.high")
+                    .font(.title3)
+                    .foregroundStyle(.orange)
+                Text("Preview paused (thermal)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            case .waitingForKeyframe, .stalled:
+                ProgressView()
+                    .tint(.secondary)
+                Text(session.camera.nickname)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            case .idle, .streaming:
+                Image(systemName: session.linkStatus.isConnected ? "iphone" : "wifi.slash")
+                    .font(.title3)
+                    .foregroundStyle(.secondary)
+                Text(session.linkStatus.isConnected ? session.camera.nickname : "\(session.camera.nickname) · Offline")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
     }
 }
 

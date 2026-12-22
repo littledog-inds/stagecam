@@ -5,9 +5,23 @@ import SwiftUI
 /// firmware catalog info, and rolling `session.log` export.
 struct PreferencesView: View {
     let store: StageControllerStore
+    var roleOverride: DeviceRoleOverride = .auto
+    var onRoleOverrideChanged: (DeviceRoleOverride) -> Void = { _ in }
     let onOpenShowNetwork: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var showAllTakes = false
+
+    private var roleOverrideBinding: Binding<DeviceRoleOverride> {
+        Binding(
+            get: { roleOverride },
+            set: { newValue in
+                _ = store.updatePreferences { prefs in
+                    prefs.deviceRoleOverride = newValue
+                }
+                onRoleOverrideChanged(newValue)
+            }
+        )
+    }
 
     private var warningBinding: Binding<Int> {
         Binding(
@@ -156,6 +170,18 @@ struct PreferencesView: View {
                                 )
                         }
                     }
+                }
+
+                Section {
+                    Picker("Device Role", selection: roleOverrideBinding) {
+                        ForEach(DeviceRoleOverride.allCases, id: \.self) { option in
+                            Text(option.title).tag(option)
+                        }
+                    }
+                } header: {
+                    Text("Device Role")
+                } footer: {
+                    Text("Auto defaults to Controller on iPad and Camera Node on iPhone. Switch to Camera Node to record locally in fragmented QuickTime format and be controlled over the show LAN.")
                 }
 
                 Section("Show Wi-Fi Network") {
