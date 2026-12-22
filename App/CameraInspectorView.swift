@@ -4,6 +4,7 @@ import SwiftUI
 /// Compact dark-auditorium per-camera DJI inspector sheet exposing capability-gated OpenCine
 /// controls grouped into Exposure & WB, Focus & Audio, and Gimbal (hidden when unsupported).
 struct CameraInspectorView: View {
+    let store: StageControllerStore
     let session: DJIStationSession
     @Environment(\.dismiss) private var dismiss
 
@@ -46,6 +47,15 @@ struct CameraInspectorView: View {
                     }
                     if capabilities.supportsGimbal {
                         gimbalSection
+                    }
+                    if session.shotRecallCapability.isSupported {
+                        ShotRecallInspectorSection(
+                            store: store,
+                            session: session,
+                            onStatusNote: { note in
+                                lastActionNote = note
+                            }
+                        )
                     }
                     auditoriumStealthSection
                 }

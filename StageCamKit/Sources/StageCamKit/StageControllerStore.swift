@@ -112,6 +112,34 @@ public enum ManagedCameraSession: Identifiable {
         case .phone(let s): s
         }
     }
+
+    public var shotRecallCapability: ShotRecallCapability {
+        switch self {
+        case .dji(let s): s.shotRecallCapability
+        case .phone(let s): s.shotRecallCapability
+        }
+    }
+
+    public var activeShotPresetID: UUID? {
+        switch self {
+        case .dji(let s): s.activeShotPresetID
+        case .phone(let s): s.activeShotPresetID
+        }
+    }
+
+    public var pendingShotPresetID: UUID? {
+        switch self {
+        case .dji(let s): s.pendingShotPresetID
+        case .phone(let s): s.pendingShotPresetID
+        }
+    }
+
+    public var lastShotRecallResult: ShotRecallResult? {
+        switch self {
+        case .dji(let s): s.lastShotRecallResult
+        case .phone(let s): s.lastShotRecallResult
+        }
+    }
 }
 
 /// Top-level `@MainActor` controller coordinating the minimal saved kit, Keychain-backed `SHOW`
@@ -2340,6 +2368,239 @@ public final class StageControllerStore {
         }
         lastError = nil
         return true
+    }
+
+    // MARK: - Shot Recall Presets (Gimbal & Lens Framing)
+
+    /// Returns the ordered Shot Recall presets saved for `cameraID`.
+    public func shotPresets(for cameraID: UUID) -> [ShotRecallPreset] {
+        kit.cameras.first(where: { $0.id == cameraID })?.shotPresets ?? []
+    }
+
+    /// Returns the hardware-derived Shot Recall capability for `cameraID`.
+    public func shotRecallCapability(for cameraID: UUID) -> ShotRecallCapability {
+        if let dji = sessions[cameraID] {
+            return dji.shotRecallCapability
+        }
+        if let phone = phoneSessions[cameraID] {
+            return phone.shotRecallCapability
+        }
+        if let cam = kit.cameras.first(where: { $0.id == cameraID }) {
+            return ShotRecallCapability.make(for: cam)
+        }
+        return .unsupported(reason: "Camera not found in active show kit.")
+    }
+
+    /// Adds a new Shot Recall preset or updates an existing one (by `id`) for `cameraID`,
+    /// enforcing per-model capability sanitization, the max-5 cap, and atomic persistence.
+    @discardableResult
+    public func saveShotPreset(_ preset: ShotRecallPreset, for cameraID: UUID) -> Bool {
+        guard let idx = kit.cameras.firstIndex(where: { $0.id == cameraID }) else {
+            lastError = "Camera not found in active show kit."
+            return false
+        }
+        let cap = shotRecallCapability(for: cameraID)
+        guard cap.isSupported else {
+            lastError = cap.summaryReason
+            return false
+        }
+
+        let cleaned = preset.sanitized(for: cap)
+        guard !cleaned.name.isEmpty else {
+            lastError = "Shot preset name cannot be empty."
+            return false
+        }
+        guard cleaned.hasActionableTarget else {
+            lastError = "Configure at least a gimbal position, optical lens, or zoom stop."
+            return false
+        }
+
+        let previousCamera = kit.cameras[idx]
+        var updated = previousCamera
+        var framingChanged = false
+        if let existingIdx = updated.shotPresets.firstIndex(where: { $0.id == cleaned.id }) {
+            let old = updated.shotPresets[existingIdx]
+            framingChanged = old.gimbalFraming != cleaned.gimbalFraming
+                || old.opticalLensID != cleaned.opticalLensID
+                || old.zoomFactor != cleaned.zoomFactor
+            updated.shotPresets[existingIdx] = cleaned
+        } else {
+            guard updated.shotPresets.count < ShotRecallPreset.maxPresetsPerCamera else {
+                lastError = "Maximum \(ShotRecallPreset.maxPresetsPerCamera) shot presets per camera."
+                return false
+            }
+            updated.shotPresets.append(cleaned)
+        }
+
+        kit.cameras[idx] = updated
+        guard persistKit() else {
+            kit.cameras[idx] = previousCamera
+            return false
+        }
+        sessions[cameraID]?.applyMetadataUpdate(updated)
+        phoneSessions[cameraID]?.applyMetadataUpdate(updated)
+        if framingChanged {
+            sessions[cameraID]?.clearActiveShotPresetIfMatches(cleaned.id)
+            phoneSessions[cameraID]?.clearActiveShotPresetIfMatches(cleaned.id)
+        }
+        SessionLogStore.shared.append("shotRecall", "saved \(cleaned.name) for \(updated.nickname)")
+        lastError = nil
+        return true
+    }
+
+    /// Renames one saved Shot Recall preset on `cameraID` with atomic persistence.
+    @discardableResult
+    public func renameShotPreset(_ presetID: UUID, to newName: String, for cameraID: UUID) -> Bool {
+        guard let idx = kit.cameras.firstIndex(where: { $0.id == cameraID }) else {
+            lastError = "Camera not found in active show kit."
+            return false
+        }
+        let cleanedName = ShotRecallPreset.sanitizeName(newName)
+        guard !cleanedName.isEmpty else {
+            lastError = "Shot preset name cannot be empty."
+            return false
+        }
+        let previousCamera = kit.cameras[idx]
+        var updated = previousCamera
+        guard let presetIdx = updated.shotPresets.firstIndex(where: { $0.id == presetID }) else {
+            lastError = "Shot preset not found."
+            return false
+        }
+        updated.shotPresets[presetIdx].name = cleanedName
+        kit.cameras[idx] = updated
+        guard persistKit() else {
+            kit.cameras[idx] = previousCamera
+            return false
+        }
+        sessions[cameraID]?.applyMetadataUpdate(updated)
+        phoneSessions[cameraID]?.applyMetadataUpdate(updated)
+        lastError = nil
+        return true
+    }
+
+    /// Moves a saved Shot Recall preset up (`offset < 0`) or down (`offset > 0`) in slot order.
+    @discardableResult
+    public func moveShotPreset(_ presetID: UUID, offset: Int, for cameraID: UUID) -> Bool {
+        guard offset != 0,
+              let idx = kit.cameras.firstIndex(where: { $0.id == cameraID })
+        else { return false }
+        let previousCamera = kit.cameras[idx]
+        var updated = previousCamera
+        guard let currentIdx = updated.shotPresets.firstIndex(where: { $0.id == presetID }) else {
+            return false
+        }
+        let targetIdx = currentIdx + offset
+        guard updated.shotPresets.indices.contains(targetIdx) else { return false }
+        let item = updated.shotPresets.remove(at: currentIdx)
+        updated.shotPresets.insert(item, at: targetIdx)
+
+        kit.cameras[idx] = updated
+        guard persistKit() else {
+            kit.cameras[idx] = previousCamera
+            return false
+        }
+        sessions[cameraID]?.applyMetadataUpdate(updated)
+        phoneSessions[cameraID]?.applyMetadataUpdate(updated)
+        lastError = nil
+        return true
+    }
+
+    /// Reorders all saved Shot Recall presets for `cameraID` according to `orderedIDs`.
+    @discardableResult
+    public func reorderShotPresets(for cameraID: UUID, orderedIDs: [UUID]) -> Bool {
+        guard let idx = kit.cameras.firstIndex(where: { $0.id == cameraID }) else { return false }
+        let previousCamera = kit.cameras[idx]
+        let existing = previousCamera.shotPresets
+        guard !existing.isEmpty else { return false }
+
+        let byID = Dictionary(uniqueKeysWithValues: existing.map { ($0.id, $0) })
+        var seen = Set<UUID>()
+        var reordered: [ShotRecallPreset] = []
+        for id in orderedIDs where seen.insert(id).inserted {
+            if let preset = byID[id] {
+                reordered.append(preset)
+            }
+        }
+        for preset in existing where seen.insert(preset.id).inserted {
+            reordered.append(preset)
+        }
+        guard reordered != existing else { return true }
+
+        var updated = previousCamera
+        updated.shotPresets = reordered
+        kit.cameras[idx] = updated
+        guard persistKit() else {
+            kit.cameras[idx] = previousCamera
+            return false
+        }
+        sessions[cameraID]?.applyMetadataUpdate(updated)
+        phoneSessions[cameraID]?.applyMetadataUpdate(updated)
+        lastError = nil
+        return true
+    }
+
+    /// Deletes one saved Shot Recall preset from `cameraID` with atomic persistence.
+    @discardableResult
+    public func deleteShotPreset(_ presetID: UUID, for cameraID: UUID) -> Bool {
+        guard let idx = kit.cameras.firstIndex(where: { $0.id == cameraID }) else { return false }
+        let previousCamera = kit.cameras[idx]
+        var updated = previousCamera
+        let originalCount = updated.shotPresets.count
+        updated.shotPresets.removeAll { $0.id == presetID }
+        guard updated.shotPresets.count != originalCount else { return false }
+
+        kit.cameras[idx] = updated
+        guard persistKit() else {
+            kit.cameras[idx] = previousCamera
+            return false
+        }
+        sessions[cameraID]?.applyMetadataUpdate(updated)
+        sessions[cameraID]?.clearActiveShotPresetIfMatches(presetID)
+        phoneSessions[cameraID]?.applyMetadataUpdate(updated)
+        phoneSessions[cameraID]?.clearActiveShotPresetIfMatches(presetID)
+        lastError = nil
+        return true
+    }
+
+    /// Recalls a saved Shot Recall preset on `cameraID`, routing through its serial session gate.
+    @discardableResult
+    public func recallShotPreset(_ presetID: UUID, for cameraID: UUID) async -> ShotRecallResult {
+        guard let camera = kit.cameras.first(where: { $0.id == cameraID }) else {
+            return ShotRecallResult(
+                presetID: presetID,
+                presetName: "Shot",
+                outcome: .blockedUnsupported("Camera not found in active show kit."),
+                gimbalStage: .skipped(reason: "Not found"),
+                lensOrZoomStage: .skipped(reason: "Not found"),
+                summaryMessage: "Camera not found in active show kit."
+            )
+        }
+        guard let preset = camera.shotPresets.first(where: { $0.id == presetID }) else {
+            let reason = "Shot preset not found on \(camera.nickname)."
+            return ShotRecallResult(
+                presetID: presetID,
+                presetName: "Shot",
+                outcome: .failed(reason),
+                gimbalStage: .skipped(reason: "Not found"),
+                lensOrZoomStage: .skipped(reason: "Not found"),
+                summaryMessage: reason
+            )
+        }
+        if let dji = sessions[cameraID] {
+            return await dji.recallShotPreset(preset)
+        }
+        if let phone = phoneSessions[cameraID] {
+            return await phone.recallShotPreset(preset)
+        }
+        let cap = ShotRecallCapability.make(for: camera)
+        return ShotRecallResult(
+            presetID: preset.id,
+            presetName: preset.name,
+            outcome: .blockedUnsupported(cap.summaryReason),
+            gimbalStage: .skipped(reason: "Unsupported"),
+            lensOrZoomStage: .skipped(reason: "Unsupported"),
+            summaryMessage: cap.summaryReason
+        )
     }
 
     // MARK: - Private helpers

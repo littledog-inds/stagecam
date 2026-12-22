@@ -84,6 +84,12 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     public private(set) var pendingOpticalLensID: String?
     public private(set) var isZoomCommandInFlight = false
     public private(set) var lastAppliedPresetName: String?
+    /// Currently active recalled Shot Recall preset ID, cleared on disconnect or manual gimbal/lens move.
+    public private(set) var activeShotPresetID: UUID?
+    /// Identifier of a Shot Recall preset currently executing, if any.
+    public private(set) var pendingShotPresetID: UUID?
+    /// Structured result of the most recent Shot Recall attempt on this session.
+    public private(set) var lastShotRecallResult: ShotRecallResult?
     /// Isolated camera-control snapshot for `CameraInspectorView` (never observed by main tiles).
     public private(set) var controlState = DJICameraControlState()
     /// Isolated ACK-verified stealth state (tally LED & system beep mute) for `CameraInspectorView`.
@@ -171,9 +177,11 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     @ObservationIgnored internal var gimbalStickMapping = GimbalStickMapping()
     @ObservationIgnored internal var hasActiveGimbalNudge = false
     @ObservationIgnored internal var lastGimbalYawDeg: Double?
+    @ObservationIgnored internal var lastGimbalDisplayPitchDeg: Double?
     @ObservationIgnored internal var lastGimbalNativePitchDeg: Double?
     @ObservationIgnored internal var lastGimbalNativePitchWire: GimbalNativePitchWire?
     @ObservationIgnored internal var lastGimbalAttitudeAt: MonotonicInstant?
+    @ObservationIgnored private var shotRecallToken: UInt64 = 0
 
     private struct PendingSettingKey: Hashable {
         let cmdSet: UInt8
@@ -318,6 +326,679 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     /// unless overridden in tests or future dynamic capability queries).
     public var opticalLensProfile: OpticalLensProfile {
         opticalLensProfileOverride ?? OpticalLensProfile.from(djiModel: resolvedModel)
+    }
+
+    /// Hardware-derived Shot Recall capability profile for this DJI camera body.
+    public var shotRecallCapability: ShotRecallCapability {
+        ShotRecallCapability.make(
+            forDJIModel: resolvedModel,
+            opticalLensProfile: opticalLensProfileOverride ?? opticalLensProfile,
+            supportedZoomStops: nil
+        )
+    }
+
+    /// True when fresh `0x04/0x05` gimbal attitude telemetry has been received within the model's
+    /// feedback window (`300 ms` on DJI Pocket bodies).
+    public var hasLiveGimbalAttitude: Bool {
+        guard linkStatus.isConnected,
+              lastGimbalYawDeg != nil,
+              lastGimbalDisplayPitchDeg != nil,
+              lastGimbalNativePitchDeg != nil,
+              lastGimbalNativePitchWire != nil,
+              let attitudeAt = lastGimbalAttitudeAt
+        else { return false }
+        let maxFeedbackAge = resolvedModel.motion?.feedbackMaxAge ?? .milliseconds(300)
+        return (now() - attitudeAt) <= maxFeedbackAge
+    }
+
+    /// Current live gimbal pan/tilt framing snapshot read on demand from fresh `@ObservationIgnored`
+    /// `0x04/0x05` telemetry (zero 50 Hz SwiftUI invalidation on A12). Returns `nil` when attitude
+    /// is missing or stale so callers never invent fabricated coordinates.
+    public var currentGimbalFramingSnapshot: ShotRecallGimbalFraming? {
+        guard shotRecallCapability.supportsGimbalFraming,
+              hasLiveGimbalAttitude,
+              let rawYaw = lastGimbalYawDeg,
+              let displayPitch = lastGimbalDisplayPitchDeg
+        else { return nil }
+        let liveYaw = ShotRecallGimbalFraming.unwrapLiveYaw(rawYaw)
+        guard (ShotRecallGimbalFraming.panMinDeg...ShotRecallGimbalFraming.panMaxDeg).contains(liveYaw),
+              (ShotRecallGimbalFraming.tiltMinDeg...ShotRecallGimbalFraming.tiltMaxDeg).contains(displayPitch)
+        else { return nil }
+        return ShotRecallGimbalFraming(
+            yawDeg: liveYaw,
+            pitchDeg: displayPitch,
+            nativePitchDeg: lastGimbalNativePitchDeg,
+            useRecenterCommand: false
+        )
+    }
+
+    /// Captures the camera's live gimbal framing, optical lens, and zoom factor as a new
+    /// `ShotRecallPreset` draft. Returns `nil` if fresh required telemetry is unavailable so
+    /// Save Current never invents a centered 1x position that does not match the camera.
+    public func captureCurrentShotPreset(
+        name: String,
+        transitionDurationSeconds: Double = ShotRecallPreset.defaultTransitionDurationSeconds
+    ) -> ShotRecallPreset? {
+        guard linkStatus.isConnected else { return nil }
+        let cap = shotRecallCapability
+        guard cap.isSupported else { return nil }
+
+        let framing: ShotRecallGimbalFraming?
+        if cap.supportsGimbalFraming {
+            guard let liveFraming = currentGimbalFramingSnapshot else { return nil }
+            framing = liveFraming
+        } else {
+            framing = nil
+        }
+
+        let lensID: String? = (cap.supportsOpticalLens && hasReportedZoomFactor)
+            ? activeOpticalLens?.id
+            : nil
+        let zoom: Double? = (cap.supportsDigitalZoom && hasReportedZoomFactor)
+            ? currentZoomFactor
+            : nil
+
+        let draft = ShotRecallPreset(
+            name: name,
+            gimbalFraming: framing,
+            opticalLensID: lensID,
+            zoomFactor: zoom,
+            transitionDurationSeconds: transitionDurationSeconds
+        )
+        return draft.hasActionableTarget ? draft : nil
+    }
+
+    /// Clears `activeShotPresetID` when a manual gimbal/lens adjustment or preset deletion
+    /// invalidates the active highlight.
+    public func clearActiveShotPresetIfMatches(_ presetID: UUID? = nil) {
+        if let presetID {
+            if activeShotPresetID == presetID {
+                activeShotPresetID = nil
+            }
+        } else if activeShotPresetID != nil {
+            activeShotPresetID = nil
+        }
+    }
+
+    /// Recalls a saved `ShotRecallPreset` serially through the session's live-safe control gate.
+    ///
+    /// Hard safety guarantees:
+    /// - Strictly capability-gated per camera model (never sends gimbal frames to non-gimbal bodies).
+    /// - Never collides with in-flight recording commands (`isCommandInFlight`) and never blocks or
+    ///   triggers `stopRecording`.
+    /// - Permits live-safe gimbal + optical lens/zoom recall while recording on DJI Pocket bodies,
+    ///   while honoring `OpticalLensProfile.zoomWriteBlockReason` (e.g. D-Log2) and mode/resolution
+    ///   zoom ceilings.
+    /// - Verifies camera DUML ACKs (`0x00`) for recenter and optical lens/zoom stages and returns a
+    ///   structured `ShotRecallResult`.
+    @discardableResult
+    public func recallShotPreset(_ preset: ShotRecallPreset) async -> ShotRecallResult {
+        let normalized = preset.normalized()
+        let startGen = generation
+        let startedAt = now()
+        let cap = shotRecallCapability
+
+        func finish(
+            outcome: ShotRecallOutcome,
+            gimbalStage: ShotRecallStageStatus,
+            lensOrZoomStage: ShotRecallStageStatus,
+            summary: String,
+            logStage: String,
+            recordErrors: Bool = true
+        ) -> ShotRecallResult {
+            let result = ShotRecallResult(
+                presetID: normalized.id,
+                presetName: normalized.name,
+                outcome: outcome,
+                gimbalStage: gimbalStage,
+                lensOrZoomStage: lensOrZoomStage,
+                summaryMessage: summary
+            )
+            if generation == startGen {
+                lastShotRecallResult = result
+                if outcome.isSuccess {
+                    activeShotPresetID = normalized.id
+                    lastError = nil
+                    controlError = nil
+                } else if recordErrors {
+                    activeShotPresetID = nil
+                    if let msg = outcome.errorMessage {
+                        lastError = msg
+                        controlError = msg
+                    }
+                }
+                appendLog(
+                    command: "recallShotPreset",
+                    stage: logStage,
+                    startedAt: startedAt,
+                    detail: "\(normalized.name): \(summary)"
+                )
+            }
+            return result
+        }
+
+        guard cap.isSupported else {
+            return finish(
+                outcome: .blockedUnsupported(cap.summaryReason),
+                gimbalStage: .skipped(reason: "Unsupported"),
+                lensOrZoomStage: .skipped(reason: "Unsupported"),
+                summary: cap.summaryReason,
+                logStage: "unsupported"
+            )
+        }
+
+        let wantsGimbal = normalized.gimbalFraming != nil && cap.supportsGimbalFraming
+        let unsupportedGimbalOnly = normalized.gimbalFraming != nil && !cap.supportsGimbalFraming
+        let wantsLensOrZoom = (normalized.opticalLensID != nil && cap.supportsOpticalLens)
+            || (normalized.zoomFactor != nil && cap.supportsDigitalZoom)
+
+        if !wantsGimbal && !wantsLensOrZoom {
+            let reason = unsupportedGimbalOnly
+                ? "\(camera.nickname) does not have a motorized gimbal."
+                : "\(camera.nickname) has no supported shot target in \(normalized.name)."
+            return finish(
+                outcome: .blockedUnsupported(reason),
+                gimbalStage: .skipped(reason: reason),
+                lensOrZoomStage: .skipped(reason: "None requested"),
+                summary: reason,
+                logStage: "unsupported"
+            )
+        }
+
+        guard linkStatus.isConnected, hasHealthyDatalink else {
+            let reason = "\(camera.nickname) is not connected."
+            return finish(
+                outcome: .blockedDisconnected(reason),
+                gimbalStage: .skipped(reason: "Disconnected"),
+                lensOrZoomStage: .skipped(reason: "Disconnected"),
+                summary: reason,
+                logStage: "notSent"
+            )
+        }
+
+        guard !isInPlaybackMode, !isPlaybackExitUncertain else {
+            let reason = "\(camera.nickname) cannot recall shots while in playback mode."
+            return finish(
+                outcome: .blockedInPlayback(reason),
+                gimbalStage: .skipped(reason: "In playback"),
+                lensOrZoomStage: .skipped(reason: "In playback"),
+                summary: reason,
+                logStage: "rejected"
+            )
+        }
+
+        guard !isCommandInFlight,
+              !isTestingCapabilities,
+              !isControlCommandInFlight,
+              !isZoomCommandInFlight,
+              pendingShotPresetID == nil
+        else {
+            let reason = "\(camera.nickname) is busy with another command."
+            return finish(
+                outcome: .blockedBusy(reason),
+                gimbalStage: .skipped(reason: "Busy"),
+                lensOrZoomStage: .skipped(reason: "Busy"),
+                summary: reason,
+                logStage: "busy"
+            )
+        }
+
+        // Pre-flight stage planning before transmitting any wire frames.
+        enum GimbalPlan {
+            case none(reason: String)
+            case recenter
+            case timedMove(frame: Duml.Frame, detail: String)
+        }
+
+        let gimbalPlan: GimbalPlan
+        if wantsGimbal, let framing = normalized.gimbalFraming {
+            if framing.useRecenterCommand {
+                gimbalPlan = .recenter
+            } else {
+                // OpenCine `HeadTrackStop.drivenModes` / OpenPocketCine#638: absolute `0x04/0x14`
+                // targets can jump 73–124° in FPV and are unverified in Direction Lock.
+                if let activeGimbalMode = controlState.gimbalMode,
+                   activeGimbalMode != .follow && activeGimbalMode != .tiltLocked
+                {
+                    let reason = "Timed gimbal recall is unavailable in \(activeGimbalMode.label) mode; switch to Follow or Tilt Locked."
+                    return finish(
+                        outcome: .failed(reason),
+                        gimbalStage: .failed(reason: reason),
+                        lensOrZoomStage: .skipped(reason: "Aborted before lens/zoom"),
+                        summary: reason,
+                        logStage: "unsafeMode"
+                    )
+                }
+
+                guard let wire = lastGimbalNativePitchWire,
+                      let liveNative = lastGimbalNativePitchDeg,
+                      let rawLiveYaw = lastGimbalYawDeg,
+                      let liveDisplayPitch = lastGimbalDisplayPitchDeg,
+                      let attitudeAt = lastGimbalAttitudeAt
+                else {
+                    let reason = "Gimbal attitude not ready yet; wait for camera pose telemetry."
+                    return finish(
+                        outcome: .failed(reason),
+                        gimbalStage: .failed(reason: reason),
+                        lensOrZoomStage: .skipped(reason: "Aborted before lens/zoom"),
+                        summary: reason,
+                        logStage: "invalidPose"
+                    )
+                }
+                let maxFeedbackAge = resolvedModel.motion?.feedbackMaxAge ?? .milliseconds(300)
+                guard (now() - attitudeAt) <= maxFeedbackAge else {
+                    let reason = "Gimbal attitude is stale; wait for fresh camera pose telemetry."
+                    return finish(
+                        outcome: .failed(reason),
+                        gimbalStage: .failed(reason: reason),
+                        lensOrZoomStage: .skipped(reason: "Aborted before lens/zoom"),
+                        summary: reason,
+                        logStage: "stalePose"
+                    )
+                }
+
+                // Preserve unclamped measured yaw so out-of-range live poses (e.g. -50°) fail closed.
+                let liveYawUnwrapped = ShotRecallGimbalFraming.unwrapLiveYaw(rawLiveYaw)
+                guard ShotRecallGimbalFraming.canSafelyMove(
+                    fromLiveYaw: liveYawUnwrapped,
+                    livePitchDeg: liveDisplayPitch,
+                    to: framing
+                ) else {
+                    let outOfReach = !(ShotRecallGimbalFraming.panMinDeg...ShotRecallGimbalFraming.panMaxDeg).contains(liveYawUnwrapped)
+                        || !(ShotRecallGimbalFraming.tiltMinDeg...ShotRecallGimbalFraming.tiltMaxDeg).contains(liveDisplayPitch)
+                    let reason: String
+                    if outOfReach {
+                        reason = "Gimbal is currently outside safe pan/tilt reach; recenter before recalling \(normalized.name)."
+                    } else {
+                        let panDelta = Int(abs(framing.yawDeg - liveYawUnwrapped).rounded())
+                        reason = "Shot \(normalized.name) requires a \(panDelta)° pan across the gimbal stop; recenter or pan closer before recalling."
+                    }
+                    return finish(
+                        outcome: .failed(reason),
+                        gimbalStage: .failed(reason: reason),
+                        lensOrZoomStage: .skipped(reason: "Aborted before lens/zoom"),
+                        summary: reason,
+                        logStage: "unsafeArc"
+                    )
+                }
+
+                // Always recalculate target native pitch from the live camera pose (OpenCine
+                // `GimbalMoveEngine.planFromLive`) so handle tilt changes after saving never shift framing.
+                var targetNativeInput = liveNative - (framing.pitchDeg - liveDisplayPitch)
+                while targetNativeInput > 180 { targetNativeInput -= 360 }
+                while targetNativeInput < -180 { targetNativeInput += 360 }
+
+                guard let continuousPitch = wire.target(targetNativeInput, around: liveNative),
+                      let resolvedPitch = wire.wireDeg(continuousPitch, live: liveNative)
+                else {
+                    let reason = "Gimbal pitch target is outside safe reach from current attitude."
+                    return finish(
+                        outcome: .failed(reason),
+                        gimbalStage: .failed(reason: reason),
+                        lensOrZoomStage: .skipped(reason: "Aborted before lens/zoom"),
+                        summary: reason,
+                        logStage: "outOfReach"
+                    )
+                }
+
+                let clampedYaw = GimbalReach.clampPan(framing.yawDeg)
+                let duration = ShotRecallPreset.sanitizeTransitionDuration(normalized.transitionDurationSeconds)
+                guard let frame = Commands.gimbalTimedTarget(
+                    yawDeg: clampedYaw,
+                    nativePitchDeg: resolvedPitch,
+                    duration: duration,
+                    nativePitch: wire
+                ) else {
+                    let reason = "Gimbal target angle or transition duration is out of range."
+                    return finish(
+                        outcome: .failed(reason),
+                        gimbalStage: .failed(reason: reason),
+                        lensOrZoomStage: .skipped(reason: "Aborted before lens/zoom"),
+                        summary: reason,
+                        logStage: "invalidParameter"
+                    )
+                }
+                let detail = String(
+                    format: "Pan %.1f° · Tilt %.1f° (%.1fs)",
+                    locale: Locale(identifier: "en_US_POSIX"),
+                    clampedYaw,
+                    framing.pitchDeg,
+                    duration
+                )
+                gimbalPlan = .timedMove(frame: frame, detail: detail)
+            }
+        } else if unsupportedGimbalOnly {
+            gimbalPlan = .none(reason: "Camera has no motorized gimbal")
+        } else {
+            gimbalPlan = .none(reason: "Not configured in preset")
+        }
+
+        enum LensZoomPlan {
+            case none(reason: String)
+            case blocked(reason: String)
+            case setZoom(factor: Double, lens: OpticalLens?)
+        }
+
+        func evaluateLensZoomPlan() -> LensZoomPlan {
+            guard wantsLensOrZoom else {
+                return .none(reason: "Not configured in preset")
+            }
+            let profile = opticalLensProfile
+            let context = opticalCaptureContext
+            if let blockReason = profile.zoomWriteBlockReason(in: context) {
+                return .blocked(reason: blockReason)
+            }
+            if let requestedLensID = normalized.opticalLensID, cap.supportsOpticalLens {
+                guard let matchedLens = profile.lenses.first(where: { $0.id == requestedLensID }) else {
+                    return .blocked(reason: "\(camera.nickname) does not have optical lens \(requestedLensID).")
+                }
+                if case .unavailable(let reason) = profile.availability(of: matchedLens, in: context) {
+                    return .blocked(reason: reason)
+                }
+                if let requestedZoom = normalized.zoomFactor, cap.supportsDigitalZoom {
+                    let targetFactor = max(matchedLens.zoomFactor, requestedZoom)
+                    if let reason = profile.zoomFactorBlockReason(
+                        targetFactor,
+                        in: context,
+                        cameraName: camera.nickname
+                    ) {
+                        return .blocked(reason: reason)
+                    }
+                    let effectiveLens = profile.activeLens(forZoomFactor: targetFactor) ?? matchedLens
+                    return .setZoom(factor: targetFactor, lens: effectiveLens)
+                }
+                if let reason = profile.zoomFactorBlockReason(
+                    matchedLens.zoomFactor,
+                    in: context,
+                    cameraName: camera.nickname
+                ) {
+                    return .blocked(reason: reason)
+                }
+                return .setZoom(factor: matchedLens.zoomFactor, lens: matchedLens)
+            }
+            if let requestedZoom = normalized.zoomFactor, cap.supportsDigitalZoom {
+                if let reason = profile.zoomFactorBlockReason(
+                    requestedZoom,
+                    in: context,
+                    cameraName: camera.nickname
+                ) {
+                    return .blocked(reason: reason)
+                }
+                let effectiveLens = profile.isMultiLens ? profile.activeLens(forZoomFactor: requestedZoom) : nil
+                return .setZoom(factor: requestedZoom, lens: effectiveLens)
+            }
+            return .none(reason: "Not configured in preset")
+        }
+
+        let initialLensZoomPlan = evaluateLensZoomPlan()
+
+        // If this is a lens/zoom-only preset and preflight blocked it, fail cleanly with zero wire traffic.
+        if case .none = gimbalPlan, case .blocked(let reason) = initialLensZoomPlan {
+            return finish(
+                outcome: .failed(reason),
+                gimbalStage: .skipped(reason: unsupportedGimbalOnly ? "Camera has no motorized gimbal" : "Not configured"),
+                lensOrZoomStage: .failed(reason: reason),
+                summary: reason,
+                logStage: "rejected"
+            )
+        }
+
+        // Reserve live-safe serial shot recall gate (never holds `isCommandInFlight` so recording
+        // start/stop commands remain unblocked and top-priority).
+        shotRecallToken &+= 1
+        let myRecallToken = shotRecallToken
+        pendingShotPresetID = normalized.id
+        isControlCommandInFlight = true
+        defer {
+            if shotRecallToken == myRecallToken {
+                pendingShotPresetID = nil
+            }
+            isControlCommandInFlight = false
+        }
+
+        // Stage 1: Gimbal positioning (`0x04/0x4C FE 08` recenter ACK or `0x04/0x14` timed target).
+        let gimbalStage: ShotRecallStageStatus
+        switch gimbalPlan {
+        case .none(let reason):
+            gimbalStage = .skipped(reason: reason)
+
+        case .recenter:
+            let reply = await sendSettingAndAwaitReply(
+                Commands.gimbalRecenter(),
+                expectedGeneration: startGen,
+                timeout: timing.controlReplyTimeout
+            )
+            guard generation == startGen, shotRecallToken == myRecallToken else {
+                return finish(
+                    outcome: .failed("Connection changed during shot recall."),
+                    gimbalStage: .failed(reason: "Connection changed"),
+                    lensOrZoomStage: .skipped(reason: "Aborted"),
+                    summary: "Connection changed during shot recall.",
+                    logStage: "aborted",
+                    recordErrors: false
+                )
+            }
+            switch reply {
+            case .accepted:
+                confirmCapability(.gimbalMoves)
+                gimbalStage = .confirmed(detail: "Recentered")
+            case .refused(let reason):
+                let msg = "\(camera.nickname) refused gimbal recenter (\(reason))."
+                return finish(
+                    outcome: .failed(msg),
+                    gimbalStage: .failed(reason: msg),
+                    lensOrZoomStage: .skipped(reason: "Skipped after gimbal failure"),
+                    summary: msg,
+                    logStage: "refused"
+                )
+            case .timedOut:
+                let msg = "\(camera.nickname) timed out waiting for gimbal recenter ACK."
+                return finish(
+                    outcome: .failed(msg),
+                    gimbalStage: .failed(reason: msg),
+                    lensOrZoomStage: .skipped(reason: "Skipped after gimbal timeout"),
+                    summary: msg,
+                    logStage: "timedOut"
+                )
+            case .notSent:
+                let msg = "Unable to send gimbal recenter to \(camera.nickname)."
+                return finish(
+                    outcome: .failed(msg),
+                    gimbalStage: .failed(reason: msg),
+                    lensOrZoomStage: .skipped(reason: "Skipped after gimbal failure"),
+                    summary: msg,
+                    logStage: "notSent"
+                )
+            }
+
+        case .timedMove(let frame, let detail):
+            gimbalStickMapping.noteAppMotion()
+            guard sendControlFrameNoAck(frame, expectedGeneration: startGen) != nil else {
+                let msg = "Unable to send timed gimbal move to \(camera.nickname)."
+                return finish(
+                    outcome: .failed(msg),
+                    gimbalStage: .failed(reason: msg),
+                    lensOrZoomStage: .skipped(reason: "Skipped after gimbal failure"),
+                    summary: msg,
+                    logStage: "notSent"
+                )
+            }
+            gimbalStage = .sentNoAck(detail: detail)
+        }
+
+        // Stage 2: Optical lens / digital zoom (`0x02/0xB8` with DUML ACK verification).
+        // Re-evaluate against the live capture context AFTER Stage 1 so color/mode/resolution
+        // changes received during a recenter ACK wait are never bypassed.
+        let stage2LensZoomPlan = evaluateLensZoomPlan()
+        let lensOrZoomStage: ShotRecallStageStatus
+        switch stage2LensZoomPlan {
+        case .none(let reason):
+            lensOrZoomStage = .skipped(reason: reason)
+
+        case .blocked(let reason):
+            lensOrZoomStage = .failed(reason: reason)
+
+        case .setZoom(let targetFactor, let targetLens):
+            // Re-verify link and recording command priority before sending Stage 2.
+            guard generation == startGen, shotRecallToken == myRecallToken, hasHealthyDatalink else {
+                return finish(
+                    outcome: .failed("Connection changed during shot recall."),
+                    gimbalStage: gimbalStage,
+                    lensOrZoomStage: .failed(reason: "Connection changed"),
+                    summary: "Connection changed during shot recall.",
+                    logStage: "aborted",
+                    recordErrors: false
+                )
+            }
+            if isCommandInFlight || isTestingCapabilities {
+                lensOrZoomStage = .failed(reason: "Yielded lens/zoom stage to active recording command.")
+            } else if isInPlaybackMode || isPlaybackExitUncertain {
+                lensOrZoomStage = .failed(reason: "Camera entered playback mode before lens/zoom switch.")
+            } else if isZoomCommandInFlight {
+                lensOrZoomStage = .failed(reason: "Another lens/zoom command is already in flight.")
+            } else {
+                zoomCommandToken &+= 1
+                let myZoomToken = zoomCommandToken
+                isZoomCommandInFlight = true
+                pendingOpticalLensID = targetLens?.id
+                defer {
+                    if zoomCommandToken == myZoomToken {
+                        isZoomCommandInFlight = false
+                        pendingOpticalLensID = nil
+                    }
+                }
+
+                let priorZoomRevision = zoomTelemetryRevision
+                let zoomFrame = Commands.setZoom(factor: targetFactor)
+                let zoomReply = await sendSettingAndAwaitReply(
+                    zoomFrame,
+                    expectedGeneration: startGen,
+                    timeout: settingReplyTimeout
+                )
+                guard generation == startGen, zoomCommandToken == myZoomToken, shotRecallToken == myRecallToken else {
+                    return finish(
+                        outcome: .failed("Connection changed during lens/zoom recall."),
+                        gimbalStage: gimbalStage,
+                        lensOrZoomStage: .failed(reason: "Connection changed"),
+                        summary: "Connection changed during lens/zoom recall.",
+                        logStage: "aborted",
+                        recordErrors: false
+                    )
+                }
+
+                switch zoomReply {
+                case .accepted:
+                    let reportedDuringWait: Double? = (zoomTelemetryRevision != priorZoomRevision)
+                        ? controlPort.rawStatus.zoomFactor
+                        : nil
+                    if let reported = reportedDuringWait {
+                        currentZoomFactor = reported
+                    } else {
+                        currentZoomFactor = targetFactor
+                    }
+                    hasReportedZoomFactor = true
+                    confirmCapability(.switchLensOrZoom)
+
+                    if let reported = reportedDuringWait,
+                       !doesReportedZoom(reported, matchTargetFactor: targetFactor, targetLens: targetLens)
+                    {
+                        lensOrZoomStage = .failed(
+                            reason: "\(camera.nickname) clamped zoom to \(OpticalLens.formatZoomLabel(reported)) (requested \(OpticalLens.formatZoomLabel(targetFactor)))."
+                        )
+                    } else {
+                        let label = targetLens.map {
+                            abs(currentZoomFactor - $0.zoomFactor) < 0.05
+                                ? $0.displayLabel
+                                : "\($0.displayLabel) / \(OpticalLens.formatZoomLabel(currentZoomFactor))"
+                        } ?? OpticalLens.formatZoomLabel(currentZoomFactor)
+                        lensOrZoomStage = .confirmed(detail: label)
+                    }
+
+                case .refused(let reason):
+                    lensOrZoomStage = .failed(
+                        reason: "\(camera.nickname) refused zoom \(OpticalLens.formatZoomLabel(targetFactor)) (\(reason))."
+                    )
+                case .timedOut:
+                    lensOrZoomStage = .failed(
+                        reason: "\(camera.nickname) timed out waiting for lens/zoom ACK."
+                    )
+                case .notSent:
+                    lensOrZoomStage = .failed(
+                        reason: "Unable to send lens/zoom command to \(camera.nickname)."
+                    )
+                }
+            }
+        }
+
+        // Compose structured outcome.
+        if gimbalStage.isSuccess && lensOrZoomStage.isSuccess {
+            var completedParts: [String] = []
+            switch gimbalStage {
+            case .confirmed(let detail), .sentNoAck(let detail):
+                completedParts.append(detail)
+            case .skipped, .failed:
+                break
+            }
+            switch lensOrZoomStage {
+            case .confirmed(let detail), .sentNoAck(let detail):
+                completedParts.append(detail)
+            case .skipped, .failed:
+                break
+            }
+            let detailSuffix = completedParts.isEmpty ? "" : " (\(completedParts.joined(separator: " · ")))"
+            let summary = "Recalled \(normalized.name)\(detailSuffix)"
+            let stageTag: String = {
+                if case .confirmed = lensOrZoomStage { return "confirmed" }
+                if case .confirmed = gimbalStage { return "confirmed" }
+                return "sentNoAck"
+            }()
+            return finish(
+                outcome: .succeeded,
+                gimbalStage: gimbalStage,
+                lensOrZoomStage: lensOrZoomStage,
+                summary: summary,
+                logStage: stageTag
+            )
+        }
+
+        let gimbalRan: Bool = switch gimbalStage {
+        case .confirmed, .sentNoAck: true
+        case .skipped, .failed: false
+        }
+        if gimbalRan && !lensOrZoomStage.isSuccess {
+            let reason = "Gimbal moved for \(normalized.name), but lens/zoom failed: \(lensOrZoomStage.detailText)"
+            return finish(
+                outcome: .partialSuccess(reason),
+                gimbalStage: gimbalStage,
+                lensOrZoomStage: lensOrZoomStage,
+                summary: reason,
+                logStage: "partialSuccess"
+            )
+        }
+
+        let failureReason = !lensOrZoomStage.isSuccess ? lensOrZoomStage.detailText : gimbalStage.detailText
+        return finish(
+            outcome: .failed(failureReason),
+            gimbalStage: gimbalStage,
+            lensOrZoomStage: lensOrZoomStage,
+            summary: failureReason,
+            logStage: "failed"
+        )
+    }
+
+    private func doesReportedZoom(
+        _ reported: Double,
+        matchTargetFactor targetFactor: Double,
+        targetLens: OpticalLens?
+    ) -> Bool {
+        guard reported.isFinite, reported > 0 else { return false }
+        let factorMatches = abs(reported - targetFactor) <= OpticalLensProfile.zoomMatchTolerance
+        if let targetLens, opticalLensProfile.isMultiLens {
+            guard opticalLensProfile.activeLens(forZoomFactor: reported)?.id == targetLens.id else {
+                return false
+            }
+        }
+        return factorMatches
     }
 
     /// Optical/digital zoom stops supported by this camera model in its current resolution and
@@ -1240,9 +1921,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             )
             return false
         }
-        guard !isZoomCommandInFlight else {
-            lastError = "\(camera.nickname) is already switching zoom or optical lens."
-            appendLog(command: "selectOpticalLens", stage: "notSent", startedAt: startedAt, detail: "zoom command in flight")
+        guard !isZoomCommandInFlight, pendingShotPresetID == nil else {
+            lastError = "\(camera.nickname) is already switching zoom, lens, or recalling a shot."
+            appendLog(command: "selectOpticalLens", stage: "notSent", startedAt: startedAt, detail: "zoom/recall command in flight")
             return false
         }
         guard hasHealthyDatalink else {
@@ -1297,6 +1978,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             currentZoomFactor = canonicalLens.zoomFactor
         }
         hasReportedZoomFactor = true
+        activeShotPresetID = nil
         lastError = nil
         if camera.capabilities[.switchLensOrZoom] != .confirmed {
             camera.capabilities[.switchLensOrZoom] = .confirmed
@@ -1320,8 +2002,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             lastError = "\(camera.nickname) does not allow remote zoom in its current mode."
             return false
         }
-        guard !isZoomCommandInFlight else {
-            lastError = "\(camera.nickname) is already switching zoom or optical lens."
+        guard !isZoomCommandInFlight, pendingShotPresetID == nil else {
+            lastError = "\(camera.nickname) is already switching zoom, lens, or recalling a shot."
             return false
         }
         guard hasHealthyDatalink else {
@@ -1368,6 +2050,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             currentZoomFactor = clamped
         }
         hasReportedZoomFactor = true
+        activeShotPresetID = nil
         lastError = nil
         if camera.capabilities[.switchLensOrZoom] != .confirmed {
             camera.capabilities[.switchLensOrZoom] = .confirmed
@@ -2343,8 +3026,12 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             isInPlaybackMode = false
         }
         zoomCommandToken &+= 1
+        shotRecallToken &+= 1
         isZoomCommandInFlight = false
         pendingOpticalLensID = nil
+        activeShotPresetID = nil
+        pendingShotPresetID = nil
+        lastShotRecallResult = nil
         zoomTelemetryRevision = 0
         if opticalCaptureContext != OpticalCaptureContext() {
             opticalCaptureContext = OpticalCaptureContext()
@@ -2357,6 +3044,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         activeTrackingPollDeadlines.removeAll()
         gimbalStickMapping = GimbalStickMapping()
         lastGimbalYawDeg = nil
+        lastGimbalDisplayPitchDeg = nil
         lastGimbalNativePitchDeg = nil
         lastGimbalNativePitchWire = nil
         lastGimbalAttitudeAt = nil
@@ -2813,6 +3501,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                     if let yaw = GimbalStick.yawTenthDeg(frame.payload) {
                         lastGimbalYawDeg = Double(yaw) / 10.0
                     }
+                    if let displayPitch = GimbalStick.pitchTenthDeg(frame.payload) {
+                        lastGimbalDisplayPitchDeg = Double(displayPitch) / 10.0
+                    }
                     if let pitch = GimbalStick.nativePitchTenthDeg(frame.payload) {
                         lastGimbalNativePitchDeg = Double(pitch) / 10.0
                     }
@@ -2980,6 +3671,30 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                 hasReportedZoomFactor = true
                 if lensChanged || abs(reportedZoom - currentZoomFactor) >= 0.02 {
                     currentZoomFactor = reportedZoom
+                }
+                // Clear active shot preset highlight if live zoom telemetry disagrees with the
+                // recalled preset's lens or zoom stop (e.g. older firmware clamping 18x -> 12x or
+                // physical lens dial changes on the camera body).
+                if let activeID = activeShotPresetID,
+                   let activePreset = camera.shotPresets.first(where: { $0.id == activeID })
+                {
+                    let profile = opticalLensProfile
+                    let expectedLens = activePreset.opticalLensID.flatMap { id in
+                        profile.lenses.first(where: { $0.id == id })
+                    }
+                    let expectedFactor: Double? = {
+                        switch (expectedLens?.zoomFactor, activePreset.zoomFactor) {
+                        case let (l?, z?): return max(l, z)
+                        case let (l?, nil): return l
+                        case let (nil, z?): return z
+                        case (nil, nil): return nil
+                        }
+                    }()
+                    if let expectedFactor,
+                       !doesReportedZoom(reportedZoom, matchTargetFactor: expectedFactor, targetLens: expectedLens)
+                    {
+                        activeShotPresetID = nil
+                    }
                 }
             }
         }

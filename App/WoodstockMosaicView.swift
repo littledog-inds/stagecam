@@ -29,6 +29,7 @@ struct WoodstockMosaicView: View {
     @State private var zoomPillAutoHideTask: Task<Void, Never>?
     @State private var suppressTapUntil: Date = .distantPast
     @State private var isDismissing = false
+    @State private var focusedShotRecallCameraID: UUID?
 
     // Drag-to-swap geometry and transient drag overlay state.
     @State private var paneFrames: [UUID: CGRect] = [:]
@@ -726,355 +727,389 @@ struct WoodstockMosaicView: View {
             return nil
         }
         return VStack {
-            HStack(spacing: 10) {
+            hudTopBar(sessions: sessions)
+            hudStatusBanners
+            Spacer()
+            hudMultiLensStrip(shownDJISessions: shownDJISessions)
+            hudTypedCuePad
+            hudShotRecallStrip(shownSessions: shownSessions)
+            hudBottomControlBar(shownDJISessions: shownDJISessions)
+        }
+    }
+
+    @ViewBuilder
+    private func hudTopBar(sessions: [ManagedCameraSession]) -> some View {
+        HStack(spacing: 10) {
+            Button {
+                dismiss()
+            } label: {
+                Label("Controls", systemImage: "chevron.left")
+                    .font(.subheadline.weight(.semibold))
+            }
+            .buttonStyle(.bordered)
+            .tint(.white)
+
+            if interaction.isSoloActive {
                 Button {
-                    dismiss()
+                    withAnimation(.easeInOut(duration: 0.22)) {
+                        interaction.exitSolo()
+                    }
+                    soloHintTask?.cancel()
+                    soloHintVisible = false
+                    store.setWoodstockSoloCamera(nil)
+                    scheduleHUDAutoHide()
                 } label: {
-                    Label("Controls", systemImage: "chevron.left")
+                    Label("Mosaic", systemImage: "square.grid.2x2")
                         .font(.subheadline.weight(.semibold))
                 }
-                .buttonStyle(.bordered)
-                .tint(.white)
-
-                if interaction.isSoloActive {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.22)) {
-                            interaction.exitSolo()
-                        }
-                        soloHintTask?.cancel()
-                        soloHintVisible = false
-                        store.setWoodstockSoloCamera(nil)
-                        scheduleHUDAutoHide()
-                    } label: {
-                        Label("Mosaic", systemImage: "square.grid.2x2")
-                            .font(.subheadline.weight(.semibold))
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.blue)
-                }
-
-                Spacer()
-
-                HStack(spacing: 10) {
-                    Text("\(streamingCount)/\(sessions.count) live")
-                        .font(.caption.monospacedDigit().weight(.medium))
-                        .foregroundStyle(.white.opacity(0.85))
-                    if recordingCount > 0 {
-                        HStack(spacing: 4) {
-                            Circle().fill(.red).frame(width: 7, height: 7)
-                            Text("\(recordingCount) REC")
-                                .font(.caption.weight(.bold).monospacedDigit())
-                                .foregroundStyle(.red)
-                        }
-                    }
-                    if store.thermalLevel >= .serious {
-                        Label(
-                            store.thermalLevel == .critical ? "Thermal pause" : "Thermal throttle",
-                            systemImage: "thermometer.high"
-                        )
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.orange)
-                    }
-                }
-
-                Spacer()
-
-                Button {
-                    _ = store.updatePreferences { prefs in
-                        prefs.woodstockCornerRecTimerEnabled.toggle()
-                    }
-                    scheduleHUDAutoHide()
-                } label: {
-                    Image(
-                        systemName: store.kit.preferences.woodstockCornerRecTimerEnabled
-                            ? "timer.circle.fill"
-                            : "timer"
-                    )
-                    .font(.subheadline)
-                }
-                .buttonStyle(.bordered)
-                .tint(store.kit.preferences.woodstockCornerRecTimerEnabled ? .red : .white)
-                .accessibilityLabel(
-                    store.kit.preferences.woodstockCornerRecTimerEnabled
-                        ? "Hide corner REC timer"
-                        : "Show corner REC timer"
-                )
-
-                Button {
-                    showSubtleLabels.toggle()
-                    scheduleHUDAutoHide()
-                } label: {
-                    Image(systemName: showSubtleLabels ? "tag.fill" : "tag")
-                        .font(.subheadline)
-                }
-                .buttonStyle(.bordered)
-                .tint(showSubtleLabels ? .blue : .white)
-                .accessibilityLabel(showSubtleLabels ? "Hide camera labels" : "Show camera labels")
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(.ultraThinMaterial.opacity(0.9), in: Capsule())
-            .padding(.horizontal, 16)
-            .padding(.top, 12)
-
-            if let presetSummary = store.lastPresetSummary {
-                HStack(spacing: 8) {
-                    Image(systemName: store.lastPresetOutcomeSucceeded ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                        .foregroundStyle(store.lastPresetOutcomeSucceeded ? .green : .orange)
-                    Text(presetSummary)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.white)
-                        .lineLimit(2)
-                    Spacer()
-                    Button {
-                        store.dismissPresetSummary()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.caption2.weight(.bold))
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.white.opacity(0.75))
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(Color.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 10))
-                .padding(.horizontal, 16)
-            }
-
-            if let subnetWarning = store.showSubnetAudit.warningMessage(showSSID: store.kit.showNetworkSSID) {
-                HStack(spacing: 8) {
-                    Image(systemName: "wifi.exclamationmark")
-                        .foregroundStyle(.orange)
-                    Text(subnetWarning)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.white)
-                        .lineLimit(2)
-                    Spacer()
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(Color.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 10))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10)
-                        .strokeBorder(Color.orange.opacity(0.55), lineWidth: 1)
-                )
-                .padding(.horizontal, 16)
-            }
-
-            let fpsAudit = store.frameRateAudit
-            if fpsAudit.isWarning {
-                let tint: Color = .orange
-                let suggestedFPS = fpsAudit.suggestedAlignmentFPS ?? .fps30
-                HStack(spacing: 10) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(tint)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("FPS mismatch")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.white)
-                        Text(fpsAudit.breakdownSummary)
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.white.opacity(0.8))
-                            .lineLimit(1)
-                    }
-                    Spacer(minLength: 4)
-                    Button("Align \(suggestedFPS.label)") {
-                        Task { _ = await store.alignIdleCamerasToFrameRate(suggestedFPS) }
-                        scheduleHUDAutoHide()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(tint.opacity(0.85))
-                    .controlSize(.mini)
-                    .disabled(store.isGroupCommandInFlight)
-
-                    Button("Override") {
-                        _ = store.setGlobalMixedFrameRateOverride(true)
-                        scheduleHUDAutoHide()
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(.white)
-                    .controlSize(.mini)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .background(Color.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 10))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10)
-                        .strokeBorder(tint.opacity(0.55), lineWidth: 1)
-                )
-                .padding(.horizontal, 16)
-            } else if fpsAudit.isOverrideActive {
-                HStack(spacing: 6) {
-                    Image(systemName: "film.stack")
-                        .foregroundStyle(.white.opacity(0.7))
-                    Text("Mixed FPS (Override)")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.white.opacity(0.8))
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-                .background(Color.black.opacity(0.72), in: Capsule())
+                .buttonStyle(.borderedProminent)
+                .tint(.blue)
             }
 
             Spacer()
 
-            let multiLensSessions = shownDJISessions.filter { $0.availableOpticalLenses.count > 1 }
-            if !multiLensSessions.isEmpty {
-                VStack(spacing: 6) {
-                    if let failedSession = multiLensSessions.first(where: { $0.lastError != nil }),
-                       let error = failedSession.lastError
-                    {
-                        HStack(spacing: 6) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.orange)
-                            Text(error)
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(.white)
-                                .lineLimit(2)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(Color.black.opacity(0.84), in: Capsule())
-                        .overlay(
-                            Capsule()
-                                .strokeBorder(Color.orange.opacity(0.55), lineWidth: 1)
-                        )
-                        .padding(.horizontal, 16)
-                    }
-
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(multiLensSessions, id: \.cameraID) { session in
-                                OpticalLensPillBar(
-                                    cameraName: session.camera.nickname,
-                                    options: session.opticalLensOptions,
-                                    activeLens: session.activeOpticalLens,
-                                    pendingLensID: session.pendingOpticalLensID,
-                                    isZoomBusy: session.isZoomCommandInFlight,
-                                    zoomWriteBlockReason: session.opticalLensProfile.zoomWriteBlockReason(in: session.opticalCaptureContext),
-                                    currentZoomFactor: session.currentZoomFactor,
-                                    isInteractive: session.linkStatus.isConnected
-                                        && !session.isInPlaybackMode
-                                        && !session.isPlaybackExitUncertain,
-                                    showCameraLabel: true,
-                                    onSelect: { lens in
-                                        Task { _ = await session.selectOpticalLens(lens) }
-                                        scheduleHUDAutoHide()
-                                    }
-                                )
-                            }
-                        }
-                        .padding(.horizontal, 16)
-                    }
-                }
-            }
-
-            if recordingCount > 0 || store.activeTake != nil {
-                TypedCuePadView(
-                    style: .woodstockHUD,
-                    markerCount: store.activeTake?.markers.count ?? 0,
-                    sloMoCameraSummary: store.sloMoCandidateCameraSummary,
-                    onTapCue: { cueType in
-                        let result = store.addCueMarkerWithOutcome(type: cueType)
-                        scheduleHUDAutoHide()
-                        return result
-                    }
-                )
-                .padding(.horizontal, 16)
-            }
-
-            let eligibility = store.groupEligibility
-            let zoomSessions = shownDJISessions.filter {
-                WoodstockZoomGestureMath.isZoomSupported(supportedStops: $0.supportedZoomStops)
-            }
             HStack(spacing: 10) {
-                if store.disconnectedCount > 0 || store.isConnectingAll {
-                    Button {
-                        Task { await store.connectAllOffline() }
-                        scheduleHUDAutoHide()
-                    } label: {
-                        Label(
-                            store.isConnectingAll ? "Connecting…" : "Connect All (\(store.disconnectedCount))",
-                            systemImage: "bolt.horizontal.fill"
-                        )
-                        .font(.subheadline.weight(.semibold))
+                Text("\(streamingCount)/\(sessions.count) live")
+                    .font(.caption.monospacedDigit().weight(.medium))
+                    .foregroundStyle(.white.opacity(0.85))
+                if recordingCount > 0 {
+                    HStack(spacing: 4) {
+                        Circle().fill(.red).frame(width: 7, height: 7)
+                        Text("\(recordingCount) REC")
+                            .font(.caption.weight(.bold).monospacedDigit())
+                            .foregroundStyle(.red)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.blue)
-                    .disabled(store.isConnectingAll || store.commissioningStatus != nil)
                 }
+                if store.thermalLevel >= .serious {
+                    Label(
+                        store.thermalLevel == .critical ? "Thermal pause" : "Thermal throttle",
+                        systemImage: "thermometer.high"
+                    )
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.orange)
+                }
+            }
 
+            Spacer()
+
+            Button {
+                _ = store.updatePreferences { prefs in
+                    prefs.woodstockCornerRecTimerEnabled.toggle()
+                }
+                scheduleHUDAutoHide()
+            } label: {
+                Image(
+                    systemName: store.kit.preferences.woodstockCornerRecTimerEnabled
+                        ? "timer.circle.fill"
+                        : "timer"
+                )
+                .font(.subheadline)
+            }
+            .buttonStyle(.bordered)
+            .tint(store.kit.preferences.woodstockCornerRecTimerEnabled ? .red : .white)
+            .accessibilityLabel(
+                store.kit.preferences.woodstockCornerRecTimerEnabled
+                    ? "Hide corner REC timer"
+                    : "Show corner REC timer"
+            )
+
+            Button {
+                showSubtleLabels.toggle()
+                scheduleHUDAutoHide()
+            } label: {
+                Image(systemName: showSubtleLabels ? "tag.fill" : "tag")
+                    .font(.subheadline)
+            }
+            .buttonStyle(.bordered)
+            .tint(showSubtleLabels ? .blue : .white)
+            .accessibilityLabel(showSubtleLabels ? "Hide camera labels" : "Show camera labels")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(.ultraThinMaterial.opacity(0.9), in: Capsule())
+        .padding(.horizontal, 16)
+        .padding(.top, 12)
+    }
+
+    @ViewBuilder
+    private var hudStatusBanners: some View {
+        if let presetSummary = store.lastPresetSummary {
+            HStack(spacing: 8) {
+                Image(systemName: store.lastPresetOutcomeSucceeded ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                    .foregroundStyle(store.lastPresetOutcomeSucceeded ? .green : .orange)
+                Text(presetSummary)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.white)
+                    .lineLimit(2)
+                Spacer()
                 Button {
-                    Task { await store.startAllEligible() }
-                    scheduleHUDAutoHide()
+                    store.dismissPresetSummary()
                 } label: {
-                    Label("Start All (\(eligibility.startCount))", systemImage: "record.circle.fill")
-                        .font(.subheadline.weight(.semibold))
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.bold))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.white.opacity(0.75))
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(Color.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 10))
+            .padding(.horizontal, 16)
+        }
+
+        if let subnetWarning = store.showSubnetAudit.warningMessage(showSSID: store.kit.showNetworkSSID) {
+            HStack(spacing: 8) {
+                Image(systemName: "wifi.exclamationmark")
+                    .foregroundStyle(.orange)
+                Text(subnetWarning)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.white)
+                    .lineLimit(2)
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(Color.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .strokeBorder(Color.orange.opacity(0.55), lineWidth: 1)
+            )
+            .padding(.horizontal, 16)
+        }
+
+        let fpsAudit = store.frameRateAudit
+        if fpsAudit.isWarning {
+            let tint: Color = .orange
+            let suggestedFPS = fpsAudit.suggestedAlignmentFPS ?? .fps30
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(tint)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("FPS mismatch")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.white)
+                    Text(fpsAudit.breakdownSummary)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.8))
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Button("Align \(suggestedFPS.label)") {
+                    Task { _ = await store.alignIdleCamerasToFrameRate(suggestedFPS) }
+                    scheduleHUDAutoHide()
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(.red)
-                .disabled(eligibility.startCount == 0 || store.isGroupCommandInFlight)
+                .tint(tint.opacity(0.85))
+                .controlSize(.mini)
+                .disabled(store.isGroupCommandInFlight)
 
-                Button {
-                    hudAutoHideTask?.cancel()
-                    store.prepareStopAll()
-                } label: {
-                    Label("Stop All (\(eligibility.stopCount))", systemImage: "stop.fill")
-                        .font(.subheadline.weight(.semibold))
+                Button("Override") {
+                    _ = store.setGlobalMixedFrameRateOverride(true)
+                    scheduleHUDAutoHide()
                 }
                 .buttonStyle(.bordered)
                 .tint(.white)
-                .disabled(eligibility.stopCount == 0 || store.isGroupCommandInFlight)
+                .controlSize(.mini)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(Color.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .strokeBorder(tint.opacity(0.55), lineWidth: 1)
+            )
+            .padding(.horizontal, 16)
+        } else if fpsAudit.isOverrideActive {
+            HStack(spacing: 6) {
+                Image(systemName: "film.stack")
+                    .foregroundStyle(.white.opacity(0.7))
+                Text("Mixed FPS (Override)")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.8))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(Color.black.opacity(0.72), in: Capsule())
+        }
+    }
 
-                Menu {
-                    ForEach(store.kit.presets) { preset in
-                        Button {
-                            Task { _ = await store.applyPresetToAllIdle(preset) }
-                            scheduleHUDAutoHide()
-                        } label: {
-                            Text("\(preset.name) (\(preset.summary))")
+    @ViewBuilder
+    private func hudMultiLensStrip(shownDJISessions: [DJIStationSession]) -> some View {
+        let multiLensSessions = shownDJISessions.filter { $0.availableOpticalLenses.count > 1 }
+        if !multiLensSessions.isEmpty {
+            VStack(spacing: 6) {
+                if let failedSession = multiLensSessions.first(where: { $0.lastError != nil }),
+                   let error = failedSession.lastError
+                {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text(error)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.white)
+                            .lineLimit(2)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.black.opacity(0.84), in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(Color.orange.opacity(0.55), lineWidth: 1)
+                    )
+                    .padding(.horizontal, 16)
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(multiLensSessions, id: \.cameraID) { session in
+                            OpticalLensPillBar(
+                                cameraName: session.camera.nickname,
+                                options: session.opticalLensOptions,
+                                activeLens: session.activeOpticalLens,
+                                pendingLensID: session.pendingOpticalLensID,
+                                isZoomBusy: session.isZoomCommandInFlight,
+                                zoomWriteBlockReason: session.opticalLensProfile.zoomWriteBlockReason(in: session.opticalCaptureContext),
+                                currentZoomFactor: session.currentZoomFactor,
+                                isInteractive: session.linkStatus.isConnected
+                                    && !session.isInPlaybackMode
+                                    && !session.isPlaybackExitUncertain,
+                                showCameraLabel: true,
+                                onSelect: { lens in
+                                    Task { _ = await session.selectOpticalLens(lens) }
+                                    scheduleHUDAutoHide()
+                                }
+                            )
                         }
                     }
+                    .padding(.horizontal, 16)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var hudTypedCuePad: some View {
+        if recordingCount > 0 || store.activeTake != nil {
+            TypedCuePadView(
+                style: .woodstockHUD,
+                markerCount: store.activeTake?.markers.count ?? 0,
+                sloMoCameraSummary: store.sloMoCandidateCameraSummary,
+                onTapCue: { cueType in
+                    let result = store.addCueMarkerWithOutcome(type: cueType)
+                    scheduleHUDAutoHide()
+                    return result
+                }
+            )
+            .padding(.horizontal, 16)
+        }
+    }
+
+    @ViewBuilder
+    private func hudShotRecallStrip(shownSessions: [ManagedCameraSession]) -> some View {
+        WoodstockShotRecallHUDStrip(
+            store: store,
+            shownSessions: shownSessions,
+            soloCameraID: interaction.soloCameraID,
+            selectedCameraID: $focusedShotRecallCameraID,
+            onInteraction: {
+                scheduleHUDAutoHide()
+            }
+        )
+    }
+
+    @ViewBuilder
+    private func hudBottomControlBar(shownDJISessions: [DJIStationSession]) -> some View {
+        let eligibility = store.groupEligibility
+        let zoomSessions = shownDJISessions.filter {
+            WoodstockZoomGestureMath.isZoomSupported(supportedStops: $0.supportedZoomStops)
+        }
+        HStack(spacing: 10) {
+            if store.disconnectedCount > 0 || store.isConnectingAll {
+                Button {
+                    Task { await store.connectAllOffline() }
+                    scheduleHUDAutoHide()
                 } label: {
-                    Label("Presets", systemImage: "slider.horizontal.3")
+                    Label(
+                        store.isConnectingAll ? "Connecting…" : "Connect All (\(store.disconnectedCount))",
+                        systemImage: "bolt.horizontal.fill"
+                    )
+                    .font(.subheadline.weight(.semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.blue)
+                .disabled(store.isConnectingAll || store.commissioningStatus != nil)
+            }
+
+            Button {
+                Task { await store.startAllEligible() }
+                scheduleHUDAutoHide()
+            } label: {
+                Label("Start All (\(eligibility.startCount))", systemImage: "record.circle.fill")
+                    .font(.subheadline.weight(.semibold))
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.red)
+            .disabled(eligibility.startCount == 0 || store.isGroupCommandInFlight)
+
+            Button {
+                hudAutoHideTask?.cancel()
+                store.prepareStopAll()
+            } label: {
+                Label("Stop All (\(eligibility.stopCount))", systemImage: "stop.fill")
+                    .font(.subheadline.weight(.semibold))
+            }
+            .buttonStyle(.bordered)
+            .tint(.white)
+            .disabled(eligibility.stopCount == 0 || store.isGroupCommandInFlight)
+
+            Menu {
+                ForEach(store.kit.presets) { preset in
+                    Button {
+                        Task { _ = await store.applyPresetToAllIdle(preset) }
+                        scheduleHUDAutoHide()
+                    } label: {
+                        Text("\(preset.name) (\(preset.summary))")
+                    }
+                }
+            } label: {
+                Label("Presets", systemImage: "slider.horizontal.3")
+                    .font(.subheadline.weight(.medium))
+            }
+            .buttonStyle(.bordered)
+            .tint(.white)
+            .disabled(store.isGroupCommandInFlight)
+
+            if zoomSessions.count == 1, let singleZoom = zoomSessions.first {
+                Button {
+                    openQuickZoomPill(for: singleZoom)
+                } label: {
+                    Label("Zoom", systemImage: "plus.magnifyingglass")
                         .font(.subheadline.weight(.medium))
                 }
                 .buttonStyle(.bordered)
                 .tint(.white)
-                .disabled(store.isGroupCommandInFlight)
-
-                if zoomSessions.count == 1, let singleZoom = zoomSessions.first {
-                    Button {
-                        openQuickZoomPill(for: singleZoom)
-                    } label: {
-                        Label("Zoom", systemImage: "plus.magnifyingglass")
-                            .font(.subheadline.weight(.medium))
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(.white)
-                } else if zoomSessions.count > 1 {
-                    Menu {
-                        ForEach(zoomSessions, id: \.cameraID) { session in
-                            Button {
-                                openQuickZoomPill(for: session)
-                            } label: {
-                                Text("\(session.camera.nickname) (\(WoodstockZoomGestureMath.formatZoom(session.currentZoomFactor)))")
-                            }
+            } else if zoomSessions.count > 1 {
+                Menu {
+                    ForEach(zoomSessions, id: \.cameraID) { session in
+                        Button {
+                            openQuickZoomPill(for: session)
+                        } label: {
+                            Text("\(session.camera.nickname) (\(WoodstockZoomGestureMath.formatZoom(session.currentZoomFactor)))")
                         }
-                    } label: {
-                        Label("Zoom", systemImage: "plus.magnifyingglass")
-                            .font(.subheadline.weight(.medium))
                     }
-                    .buttonStyle(.bordered)
-                    .tint(.white)
+                } label: {
+                    Label("Zoom", systemImage: "plus.magnifyingglass")
+                        .font(.subheadline.weight(.medium))
                 }
+                .buttonStyle(.bordered)
+                .tint(.white)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(.ultraThinMaterial.opacity(0.9), in: Capsule())
-            .padding(.horizontal, 16)
-            .padding(.bottom, 16)
         }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(.ultraThinMaterial.opacity(0.9), in: Capsule())
+        .padding(.horizontal, 16)
+        .padding(.bottom, 16)
     }
 
     // MARK: - Interaction Handlers

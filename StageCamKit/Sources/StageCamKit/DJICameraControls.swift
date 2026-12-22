@@ -1035,6 +1035,7 @@ public struct DJICameraControls {
             safety: .liveSafe,
             frame: Commands.gimbalRecenter()
         ) {
+            session.clearActiveShotPresetIfMatches()
             session.confirmCapability(.gimbalMoves)
         }
     }
@@ -1051,6 +1052,7 @@ public struct DJICameraControls {
             frame: Commands.gimbalFlip()
         ) {
             session.gimbalStickMapping.noteRotate180(fromBody: false)
+            session.clearActiveShotPresetIfMatches()
             session.confirmCapability(.gimbalMoves)
         }
     }
@@ -1196,6 +1198,7 @@ public struct DJICameraControls {
             return fail(.notSent("Gimbal stop/rest frame could not be sent after \(direction.label.lowercased())."), expectedGeneration: startGen)
         }
 
+        session.clearActiveShotPresetIfMatches()
         session.clearControlError()
         session.appendControlLog(command: "gimbalNudge", stage: "sentNoAck", startedAt: startedAt, detail: direction.label)
         return .sentNoAck
@@ -1253,6 +1256,7 @@ public struct DJICameraControls {
         guard session.sendControlFrameNoAck(frame, expectedGeneration: startGen) != nil else {
             return fail(.notSent("Unable to send timed gimbal move."), expectedGeneration: startGen)
         }
+        session.clearActiveShotPresetIfMatches()
         session.clearControlError()
         session.appendControlLog(
             command: "gimbalTimedMove",
