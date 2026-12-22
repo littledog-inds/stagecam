@@ -30,6 +30,8 @@ let package = Package(
                 .product(name: "OpenCineCameraVocabulary", package: "OpenCine"),
                 .product(name: "OpenCineMulticam", package: "OpenCine"),
                 .product(name: "OpenCineDJI", package: "OpenCine"),
+                .product(name: "Insta360Protocol", package: "OpenCine"),
+                .product(name: "Insta360Apple", package: "OpenCine"),
                 // Bluetooth / Wi-Fi / datalink transport; only meaningful on iOS.
                 .product(name: "OpenCineDJIApple", package: "OpenCine", condition: .when(platforms: [.iOS])),
             ],

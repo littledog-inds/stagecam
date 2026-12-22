@@ -5,6 +5,7 @@ public enum BundledLicenses {
     public static let stageCamLicenseResource = "STAGECAM-LICENSE"
     public static let openCineLicenseResource = "OPENCINE-LICENSE"
     public static let openCineNoticeResource = "OPENCINE-NOTICE"
+    public static let ckcpLicenseResource = "CKCP-LICENSE"
 
     /// Loads a UTF-8 `.txt` resource directly from `bundle` (defaults to `StageCamKit`'s resource bundle).
     public static func loadResource(named name: String, bundle: Bundle? = nil) -> String? {
@@ -26,6 +27,9 @@ public enum BundledLicenses {
 
     public static let openCineNotice: String =
         loadResource(named: openCineNoticeResource) ?? openCineNoticeFallback
+
+    public static let ckcpMITLicense: String =
+        loadResource(named: ckcpLicenseResource) ?? ckcpMITFallback
 
     private static let stageCamMITFallback = """
     MIT License
@@ -61,6 +65,11 @@ public enum BundledLicenses {
     OpenCine
     Copyright 2026 Erik Sutton and OpenCine contributors
     Licensed under the Apache License, Version 2.0.
+    """
+
+    private static let ckcpMITFallback = """
+    MIT License
+    Copyright (c) 2017 Lin Wei (skywind3000 at gmail.com)
     """
 }
 
@@ -223,11 +232,25 @@ public struct StageCamAboutInfo: Sendable, Equatable {
                 "OpenCineDJI",
                 "OpenCineDJIApple",
                 "OpenCineMotion",
+                "Insta360Protocol",
+                "Insta360Apple",
+                "CKcp",
             ],
             repositoryURL: URL(string: "https://github.com/erik-sutton95/OpenCine")!,
-            notes: "Provides the pinned DJI station-mode driver, multicam orchestration primitives, and media utilities.",
+            notes: "Provides the pinned DJI station-mode driver, Insta360 Luna station/preview adapter, multicam orchestration primitives, and media utilities.",
             licenseText: BundledLicenses.openCineApacheLicense,
             noticeText: BundledLicenses.openCineNotice
+        ),
+        ThirdPartyNotice(
+            id: "ckcp",
+            name: "KCP (ikcp via OpenCine CKcp)",
+            license: "MIT License",
+            copyright: "Copyright (c) 2017 Lin Wei (skywind3000)",
+            revision: nil,
+            linkedModules: ["CKcp"],
+            repositoryURL: URL(string: "https://github.com/skywind3000/kcp")!,
+            notes: "Fast and reliable ARQ protocol statically linked transitively via OpenCine Insta360Apple.",
+            licenseText: BundledLicenses.ckcpMITLicense
         ),
     ]
 
