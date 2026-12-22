@@ -111,6 +111,42 @@ struct PreferencesView: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section("Pre-Show & Sync") {
+                    let cameraIDs = Set(store.orderedSessions.map(\.cameraID))
+                    let readiness = PreShowChecklistEvaluator.evaluate(
+                        store: store,
+                        confirmedManualChecks: PreShowChecklistSession.shared.activeConfirmations(for: cameraIDs)
+                    )
+                    NavigationLink {
+                        PreShowChecklistView(store: store)
+                    } label: {
+                        HStack {
+                            Label("Pre-Show Checklist & LTC Chirp", systemImage: "checklist.checked")
+                            Spacer()
+                            Text(readiness.overallStatus.badgeLabel)
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(
+                                    (readiness.overallStatus == .ready
+                                        ? Color.green
+                                        : readiness.overallStatus == .warning
+                                            ? Color.orange
+                                            : Color.red
+                                    ).opacity(0.18),
+                                    in: Capsule()
+                                )
+                                .foregroundStyle(
+                                    readiness.overallStatus == .ready
+                                        ? .green
+                                        : readiness.overallStatus == .warning
+                                            ? .orange
+                                            : .red
+                                )
+                        }
+                    }
+                }
+
                 Section("Show Wi-Fi Network") {
                     Button {
                         dismiss()
