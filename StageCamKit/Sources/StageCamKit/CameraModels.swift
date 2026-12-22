@@ -305,6 +305,60 @@ public struct CameraTelemetry: Equatable, Hashable, Sendable {
         if pct <= prefs.lowBatteryWarningPercent { return .warning }
         return .normal
     }
+
+    /// Evaluates remaining camera card / internal storage severity from camera-reported MB and
+    /// remaining record duration. Unreported values stay `.normal`.
+    public var storageAlertLevel: StorageAlertLevel {
+        if let free = storageFreeMB, free < 256 { return .full }
+        if let remain = recordRemainingSeconds, remain <= 0 { return .full }
+        if let free = storageFreeMB, free < 1024 { return .critical }
+        if let remain = recordRemainingSeconds, remain < 300 { return .critical }
+        if let free = storageFreeMB, free < 5120 { return .warning }
+        if let remain = recordRemainingSeconds, remain < 900 { return .warning }
+        return .normal
+    }
+
+    /// Fraction of camera storage currently used (`0...1`) when both total and free MB are reported.
+    public var storageUsedFraction: Double? {
+        guard let free = storageFreeMB, let total = storageTotalMB, total > 0 else { return nil }
+        let clampedFree = min(max(0, free), total)
+        return Double(total - clampedFree) / Double(total)
+    }
+
+    /// Compact storage readout suitable for both Controls tiles and Woodstock pane overlays
+    /// (e.g. `"14.2 GB · 28m"`, `"480 MB · 1m"`, `"0 MB"`, or `"28m"`).
+    public var formattedStorageCompact: String? {
+        let sizePart: String? = storageFreeMB.map { free in
+            free < 1024
+                ? "\(max(0, free)) MB"
+                : String(format: "%.1f GB", Double(free) / 1024.0)
+        }
+        let timePart: String? = recordRemainingSeconds.map { seconds in
+            let s = max(0, seconds)
+            if s < 60 { return "\(s)s" }
+            let h = s / 3600
+            let m = (s % 3600) / 60
+            return h > 0 ? "\(h)h \(m)m" : "\(m)m"
+        }
+        switch (sizePart, timePart) {
+        case let (size?, time?): return "\(size) · \(time)"
+        case let (size?, nil): return size
+        case let (nil, time?): return time
+        case (nil, nil): return nil
+        }
+    }
+}
+
+/// Severity tier for remaining camera card / internal storage capacity.
+public enum StorageAlertLevel: Int, Comparable, Equatable, Hashable, Sendable {
+    case normal = 0
+    case warning = 1
+    case critical = 2
+    case full = 3
+
+    public static func < (lhs: StorageAlertLevel, rhs: StorageAlertLevel) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
 }
 
 /// Stage-level diagnostic entry for one command attempt (used to diagnose Pocket 3 readback timing).

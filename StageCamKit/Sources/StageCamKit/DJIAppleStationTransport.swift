@@ -30,17 +30,17 @@ private final class LocalWiFiStationHostPath: StationHostPath {
 private final class DJIAppleDatalinkHandle: DJIDatalinkHandle {
     let host: String
     private let datalink: DjiAppleDatalink
-    private var initialParameterSets: [UInt8]?
+    private var initialAccessUnits: [[UInt8]]
 
-    init(host: String, datalink: DjiAppleDatalink, initialParameterSets: [UInt8]? = nil) {
+    init(host: String, datalink: DjiAppleDatalink, initialAccessUnits: [[UInt8]] = []) {
         self.host = host
         self.datalink = datalink
-        self.initialParameterSets = initialParameterSets
+        self.initialAccessUnits = initialAccessUnits
     }
 
-    func consumeInitialParameterSets() -> [UInt8]? {
-        let captured = initialParameterSets
-        initialParameterSets = nil
+    func consumeInitialAccessUnits() -> [[UInt8]] {
+        let captured = initialAccessUnits
+        initialAccessUnits = []
         return captured
     }
 
@@ -88,8 +88,10 @@ private final class DJIAppleDatalinkHandle: DJIDatalinkHandle {
             _ = datalink.send(Commands.nanoLiveViewGate(start: true))
         }
         if model.isPocket3 {
-            // Physically confirmed Pocket 3 direct live-view startup (Kaze POCKET3_DUML_PROTOCOL §12):
-            // 01/01 START paired with 09/A8, then 01/01 IDLE (never the forbidden playback-stop payload).
+            // Hardware-verified against Kaze `POCKET3_DUML_PROTOCOL.md` §12:
+            // Pocket 3 H.264/AVC live view uses `09/A8` receiver `0x41` (type 0x01, id 2), paired
+            // with `01/01 START` and `01/01 IDLE`. Only invoked when confirmed stopped / idle;
+            // warm VideoToolbox decoding keeps Woodstock live during recording with zero commands.
             let start0101 = Duml.Frame(
                 sender: Duml.senderApp,
                 receiver: Duml.rxCamera,
@@ -110,9 +112,7 @@ private final class DJIAppleDatalinkHandle: DJIDatalinkHandle {
             )
             _ = datalink.send(Commands.liveViewPrepare())
             _ = datalink.send(start0101)
-            datalink.startLiveView(receiver: model.liveViewEnableReceiver)
-            _ = datalink.send(start0101)
-            datalink.startLiveView(receiver: model.liveViewEnableReceiver)
+            datalink.startLiveView(receiver: Commands.liveViewEnableReceiverNano)
             _ = datalink.send(idle0101)
             return
         }
@@ -225,12 +225,50 @@ public final class DJIAppleStationTransport: DJIStationTransport {
             stationLocalAddress: { [weak hostPath] hotspot in hostPath?.address(hotspot: hotspot) }
         )
 
-        // Capture any VPS/SPS/PPS sent right after UDP 9004 handshake while verifyIdentity()
-        // is still waiting for 07/07 (critical on Osmo Pocket 3, which emits parameter sets once).
-        var handshakeParamSets: [UInt8]?
+        // Preserve a bounded sequence of initial access units (parameter sets + initial IDR +
+        // immediate reference frames) captured during handshake / verifyIdentity() so no-periodic-GOP
+        // cameras like Osmo Pocket 3 never lose their opening IDR before adoptDatalink starts.
+        // If the 60-AU / 4 MB cap overflows during a slow handshake, retain the latest complete
+        // parameter sets separately and resume capture at the next random-access keyframe.
+        // Discarded on identity mismatch.
+        var latestParameterSets: [UInt8]?
+        var handshakeCodec: LiveVideoFrameParser.Codec?
+        var handshakeAUs: [[UInt8]] = []
+        var handshakeBytes = 0
+        var awaitingFreshKeyframeAfterOverflow = false
+        let maxHandshakeAUs = 60
+        let maxHandshakeBytes = 4 * 1024 * 1024
         datalink.onAccessUnit = { annexB in
+            if let detectedCodec = LiveVideoFrameParser.detectCodec(in: annexB) {
+                handshakeCodec = detectedCodec
+            }
             if let params = LiveVideo.parameterSetAnnexB(annexB) {
-                handshakeParamSets = params
+                latestParameterSets = params
+            }
+            let hasKeyframe = LiveVideoFrameParser.containsRandomAccessKeyframe(
+                annexB,
+                knownCodec: handshakeCodec
+            )
+            if awaitingFreshKeyframeAfterOverflow {
+                guard hasKeyframe else { return }
+                awaitingFreshKeyframeAfterOverflow = false
+                handshakeAUs.removeAll()
+                handshakeBytes = 0
+            }
+            if handshakeAUs.isEmpty {
+                guard latestParameterSets != nil || hasKeyframe else { return }
+            }
+            if handshakeAUs.count < maxHandshakeAUs && (handshakeBytes + annexB.count) <= maxHandshakeBytes {
+                handshakeAUs.append(annexB)
+                handshakeBytes += annexB.count
+            } else if hasKeyframe && annexB.count <= maxHandshakeBytes {
+                handshakeAUs = [annexB]
+                handshakeBytes = annexB.count
+                awaitingFreshKeyframeAfterOverflow = false
+            } else {
+                handshakeAUs.removeAll()
+                handshakeBytes = 0
+                awaitingFreshKeyframeAfterOverflow = true
             }
         }
 
@@ -263,10 +301,15 @@ public final class DJIAppleStationTransport: DJIStationTransport {
                 throw error
             }
         }
+        var initialAUs: [[UInt8]] = []
+        if let params = latestParameterSets {
+            initialAUs.append(params)
+        }
+        initialAUs.append(contentsOf: handshakeAUs)
         return DJIAppleDatalinkHandle(
             host: remoteHost,
             datalink: datalink,
-            initialParameterSets: handshakeParamSets
+            initialAccessUnits: initialAUs
         )
     }
 

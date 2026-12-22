@@ -97,6 +97,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     @ObservationIgnored private var lastFrameReceivedAt: MonotonicInstant?
     @ObservationIgnored private var lastRecordingStatusAt: MonotonicInstant?
     @ObservationIgnored private var activeRecordAttempt: ActiveRecordAttempt?
+    @ObservationIgnored private var lastRecordRefusalReason: String?
     @ObservationIgnored private var generation = 0
 
     // 1 Hz throughput & latency sampling state (not observed directly).
@@ -114,6 +115,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     @ObservationIgnored private var loggedLatchedParams = false
     @ObservationIgnored private var loggedNoPictureDiagnostic = false
     @ObservationIgnored private var didFirstPictureFormatPoke = false
+    @ObservationIgnored private var warmNeedsPrime = false
+    @ObservationIgnored private var warmPrimeAttempts = 0
     @ObservationIgnored private var awaitingSettingKeys: Set<PendingSettingKey> = []
     @ObservationIgnored private var receivedSettingReplies: [PendingSettingKey: CameraReply] = [:]
     @ObservationIgnored private var awaitingMediaReplyKeys: Set<PendingMediaReplyKey> = []
@@ -667,6 +670,12 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
 
     // MARK: - Private helpers
 
+    /// Whether this camera model lacks periodic GOPs and therefore keeps a persistent hardware
+    /// `VTDecompressionSession` warm from connect until disconnect (Osmo Pocket 3).
+    public var usesContinuousWarmPreview: Bool {
+        resolvedModel.isPocket3
+    }
+
     private func adoptDatalink(_ handle: any DJIDatalinkHandle, host: String, generation myGen: Int) {
         datalink = handle
         connectionGeneration &+= 1
@@ -718,15 +727,44 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             onCameraUpdated(camera)
         }
 
-        // Always attach lightweight video callback from handshake so VPS/SPS/PPS sent at
-        // stream start (critical on Osmo Pocket 3) are latched before Woodstock opens.
+        // Replay any complete initial AUs captured during handshake / 07/07 verification before
+        // attaching live callbacks. For no-periodic-GOP cameras (Osmo Pocket 3), start a warm
+        // hardware VideoToolbox decoder immediately so the opening IDR and P-frame reference chain
+        // stay intact before Woodstock opens and across Woodstock close/reopen while recording.
         loggedLatchedParams = false
-        if let initialParams = handle.consumeInitialParameterSets(),
-           liveVideo.latchParameterSetsOnly(initialParams),
-           liveVideo.hasLatchedParameterSets
-        {
-            loggedLatchedParams = true
-            log("livePreview latched handshake parameter sets codec=\(liveVideo.codecLabel ?? "unknown")")
+        let initialAUs = handle.consumeInitialAccessUnits()
+        if usesContinuousWarmPreview {
+            warmNeedsPrime = true
+            warmPrimeAttempts = 0
+            liveVideo.onWarmDecoderFirstOutput = { [weak self] usingHardware in
+                guard let self, self.generation == myGen else { return }
+                self.warmNeedsPrime = false
+                self.log("livePreview warmVT firstOutput hw=\(usingHardware) codec=\(self.liveVideo.codecLabel ?? "unknown")")
+            }
+            liveVideo.onWarmDecoderFailure = { [weak self] status in
+                guard let self, self.generation == myGen else { return }
+                self.log("livePreview warmVT decodeError status=\(status) codec=\(self.liveVideo.codecLabel ?? "unknown")")
+            }
+            liveVideo.onWarmDecoderReset = { [weak self] in
+                guard let self, self.generation == myGen else { return }
+                self.warmNeedsPrime = true
+            }
+            liveVideo.startWarmDecoding()
+            for au in initialAUs {
+                _ = liveVideo.ingestAccessUnit(au, at: currentNow)
+            }
+            if liveVideo.hasLatchedParameterSets {
+                loggedLatchedParams = true
+                log("livePreview warmVT seeded handshakeAUs=\(initialAUs.count) enqueued=\(liveVideo.enqueuedFrames) codec=\(liveVideo.codecLabel ?? "unknown")")
+            }
+        } else {
+            for au in initialAUs {
+                _ = liveVideo.latchParameterSetsOnly(au)
+            }
+            if liveVideo.hasLatchedParameterSets {
+                loggedLatchedParams = true
+                log("livePreview latched handshake parameter sets codec=\(liveVideo.codecLabel ?? "unknown")")
+            }
         }
         attachVideoCallbacks(on: handle, generation: myGen)
 
@@ -744,23 +782,36 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         guard let handle = datalink, !handle.isClosed else {
             // Keep offline cameras in `.idle` so Woodstock shows "Offline" rather than a spinner.
             liveVideo.onFirstPictureRendered = nil
-            liveVideo.deactivate(preserveParameterSets: false)
+            if usesContinuousWarmPreview {
+                liveVideo.stopWarmDecoding()
+            } else {
+                liveVideo.deactivate(preserveParameterSets: false)
+            }
             return
         }
         if active {
             wireLivePreview(on: handle, generation: generation)
         } else {
-            lastLiveViewEnableAt = nil
+            if !usesContinuousWarmPreview {
+                lastLiveViewEnableAt = nil
+            }
             liveViewRecoveryAttempts = 0
             loggedFirstLiveAU = false
             loggedNoPictureDiagnostic = false
             didFirstPictureFormatPoke = false
-            handle.stopLiveView(model: resolvedModel)
             liveVideo.onFirstPictureRendered = nil
-            // Keep latched VPS/SPS/PPS for the active datalink so reopening Woodstock mid-take
-            // decodes immediately on the next keyframe without requiring parameter-set repeat.
-            liveVideo.deactivate(preserveParameterSets: true)
-            log("livePreview stopped")
+            if usesContinuousWarmPreview {
+                // Presentation-only detach: keep Pocket 3's warm VT decoder and DPB reference
+                // chain intact across Woodstock toggles with ZERO commands sent to the camera.
+                liveVideo.setPresentationActive(false)
+                log("livePreview presentation detached (warmVT active)")
+            } else {
+                handle.stopLiveView(model: resolvedModel)
+                // Keep latched VPS/SPS/PPS for the active datalink so reopening Woodstock mid-take
+                // decodes immediately on the next keyframe without requiring parameter-set repeat.
+                liveVideo.deactivate(preserveParameterSets: true)
+                log("livePreview stopped")
+            }
         }
     }
 
@@ -781,11 +832,32 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                 guard let self, self.generation == myGen else { return }
                 let nowInstant = self.now()
                 self.receivedBytesSinceLastTick += annexB.count
-                if self.isLivePreviewRequested {
+                if self.usesContinuousWarmPreview {
+                    let accepted = self.liveVideo.ingestAccessUnit(annexB, at: nowInstant)
+                    if !self.loggedLatchedParams && self.liveVideo.hasLatchedParameterSets {
+                        self.loggedLatchedParams = true
+                        self.log("livePreview warmVT latched codec=\(self.liveVideo.codecLabel ?? "unknown") accepted=\(accepted)")
+                    }
+                    if self.isLivePreviewRequested {
+                        if !self.loggedFirstLiveAU {
+                            self.loggedFirstLiveAU = true
+                            let nals = LiveVideoFrameParser.diagnosticNALSummary(annexB, knownCodec: self.liveVideo.detectedCodec)
+                            self.log("livePreview firstAU bytes=\(annexB.count) accepted=\(accepted) warmOut=\(self.liveVideo.hasWarmDecodedOutput) codec=\(self.liveVideo.codecLabel ?? "detecting") hasParams=\(self.liveVideo.hasLatchedParameterSets) nals=\(nals)")
+                        } else if !self.liveVideo.hasRenderedPicture,
+                                  !self.loggedNoPictureDiagnostic,
+                                  let started = self.lastLiveViewEnableAt,
+                                  (nowInstant - started) >= .seconds(3)
+                        {
+                            self.loggedNoPictureDiagnostic = true
+                            let nals = LiveVideoFrameParser.diagnosticNALSummary(annexB, knownCodec: self.liveVideo.detectedCodec)
+                            self.log("livePreview diagnostic 3s noPicture bytes=\(annexB.count) warmOut=\(self.liveVideo.hasWarmDecodedOutput) codec=\(self.liveVideo.codecLabel ?? "detecting") hasParams=\(self.liveVideo.hasLatchedParameterSets) enqueued=\(self.liveVideo.enqueuedFrames) dropped=\(self.liveVideo.droppedFrames) nals=\(nals)")
+                        }
+                    }
+                } else if self.isLivePreviewRequested {
                     let accepted = self.liveVideo.ingestAccessUnit(annexB, at: nowInstant)
                     if !self.loggedFirstLiveAU {
                         self.loggedFirstLiveAU = true
-                        let nals = LiveVideo.nalTypeSummary(annexB)
+                        let nals = LiveVideoFrameParser.diagnosticNALSummary(annexB, knownCodec: self.liveVideo.detectedCodec)
                         self.log("livePreview firstAU bytes=\(annexB.count) accepted=\(accepted) codec=\(self.liveVideo.codecLabel ?? "detecting") hasParams=\(self.liveVideo.hasLatchedParameterSets) nals=\(nals)")
                     } else if !self.liveVideo.hasRenderedPicture,
                               !self.loggedNoPictureDiagnostic,
@@ -793,7 +865,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                               (nowInstant - started) >= .seconds(3)
                     {
                         self.loggedNoPictureDiagnostic = true
-                        let nals = LiveVideo.nalTypeSummary(annexB)
+                        let nals = LiveVideoFrameParser.diagnosticNALSummary(annexB, knownCodec: self.liveVideo.detectedCodec)
                         self.log("livePreview diagnostic 3s noPicture bytes=\(annexB.count) codec=\(self.liveVideo.codecLabel ?? "detecting") hasParams=\(self.liveVideo.hasLatchedParameterSets) enqueued=\(self.liveVideo.enqueuedFrames) dropped=\(self.liveVideo.droppedFrames) nals=\(nals)")
                     }
                 } else {
@@ -808,7 +880,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             },
             onDiscontinuity: { [weak self] in
                 guard let self, self.generation == myGen else { return }
-                if self.isLivePreviewRequested {
+                if self.usesContinuousWarmPreview || self.isLivePreviewRequested {
                     self.liveVideo.noteDiscontinuity()
                 }
             }
@@ -819,7 +891,6 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         liveViewRecoveryAttempts = 0
         loggedFirstLiveAU = false
         loggedNoPictureDiagnostic = false
-        liveVideo.activate()
         liveVideo.onFirstPictureRendered = { [weak self] in
             guard let self, self.generation == myGen else { return }
             self.liveViewRecoveryAttempts = 0
@@ -829,6 +900,39 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                 self.onCameraUpdated(self.camera)
             }
         }
+        if usesContinuousWarmPreview {
+            if !liveVideo.isWarmDecodingActive {
+                liveVideo.startWarmDecoding()
+            }
+            liveVideo.setPresentationActive(true)
+            attachVideoCallbacks(on: handle, generation: myGen)
+            if liveVideo.policy.decodeEnabled {
+                let currentNow = now()
+                // Never send preview commands to Pocket 3 while recording, while recording state
+                // is unknown, while a command/test is in flight, when its warm hardware decoder
+                // is already outputting decoded frames, or faster than the shared 8 s / 3-attempt
+                // priming rate limit.
+                let withinCooldown = lastLiveViewEnableAt.map { (currentNow - $0) < .seconds(8) } ?? false
+                let canColdStart = telemetry.recording.isConfirmedStopped
+                    && !isCommandInFlight
+                    && activeRecordAttempt == nil
+                    && !isTestingCapabilities
+                    && !liveVideo.hasWarmDecodedOutput
+                    && warmPrimeAttempts < 3
+                    && !withinCooldown
+                if canColdStart {
+                    warmPrimeAttempts += 1
+                    lastLiveViewEnableAt = currentNow
+                    handle.startLiveView(model: resolvedModel)
+                    log("livePreview started \(warmPrimeAttempts)/3 receiver=0x41 (warmVT cold)")
+                } else {
+                    log("livePreview presentation attached (warmVT warmOut=\(liveVideo.hasWarmDecodedOutput) rec=\(telemetry.recording))")
+                }
+            }
+            return
+        }
+
+        liveVideo.activate()
         attachVideoCallbacks(on: handle, generation: myGen)
         if liveVideo.policy.decodeEnabled {
             lastLiveViewEnableAt = now()
@@ -1306,16 +1410,47 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                     self.log("0x02/0x80 recording telemetry stale -> UNKNOWN (no stop sent)")
                 }
                 self.sampleLinkMetrics(handle: handle)
-                // Hard safety rule: NEVER blast live-view stall recovery / reRegister while a
-                // camera is actively recording (observed wedging Pocket 3's 0x02/0x02 stop channel
-                // when repeated every 8 s), and bound recovery attempts to <= 2 per preview session.
-                if self.isLivePreviewRequested,
+                // Detect silent stalls of a hidden warm decoder while Woodstock is closed so
+                // Pocket 3 re-primes safely before recording starts.
+                if self.usesContinuousWarmPreview,
+                   !self.isLivePreviewRequested,
+                   self.liveVideo.markStalledIfNeeded(now: currentNow)
+                {
+                    self.warmNeedsPrime = true
+                    self.log("livePreview warmVT stalled while hidden -> re-arming prime")
+                }
+                // Prime Pocket 3's warm decoder while confirmed stopped and idle if the handshake
+                // produced no opening IDR or after a thermal/discontinuity/stall reset. Keep
+                // `warmNeedsPrime` armed until real decoded output arrives (bounded to 3 attempts
+                // spaced >= 8 s apart).
+                if self.usesContinuousWarmPreview,
+                   self.warmNeedsPrime,
+                   !self.liveVideo.hasWarmDecodedOutput,
+                   self.liveVideo.policy.decodeEnabled,
+                   self.warmPrimeAttempts < 3,
+                   self.telemetry.recording.isConfirmedStopped,
+                   self.activeRecordAttempt == nil,
+                   !self.isCommandInFlight,
+                   !self.isTestingCapabilities
+                {
+                    let canPrime = self.lastLiveViewEnableAt.map { (currentNow - $0) >= .seconds(8) } ?? true
+                    if canPrime {
+                        self.warmPrimeAttempts += 1
+                        self.lastLiveViewEnableAt = currentNow
+                        handle.startLiveView(model: self.resolvedModel)
+                        self.log("livePreview warmVT primed \(self.warmPrimeAttempts)/3 receiver=0x41 (idle stopped)")
+                    }
+                }
+                // Always detect frozen/stalled previews honestly even while recording or unknown;
+                // hard safety rule restricts recovery commands strictly to confirmed-stopped idle.
+                let previewStalled = self.isLivePreviewRequested
+                    && self.liveVideo.markStalledIfNeeded(now: currentNow)
+                if previewStalled,
                    self.activeRecordAttempt == nil,
                    !self.isCommandInFlight,
                    !self.isTestingCapabilities,
-                   !self.telemetry.recording.isConfirmedRecording,
-                   self.liveViewRecoveryAttempts < 2,
-                   self.liveVideo.markStalledIfNeeded(now: currentNow)
+                   self.telemetry.recording.isConfirmedStopped,
+                   self.liveViewRecoveryAttempts < 2
                 {
                     let canRecover = self.lastLiveViewEnableAt.map { (currentNow - $0) >= .seconds(8) } ?? true
                     if canRecover {
@@ -1398,6 +1533,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         retransmitTask?.cancel()
         retransmitTask = nil
         activeRecordAttempt = nil
+        lastRecordRefusalReason = nil
         lastRecordingStatusAt = nil
         lastSampleInstant = nil
         lastMetricErrors = 0
@@ -1410,13 +1546,18 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         loggedLatchedParams = false
         loggedNoPictureDiagnostic = false
         didFirstPictureFormatPoke = false
+        warmNeedsPrime = false
+        warmPrimeAttempts = 0
         awaitingSettingKeys.removeAll()
         receivedSettingReplies.removeAll()
         awaitingMediaReplyKeys.removeAll()
         receivedMediaReplies.removeAll()
         isPlaybackExitUncertain = false
         liveVideo.onFirstPictureRendered = nil
-        liveVideo.deactivate(preserveParameterSets: false)
+        liveVideo.onWarmDecoderFirstOutput = nil
+        liveVideo.onWarmDecoderFailure = nil
+        liveVideo.onWarmDecoderReset = nil
+        liveVideo.stopWarmDecoding()
         if let handle = datalink {
             datalink = nil
             handle.setVideoCallbacks(onAccessUnit: nil, onDiscontinuity: nil)
@@ -1487,6 +1628,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         }
 
         isCommandInFlight = true
+        lastRecordRefusalReason = nil
         commandStatusMessage = start ? "Starting…" : "Stopping…"
         defer {
             isCommandInFlight = false
@@ -1654,6 +1796,21 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         lastFrameReceivedAt = currentNow
         receivedBytesSinceLastTick += frame.payload.count + 13
 
+        // Diagnostic logging for live-view enable (0x09/0xA8) replies so field logs prove camera
+        // acceptance vs E0/unsupported per receiver byte.
+        if frame.cmdSet == 0x09, frame.cmdId == 0xA8 {
+            let hex = frame.payload.prefix(32).map { String(format: "%02X", $0) }.joined(separator: " ")
+            log(String(
+                format: "livePreview RX 09/A8 src=%02X dst=%02X flags=%02X seq=%u len=%d payload=%@",
+                frame.sender,
+                frame.receiver,
+                frame.flags,
+                frame.seq,
+                frame.payload.count,
+                hex
+            ))
+        }
+
         // Forward 0x00/0x27 DUML media manifest chunks to any active media browse session.
         if frame.cmdSet == 0x00, frame.cmdId == 0x27 {
             onMediaChunkFrame?(frame)
@@ -1709,11 +1866,13 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                     )
                     attempt.onStage?(.acknowledged)
                 } else {
+                    let refusalDetail = Self.describeRecordRefusal(reply)
+                    lastRecordRefusalReason = refusalDetail
                     appendLog(
                         command: label,
                         stage: "refused",
                         startedAt: attempt.startedAt,
-                        detail: reply.message
+                        detail: refusalDetail
                     )
                     activeRecordAttempt = nil
                     attempt.onStage?(.refused)
@@ -1809,8 +1968,6 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         } else {
             estimatedMinutes = telemetry.batteryEstimatedMinutesRemaining
         }
-        let remainSec: Int? = status.recordRemainingSec > 0 ? status.recordRemainingSec : nil
-
         let storageFree: Int?
         let storageTotal: Int?
         if let readout = status.storageReadout {
@@ -1822,6 +1979,14 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         } else {
             storageFree = nil
             storageTotal = nil
+        }
+
+        let remainSec: Int? = if status.recordRemainingSec > 0 {
+            status.recordRemainingSec
+        } else if storageFree == 0 {
+            0
+        } else {
+            nil
         }
 
         let audio: AudioChannelLevel? = status.audioMeters.map {
@@ -1901,7 +2066,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             appendLog(command: command, stage: "acceptedUnconfirmed", startedAt: startedAt)
             return .acceptedUnconfirmed
         case .rejected(let reason):
-            let message = String(describing: reason)
+            let message = lastRecordRefusalReason ?? String(describing: reason)
+            lastRecordRefusalReason = nil
             appendLog(command: command, stage: "rejected", startedAt: startedAt, detail: message)
             return .refused(message)
         case .failed(let reason):
@@ -1920,6 +2086,17 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             activeRecordAttempt = nil
             appendLog(command: command, stage: "outcomeUnknown", startedAt: startedAt, detail: "cancelled")
             return .outcomeUnknown
+        }
+    }
+
+    public nonisolated static func describeRecordRefusal(_ reply: CameraReply) -> String {
+        switch reply {
+        case .other(0xD8):
+            return "Storage full or missing SD card (0xD8)"
+        case .wrongState:
+            return "Camera not ready / wrong shooting mode (0xD9)"
+        default:
+            return reply.message
         }
     }
 

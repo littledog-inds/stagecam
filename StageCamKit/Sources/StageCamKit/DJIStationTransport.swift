@@ -72,9 +72,10 @@ public protocol DJIDatalinkHandle: AnyObject {
         onAccessUnit: (@MainActor ([UInt8]) -> Void)?,
         onDiscontinuity: (@MainActor () -> Void)?
     )
-    /// Returns any parameter-set Annex-B bytes (`VPS`/`SPS`/`PPS`) captured during datalink
-    /// handshake / identity verification before `adoptDatalink` attached live video callbacks.
-    func consumeInitialParameterSets() -> [UInt8]?
+    /// Returns any complete initial Annex-B access units (parameter sets + IDR + immediate
+    /// reference frames) captured during datalink handshake / identity verification before
+    /// `adoptDatalink` attached live video callbacks.
+    func consumeInitialAccessUnits() -> [[UInt8]]
     #if os(iOS)
     var mediaIngressSlot: DjiAppleMediaIngressSlot? { get }
     func setMediaFrameHandler(_ handler: (@MainActor (Duml.Frame, DjiAppleMediaIngress?) -> Void)?)
@@ -89,7 +90,7 @@ public extension DJIDatalinkHandle {
         onAccessUnit: (@MainActor ([UInt8]) -> Void)?,
         onDiscontinuity: (@MainActor () -> Void)?
     ) {}
-    func consumeInitialParameterSets() -> [UInt8]? { nil }
+    func consumeInitialAccessUnits() -> [[UInt8]] { [] }
     #if os(iOS)
     var mediaIngressSlot: DjiAppleMediaIngressSlot? { nil }
     func setMediaFrameHandler(_ handler: (@MainActor (Duml.Frame, DjiAppleMediaIngress?) -> Void)?) {}
