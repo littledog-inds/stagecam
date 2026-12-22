@@ -6,18 +6,133 @@ import Network
 import OpenCineCore
 import OpenCineMulticam
 
+/// Unified handle for rendering and controlling both DJI station cameras and iPhone Camera Nodes
+/// in the show roster and Woodstock mosaic.
+@MainActor
+public enum ManagedCameraSession: Identifiable {
+    case dji(DJIStationSession)
+    case phone(PhoneCameraSession)
+
+    nonisolated public var id: UUID { cameraID }
+
+    nonisolated public var cameraID: UUID {
+        switch self {
+        case .dji(let s): s.cameraID
+        case .phone(let s): s.cameraID
+        }
+    }
+
+    public var camera: KitCamera {
+        switch self {
+        case .dji(let s): s.camera
+        case .phone(let s): s.camera
+        }
+    }
+
+    public var linkStatus: CameraLinkStatus {
+        switch self {
+        case .dji(let s): s.linkStatus
+        case .phone(let s): s.linkStatus
+        }
+    }
+
+    public var telemetry: CameraTelemetry {
+        switch self {
+        case .dji(let s): s.telemetry
+        case .phone(let s): s.telemetry
+        }
+    }
+
+    public var linkMetrics: CameraLinkMetrics {
+        switch self {
+        case .dji(let s): s.linkMetrics
+        case .phone(let s): s.linkMetrics
+        }
+    }
+
+    public var timecode: String? {
+        switch self {
+        case .dji(let s): s.timecode
+        case .phone(let s): s.timecode
+        }
+    }
+
+    public var audioLevels: AudioChannelLevel? {
+        switch self {
+        case .dji(let s): s.audioLevels
+        case .phone(let s): s.audioLevels
+        }
+    }
+
+    public var commandLog: [CommandTimingEntry] {
+        switch self {
+        case .dji(let s): s.commandLog
+        case .phone(let s): s.commandLog
+        }
+    }
+
+    public var isCommandInFlight: Bool {
+        switch self {
+        case .dji(let s): s.isCommandInFlight
+        case .phone(let s): s.isCommandInFlight
+        }
+    }
+
+    public var isTestingCapabilities: Bool {
+        switch self {
+        case .dji(let s): s.isTestingCapabilities
+        case .phone(let s): s.isTestingCapabilities
+        }
+    }
+
+    public var recordingEpoch: UInt64 {
+        switch self {
+        case .dji(let s): s.recordingEpoch
+        case .phone(let s): s.recordingEpoch
+        }
+    }
+
+    public var confirmedStopCount: UInt64 {
+        switch self {
+        case .dji(let s): s.confirmedStopCount
+        case .phone(let s): s.confirmedStopCount
+        }
+    }
+
+    public var sessionObjectID: ObjectIdentifier {
+        switch self {
+        case .dji(let s): ObjectIdentifier(s)
+        case .phone(let s): ObjectIdentifier(s)
+        }
+    }
+
+    public var asGroupSession: any GroupRecordableSession {
+        switch self {
+        case .dji(let s): s
+        case .phone(let s): s
+        }
+    }
+}
+
 /// Top-level `@MainActor` controller coordinating the minimal saved kit, Keychain-backed `SHOW`
-/// credentials, BLE discovery/station commissioning, manual IP fallback, and active DJI sessions.
+/// credentials, BLE discovery/station commissioning, Bonjour iPhone Camera Node discovery,
+/// manual IP fallback, and active multi-vendor sessions.
 @MainActor
 @Observable
 public final class StageControllerStore {
     public static let showPasswordAccount = "show-network-password"
+    public static func phoneAuthAccount(for cameraID: UUID) -> String {
+        "phone-node-auth-\(cameraID.uuidString)"
+    }
 
     public private(set) var kit: ShowKit
     public private(set) var localStationIP: String?
     public private(set) var sessions: [UUID: DJIStationSession] = [:]
+    public private(set) var phoneSessions: [UUID: PhoneCameraSession] = [:]
     public private(set) var discoveredCameras: [DJIDiscoveredCamera] = []
+    public private(set) var discoveredPhoneNodes: [PhoneCameraDiscoveredNode] = []
     public private(set) var isScanningBLE = false
+    public private(set) var isBrowsingPhoneNodes = false
     public private(set) var commissioningStatus: String?
     public private(set) var restoringCameraIDs: Set<UUID> = []
     public private(set) var isGroupCommandInFlight = false
@@ -46,6 +161,7 @@ public final class StageControllerStore {
     public private(set) var gearInventoryLoadError: String?
 
     @ObservationIgnored private let transport: any DJIStationTransport
+    @ObservationIgnored private let phoneTransport: (any PhoneCameraTransport)?
     @ObservationIgnored private let bluetoothGate = BluetoothSerialGate()
     @ObservationIgnored private let persistence: any ShowKitPersistence
     @ObservationIgnored private let secrets: any SecretStore
@@ -55,7 +171,10 @@ public final class StageControllerStore {
     @ObservationIgnored private let dateNow: @Sendable () -> Date
     @ObservationIgnored private var locationEnabledAt: Date?
     @ObservationIgnored private let timing: DJIStationSession.TimingPolicy
+    @ObservationIgnored private let phoneTiming: PhoneCameraSession.TimingPolicy
+    @ObservationIgnored private let controllerID = UUID()
     @ObservationIgnored private var bleScanTask: Task<Void, Never>?
+    @ObservationIgnored private var phoneBrowseTask: Task<Void, Never>?
     #if canImport(Network)
     @ObservationIgnored private var pathMonitor: NWPathMonitor?
     #endif
@@ -63,6 +182,7 @@ public final class StageControllerStore {
 
     public init(
         transport: any DJIStationTransport,
+        phoneTransport: (any PhoneCameraTransport)? = nil,
         persistence: any ShowKitPersistence = JSONFileShowKitStore(fileURL: JSONFileShowKitStore.defaultURL()),
         secrets: any SecretStore = KeychainSecretStore(),
         takeSidecars: any ShowTakeSidecarPersistence = FileShowTakeSidecarStore(),
@@ -72,9 +192,15 @@ public final class StageControllerStore {
         mediaOffloadTransport: (any MediaOffloadTransport)? = nil,
         availableStorageProvider: (@Sendable () -> UInt64?)? = nil,
         dateNow: @escaping @Sendable () -> Date = Date.init,
-        timing: DJIStationSession.TimingPolicy = .init()
+        timing: DJIStationSession.TimingPolicy = .init(),
+        phoneTiming: PhoneCameraSession.TimingPolicy = .init()
     ) {
         self.transport = transport
+        #if canImport(Network)
+        self.phoneTransport = phoneTransport ?? PhoneCameraAppleTransport()
+        #else
+        self.phoneTransport = phoneTransport
+        #endif
         self.persistence = persistence
         self.secrets = secrets
         self.takeSidecars = takeSidecars
@@ -99,6 +225,7 @@ public final class StageControllerStore {
         #endif
         self.dateNow = dateNow
         self.timing = timing
+        self.phoneTiming = phoneTiming
         self.localStationIP = transport.localStationAddress()
 
         do {
@@ -130,8 +257,17 @@ public final class StageControllerStore {
             self.locationProvider.setEnabled(true)
         }
 
-        for saved in kit.cameras where saved.family == .djiStation {
-            sessions[saved.id] = makeSession(for: saved)
+        for saved in kit.cameras {
+            switch saved.family {
+            case .djiStation:
+                sessions[saved.id] = makeSession(for: saved)
+            case .iPhoneCamera:
+                if let phoneSession = makePhoneSession(for: saved) {
+                    phoneSessions[saved.id] = phoneSession
+                }
+            default:
+                break
+            }
         }
         do {
             let loadedInventory = try gearInventoryStore.load()
@@ -215,7 +351,7 @@ public final class StageControllerStore {
     }
 
     /// Sessions ordered for the full-screen Woodstock mosaic (index 0 = 62% hero top-left box),
-    /// applying persisted `kit.woodstockPaneOrder` reconciled against active cameras.
+    /// applying persisted `kit.woodstockPaneOrder` reconciled against active DJI cameras.
     public var woodstockOrderedSessions: [DJIStationSession] {
         let baseIDs = orderedSessions.map(\.cameraID)
         let resolvedIDs = WoodstockPaneOrdering.resolvedOrder(
@@ -225,17 +361,41 @@ public final class StageControllerStore {
         return resolvedIDs.compactMap { sessions[$0] }
     }
 
+    /// Ordered multi-vendor camera roster across DJI station cameras and iPhone Camera Nodes.
+    public var allOrderedSessions: [ManagedCameraSession] {
+        kit.cameras.compactMap { cam in
+            if let dji = sessions[cam.id] { return .dji(dji) }
+            if let phone = phoneSessions[cam.id] { return .phone(phone) }
+            return nil
+        }
+    }
+
+    /// Multi-vendor sessions ordered for the full-screen Woodstock mosaic (index 0 = 62% hero box),
+    /// applying persisted `kit.woodstockPaneOrder` across both DJI and iPhone Camera Nodes.
+    public var woodstockAllOrderedSessions: [ManagedCameraSession] {
+        let baseIDs = allOrderedSessions.map(\.cameraID)
+        let resolvedIDs = WoodstockPaneOrdering.resolvedOrder(
+            savedOrder: kit.woodstockPaneOrder,
+            availableIDs: baseIDs
+        )
+        return resolvedIDs.compactMap { managedSession(for: $0) }
+    }
+
+    public var allGroupSessions: [any GroupRecordableSession] {
+        allOrderedSessions.map(\.asGroupSession)
+    }
+
     /// Keeps the iPad display awake whenever enabled in Preferences and at least one camera is
     /// connected or confirmed recording.
     public var shouldKeepScreenAwake: Bool {
         kit.preferences.keepScreenAwake
-            && orderedSessions.contains { $0.linkStatus.isConnected || $0.telemetry.recording.isConfirmedRecording }
+            && allOrderedSessions.contains { $0.linkStatus.isConnected || $0.telemetry.recording.isConfirmedRecording }
     }
 
     /// Evaluates Start All and Stop All eligible camera counts in a single context pass, reading
     /// each session's observable `admissionRevision` so SwiftUI refreshes on mode/capability changes.
     public var groupEligibility: (startCount: Int, stopCount: Int) {
-        let sessionsList = orderedSessions
+        let sessionsList = allGroupSessions
         for session in sessionsList {
             _ = session.admissionRevision
             _ = session.isCommandInFlight
@@ -253,7 +413,7 @@ public final class StageControllerStore {
 
     /// Number of configured cameras currently offline and idle (eligible for `connectAllOffline`).
     public var disconnectedCount: Int {
-        orderedSessions.filter {
+        allOrderedSessions.filter {
             !$0.linkStatus.isConnected
                 && !$0.linkStatus.isAttemptingConnection
                 && !isRestoringCamera($0.cameraID)
@@ -525,9 +685,11 @@ public final class StageControllerStore {
         await mediaOffload.cancelAndDrainForRecording()
 
         let dispatchedAt = dateNow()
-        let stopCountsAtDispatch = sessions.mapValues(\.confirmedStopCount)
+        let stopCountsAtDispatch = Dictionary(
+            uniqueKeysWithValues: allOrderedSessions.map { ($0.cameraID, $0.confirmedStopCount) }
+        )
         let result = await GroupRecordCoordinator.startAll(
-            sessions: orderedSessions,
+            sessions: allGroupSessions,
             busyCameraIDs: restoringCameraIDs
         )
         SessionLogStore.shared.append("group", "startAll targets=\(result.targetCount) confirmed=\(result.confirmedCameraIDs.count) failed=\(result.failedCameraIDs.count) skipped=\(result.exclusions.count) summary=\(result.summaryText)")
@@ -550,7 +712,7 @@ public final class StageControllerStore {
     public func prepareStopAll() -> PendingGroupStopPlan? {
         guard !isGroupCommandInFlight else { return nil }
         let plan = GroupRecordCoordinator.prepareStopAll(
-            sessions: orderedSessions,
+            sessions: allGroupSessions,
             busyCameraIDs: restoringCameraIDs
         )
         pendingStopAllPlan = plan
@@ -579,7 +741,7 @@ public final class StageControllerStore {
 
         guard let result = await GroupRecordCoordinator.confirmStopAll(
             pending,
-            sessions: orderedSessions,
+            sessions: allGroupSessions,
             busyCameraIDs: restoringCameraIDs
         ) else {
             SessionLogStore.shared.append("group", "stopAll stale targets=\(pending.targetNames.joined(separator: ","))")
@@ -604,10 +766,10 @@ public final class StageControllerStore {
     @discardableResult
     public func addCueMarker(label: String? = nil, note: String? = nil) -> ShowCueMarker? {
         let nowDate = dateNow()
-        let rollingSessions = orderedSessions.filter { $0.telemetry.recording.isConfirmedRecording }
+        let rollingSessions = allOrderedSessions.filter { $0.telemetry.recording.isConfirmedRecording }
         // If an earlier take's cameras all stopped individually, close it before starting a new take.
         if activeTake != nil && rollingSessions.isEmpty {
-            let anyUnknown = orderedSessions.contains { $0.linkStatus.isConnected && $0.telemetry.recording == .unknown }
+            let anyUnknown = allOrderedSessions.contains { $0.linkStatus.isConnected && $0.telemetry.recording == .unknown }
             if !anyUnknown {
                 finalizeActiveTake()
             }
@@ -651,13 +813,13 @@ public final class StageControllerStore {
         let stopDate = dateNow()
         for idx in take.cameras.indices {
             let camID = take.cameras[idx].cameraID
-            if let session = sessions[camID] {
+            if let session = managedSession(for: camID) {
                 take.cameras[idx].timecodeAtStop = session.timecode
                 if let fw = session.telemetry.firmware {
                     take.cameras[idx].firmwareVersion = fw
                 }
             }
-            if confirmedStopIDs.contains(camID) || sessions[camID]?.telemetry.recording.isConfirmedStopped == true {
+            if confirmedStopIDs.contains(camID) || managedSession(for: camID)?.telemetry.recording.isConfirmedStopped == true {
                 take.cameras[idx].confirmedStop = true
                 if take.cameras[idx].stoppedAtUTC == nil {
                     take.cameras[idx].stoppedAtUTC = stopDate
@@ -666,7 +828,7 @@ public final class StageControllerStore {
         }
         activeTake = take
 
-        let anyStillRollingOrUnknown = orderedSessions.contains { session in
+        let anyStillRollingOrUnknown = allOrderedSessions.contains { session in
             session.telemetry.recording.isConfirmedRecording
                 || (session.linkStatus.isConnected && session.telemetry.recording == .unknown)
         }
@@ -688,13 +850,13 @@ public final class StageControllerStore {
         take.stoppedAtUTC = stopDate
         for idx in take.cameras.indices {
             let camID = take.cameras[idx].cameraID
-            if let session = sessions[camID] {
+            if let session = managedSession(for: camID) {
                 take.cameras[idx].timecodeAtStop = session.timecode
                 if let fw = session.telemetry.firmware {
                     take.cameras[idx].firmwareVersion = fw
                 }
             }
-            if confirmedStopIDs.contains(camID) || sessions[camID]?.telemetry.recording.isConfirmedStopped == true {
+            if confirmedStopIDs.contains(camID) || managedSession(for: camID)?.telemetry.recording.isConfirmedStopped == true {
                 take.cameras[idx].confirmedStop = true
                 if take.cameras[idx].stoppedAtUTC == nil {
                     take.cameras[idx].stoppedAtUTC = stopDate
@@ -750,7 +912,7 @@ public final class StageControllerStore {
         if var existing = activeTake {
             let previousCameraStillActive = existing.cameras.contains { record in
                 guard !confirmedStartIDs.contains(record.cameraID) else { return false }
-                guard let s = sessions[record.cameraID] else { return false }
+                guard let s = managedSession(for: record.cameraID) else { return false }
                 return s.telemetry.recording.isConfirmedRecording
                     || (s.linkStatus.isConnected && s.telemetry.recording == .unknown)
             }
@@ -760,12 +922,12 @@ public final class StageControllerStore {
                     activeTakeHasKnownRecordingStart = false
                     activeTakeParticipantTokens.removeAll()
                 }
-                for session in orderedSessions where confirmedStartIDs.contains(session.cameraID) {
+                for session in allOrderedSessions where confirmedStartIDs.contains(session.cameraID) {
                     if existingTimerValid {
                         let expectedStops = stopCountsAtDispatch[session.cameraID] ?? session.confirmedStopCount
                         if session.telemetry.recording.isConfirmedRecording && session.confirmedStopCount == expectedStops {
                             activeTakeParticipantTokens[session.cameraID] = (
-                                sessionID: ObjectIdentifier(session),
+                                sessionID: session.sessionObjectID,
                                 recordingEpoch: session.recordingEpoch,
                                 confirmedStopCount: expectedStops
                             )
@@ -823,14 +985,14 @@ public final class StageControllerStore {
         activeTakeGlobalOverrideAtStart = kit.preferences.allowMixedFrameRates
         activeTakeHasKnownRecordingStart = hasKnownRecordingStart
         activeTakeParticipantTokens.removeAll()
-        let participatingSessions = orderedSessions.filter {
+        let participatingSessions = allOrderedSessions.filter {
             confirmedStartIDs.contains($0.cameraID) || $0.telemetry.recording.isConfirmedRecording
         }
         for session in participatingSessions {
             let expectedStops = stopCountsAtDispatch[session.cameraID] ?? session.confirmedStopCount
             if session.telemetry.recording.isConfirmedRecording && session.confirmedStopCount == expectedStops {
                 activeTakeParticipantTokens[session.cameraID] = (
-                    sessionID: ObjectIdentifier(session),
+                    sessionID: session.sessionObjectID,
                     recordingEpoch: session.recordingEpoch,
                     confirmedStopCount: expectedStops
                 )
@@ -999,6 +1161,7 @@ public final class StageControllerStore {
         }
 
         stopBLEScan()
+        stopPhoneBonjourBrowse()
         lastError = nil
         commissioningStatus = "Pairing with \(discovered.name) over Bluetooth — tap Accept on the camera screen if prompted…"
         defer { commissioningStatus = nil }
@@ -1125,13 +1288,16 @@ public final class StageControllerStore {
             return nil
         }
         stopBLEScan()
+        stopPhoneBonjourBrowse()
         lastError = nil
         commissioningStatus = "Connecting to \(trimmedHost)…"
         defer { commissioningStatus = nil }
 
         let cleanName = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanRole = role.trimmingCharacters(in: .whitespacesAndNewlines)
-        let existingMatch = kit.cameras.first(where: { $0.lastKnownHost == trimmedHost })
+        let existingMatch = kit.cameras.first(where: {
+            $0.family == .djiStation && $0.lastKnownHost == trimmedHost
+        })
 
         let saved: KitCamera
         if var existing = existingMatch {
@@ -1162,6 +1328,209 @@ public final class StageControllerStore {
         return AddCameraOutcome(camera: saved, connected: false)
     }
 
+    // MARK: - iPhone Camera Node Discovery & Management
+
+    public func startPhoneBonjourBrowse() {
+        stopPhoneBonjourBrowse()
+        guard let phoneTransport else {
+            lastError = PhoneCameraTransportError.transportUnavailable.localizedDescription
+            return
+        }
+        discoveredPhoneNodes.removeAll()
+        lastError = nil
+        isBrowsingPhoneNodes = true
+        let stream = phoneTransport.browseBonjour()
+        phoneBrowseTask = Task { [weak self] in
+            for await event in stream {
+                guard let self, !Task.isCancelled else { break }
+                switch event {
+                case .discovered(let node):
+                    if let idx = self.discoveredPhoneNodes.firstIndex(where: { $0.serviceName == node.serviceName }) {
+                        self.discoveredPhoneNodes[idx] = node
+                    } else {
+                        self.discoveredPhoneNodes.append(node)
+                    }
+                case .removed(let name):
+                    self.discoveredPhoneNodes.removeAll { $0.serviceName == name }
+                case .unavailable(let reason):
+                    self.lastError = reason
+                }
+            }
+            self?.isBrowsingPhoneNodes = false
+        }
+    }
+
+    public func stopPhoneBonjourBrowse() {
+        phoneBrowseTask?.cancel()
+        phoneBrowseTask = nil
+        phoneTransport?.stopBonjourBrowse()
+        isBrowsingPhoneNodes = false
+    }
+
+    /// Adds or updates an iPhone Camera Node discovered over Bonjour (`_stagecam._tcp`).
+    @discardableResult
+    public func addPhoneCameraFromDiscovery(
+        _ node: PhoneCameraDiscoveredNode,
+        nickname: String,
+        role: String,
+        authToken: String? = nil
+    ) async -> AddCameraOutcome? {
+        guard commissioningStatus == nil else { return nil }
+        guard phoneTransport != nil else {
+            lastError = PhoneCameraTransportError.transportUnavailable.localizedDescription
+            return nil
+        }
+        stopPhoneBonjourBrowse()
+        lastError = nil
+        commissioningStatus = "Connecting to \(node.displayName)…"
+        defer { commissioningStatus = nil }
+
+        let cleanName = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanRole = role.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Match strictly by durable `nodeID` when both sides have one so a different iPhone using
+        // the same Bonjour service name never inherits another unit's hardware verification.
+        let existingMatch = kit.cameras.first(where: { cam in
+            guard cam.family == .iPhoneCamera else { return false }
+            if let incomingID = node.nodeID, let savedID = cam.phoneNodeID {
+                return incomingID == savedID
+            }
+            if node.nodeID != nil, cam.phoneNodeID == nil {
+                return cam.bonjourServiceName == node.serviceName && !cam.isHardwareVerified
+            }
+            return cam.bonjourServiceName == node.serviceName && cam.phoneNodeID == nil
+        })
+
+        var saved: KitCamera
+        if var existing = existingMatch {
+            if !cleanName.isEmpty { existing.nickname = cleanName }
+            if !cleanRole.isEmpty { existing.role = cleanRole }
+            existing.modelName = node.modelName
+            existing.bonjourServiceName = node.serviceName
+            existing.phoneNodeID = node.nodeID ?? existing.phoneNodeID
+            if let host = node.host, Self.isValidIPv4(host) {
+                existing.lastKnownHost = host
+            }
+            if let port = node.port, port > 0 {
+                existing.lastKnownPort = port
+            }
+            existing.capabilities[.discover] = .confirmed
+            saved = existing
+        } else {
+            saved = KitCamera(
+                nickname: cleanName.isEmpty ? node.displayName : cleanName,
+                role: cleanRole,
+                family: .iPhoneCamera,
+                modelName: node.modelName,
+                lastKnownHost: node.host,
+                lastKnownPort: node.port ?? PhoneCameraProtocol.defaultPort,
+                bonjourServiceName: node.serviceName,
+                phoneNodeID: node.nodeID,
+                capabilities: [.discover: .confirmed]
+            )
+        }
+
+        if let authToken {
+            savePhoneAuthToken(authToken, for: saved.id)
+        }
+
+        upsertCamera(saved, replaceSession: existingMatch != nil)
+        if let session = phoneSessions[saved.id] {
+            await session.connect(explicitHost: node.host, explicitPort: node.port)
+            let connected = session.linkStatus.isConnected
+            if !connected, let err = session.lastError {
+                lastError = err
+            }
+            let finalCamera = kit.cameras.first(where: { $0.id == saved.id }) ?? saved
+            return AddCameraOutcome(camera: finalCamera, connected: connected)
+        }
+        return AddCameraOutcome(camera: saved, connected: false)
+    }
+
+    /// Manual IP:port fallback for adding an iPhone Camera Node when Bonjour is unavailable.
+    @discardableResult
+    public func addPhoneCameraByManualIP(
+        host: String,
+        port: UInt16 = PhoneCameraProtocol.defaultPort,
+        nickname: String,
+        role: String,
+        authToken: String? = nil
+    ) async -> AddCameraOutcome? {
+        guard commissioningStatus == nil else { return nil }
+        guard phoneTransport != nil else {
+            lastError = PhoneCameraTransportError.transportUnavailable.localizedDescription
+            return nil
+        }
+        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Self.isValidIPv4(trimmedHost) else {
+            lastError = PhoneCameraTransportError.invalidHost(trimmedHost).localizedDescription
+            return nil
+        }
+        guard port > 0 else {
+            lastError = PhoneCameraTransportError.invalidPort(port).localizedDescription
+            return nil
+        }
+
+        stopPhoneBonjourBrowse()
+        lastError = nil
+        commissioningStatus = "Connecting to \(trimmedHost):\(port)…"
+        defer { commissioningStatus = nil }
+
+        let cleanName = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanRole = role.trimmingCharacters(in: .whitespacesAndNewlines)
+        let existingMatch = kit.cameras.first(where: {
+            $0.family == .iPhoneCamera && $0.lastKnownHost == trimmedHost
+        })
+
+        let saved: KitCamera
+        if var existing = existingMatch {
+            if !cleanName.isEmpty { existing.nickname = cleanName }
+            if !cleanRole.isEmpty { existing.role = cleanRole }
+            existing.lastKnownPort = port
+            saved = existing
+        } else {
+            saved = KitCamera(
+                nickname: cleanName.isEmpty ? "iPhone Camera" : cleanName,
+                role: cleanRole,
+                family: .iPhoneCamera,
+                modelName: "iPhone",
+                lastKnownHost: trimmedHost,
+                lastKnownPort: port,
+                capabilities: [:]
+            )
+        }
+
+        if let authToken {
+            savePhoneAuthToken(authToken, for: saved.id)
+        }
+
+        upsertCamera(saved, replaceSession: existingMatch != nil)
+        if let session = phoneSessions[saved.id] {
+            await session.connect(explicitHost: trimmedHost, explicitPort: port)
+            let connected = session.linkStatus.isConnected
+            if !connected, let err = session.lastError {
+                lastError = err
+            }
+            let finalCamera = kit.cameras.first(where: { $0.id == saved.id }) ?? saved
+            return AddCameraOutcome(camera: finalCamera, connected: connected)
+        }
+        return AddCameraOutcome(camera: saved, connected: false)
+    }
+
+    public func savePhoneAuthToken(_ token: String, for cameraID: UUID) {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        let account = Self.phoneAuthAccount(for: cameraID)
+        if trimmed.isEmpty {
+            try? secrets.deleteSecret(account: account)
+        } else {
+            try? secrets.writeSecret(trimmed, account: account)
+        }
+    }
+
+    public func loadPhoneAuthToken(for cameraID: UUID) -> String? {
+        try? secrets.readSecret(account: Self.phoneAuthAccount(for: cameraID))
+    }
+
     /// Edits an existing camera's nickname, role, and optional manual IP without re-commissioning.
     /// Clears hardware-verified evidence when an identity-free camera changes host so an untested
     /// camera body is never treated as verified.
@@ -1171,6 +1540,7 @@ public final class StageControllerStore {
         nickname: String,
         role: String,
         host: String?,
+        port: UInt16? = nil,
         allowMixedFrameRateOverride: Bool? = nil
     ) -> Bool {
         guard !restoringCameraIDs.contains(id) else {
@@ -1189,6 +1559,9 @@ public final class StageControllerStore {
             updated.allowMixedFrameRateOverride = allowMixedFrameRateOverride
         }
         var hostChangedWithoutIdentity = false
+        if let port, port > 0 {
+            updated.lastKnownPort = port
+        }
         if let host {
             let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty {
@@ -1200,7 +1573,7 @@ public final class StageControllerStore {
                 }
                 updated.lastKnownHost = trimmed
             }
-            if updated.stationIdentity == nil && updated.lastKnownHost != previous.lastKnownHost {
+            if updated.stationIdentity == nil && updated.phoneNodeID == nil && updated.lastKnownHost != previous.lastKnownHost {
                 updated.capabilities = [:]
                 updated.lastTestedAt = nil
                 updated.firmwareWhenTested = nil
@@ -1213,6 +1586,7 @@ public final class StageControllerStore {
             return false
         }
         sessions[id]?.applyMetadataUpdate(updated)
+        phoneSessions[id]?.applyMetadataUpdate(updated)
         if hostChangedWithoutIdentity,
            let unitIdx = gearInventory.units.firstIndex(where: {
                $0.id == id || (updated.bleIdentifier != nil && $0.bleIdentifier == updated.bleIdentifier)
@@ -1238,11 +1612,16 @@ public final class StageControllerStore {
             lastError = "Wait for AP restoration to finish before connecting."
             return
         }
-        await sessions[id]?.connect()
+        if let dji = sessions[id] {
+            await dji.connect()
+        } else if let phone = phoneSessions[id] {
+            await phone.connect()
+        }
     }
 
     public func disconnectCamera(_ id: UUID) {
         sessions[id]?.disconnect()
+        phoneSessions[id]?.disconnect()
     }
 
     /// Removes a camera from the kit without stopping any active recording.
@@ -1281,6 +1660,7 @@ public final class StageControllerStore {
 
         // Disconnect again in case anything raced before removal.
         sessions[id]?.disconnect()
+        phoneSessions[id]?.disconnect()
         let previousCameras = kit.cameras
         let previousPaneOrder = kit.woodstockPaneOrder
         kit.cameras.removeAll { $0.id == id }
@@ -1294,6 +1674,10 @@ public final class StageControllerStore {
             woodstockSoloCameraID = nil
         }
         sessions.removeValue(forKey: id)
+        phoneSessions.removeValue(forKey: id)
+        if saved.family == .iPhoneCamera {
+            try? secrets.deleteSecret(account: Self.phoneAuthAccount(for: id))
+        }
         if isWoodstockPreviewActive {
             refreshWoodstockPreviewPolicies()
         }
@@ -1343,29 +1727,43 @@ public final class StageControllerStore {
     public func connectAllOffline() async {
         refreshLocalStationIP()
         guard !isConnectingAll, commissioningStatus == nil else { return }
-        let candidates = orderedSessions.filter {
+        let djiCandidates = orderedSessions.filter {
             !$0.linkStatus.isConnected
                 && !$0.linkStatus.isAttemptingConnection
                 && !isRestoringCamera($0.cameraID)
         }
-        guard !candidates.isEmpty else { return }
+        let phoneCandidates = kit.cameras.compactMap { phoneSessions[$0.id] }.filter {
+            !$0.linkStatus.isConnected
+                && !$0.linkStatus.isAttemptingConnection
+                && !isRestoringCamera($0.cameraID)
+        }
+        let totalCount = djiCandidates.count + phoneCandidates.count
+        guard totalCount > 0 else { return }
 
         isConnectingAll = true
         lastError = nil
-        SessionLogStore.shared.append("connectAll", "starting for \(candidates.count) offline camera(s)")
+        SessionLogStore.shared.append("connectAll", "starting for \(totalCount) offline camera(s)")
 
-        // Phase 1: parallel LAN fast-path.
-        let lanTasks: [Task<Void, Never>] = candidates.map { session in
+        // Phase 1: parallel LAN fast-path across both DJI and iPhone Camera Nodes.
+        let djiLanTasks: [Task<Void, Never>] = djiCandidates.map { session in
             Task { @MainActor in
                 await session.connect(explicitHost: nil, allowBLEFallback: false)
             }
         }
-        for task in lanTasks {
+        let phoneTasks: [Task<Void, Never>] = phoneCandidates.map { session in
+            Task { @MainActor in
+                await session.connect()
+            }
+        }
+        for task in djiLanTasks {
+            await task.value
+        }
+        for task in phoneTasks {
             await task.value
         }
 
-        // Phase 2: serial BLE fallback for cameras still offline with a saved Bluetooth identifier.
-        for session in candidates {
+        // Phase 2: serial BLE fallback for DJI cameras still offline with a saved Bluetooth identifier.
+        for session in djiCandidates {
             guard !Task.isCancelled else { break }
             guard !session.linkStatus.isConnected,
                   !session.linkStatus.isAttemptingConnection,
@@ -1375,12 +1773,13 @@ public final class StageControllerStore {
             await session.connect(explicitHost: nil, allowBLEFallback: true)
         }
 
-        let onlineNow = candidates.filter { $0.linkStatus.isConnected }.count
-        SessionLogStore.shared.append("connectAll", "finished \(onlineNow)/\(candidates.count) online")
+        let onlineNow = djiCandidates.filter { $0.linkStatus.isConnected }.count
+            + phoneCandidates.filter { $0.linkStatus.isConnected }.count
+        SessionLogStore.shared.append("connectAll", "finished \(onlineNow)/\(totalCount) online")
         isConnectingAll = false
     }
 
-    /// Activates or pauses live HEVC/AVC previews across all ordered cameras (used by Woodstock mode),
+    /// Activates or pauses live previews across all ordered cameras (used by Woodstock mode),
     /// applying A12 thermal policies without ever affecting recording or control links.
     public func setWoodstockPreviewActive(_ active: Bool) {
         isWoodstockPreviewActive = active
@@ -1390,15 +1789,20 @@ public final class StageControllerStore {
             woodstockSoloCameraID = nil
         }
         refreshWoodstockPreviewPolicies()
-        for session in woodstockOrderedSessions {
-            session.setLivePreviewActive(active)
+        for managed in woodstockAllOrderedSessions {
+            switch managed {
+            case .dji(let session):
+                session.setLivePreviewActive(active)
+            case .phone(let session):
+                session.setLivePreviewActive(active)
+            }
         }
     }
 
     /// Sets or clears the currently soloed Woodstock camera so thermal throttling prioritizes it
     /// as the hero feed without ever interrupting recording or datalinks.
     public func setWoodstockSoloCamera(_ cameraID: UUID?) {
-        if let cameraID, sessions[cameraID] != nil {
+        if let cameraID, (sessions[cameraID] != nil || phoneSessions[cameraID] != nil) {
             woodstockSoloCameraID = cameraID
         } else {
             woodstockSoloCameraID = nil
@@ -1434,8 +1838,8 @@ public final class StageControllerStore {
         if isWoodstockPreviewActive {
             refreshWoodstockPreviewPolicies()
         }
-        let sourceName = sessions[sourceID]?.camera.nickname ?? sourceID.uuidString
-        let targetName = sessions[targetID]?.camera.nickname ?? targetID.uuidString
+        let sourceName = managedSession(for: sourceID)?.camera.nickname ?? sourceID.uuidString
+        let targetName = managedSession(for: targetID)?.camera.nickname ?? targetID.uuidString
         SessionLogStore.shared.append("woodstock", "swapped panes \(sourceName) <-> \(targetName)")
         lastError = nil
         return true
@@ -1449,8 +1853,8 @@ public final class StageControllerStore {
     public var currentTakeStartUTCForActiveRecording: Date? {
         guard let take = activeTake, activeTakeHasKnownRecordingStart else { return nil }
         let hasUnbrokenParticipant = activeTakeParticipantTokens.contains { cameraID, token in
-            guard let session = sessions[cameraID] else { return false }
-            return ObjectIdentifier(session) == token.sessionID
+            guard let session = managedSession(for: cameraID) else { return false }
+            return session.sessionObjectID == token.sessionID
                 && session.telemetry.recording.isConfirmedRecording
                 && session.recordingEpoch == token.recordingEpoch
                 && session.confirmedStopCount == token.confirmedStopCount
@@ -1480,20 +1884,29 @@ public final class StageControllerStore {
     }
 
     private func refreshWoodstockPreviewPolicies() {
-        let ordered = woodstockOrderedSessions
-        for (index, session) in ordered.enumerated() {
+        let ordered = woodstockAllOrderedSessions
+        for (index, managed) in ordered.enumerated() {
             let effectiveIndex: Int
             if let soloID = woodstockSoloCameraID {
-                effectiveIndex = (session.cameraID == soloID) ? 0 : (index + 1)
+                effectiveIndex = (managed.cameraID == soloID) ? 0 : (index + 1)
             } else {
                 effectiveIndex = index
             }
-            let policy = PreviewThermalPolicy.policy(
-                for: thermalLevel,
-                paneIndex: effectiveIndex,
-                continuousDecode: session.usesContinuousWarmPreview
-            )
-            session.applyPreviewPolicy(policy)
+            switch managed {
+            case .dji(let session):
+                let policy = PreviewThermalPolicy.policy(
+                    for: thermalLevel,
+                    paneIndex: effectiveIndex,
+                    continuousDecode: session.usesContinuousWarmPreview
+                )
+                session.applyPreviewPolicy(policy)
+            case .phone(let session):
+                let policy = PreviewThermalPolicy.policy(
+                    for: thermalLevel,
+                    paneIndex: effectiveIndex
+                )
+                session.applyPreviewPolicy(policy)
+            }
         }
     }
 
@@ -1502,7 +1915,7 @@ public final class StageControllerStore {
     public var showSubnetAudit: ShowSubnetAudit {
         ShowSubnetAudit.evaluate(
             localStationIP: localStationIP,
-            cameras: orderedSessions.map {
+            cameras: allOrderedSessions.map {
                 SubnetCameraHost(
                     lastKnownHost: $0.camera.lastKnownHost,
                     isConnected: $0.linkStatus.isConnected
@@ -1514,7 +1927,7 @@ public final class StageControllerStore {
     /// Evaluates frame rate consistency across all connected cameras, respecting global and
     /// per-camera intentional overrides. Advisory only — never blocks recording.
     public var frameRateAudit: FrameRateAudit {
-        let samples = orderedSessions.map { session in
+        let samples = allOrderedSessions.map { session in
             FrameRateCameraSample(
                 cameraID: session.cameraID,
                 nickname: session.camera.nickname,
@@ -1554,6 +1967,7 @@ public final class StageControllerStore {
             return false
         }
         sessions[id]?.applyMetadataUpdate(updated)
+        phoneSessions[id]?.applyMetadataUpdate(updated)
         SessionLogStore.shared.append("fps", "cameraOverride \(updated.nickname)=\(allow)")
         return true
     }
@@ -1572,20 +1986,20 @@ public final class StageControllerStore {
         }
         for cam in kit.cameras {
             sessions[cam.id]?.applyMetadataUpdate(cam)
+            phoneSessions[cam.id]?.applyMetadataUpdate(cam)
         }
         SessionLogStore.shared.append("fps", "resetAllMixedFPSOverrides")
         return true
     }
 
-    /// One-tap pre-roll alignment: updates ONLY frame rate (`0x02/0x18`) while preserving each
-    /// camera's current resolution and color profile. Touches only connected, confirmed-stopped,
-    /// idle cameras whose known reported FPS differs from `targetFPS` and that do not have a
-    /// per-camera intentional override enabled.
+    /// One-tap pre-roll alignment: updates ONLY frame rate while preserving each camera's current
+    /// resolution and color profile. Touches only connected, confirmed-stopped, idle cameras whose
+    /// known reported FPS differs from `targetFPS` and that do not have a per-camera override.
     @discardableResult
     public func alignIdleCamerasToFrameRate(_ targetFPS: PresetFrameRate) async -> PresetBatchResult {
-        var eligible: [DJIStationSession] = []
+        var eligible: [ManagedCameraSession] = []
         var skipped: [String] = []
-        for session in orderedSessions {
+        for session in allOrderedSessions {
             guard session.linkStatus.isConnected else { continue }
             if session.camera.allowMixedFrameRateOverride {
                 skipped.append("\(session.camera.nickname): override")
@@ -1610,10 +2024,16 @@ public final class StageControllerStore {
             eligible.append(session)
         }
 
-        let tasks = eligible.map { session in
+        let tasks = eligible.map { managed in
             Task { @MainActor in
-                let ok = await session.setFrameRate(targetFPS)
-                return (session.camera.nickname, ok, session.lastError)
+                switch managed {
+                case .dji(let s):
+                    let ok = await s.setFrameRate(targetFPS)
+                    return (s.camera.nickname, ok, s.lastError)
+                case .phone(let s):
+                    let ok = await s.setFrameRate(targetFPS)
+                    return (s.camera.nickname, ok, s.lastError)
+                }
             }
         }
         var applied: [String] = []
@@ -1642,9 +2062,9 @@ public final class StageControllerStore {
     /// unknown state are skipped safely.
     @discardableResult
     public func applyPresetToAllIdle(_ preset: CameraPreset) async -> PresetBatchResult {
-        var eligible: [DJIStationSession] = []
+        var eligible: [ManagedCameraSession] = []
         var skipped: [String] = []
-        for session in orderedSessions {
+        for session in allOrderedSessions {
             guard session.linkStatus.isConnected else {
                 skipped.append("\(session.camera.nickname): offline")
                 continue
@@ -1661,10 +2081,16 @@ public final class StageControllerStore {
             eligible.append(session)
         }
 
-        let tasks = eligible.map { session in
+        let tasks = eligible.map { managed in
             Task { @MainActor in
-                let ok = await session.applyPreset(preset)
-                return (session.camera.nickname, ok, session.lastError)
+                switch managed {
+                case .dji(let s):
+                    let ok = await s.applyPreset(preset)
+                    return (s.camera.nickname, ok, s.lastError)
+                case .phone(let s):
+                    let ok = await s.applyPreset(preset)
+                    return (s.camera.nickname, ok, s.lastError)
+                }
             }
         }
         var applied: [String] = []
@@ -1734,21 +2160,63 @@ public final class StageControllerStore {
 
     // MARK: - Private helpers
 
+    private func managedSession(for id: UUID) -> ManagedCameraSession? {
+        if let dji = sessions[id] { return .dji(dji) }
+        if let phone = phoneSessions[id] { return .phone(phone) }
+        return nil
+    }
+
     private func upsertCamera(_ saved: KitCamera, replaceSession: Bool) {
         if let idx = kit.cameras.firstIndex(where: { $0.id == saved.id }) {
             kit.cameras[idx] = saved
         } else {
             kit.cameras.append(saved)
         }
-        if replaceSession {
-            activeTakeParticipantTokens.removeValue(forKey: saved.id)
-            sessions[saved.id]?.disconnect()
-            sessions[saved.id] = makeSession(for: saved)
-        } else if sessions[saved.id] == nil {
-            sessions[saved.id] = makeSession(for: saved)
+        switch saved.family {
+        case .djiStation:
+            if replaceSession {
+                activeTakeParticipantTokens.removeValue(forKey: saved.id)
+                sessions[saved.id]?.disconnect()
+                sessions[saved.id] = makeSession(for: saved)
+            } else if sessions[saved.id] == nil {
+                sessions[saved.id] = makeSession(for: saved)
+            }
+        case .iPhoneCamera:
+            if replaceSession {
+                activeTakeParticipantTokens.removeValue(forKey: saved.id)
+                phoneSessions[saved.id]?.disconnect()
+                if let created = makePhoneSession(for: saved) {
+                    phoneSessions[saved.id] = created
+                }
+            } else if phoneSessions[saved.id] == nil, let created = makePhoneSession(for: saved) {
+                phoneSessions[saved.id] = created
+            }
+        default:
+            break
         }
         persistKit()
         _ = reconcileGearInventory()
+    }
+
+    private func makePhoneSession(for saved: KitCamera) -> PhoneCameraSession? {
+        guard let phoneTransport else { return nil }
+        return PhoneCameraSession(
+            camera: saved,
+            transport: phoneTransport,
+            controllerID: controllerID,
+            controllerName: "StageCam Controller",
+            authTokenProvider: { [weak self] in
+                self?.loadPhoneAuthToken(for: saved.id)
+            },
+            onCameraUpdated: { [weak self] updated in
+                guard let self else { return }
+                if let idx = self.kit.cameras.firstIndex(where: { $0.id == updated.id }) {
+                    self.kit.cameras[idx] = updated
+                    self.persistKit()
+                }
+            },
+            timing: phoneTiming
+        )
     }
 
     private func makeSession(for saved: KitCamera) -> DJIStationSession {
@@ -1815,6 +2283,11 @@ public final class StageControllerStore {
     private func claimedHosts(excludingCameraID excludedID: UUID? = nil) -> Set<String> {
         var hosts = Set<String>()
         for (id, session) in sessions where id != excludedID {
+            if case .connected(let host) = session.linkStatus {
+                hosts.insert(host)
+            }
+        }
+        for (id, session) in phoneSessions where id != excludedID {
             if case .connected(let host) = session.linkStatus {
                 hosts.insert(host)
             }

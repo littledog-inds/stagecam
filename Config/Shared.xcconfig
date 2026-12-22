@@ -26,8 +26,9 @@ CURRENT_PROJECT_VERSION = 2
 CODE_SIGN_STYLE = Automatic
 DEVELOPMENT_TEAM =
 
-// Info.plist, generated
+// Info.plist, generated + minimal partial plist for array keys (NSBonjourServices)
 GENERATE_INFOPLIST_FILE = YES
+INFOPLIST_FILE = Config/Info.plist
 INFOPLIST_KEY_CFBundleDisplayName = StageCam
 INFOPLIST_KEY_LSApplicationCategoryType = public.app-category.photography
 INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES
@@ -37,9 +38,11 @@ INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES
 INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
 INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
 INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription = StageCam uses Bluetooth to discover DJI cameras and join them to your show Wi-Fi network.
-INFOPLIST_KEY_NSLocalNetworkUsageDescription = StageCam connects to your cameras over your local show Wi-Fi network.
+INFOPLIST_KEY_NSLocalNetworkUsageDescription = StageCam connects to your cameras and discovers iPhone Camera Nodes over your local show Wi-Fi network.
 INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = Optional: when you enable Location Tagging in Preferences, StageCam records venue GPS coordinates in local take sidecars and exported clips.
 INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = StageCam saves offloaded camera clips and proxies to your Photos library when you choose Save to Photos.
+INFOPLIST_KEY_NSCameraUsageDescription = StageCam uses the iPhone camera strictly for local on-device recording and LAN preview in Camera Node mode.
+INFOPLIST_KEY_NSMicrophoneUsageDescription = StageCam uses the iPhone microphone strictly to record audio alongside video in local Camera Node mode.
 
 // Assets
 ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon

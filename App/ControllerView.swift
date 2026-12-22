@@ -10,6 +10,8 @@ private let recitalRolePresets = ["Wide", "Close-up", "Stage / Piano", "Handheld
 /// Shows all camera angles simultaneously in framed boxes without scrolling.
 struct ControllerView: View {
     let store: StageControllerStore
+    var roleOverride: DeviceRoleOverride = .auto
+    var onRoleOverrideChanged: (DeviceRoleOverride) -> Void = { _ in }
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -20,16 +22,20 @@ struct ControllerView: View {
     @State private var showingMediaOffloadSheet = false
     @State private var showingAboutSheet = false
     @State private var editingCamera: KitCamera?
-    @State private var wireLogSession: DJIStationSession?
+    @State private var wireLogTarget: WireLogTarget?
     private let demoMode: Bool
 
     init(
         store: StageControllerStore,
+        roleOverride: DeviceRoleOverride = .auto,
+        onRoleOverrideChanged: @escaping (DeviceRoleOverride) -> Void = { _ in },
         initiallyPresentPreferences: Bool = false,
         initiallyPresentWoodstock: Bool = false,
         demoMode: Bool = false
     ) {
         self.store = store
+        self.roleOverride = roleOverride
+        self.onRoleOverrideChanged = onRoleOverrideChanged
         self._showingPreferencesSheet = State(initialValue: initiallyPresentPreferences)
         self._showingWoodstockMosaic = State(initialValue: initiallyPresentWoodstock)
         self.demoMode = demoMode
@@ -44,26 +50,26 @@ struct ControllerView: View {
         store.kit.preferences.woodstockAsymmetricLayout
             && !dynamicTypeSize.isAccessibilitySize
             && horizontalSizeClass != .compact
-            && store.orderedSessions.count >= 3
+            && store.allOrderedSessions.count >= 3
     }
 
     private var recordingCount: Int {
-        store.orderedSessions.filter { $0.telemetry.recording.isConfirmedRecording }.count
+        store.allOrderedSessions.filter { $0.telemetry.recording.isConfirmedRecording }.count
     }
 
     private var connectedCount: Int {
-        store.orderedSessions.filter { $0.linkStatus.isConnected }.count
+        store.allOrderedSessions.filter { $0.linkStatus.isConnected }.count
     }
 
     private var lowBatteryCount: Int {
-        store.orderedSessions.filter {
+        store.allOrderedSessions.filter {
             $0.linkStatus.isConnected
                 && $0.telemetry.batteryAlertLevel(preferences: store.kit.preferences) != .normal
         }.count
     }
 
-    private var lowStorageSessions: [DJIStationSession] {
-        store.orderedSessions.filter {
+    private var lowStorageSessions: [ManagedCameraSession] {
+        store.allOrderedSessions.filter {
             $0.linkStatus.isConnected && $0.telemetry.storageAlertLevel != .normal
         }
     }
@@ -130,7 +136,7 @@ struct ControllerView: View {
                         statusBanner(presetSummary, tint: .blue)
                     }
 
-                    if store.orderedSessions.isEmpty {
+                    if store.allOrderedSessions.isEmpty {
                         emptyState
                         Spacer(minLength: 0)
                     } else {
@@ -139,12 +145,18 @@ struct ControllerView: View {
                                 asymmetricWoodstockMosaic
                             } else {
                                 LazyVGrid(columns: gridColumns, spacing: 6) {
-                                    ForEach(store.orderedSessions, id: \.cameraID) { session in
-                                        WoodstockCameraTile(
+                                    ForEach(store.allOrderedSessions, id: \.cameraID) { managed in
+                                        WoodstockManagedCameraTile(
                                             store: store,
-                                            session: session,
-                                            onEdit: { editingCamera = session.camera },
-                                            onShowWireLog: { wireLogSession = session }
+                                            managed: managed,
+                                            onEdit: { editingCamera = managed.camera },
+                                            onShowWireLog: {
+                                                wireLogTarget = WireLogTarget(
+                                                    id: managed.cameraID,
+                                                    nickname: managed.camera.nickname,
+                                                    entries: managed.commandLog
+                                                )
+                                            }
                                         )
                                     }
                                 }
@@ -173,7 +185,7 @@ struct ControllerView: View {
                     } label: {
                         Label("Woodstock", systemImage: "rectangle.split.2x2.fill")
                     }
-                    .disabled(store.orderedSessions.isEmpty)
+                    .disabled(store.allOrderedSessions.isEmpty)
                     .accessibilityLabel("Open pure-video Woodstock mosaic")
 
                     Menu {
@@ -187,7 +199,7 @@ struct ControllerView: View {
                     } label: {
                         Label("Presets", systemImage: "slider.horizontal.3")
                     }
-                    .disabled(store.orderedSessions.isEmpty || store.isGroupCommandInFlight)
+                    .disabled(store.allOrderedSessions.isEmpty || store.isGroupCommandInFlight)
                     .accessibilityLabel("Apply pre-roll camera preset")
 
                     Button {
@@ -225,6 +237,8 @@ struct ControllerView: View {
             .sheet(isPresented: $showingPreferencesSheet) {
                 PreferencesView(
                     store: store,
+                    roleOverride: roleOverride,
+                    onRoleOverrideChanged: onRoleOverrideChanged,
                     onOpenShowNetwork: {
                         showingNetworkSheet = true
                     }
@@ -234,7 +248,7 @@ struct ControllerView: View {
                 MediaOffloadView(store: store)
             }
             .sheet(isPresented: $showingAddCameraSheet, onDismiss: { store.refreshLocalStationIP() }) {
-                AddDJICameraSheet(store: store)
+                AddCameraSheet(store: store)
             }
             .sheet(isPresented: $showingAboutSheet) {
                 AboutSheetView(
@@ -246,8 +260,8 @@ struct ControllerView: View {
             .sheet(item: $editingCamera) { camera in
                 EditCameraSheet(store: store, camera: camera)
             }
-            .sheet(item: $wireLogSession) { session in
-                WireLogSheet(session: session)
+            .sheet(item: $wireLogTarget) { target in
+                WireLogSheet(target: target)
             }
             .confirmationDialog(
                 stopAllDialogTitle,
@@ -267,11 +281,16 @@ struct ControllerView: View {
             }
             .onAppear {
                 store.refreshLocalStationIP()
+                store.applyThermalLevel(.current)
             }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active {
                     store.refreshLocalStationIP()
+                    store.applyThermalLevel(.current)
                 }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)) { _ in
+                store.applyThermalLevel(.current)
             }
         }
         .preferredColorScheme(.dark)
@@ -296,8 +315,8 @@ struct ControllerView: View {
     /// with razor-thin black hairline dividers on pure black. Uses a custom SwiftUI `Layout` so each
     /// row measures both tiles at their assigned widths and adopts the taller natural height.
     private var asymmetricWoodstockMosaic: some View {
-        let sessions = store.orderedSessions
-        let rows: [[DJIStationSession]] = stride(from: 0, to: sessions.count, by: 2).map { start in
+        let sessions = store.allOrderedSessions
+        let rows: [[ManagedCameraSession]] = stride(from: 0, to: sessions.count, by: 2).map { start in
             Array(sessions[start..<min(start + 2, sessions.count)])
         }
         return VStack(spacing: 4) {
@@ -305,25 +324,43 @@ struct ControllerView: View {
                 if row.count == 2 {
                     let leftFraction: CGFloat = rowIndex.isMultiple(of: 2) ? 0.58 : 0.42
                     AsymmetricWoodstockRowLayout(leftFraction: leftFraction, spacing: 4) {
-                        WoodstockCameraTile(
+                        WoodstockManagedCameraTile(
                             store: store,
-                            session: row[0],
+                            managed: row[0],
                             onEdit: { editingCamera = row[0].camera },
-                            onShowWireLog: { wireLogSession = row[0] }
+                            onShowWireLog: {
+                                wireLogTarget = WireLogTarget(
+                                    id: row[0].cameraID,
+                                    nickname: row[0].camera.nickname,
+                                    entries: row[0].commandLog
+                                )
+                            }
                         )
-                        WoodstockCameraTile(
+                        WoodstockManagedCameraTile(
                             store: store,
-                            session: row[1],
+                            managed: row[1],
                             onEdit: { editingCamera = row[1].camera },
-                            onShowWireLog: { wireLogSession = row[1] }
+                            onShowWireLog: {
+                                wireLogTarget = WireLogTarget(
+                                    id: row[1].cameraID,
+                                    nickname: row[1].camera.nickname,
+                                    entries: row[1].commandLog
+                                )
+                            }
                         )
                     }
                 } else if let solo = row.first {
-                    WoodstockCameraTile(
+                    WoodstockManagedCameraTile(
                         store: store,
-                        session: solo,
+                        managed: solo,
                         onEdit: { editingCamera = solo.camera },
-                        onShowWireLog: { wireLogSession = solo }
+                        onShowWireLog: {
+                            wireLogTarget = WireLogTarget(
+                                id: solo.cameraID,
+                                nickname: solo.camera.nickname,
+                                entries: solo.commandLog
+                            )
+                        }
                     )
                 }
             }
@@ -507,7 +544,7 @@ struct ControllerView: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel("Mixed frame rate override active. Tap to reset override.")
                 }
-                Label("\(connectedCount)/\(store.orderedSessions.count) online", systemImage: "antenna.radiowaves.left.and.right")
+                Label("\(connectedCount)/\(store.allOrderedSessions.count) online", systemImage: "antenna.radiowaves.left.and.right")
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
                 if recordingCount > 0 {
@@ -591,7 +628,7 @@ struct ControllerView: View {
                 .foregroundStyle(.secondary)
             Text("No cameras in show kit")
                 .font(.headline)
-            Text("Tap + to join DJI cameras to your show Wi-Fi over Bluetooth, or add one by IP.")
+            Text("Tap + to join DJI cameras over Bluetooth, discover iPhone Camera Nodes over Bonjour, or add by IP.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -638,6 +675,564 @@ private struct AsymmetricWoodstockRowLayout: Layout {
             at: CGPoint(x: bounds.minX + leftWidth + spacing, y: bounds.minY),
             proposal: ProposedViewSize(width: rightWidth, height: rowHeight)
         )
+    }
+}
+
+private struct WireLogTarget: Identifiable {
+    let id: UUID
+    let nickname: String
+    let entries: [CommandTimingEntry]
+}
+
+private struct WoodstockManagedCameraTile: View {
+    let store: StageControllerStore
+    let managed: ManagedCameraSession
+    let onEdit: () -> Void
+    let onShowWireLog: () -> Void
+
+    var body: some View {
+        switch managed {
+        case .dji(let session):
+            WoodstockCameraTile(
+                store: store,
+                session: session,
+                onEdit: onEdit,
+                onShowWireLog: onShowWireLog
+            )
+        case .phone(let session):
+            WoodstockPhoneCameraTile(
+                store: store,
+                session: session,
+                onEdit: onEdit,
+                onShowWireLog: onShowWireLog
+            )
+        }
+    }
+}
+
+/// One framed box in the Woodstock split-screen mosaic for an iPhone Camera Node.
+/// Surfaces recording tally, lens switcher, battery/storage/thermal telemetry, LAN link status,
+/// and separate Start / confirmed Stop controls.
+private struct WoodstockPhoneCameraTile: View {
+    let store: StageControllerStore
+    let session: PhoneCameraSession
+    let onEdit: () -> Void
+    let onShowWireLog: () -> Void
+
+    @State private var confirmStop = false
+    @State private var stopTargetToken: (connection: UInt64, recording: UInt64, takeID: UUID?)?
+    @State private var confirmRemove = false
+    @State private var showingSinglePreviewSheet = false
+
+    private var isRecording: Bool { session.telemetry.recording.isConfirmedRecording }
+    private var isStopped: Bool { session.telemetry.recording.isConfirmedStopped }
+    private var isBusy: Bool { session.isCommandInFlight || session.isTestingCapabilities }
+    private var batteryAlert: BatteryAlertLevel {
+        session.linkStatus.isConnected
+            ? session.telemetry.batteryAlertLevel(preferences: store.kit.preferences)
+            : .normal
+    }
+
+    private var frameBorderColor: Color {
+        if isRecording { return .red }
+        if !session.linkStatus.isConnected { return Color.white.opacity(0.10) }
+        if batteryAlert == .critical { return .orange }
+        if session.telemetry.recording == .unknown { return .orange.opacity(0.7) }
+        return Color.white.opacity(0.18)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 8) {
+                CameraBrandBadge(family: .iPhoneCamera, modelName: session.camera.modelName)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                        Text(session.camera.nickname)
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                        if let lens = session.activeLens {
+                            Text(lens.shortLabel)
+                                .font(.system(size: 10, weight: .bold).monospacedDigit())
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(Color.mint.opacity(0.18), in: Capsule())
+                                .foregroundStyle(.mint)
+                        }
+                        if let fpsLabel = session.telemetry.formattedFrameRate {
+                            Text(session.camera.allowMixedFrameRateOverride ? "\(fpsLabel) OVR" : fpsLabel)
+                                .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(Color.white.opacity(0.10), in: Capsule())
+                                .foregroundStyle(.secondary)
+                        }
+                        if !session.camera.isHardwareVerified {
+                            Button {
+                                Task { await session.runCapabilityTest() }
+                            } label: {
+                                Text(session.isTestingCapabilities ? "Testing…" : "Unverified")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.orange.opacity(0.22), in: Capsule())
+                                    .foregroundStyle(.orange)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(!session.linkStatus.isConnected || !isStopped || isBusy)
+                        }
+                    }
+                    Text([session.camera.role, session.camera.modelName].filter { !$0.isEmpty }.joined(separator: " · "))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Menu {
+                    Button { onEdit() } label: {
+                        Label("Edit Name / Role / IP", systemImage: "pencil")
+                    }
+                    Button {
+                        session.setInlinePreviewEnabled(!session.isInlinePreviewEnabled)
+                    } label: {
+                        Label(
+                            session.isInlinePreviewEnabled ? "Hide Live Preview" : "Show Live Preview",
+                            systemImage: session.isInlinePreviewEnabled ? "video.slash" : "video.fill"
+                        )
+                    }
+                    .disabled(!session.linkStatus.isConnected)
+                    Button {
+                        if !session.isInlinePreviewEnabled {
+                            session.setInlinePreviewEnabled(true)
+                        }
+                        showingSinglePreviewSheet = true
+                    } label: {
+                        Label("Open Large Preview", systemImage: "arrow.up.left.and.arrow.down.right")
+                    }
+                    .disabled(!session.linkStatus.isConnected)
+                    if session.availableLenses.count > 1 {
+                        Menu {
+                            ForEach(session.availableLenses) { descriptor in
+                                Button {
+                                    Task { _ = await session.selectLens(descriptor.lens) }
+                                } label: {
+                                    if session.activeLens == descriptor.lens {
+                                        Label("\(descriptor.displayLabel) \(descriptor.lens.displayName)", systemImage: "checkmark")
+                                    } else {
+                                        Text("\(descriptor.displayLabel) \(descriptor.lens.displayName)")
+                                    }
+                                }
+                            }
+                        } label: {
+                            Label("Select Lens", systemImage: "camera.aperture")
+                        }
+                        .disabled(!session.linkStatus.isConnected || !isStopped || isBusy)
+                    }
+                    Menu {
+                        ForEach(store.kit.presets) { preset in
+                            Button {
+                                Task { _ = await session.applyPreset(preset) }
+                            } label: {
+                                Text("\(preset.name) (\(preset.resolution.label) · \(preset.frameRate.label))")
+                            }
+                        }
+                    } label: {
+                        Label("Format Preset", systemImage: "slider.horizontal.3")
+                    }
+                    .disabled(!session.linkStatus.isConnected || !isStopped || isBusy)
+
+                    Button {
+                        Task { await session.runCapabilityTest() }
+                    } label: {
+                        Label("Run 3 s Capability Test", systemImage: "checkmark.seal")
+                    }
+                    .disabled(!session.linkStatus.isConnected || !isStopped || isBusy)
+
+                    Button { onShowWireLog() } label: {
+                        Label("Wire Log (\(session.commandLog.count))", systemImage: "list.bullet.rectangle")
+                    }
+
+                    Divider()
+
+                    if session.linkStatus.isConnected || session.linkStatus.isAttemptingConnection {
+                        Button { store.disconnectCamera(session.cameraID) } label: {
+                            Label("Disconnect (Keeps Recording)", systemImage: "bolt.slash")
+                        }
+                    } else {
+                        Button { Task { await store.connectCamera(session.cameraID) } } label: {
+                            Label("Connect", systemImage: "bolt.fill")
+                        }
+                    }
+
+                    Button(role: .destructive) { confirmRemove = true } label: {
+                        Label("Remove from Kit", systemImage: "trash")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.title3)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+            }
+
+            VStack(spacing: 7) {
+                phoneRecordingBanner
+                phoneWifiRow
+                phoneTelemetryRow
+                if session.linkStatus.isConnected {
+                    phoneInlinePreviewSection
+                }
+                if session.linkStatus.isConnected && session.availableLenses.count > 1 && isStopped {
+                    HStack(spacing: 6) {
+                        ForEach(session.availableLenses) { descriptor in
+                            let selected = session.activeLens == descriptor.lens
+                            Button(descriptor.displayLabel) {
+                                Task { _ = await session.selectLens(descriptor.lens) }
+                            }
+                            .font(.caption2.weight(.bold).monospacedDigit())
+                            .buttonStyle(.borderedProminent)
+                            .tint(selected ? .mint.opacity(0.65) : Color(white: 0.18))
+                            .controlSize(.mini)
+                            .disabled(isBusy)
+                        }
+                        Spacer(minLength: 0)
+                        if let frag = session.movieFragmentIntervalSeconds {
+                            Text("\(Int(frag))s frag")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, minHeight: 112)
+            .background(
+                isRecording ? Color.red.opacity(0.12) : Color.black.opacity(0.75),
+                in: RoundedRectangle(cornerRadius: 10)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .strokeBorder(isRecording ? Color.red.opacity(0.65) : Color.white.opacity(0.08), lineWidth: 1)
+            )
+
+            if let message = session.commandStatusMessage ?? session.lastError {
+                Text(message)
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .lineLimit(2)
+            }
+
+            phonePrimaryControlRow
+        }
+        .padding(12)
+        .background(Color(white: 0.09), in: RoundedRectangle(cornerRadius: 14))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14)
+                .strokeBorder(frameBorderColor, lineWidth: isRecording ? 2.5 : 1)
+        )
+        .confirmationDialog(
+            "Stop recording on \(session.camera.nickname)?",
+            isPresented: $confirmStop,
+            titleVisibility: .visible
+        ) {
+            Button("Stop Recording", role: .destructive) {
+                guard let token = stopTargetToken,
+                      token.connection == session.connectionGeneration,
+                      token.recording == session.recordingEpoch,
+                      token.takeID == session.activeTakeID,
+                      isRecording
+                else {
+                    stopTargetToken = nil
+                    return
+                }
+                let approvedTakeID = token.takeID
+                stopTargetToken = nil
+                Task { await session.stopRecording(expectedTakeID: approvedTakeID) }
+            }
+            Button("Keep Recording", role: .cancel) {
+                stopTargetToken = nil
+            }
+        }
+        .confirmationDialog(
+            "Remove \(session.camera.nickname) from show kit?",
+            isPresented: $confirmRemove,
+            titleVisibility: .visible
+        ) {
+            Button("Remove from Kit", role: .destructive) {
+                Task { await store.removeCamera(session.cameraID, restoreAccessPoint: false) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Disconnects locally; any active recording on the iPhone keeps running.")
+        }
+        .onChange(of: session.telemetry.recording) { _, newValue in
+            if !newValue.isConfirmedRecording {
+                confirmStop = false
+                stopTargetToken = nil
+            }
+        }
+        .onChange(of: session.connectionGeneration) { _, _ in
+            confirmStop = false
+            stopTargetToken = nil
+        }
+        .sheet(isPresented: $showingSinglePreviewSheet) {
+            PhoneSinglePreviewSheet(session: session)
+        }
+    }
+
+    @ViewBuilder
+    private var phoneInlinePreviewSection: some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 8) {
+                Button {
+                    session.setInlinePreviewEnabled(!session.isInlinePreviewEnabled)
+                } label: {
+                    Label(
+                        session.isInlinePreviewEnabled ? "Hide Preview" : "Show Live Preview",
+                        systemImage: session.isInlinePreviewEnabled ? "eye.slash" : "video.fill"
+                    )
+                    .font(.caption2.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .tint(session.isInlinePreviewEnabled ? .mint : .blue)
+                .controlSize(.mini)
+                .accessibilityLabel(session.isInlinePreviewEnabled ? "Hide live preview for \(session.camera.nickname)" : "Show live preview for \(session.camera.nickname)")
+
+                Spacer()
+
+                if session.isInlinePreviewEnabled {
+                    Button {
+                        showingSinglePreviewSheet = true
+                    } label: {
+                        Label("Expand", systemImage: "arrow.up.left.and.arrow.down.right")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.secondary)
+                    .controlSize(.mini)
+                    .accessibilityLabel("Expand live preview for \(session.camera.nickname)")
+                }
+            }
+
+            if session.isInlinePreviewEnabled {
+                ZStack {
+                    Color.black
+                    if session.previewState == .pausedForThermal {
+                        VStack(spacing: 4) {
+                            Image(systemName: "thermometer.high")
+                                .foregroundStyle(.orange)
+                            Text("Preview paused (thermal)")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else if session.previewState == .streaming,
+                              let jpeg = session.latestPreviewJPEG,
+                              let image = UIImage(data: jpeg)
+                    {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFill()
+                    } else {
+                        VStack(spacing: 4) {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(.secondary)
+                            Text("Waiting for preview frames…")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                .clipped()
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .overlay(alignment: .topLeading) {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(isRecording ? Color.red : Color.mint)
+                            .frame(width: 6, height: 6)
+                        Text(isRecording ? "REC" : "LIVE")
+                            .font(.system(size: 9, weight: .bold))
+                        if let lens = session.activeLens {
+                            Text("· \(lens.shortLabel)")
+                                .font(.system(size: 9, weight: .semibold).monospacedDigit())
+                        }
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(Color.black.opacity(0.65), in: Capsule())
+                    .padding(6)
+                }
+                .onTapGesture {
+                    showingSinglePreviewSheet = true
+                }
+            }
+        }
+    }
+
+    private var phoneRecordingBanner: some View {
+        let (icon, label, color): (String, String, Color) = switch session.telemetry.recording {
+        case .recording(let sec):
+            ("record.circle.fill", sec.map { String(format: "REC  %02d:%02d", $0 / 60, $0 % 60) } ?? "REC", .red)
+        case .stopped:
+            ("stop.circle", "STOPPED", Color(white: 0.78))
+        case .unknown:
+            ("exclamationmark.triangle.fill", "UNKNOWN", .orange)
+        }
+        return HStack(spacing: 6) {
+            Image(systemName: icon).font(.title3.weight(.bold))
+            Text(label).font(.title3.weight(.heavy).monospacedDigit())
+            Spacer()
+            if let tc = session.timecode {
+                Text(tc)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .foregroundStyle(color)
+    }
+
+    private var phoneWifiRow: some View {
+        let port = session.camera.lastKnownPort ?? PhoneCameraProtocol.defaultPort
+        let (icon, tint, label): (String, Color, String) = switch session.linkStatus {
+        case .connected(let host):
+            ("wifi", .green, "\(host):\(port)")
+        case .connecting(let phase):
+            ("wifi", .blue, phase)
+        case .reconnecting(let attempt, let max):
+            ("wifi.exclamationmark", .orange, "Reconnecting \(attempt)/\(max)…")
+        case .disconnected:
+            ("wifi.slash", .secondary, session.camera.lastKnownHost.map { "\($0):\(port) · Offline" } ?? "Offline")
+        }
+        return HStack(spacing: 6) {
+            Image(systemName: icon)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(tint)
+            Text(label)
+                .font(.caption2.monospaced())
+                .foregroundStyle(session.linkStatus.isConnected ? .primary : .secondary)
+                .lineLimit(1)
+            Spacer()
+            if session.linkStatus.isConnected, let rtt = session.linkMetrics.lastCommandRTTMs {
+                Text("\(rtt) ms")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(rtt > 500 ? .orange : .secondary)
+            }
+        }
+    }
+
+    private var phoneTelemetryRow: some View {
+        HStack(spacing: 8) {
+            if let batt = session.telemetry.batteryPercent {
+                let alert = session.telemetry.batteryAlertLevel(preferences: store.kit.preferences)
+                let color: Color = switch alert {
+                case .critical: .red
+                case .warning: .orange
+                case .normal: session.telemetry.isCharging == true ? .green : .secondary
+                }
+                Label(
+                    "\(batt)%",
+                    systemImage: session.telemetry.isCharging == true ? "battery.100.bolt" : (batt <= 20 ? "battery.25" : "battery.75")
+                )
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(color)
+            }
+            if let free = session.telemetry.storageFreeMB {
+                let text = free < 1024 ? "\(free) MB" : String(format: "%.1f GB", Double(free) / 1024.0)
+                Label(text, systemImage: "internaldrive")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(free < 1024 ? .red : (free < 5120 ? .orange : .secondary))
+            }
+            if let thermal = session.thermalState, thermal >= .serious {
+                Label(thermal == .critical ? "Hot" : "Warm", systemImage: "thermometer.high")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(thermal == .critical ? .red : .orange)
+            }
+            Spacer(minLength: 0)
+            if let os = session.telemetry.firmware {
+                Text(os)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var phonePrimaryControlRow: some View {
+        switch session.linkStatus {
+        case .connected:
+            if isRecording {
+                Button {
+                    stopTargetToken = (
+                        connection: session.connectionGeneration,
+                        recording: session.recordingEpoch,
+                        takeID: session.activeTakeID
+                    )
+                    confirmStop = true
+                } label: {
+                    Label(
+                        session.isCommandInFlight ? "Stopping…" : "Stop Recording",
+                        systemImage: "stop.fill"
+                    )
+                    .font(.subheadline.weight(.semibold))
+                    .frame(maxWidth: .infinity, minHeight: 46)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Color(white: 0.24))
+                .disabled(isBusy)
+            } else if isStopped {
+                Button {
+                    Task { await session.startRecording() }
+                } label: {
+                    Label(
+                        session.isCommandInFlight ? "Starting…" : "Start Recording",
+                        systemImage: "record.circle"
+                    )
+                    .font(.subheadline.weight(.semibold))
+                    .frame(maxWidth: .infinity, minHeight: 46)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Color(red: 0.55, green: 0.14, blue: 0.14))
+                .disabled(isBusy)
+            } else {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                    Text("Waiting for iPhone status…")
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.orange)
+                .frame(maxWidth: .infinity, minHeight: 46)
+                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+            }
+
+        case .connecting, .reconnecting:
+            HStack(spacing: 10) {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Connecting…")
+                        .font(.subheadline.weight(.medium))
+                }
+                .frame(maxWidth: .infinity, minHeight: 46)
+                .background(Color(white: 0.14), in: RoundedRectangle(cornerRadius: 10))
+
+                Button("Cancel") { session.disconnect() }
+                    .buttonStyle(.bordered)
+                    .frame(minHeight: 46)
+            }
+
+        case .disconnected:
+            Button {
+                Task { await store.connectCamera(session.cameraID) }
+            } label: {
+                Label("Connect", systemImage: "bolt.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(maxWidth: .infinity, minHeight: 46)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.blue)
+        }
     }
 }
 
@@ -1547,14 +2142,22 @@ private struct ShowNetworkSheet: View {
     }
 }
 
-private struct AddDJICameraSheet: View {
+private struct AddCameraSheet: View {
+    enum CameraKindTab: String, CaseIterable {
+        case dji = "DJI Camera"
+        case iphone = "iPhone Node"
+    }
+
     let store: StageControllerStore
     @Environment(\.dismiss) private var dismiss
+    @State private var selectedKind: CameraKindTab = .dji
     @State private var nickname = ""
     @State private var selectedRole = "Wide"
     @State private var customRole = ""
     @State private var roleEdited = false
     @State private var manualIP = ""
+    @State private var manualPort = String(PhoneCameraProtocol.defaultPort)
+    @State private var phonePasscode = ""
     @State private var manualModel = "Osmo Pocket 4 Pro"
 
     private let modelOptions = ["Osmo Pocket 4 Pro", "Osmo Pocket 3", "Osmo Nano"]
@@ -1578,11 +2181,25 @@ private struct AddDJICameraSheet: View {
         return resolvedRole
     }
 
+    private var parsedManualPort: UInt16 {
+        UInt16(manualPort.trimmingCharacters(in: .whitespacesAndNewlines)) ?? PhoneCameraProtocol.defaultPort
+    }
+
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    Picker("Camera Type", selection: $selectedKind) {
+                        ForEach(CameraKindTab.allCases, id: \.self) { tab in
+                            Text(tab.rawValue).tag(tab)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .disabled(store.isCommissioning)
+                }
+
                 if let status = store.commissioningStatus {
-                    Section("Joining \(store.kit.showNetworkSSID.isEmpty ? "Show Wi-Fi" : store.kit.showNetworkSSID)") {
+                    Section("Connecting") {
                         HStack(spacing: 10) {
                             ProgressView()
                             Text(status)
@@ -1612,89 +2229,195 @@ private struct AddDJICameraSheet: View {
                 }
                 .disabled(store.isCommissioning)
 
-                Section {
-                    if store.isScanningBLE {
-                        HStack {
-                            ProgressView()
-                            Text("Scanning nearby DJI cameras…")
-                                .font(.caption)
-                            Spacer()
-                            Button("Stop") { store.stopBLEScan() }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                        }
-                    } else {
-                        Button("Scan Nearby DJI Cameras") {
-                            store.startBLEScan()
-                        }
-                        .disabled(store.isCommissioning)
-                    }
-
-                    ForEach(store.discoveredCameras) { camera in
-                        Button {
-                            Task {
-                                if let outcome = await store.addCameraByCommissioning(
-                                    camera,
-                                    nickname: nickname,
-                                    role: submittedRole(forExistingBLE: camera.id)
-                                ), outcome.connected {
-                                    dismiss()
-                                }
-                            }
-                        } label: {
-                            VStack(alignment: .leading) {
-                                Text(camera.name)
-                                Text(camera.modelName)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        .disabled(store.isCommissioning)
-                    }
-                } header: {
-                    Text("Join via Bluetooth (Recommended)")
-                } footer: {
-                    Text("Force-close DJI Mimo and OpenPocketCine on all nearby devices. Approve any pairing prompt on the camera screen.")
-                }
-
-                Section("Manual IP Fallback (Already on Show Wi-Fi)") {
-                    Picker("Model", selection: $manualModel) {
-                        ForEach(modelOptions, id: \.self) { Text($0).tag($0) }
-                    }
-                    TextField("Camera IP (e.g. 192.168.8.203)", text: $manualIP)
-                        .keyboardType(.decimalPad)
-                    Button("Connect by IP") {
-                        Task {
-                            if let outcome = await store.addCameraByManualIP(
-                                host: manualIP,
-                                nickname: nickname,
-                                role: submittedRole(forExistingHost: manualIP),
-                                modelName: manualModel
-                            ), outcome.connected {
-                                dismiss()
-                            }
-                        }
-                    }
-                    .disabled(
-                        store.isCommissioning
-                            || manualIP.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    )
+                if selectedKind == .dji {
+                    djiSections
+                } else {
+                    iphoneSections
                 }
             }
-            .navigationTitle("Add DJI Camera")
+            .navigationTitle("Add Camera")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Close") {
                         store.stopBLEScan()
+                        store.stopPhoneBonjourBrowse()
                         dismiss()
                     }
                     .disabled(store.isCommissioning)
                 }
             }
-            .onDisappear { store.stopBLEScan() }
+            .onChange(of: selectedKind) { _, next in
+                if next == .iphone {
+                    store.stopBLEScan()
+                    store.startPhoneBonjourBrowse()
+                } else {
+                    store.stopPhoneBonjourBrowse()
+                }
+            }
+            .onDisappear {
+                store.stopBLEScan()
+                store.stopPhoneBonjourBrowse()
+            }
         }
         .interactiveDismissDisabled(store.isCommissioning)
         .preferredColorScheme(.dark)
+    }
+
+    @ViewBuilder
+    private var djiSections: some View {
+        Section {
+            if store.isScanningBLE {
+                HStack {
+                    ProgressView()
+                    Text("Scanning nearby DJI cameras…")
+                        .font(.caption)
+                    Spacer()
+                    Button("Stop") { store.stopBLEScan() }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                }
+            } else {
+                Button("Scan Nearby DJI Cameras") {
+                    store.startBLEScan()
+                }
+                .disabled(store.isCommissioning)
+            }
+
+            ForEach(store.discoveredCameras) { camera in
+                Button {
+                    Task {
+                        if let outcome = await store.addCameraByCommissioning(
+                            camera,
+                            nickname: nickname,
+                            role: submittedRole(forExistingBLE: camera.id)
+                        ), outcome.connected {
+                            dismiss()
+                        }
+                    }
+                } label: {
+                    VStack(alignment: .leading) {
+                        Text(camera.name)
+                        Text(camera.modelName)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .disabled(store.isCommissioning)
+            }
+        } header: {
+            Text("Join via Bluetooth (Recommended)")
+        } footer: {
+            Text("Force-close DJI Mimo and OpenPocketCine on all nearby devices. Approve any pairing prompt on the camera screen.")
+        }
+
+        Section("Manual IP Fallback (Already on Show Wi-Fi)") {
+            Picker("Model", selection: $manualModel) {
+                ForEach(modelOptions, id: \.self) { Text($0).tag($0) }
+            }
+            TextField("Camera IP (e.g. 192.168.8.203)", text: $manualIP)
+                .keyboardType(.decimalPad)
+            Button("Connect by IP") {
+                Task {
+                    if let outcome = await store.addCameraByManualIP(
+                        host: manualIP,
+                        nickname: nickname,
+                        role: submittedRole(forExistingHost: manualIP),
+                        modelName: manualModel
+                    ), outcome.connected {
+                        dismiss()
+                    }
+                }
+            }
+            .disabled(
+                store.isCommissioning
+                    || manualIP.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var iphoneSections: some View {
+        Section {
+            SecureField("LAN Passcode (if set on iPhone)", text: $phonePasscode)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+        } header: {
+            Text("Optional Node Passcode")
+        } footer: {
+            Text("Stored only in iOS Keychain on this controller; leave blank if the iPhone node has no passcode.")
+        }
+
+        Section {
+            if store.isBrowsingPhoneNodes {
+                HStack {
+                    ProgressView()
+                    Text("Discovering StageCam iPhones (\(PhoneCameraProtocol.serviceType))…")
+                        .font(.caption)
+                    Spacer()
+                    Button("Stop") { store.stopPhoneBonjourBrowse() }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                }
+            } else {
+                Button("Discover iPhone Camera Nodes") {
+                    store.startPhoneBonjourBrowse()
+                }
+                .disabled(store.isCommissioning)
+            }
+
+            ForEach(store.discoveredPhoneNodes) { node in
+                Button {
+                    Task {
+                        let token: String? = phonePasscode.isEmpty ? nil : phonePasscode
+                        if let outcome = await store.addPhoneCameraFromDiscovery(
+                            node,
+                            nickname: nickname,
+                            role: resolvedRole,
+                            authToken: token
+                        ), outcome.connected {
+                            dismiss()
+                        }
+                    }
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(node.displayName)
+                        Text([node.modelName, node.port.map { "port \($0)" }].compactMap { $0 }.joined(separator: " · "))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .disabled(store.isCommissioning)
+            }
+        } header: {
+            Text("Bonjour Discovery (Recommended)")
+        } footer: {
+            Text("Open StageCam on the iPhone (Camera Node mode) on the same 5 GHz show Wi-Fi network.")
+        }
+
+        Section("Manual IP:Port Fallback") {
+            TextField("iPhone IP (e.g. 192.168.8.150)", text: $manualIP)
+                .keyboardType(.decimalPad)
+            TextField("TCP Port (default \(PhoneCameraProtocol.defaultPort))", text: $manualPort)
+                .keyboardType(.numberPad)
+            Button("Connect iPhone by IP") {
+                Task {
+                    let token: String? = phonePasscode.isEmpty ? nil : phonePasscode
+                    if let outcome = await store.addPhoneCameraByManualIP(
+                        host: manualIP,
+                        port: parsedManualPort,
+                        nickname: nickname,
+                        role: submittedRole(forExistingHost: manualIP),
+                        authToken: token
+                    ), outcome.connected {
+                        dismiss()
+                    }
+                }
+            }
+            .disabled(
+                store.isCommissioning
+                    || manualIP.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            )
+        }
     }
 }
 
@@ -1707,6 +2430,9 @@ private struct EditCameraSheet: View {
     @State private var customRole = ""
     @State private var host = ""
     @State private var initialHost = ""
+    @State private var portText = ""
+    @State private var phonePasscode = ""
+    @State private var passcodeEdited = false
     @State private var allowMixedFPSOverride = false
 
     private var resolvedRole: String {
@@ -1726,6 +2452,14 @@ private struct EditCameraSheet: View {
                     }
                     TextField("Last Known IP (optional)", text: $host)
                         .keyboardType(.decimalPad)
+                    if camera.family == .iPhoneCamera {
+                        TextField("TCP Port", text: $portText)
+                            .keyboardType(.numberPad)
+                        SecureField("LAN Passcode (optional, Keychain)", text: $phonePasscode)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .onChange(of: phonePasscode) { _, _ in passcodeEdited = true }
+                    }
                 }
                 Section {
                     Toggle("Allow Different Frame Rate (Slow-Mo B-Cam)", isOn: $allowMixedFPSOverride)
@@ -1749,11 +2483,18 @@ private struct EditCameraSheet: View {
                     Button("Save") {
                         let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
                         let hostUpdate: String? = trimmedHost == initialHost ? nil : trimmedHost
+                        let parsedPort: UInt16? = camera.family == .iPhoneCamera
+                            ? UInt16(portText.trimmingCharacters(in: .whitespacesAndNewlines))
+                            : nil
+                        if camera.family == .iPhoneCamera && passcodeEdited {
+                            store.savePhoneAuthToken(phonePasscode, for: camera.id)
+                        }
                         if store.updateCamera(
                             camera.id,
                             nickname: nickname,
                             role: resolvedRole,
                             host: hostUpdate,
+                            port: parsedPort,
                             allowMixedFrameRateOverride: allowMixedFPSOverride
                         ) {
                             dismiss()
@@ -1766,6 +2507,9 @@ private struct EditCameraSheet: View {
                 let currentHost = camera.lastKnownHost ?? ""
                 host = currentHost
                 initialHost = currentHost
+                portText = String(camera.lastKnownPort ?? PhoneCameraProtocol.defaultPort)
+                phonePasscode = camera.family == .iPhoneCamera ? (store.loadPhoneAuthToken(for: camera.id) ?? "") : ""
+                passcodeEdited = false
                 allowMixedFPSOverride = camera.allowMixedFrameRateOverride
                 if recitalRolePresets.contains(camera.role) && camera.role != "Custom…" {
                     selectedRole = camera.role
@@ -1781,18 +2525,120 @@ private struct EditCameraSheet: View {
     }
 }
 
+private struct PhoneSinglePreviewSheet: View {
+    let session: PhoneCameraSession
+    @Environment(\.dismiss) private var dismiss
+
+    private var isRecording: Bool { session.telemetry.recording.isConfirmedRecording }
+    private var isStopped: Bool { session.telemetry.recording.isConfirmedStopped }
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                Color.black.ignoresSafeArea()
+                VStack(spacing: 12) {
+                    ZStack {
+                        Color(white: 0.06)
+                        if session.previewState == .pausedForThermal {
+                            VStack(spacing: 8) {
+                                Image(systemName: "thermometer.high")
+                                    .font(.title2)
+                                    .foregroundStyle(.orange)
+                                Text("Preview paused due to thermal state")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        } else if session.previewState == .streaming,
+                                  let jpeg = session.latestPreviewJPEG,
+                                  let image = UIImage(data: jpeg)
+                        {
+                            Image(uiImage: image)
+                                .resizable()
+                                .scaledToFit()
+                        } else {
+                            VStack(spacing: 8) {
+                                ProgressView().tint(.secondary)
+                                Text(session.linkStatus.isConnected ? "Waiting for iPhone preview…" : "Camera offline")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12)
+                            .strokeBorder(isRecording ? Color.red : Color.white.opacity(0.15), lineWidth: isRecording ? 2.5 : 1)
+                    )
+
+                    if session.availableLenses.count > 1 {
+                        HStack(spacing: 8) {
+                            ForEach(session.availableLenses) { descriptor in
+                                Button(descriptor.displayLabel) {
+                                    Task { _ = await session.selectLens(descriptor.lens) }
+                                }
+                                .font(.subheadline.weight(.bold).monospacedDigit())
+                                .buttonStyle(.borderedProminent)
+                                .tint(session.activeLens == descriptor.lens ? .mint.opacity(0.7) : Color(white: 0.18))
+                                .disabled(!session.linkStatus.isConnected || !isStopped || session.isCommandInFlight)
+                            }
+                        }
+                    }
+
+                    HStack(spacing: 12) {
+                        if case .recording(let sec) = session.telemetry.recording {
+                            Label(
+                                sec.map { String(format: "REC %02d:%02d", $0 / 60, $0 % 60) } ?? "REC",
+                                systemImage: "record.circle.fill"
+                            )
+                            .font(.subheadline.weight(.bold).monospacedDigit())
+                            .foregroundStyle(.red)
+                        } else if isStopped {
+                            Label("STOPPED", systemImage: "stop.circle")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Label("UNKNOWN", systemImage: "exclamationmark.triangle.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.orange)
+                        }
+                        Spacer()
+                        if let tc = session.timecode {
+                            Text(tc)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color(white: 0.09), in: RoundedRectangle(cornerRadius: 10))
+                }
+                .padding(12)
+            }
+            .navigationTitle("\(session.camera.nickname) Preview")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+}
+
 private struct WireLogSheet: View {
-    let session: DJIStationSession
+    let target: WireLogTarget
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
             List {
-                if session.commandLog.isEmpty {
+                if target.entries.isEmpty {
                     Text("No commands sent yet.")
                         .foregroundStyle(.secondary)
                 } else {
-                    ForEach(session.commandLog) { entry in
+                    ForEach(target.entries) { entry in
                         VStack(alignment: .leading, spacing: 2) {
                             Text("[\(entry.elapsedMilliseconds) ms] \(entry.command) → \(entry.stage)")
                                 .font(.caption.monospaced().weight(.semibold))
@@ -1805,7 +2651,7 @@ private struct WireLogSheet: View {
                     }
                 }
             }
-            .navigationTitle("\(session.camera.nickname) Wire Log")
+            .navigationTitle("\(target.nickname) Wire Log")
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }

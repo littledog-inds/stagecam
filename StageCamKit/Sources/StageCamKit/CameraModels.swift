@@ -186,6 +186,8 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
     /// Optional low-luminance corner REC runtime indicator shown in Woodstock mode when the HUD
     /// auto-hides (default `false` so pure video stays chrome-free until enabled).
     public var woodstockCornerRecTimerEnabled: Bool
+    /// Device role override (`auto` = iPad Controller / iPhone Camera Node).
+    public var deviceRoleOverride: DeviceRoleOverride
 
     public init(
         lowBatteryWarningPercent: Int = 25,
@@ -196,7 +198,8 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
         showTitle: String = "",
         locationTaggingEnabled: Bool = false,
         allowMixedFrameRates: Bool = false,
-        woodstockCornerRecTimerEnabled: Bool = false
+        woodstockCornerRecTimerEnabled: Bool = false,
+        deviceRoleOverride: DeviceRoleOverride = .auto
     ) {
         self.lowBatteryWarningPercent = lowBatteryWarningPercent
         self.lowBatteryCriticalPercent = lowBatteryCriticalPercent
@@ -207,6 +210,7 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
         self.locationTaggingEnabled = locationTaggingEnabled
         self.allowMixedFrameRates = allowMixedFrameRates
         self.woodstockCornerRecTimerEnabled = woodstockCornerRecTimerEnabled
+        self.deviceRoleOverride = deviceRoleOverride
         self.normalize()
     }
 
@@ -233,6 +237,7 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
         case locationTaggingEnabled
         case allowMixedFrameRates
         case woodstockCornerRecTimerEnabled
+        case deviceRoleOverride
     }
 
     public init(from decoder: any Decoder) throws {
@@ -246,6 +251,7 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
         let locTagging = try c.decodeIfPresent(Bool.self, forKey: .locationTaggingEnabled) ?? false
         let mixedFPS = try c.decodeIfPresent(Bool.self, forKey: .allowMixedFrameRates) ?? false
         let cornerRecTimer = try c.decodeIfPresent(Bool.self, forKey: .woodstockCornerRecTimerEnabled) ?? false
+        let roleOverride = try c.decodeIfPresent(DeviceRoleOverride.self, forKey: .deviceRoleOverride) ?? .auto
         self.init(
             lowBatteryWarningPercent: warn,
             lowBatteryCriticalPercent: crit,
@@ -255,7 +261,8 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
             showTitle: title,
             locationTaggingEnabled: locTagging,
             allowMixedFrameRates: mixedFPS,
-            woodstockCornerRecTimerEnabled: cornerRecTimer
+            woodstockCornerRecTimerEnabled: cornerRecTimer,
+            deviceRoleOverride: roleOverride
         )
     }
 }
@@ -419,6 +426,12 @@ public struct KitCamera: Codable, Equatable, Hashable, Identifiable, Sendable {
     /// Camera `07/07` Wi-Fi identity payload captured during BLE commissioning for LAN verification.
     public var stationIdentity: Data?
     public var lastKnownHost: String?
+    /// TCP port for LAN-controlled camera nodes (e.g. iPhone Camera Node over `_stagecam._tcp`).
+    public var lastKnownPort: UInt16?
+    /// Last advertised Bonjour service name for LAN camera nodes.
+    public var bonjourServiceName: String?
+    /// Durable node UUID reported by an iPhone Camera Node during handshake / Bonjour TXT.
+    public var phoneNodeID: UUID?
     public var capabilities: [CameraCapability: CapabilitySupport]
     public var firmwareWhenTested: String?
     public var lastTestedAt: Date?
@@ -436,6 +449,9 @@ public struct KitCamera: Codable, Equatable, Hashable, Identifiable, Sendable {
         bleAdvertisedName: String? = nil,
         stationIdentity: Data? = nil,
         lastKnownHost: String? = nil,
+        lastKnownPort: UInt16? = nil,
+        bonjourServiceName: String? = nil,
+        phoneNodeID: UUID? = nil,
         capabilities: [CameraCapability: CapabilitySupport] = [:],
         firmwareWhenTested: String? = nil,
         lastTestedAt: Date? = nil,
@@ -451,6 +467,9 @@ public struct KitCamera: Codable, Equatable, Hashable, Identifiable, Sendable {
         self.bleAdvertisedName = bleAdvertisedName
         self.stationIdentity = stationIdentity
         self.lastKnownHost = lastKnownHost
+        self.lastKnownPort = lastKnownPort
+        self.bonjourServiceName = bonjourServiceName
+        self.phoneNodeID = phoneNodeID
         self.capabilities = capabilities
         self.firmwareWhenTested = firmwareWhenTested
         self.lastTestedAt = lastTestedAt
@@ -460,6 +479,7 @@ public struct KitCamera: Codable, Equatable, Hashable, Identifiable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case id, nickname, role, family, modelName, modelId
         case bleIdentifier, bleAdvertisedName, stationIdentity, lastKnownHost
+        case lastKnownPort, bonjourServiceName, phoneNodeID
         case capabilities, firmwareWhenTested, lastTestedAt, allowMixedFrameRateOverride
     }
 
@@ -475,6 +495,9 @@ public struct KitCamera: Codable, Equatable, Hashable, Identifiable, Sendable {
         self.bleAdvertisedName = try c.decodeIfPresent(String.self, forKey: .bleAdvertisedName)
         self.stationIdentity = try c.decodeIfPresent(Data.self, forKey: .stationIdentity)
         self.lastKnownHost = try c.decodeIfPresent(String.self, forKey: .lastKnownHost)
+        self.lastKnownPort = try c.decodeIfPresent(UInt16.self, forKey: .lastKnownPort)
+        self.bonjourServiceName = try c.decodeIfPresent(String.self, forKey: .bonjourServiceName)
+        self.phoneNodeID = try c.decodeIfPresent(UUID.self, forKey: .phoneNodeID)
         self.capabilities = try c.decodeIfPresent([CameraCapability: CapabilitySupport].self, forKey: .capabilities) ?? [:]
         self.firmwareWhenTested = try c.decodeIfPresent(String.self, forKey: .firmwareWhenTested)
         self.lastTestedAt = try c.decodeIfPresent(Date.self, forKey: .lastTestedAt)

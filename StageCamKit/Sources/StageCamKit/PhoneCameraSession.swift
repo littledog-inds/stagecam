@@ -1,0 +1,1217 @@
+import Foundation
+import Observation
+import OpenCineCore
+
+/// Controller-side session driving one iPhone Camera Node over StageCam's local-LAN TCP protocol.
+///
+/// Hard safety guarantees:
+/// - Separate `startRecording()` and `stopRecording()` commands — NEVER a toggle.
+/// - Disconnecting or reconnecting NEVER sends `stopRecording` to the iPhone Camera Node.
+/// - Unknown recording state stays `.unknown` until an explicit `welcome` or `status` payload confirms it.
+/// - Reconnecting during an active recording re-syncs `.recording` state without interrupting footage.
+@MainActor
+@Observable
+public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
+    nonisolated public let cameraID: UUID
+    nonisolated public var id: UUID { cameraID }
+
+    public struct TimingPolicy: Equatable, Sendable {
+        public var commandTimeout: Duration
+        public var keepaliveInterval: Duration
+        public var staleStatusTimeout: Duration
+        public var reconnectDelays: [Duration]
+        public var capabilityTestHold: Duration
+
+        public init(
+            commandTimeout: Duration = .seconds(5),
+            keepaliveInterval: Duration = .seconds(2),
+            staleStatusTimeout: Duration = .seconds(10),
+            reconnectDelays: [Duration] = [.seconds(1), .seconds(2), .seconds(4), .seconds(8)],
+            capabilityTestHold: Duration = .seconds(3)
+        ) {
+            self.commandTimeout = commandTimeout
+            self.keepaliveInterval = keepaliveInterval
+            self.staleStatusTimeout = staleStatusTimeout
+            self.reconnectDelays = reconnectDelays
+            self.capabilityTestHold = capabilityTestHold
+        }
+    }
+
+    public private(set) var camera: KitCamera
+    public private(set) var linkStatus: CameraLinkStatus = .disconnected
+    public private(set) var telemetry: CameraTelemetry = CameraTelemetry()
+    public private(set) var linkMetrics: CameraLinkMetrics = .offline
+    public private(set) var timecode: String?
+    public private(set) var audioLevels: AudioChannelLevel?
+    public private(set) var activeLens: PhoneCameraLens?
+    public private(set) var availableLenses: [PhoneLensDescriptor] = []
+    public private(set) var activeTakeID: UUID?
+    public private(set) var thermalState: PhoneThermalState?
+    public private(set) var resolution: PresetResolution?
+    public private(set) var movieFragmentIntervalSeconds: Double?
+    public private(set) var latestPreviewJPEG: Data?
+    public private(set) var previewState: LivePreviewState = .idle
+    public private(set) var previewFramesReceived: Int = 0
+    public private(set) var isWoodstockPreviewRequested = false
+    public private(set) var isInlinePreviewEnabled = false
+    /// True whenever either Woodstock mosaic or the main Controls card's inline preview is enabled.
+    public var isLivePreviewRequested: Bool {
+        isWoodstockPreviewRequested || isInlinePreviewEnabled
+    }
+    public private(set) var commandStatusMessage: String?
+    public private(set) var lastError: String?
+    public private(set) var commandLog: [CommandTimingEntry] = []
+    public private(set) var isCommandInFlight = false
+    public private(set) var isTestingCapabilities = false
+    public private(set) var connectionGeneration: UInt64 = 0
+    public private(set) var recordingEpoch: UInt64 = 0
+    /// Monotonic counter incremented only on genuine confirmed transitions into `.stopped`, so
+    /// temporary `.unknown` gaps never split an active take sidecar or invalidate its REC timer.
+    public private(set) var confirmedStopCount: UInt64 = 0
+    public private(set) var admissionRevision: UInt64 = 0
+
+    @ObservationIgnored public let multicamSessionID: CameraSessionID
+    @ObservationIgnored private let transport: any PhoneCameraTransport
+    @ObservationIgnored private let controllerID: UUID
+    @ObservationIgnored private let controllerName: String
+    @ObservationIgnored private let authTokenProvider: @MainActor () -> String?
+    @ObservationIgnored private let onCameraUpdated: @MainActor (KitCamera) -> Void
+    @ObservationIgnored private let timing: TimingPolicy
+    @ObservationIgnored private let now: @Sendable () -> MonotonicInstant
+    @ObservationIgnored private let dateNow: @Sendable () -> Date
+    @ObservationIgnored private let sleep: @Sendable (Duration) async throws -> Void
+    @ObservationIgnored private let logStore: SessionLogStore?
+
+    @ObservationIgnored private var handle: (any PhoneCameraConnectionHandle)?
+    @ObservationIgnored private var decoder = PhoneCameraFrameDecoder()
+    @ObservationIgnored private var activeConnectTask: Task<Void, Never>?
+    @ObservationIgnored private var keepaliveTask: Task<Void, Never>?
+    @ObservationIgnored private var reconnectTask: Task<Void, Never>?
+    @ObservationIgnored private var intentionallyDisconnected = false
+    @ObservationIgnored private var generation: Int = 0
+    @ObservationIgnored private var lastInboundAt: MonotonicInstant?
+    @ObservationIgnored private var lastStatusAt: MonotonicInstant?
+    @ObservationIgnored private var receivedBytesSinceTick = 0
+    @ObservationIgnored private var receivedFramesSinceTick = 0
+    @ObservationIgnored private var pendingPingSentAt: [Int64: MonotonicInstant] = [:]
+    @ObservationIgnored private var batteryDrainEstimator = BatteryDrainEstimator()
+    @ObservationIgnored private var previewPolicy = PreviewPanePolicy(decodeEnabled: true, keyframeOnly: false)
+
+    private struct ReplyResult: Sendable {
+        let accepted: Bool
+        let errorCode: String?
+        let message: String?
+        let status: PhoneCameraStatus?
+    }
+
+    @ObservationIgnored private var pendingReplies: [UUID: CheckedContinuation<ReplyResult?, Never>] = [:]
+    @ObservationIgnored private var welcomeWaiter: CheckedContinuation<PhoneCameraStatus?, Never>?
+    @ObservationIgnored private var bufferedWelcomeStatus: PhoneCameraStatus?
+    @ObservationIgnored private var welcomeRejected = false
+
+    public init(
+        camera: KitCamera,
+        transport: any PhoneCameraTransport,
+        controllerID: UUID = UUID(),
+        controllerName: String = "StageCam Controller",
+        authTokenProvider: @escaping @MainActor () -> String? = { nil },
+        onCameraUpdated: @escaping @MainActor (KitCamera) -> Void = { _ in },
+        timing: TimingPolicy = TimingPolicy(),
+        now: @escaping @Sendable () -> MonotonicInstant = MonotonicInstant.now,
+        dateNow: @escaping @Sendable () -> Date = Date.init,
+        // Named Sendable function default for Swift 6.2 cross-module compatibility.
+        sleep: @escaping @Sendable (Duration) async throws -> Void = hostSleep(for:),
+        logStore: SessionLogStore? = SessionLogStore.shared
+    ) {
+        self.cameraID = camera.id
+        // Unique session ID per instance so replacing a session always invalidates pending Stop plans.
+        self.multicamSessionID = CameraSessionID()
+        self.camera = camera
+        self.transport = transport
+        self.controllerID = controllerID
+        self.controllerName = controllerName
+        self.authTokenProvider = authTokenProvider
+        self.onCameraUpdated = onCameraUpdated
+        self.timing = timing
+        self.now = now
+        self.dateNow = dateNow
+        self.sleep = sleep
+        self.logStore = logStore
+    }
+
+    /// Projects this iPhone Camera Node session onto `OpenCineCore.CameraSnapshot` so
+    /// `OpenCineMulticam.RecordPlan.make(.eligibleSubset)` and `isCurrent(in:at:)` evaluate
+    /// DJI, Insta360, and iPhone cameras uniformly.
+    public func multicamSnapshot(at now: MonotonicInstant) -> CameraSnapshot {
+        multicamSnapshot
+    }
+
+    public var multicamSnapshot: CameraSnapshot {
+        let connection: ConnectionState = switch linkStatus {
+        case .connected: .ready
+        case .connecting: .connecting(ConnectionAttemptID(cameraID), .negotiating)
+        case .reconnecting: .recovering(ConnectionAttemptID(cameraID))
+        case .disconnected: .disconnected(.requested)
+        }
+        var snapshot = CameraSnapshot(
+            session: multicamSessionID,
+            epoch: ControlEpoch(connectionGeneration),
+            device: .durable(
+                camera.phoneNodeID?.uuidString ?? cameraID.uuidString,
+                integration: IntegrationID("com.littledoginds.stagecam.iphone")
+            ),
+            connection: connection,
+            authority: linkStatus.isConnected ? .owner : .unavailable(.link)
+        )
+        let recAvailability: Availability = (isCommandInFlight || isTestingCapabilities)
+            ? .unavailable(.busy)
+            : .available
+        snapshot.capabilities = CapabilitySnapshot(
+            revision: CapabilityRevision(admissionRevision),
+            descriptors: [SettingDescriptor(.recording, availability: recAvailability)],
+            timecode: timecode != nil ? .supported : .unknown,
+            audioLevels: audioLevels != nil ? .supported : .unknown
+        )
+        let observedAt = lastStatusAt ?? now()
+        snapshot.mode = ObservedValue(
+            CaptureMode(role: .video, id: "stagecam.iphone.video", title: "Video"),
+            origin: .cameraReported,
+            at: observedAt
+        )
+        switch telemetry.recording {
+        case .unknown:
+            snapshot.recording = .unknown
+        case .stopped:
+            snapshot.recording = ObservedValue(.idle, origin: .cameraReported, at: observedAt)
+        case .recording:
+            snapshot.recording = ObservedValue(.recording, origin: .cameraReported, at: observedAt)
+        }
+        return snapshot
+    }
+
+    public func applyMetadataUpdate(_ updated: KitCamera) {
+        let verifiedChanged = camera.isHardwareVerified != updated.isHardwareVerified
+        camera = updated
+        if verifiedChanged {
+            admissionRevision &+= 1
+        }
+    }
+
+    public func connect(explicitHost: String? = nil) async {
+        await connect(explicitHost: explicitHost, explicitPort: nil)
+    }
+
+    public func connect(explicitHost: String?, explicitPort: UInt16?) async {
+        activeConnectTask?.cancel()
+        activeConnectTask = nil
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        intentionallyDisconnected = false
+        lastError = nil
+        commandStatusMessage = nil
+        generation += 1
+        connectionGeneration &+= 1
+        let myGen = generation
+
+        teardownConnection(resetRecordingToUnknown: true)
+        linkStatus = .connecting(phase: "Connecting to iPhone camera node…")
+        admissionRevision &+= 1
+
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.runConnect(
+                explicitHost: explicitHost,
+                explicitPort: explicitPort,
+                generation: myGen
+            )
+            if self.generation == myGen {
+                self.activeConnectTask = nil
+            }
+        }
+        activeConnectTask = task
+        await task.value
+    }
+
+    /// Disconnects the local TCP connection WITHOUT EVER sending `stopRecording`.
+    public func disconnect() {
+        intentionallyDisconnected = true
+        generation += 1
+        connectionGeneration &+= 1
+        activeConnectTask?.cancel()
+        activeConnectTask = nil
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        teardownConnection(resetRecordingToUnknown: true)
+        linkStatus = .disconnected
+        admissionRevision &+= 1
+        log("disconnect (local only; no stop sent)")
+    }
+
+    /// Sends explicit `startRecording` (never a toggle) and waits for confirmation.
+    @discardableResult
+    public func startRecording() async -> CameraCommandOutcome {
+        await submitRecordingCommand(start: true)
+    }
+
+    /// Sends explicit `stopRecording` (never a toggle) and waits for confirmation.
+    @discardableResult
+    public func stopRecording() async -> CameraCommandOutcome {
+        await submitRecordingCommand(start: false)
+    }
+
+    /// Switches the iPhone's active physical rear lens when connected and stopped.
+    @discardableResult
+    public func selectLens(_ lens: PhoneCameraLens) async -> Bool {
+        guard linkStatus.isConnected, let handle, !handle.isClosed else {
+            lastError = "\(camera.nickname) is not connected."
+            return false
+        }
+        guard !isCommandInFlight, !isTestingCapabilities else {
+            lastError = "\(camera.nickname) is busy with another command."
+            return false
+        }
+        guard telemetry.recording.isConfirmedStopped else {
+            lastError = "Stop \(camera.nickname) before switching lenses."
+            return false
+        }
+        if !availableLenses.isEmpty && !availableLenses.contains(where: { $0.lens == lens }) {
+            lastError = "\(lens.displayName) is not available on \(camera.nickname)."
+            return false
+        }
+
+        let startedAt = now()
+        isCommandInFlight = true
+        defer { isCommandInFlight = false }
+
+        let reqID = UUID()
+        guard let reply = await sendCommandAndAwaitReply(
+            .selectLens(requestID: reqID, lens: lens),
+            requestID: reqID
+        ) else {
+            appendLog(command: "selectLens", stage: "timeout", startedAt: startedAt, detail: lens.displayName)
+            lastError = "Timed out switching lens on \(camera.nickname)."
+            return false
+        }
+        guard reply.accepted else {
+            let reason = reply.message ?? reply.errorCode ?? "rejected"
+            appendLog(command: "selectLens", stage: "refused", startedAt: startedAt, detail: reason)
+            lastError = reason
+            return false
+        }
+        lastError = nil
+        appendLog(command: "selectLens", stage: "confirmed", startedAt: startedAt, detail: lens.displayName)
+        return true
+    }
+
+    /// Changes video resolution and frame rate when connected and confirmed stopped.
+    @discardableResult
+    public func setFormat(resolution: PresetResolution, frameRate: Int) async -> Bool {
+        guard linkStatus.isConnected, let handle, !handle.isClosed else {
+            lastError = "\(camera.nickname) is not connected."
+            return false
+        }
+        guard !isCommandInFlight, !isTestingCapabilities else {
+            lastError = "\(camera.nickname) is busy with another command."
+            return false
+        }
+        guard telemetry.recording.isConfirmedStopped else {
+            lastError = "Stop \(camera.nickname) before changing video format."
+            return false
+        }
+
+        let startedAt = now()
+        isCommandInFlight = true
+        defer { isCommandInFlight = false }
+
+        let reqID = UUID()
+        guard let reply = await sendCommandAndAwaitReply(
+            .setFormat(requestID: reqID, resolution: resolution, frameRate: frameRate),
+            requestID: reqID
+        ) else {
+            appendLog(command: "setFormat", stage: "timeout", startedAt: startedAt, detail: "\(resolution.label) \(frameRate)p")
+            lastError = "Timed out updating format on \(camera.nickname)."
+            return false
+        }
+        guard reply.accepted else {
+            let reason = reply.message ?? reply.errorCode ?? "rejected"
+            appendLog(command: "setFormat", stage: "refused", startedAt: startedAt, detail: reason)
+            lastError = reason
+            return false
+        }
+        lastError = nil
+        appendLog(command: "setFormat", stage: "confirmed", startedAt: startedAt, detail: "\(resolution.label) \(frameRate)p")
+        return true
+    }
+
+    /// Applies resolution + frame rate from a saved `CameraPreset` (color mode is DJI-specific).
+    @discardableResult
+    public func applyPreset(_ preset: CameraPreset) async -> Bool {
+        await setFormat(resolution: preset.resolution, frameRate: preset.frameRate.rawValue)
+    }
+
+    /// Changes ONLY frame rate while keeping the iPhone's current reported resolution.
+    @discardableResult
+    public func setFrameRate(_ targetFPS: PresetFrameRate) async -> Bool {
+        await setFormat(resolution: resolution ?? .p4K, frameRate: targetFPS.rawValue)
+    }
+
+    /// Requests an immediate status refresh without altering recording state.
+    @discardableResult
+    public func refreshStatus() async -> Bool {
+        guard linkStatus.isConnected else { return false }
+        let reqID = UUID()
+        guard let reply = await sendCommandAndAwaitReply(
+            .identifyStatus(requestID: reqID),
+            requestID: reqID
+        ) else { return false }
+        return reply.accepted
+    }
+
+    /// Runs a 3-second verification test (start -> hold -> stop), bound to connection generation
+    /// so a mid-test drop/reconnect never issues a surprise Stop on a replacement link.
+    @discardableResult
+    public func runCapabilityTest() async -> Bool {
+        guard linkStatus.isConnected else {
+            lastError = "Connect \(camera.nickname) before running the 3 s test."
+            return false
+        }
+        guard telemetry.recording == .stopped else {
+            lastError = "Test 3 s requires \(camera.nickname) to be confirmed stopped."
+            return false
+        }
+        guard !isCommandInFlight, !isTestingCapabilities else {
+            lastError = "Wait for the current command to finish before testing."
+            return false
+        }
+
+        let testGen = generation
+        isTestingCapabilities = true
+        defer { isTestingCapabilities = false }
+
+        let startOutcome = await submitRecordingCommand(start: true, requireStopped: true)
+        let startConfirmed = startOutcome == .confirmed && telemetry.recording.isConfirmedRecording && activeTakeID != nil
+        let testTakeID = activeTakeID
+        let testRecordingEpoch = recordingEpoch
+        if startConfirmed {
+            do {
+                try await sleep(timing.capabilityTestHold)
+            } catch {
+                lastError = "3 s test cancelled; check iPhone recording state."
+                return false
+            }
+            // Bind Stop strictly to the exact link generation, recording epoch, and take ID
+            // started by this capability test so a local stop or new take is never disturbed.
+            guard generation == testGen,
+                  linkStatus.isConnected,
+                  telemetry.recording.isConfirmedRecording,
+                  recordingEpoch == testRecordingEpoch,
+                  activeTakeID == testTakeID
+            else {
+                lastError = "Recording state or take changed during 3 s test; check iPhone screen."
+                camera.capabilities[.startStopRecording] = .unknown
+                admissionRevision &+= 1
+                onCameraUpdated(camera)
+                return false
+            }
+        }
+
+        let stopOutcome: CameraCommandOutcome = startConfirmed
+            ? await stopRecording(expectedTakeID: testTakeID)
+            : .notSent("start not confirmed")
+        let stopConfirmed = stopOutcome == .confirmed && telemetry.recording.isConfirmedStopped
+
+        camera.capabilities[.joinShowNetwork] = .confirmed
+        if startConfirmed && stopConfirmed {
+            camera.capabilities[.startStopRecording] = .confirmed
+            camera.capabilities[.recordingState] = .confirmed
+            if let fw = telemetry.firmware, !fw.isEmpty {
+                camera.firmwareWhenTested = fw
+            }
+            camera.lastTestedAt = dateNow()
+        } else if startOutcome == .timedOut || startOutcome == .outcomeUnknown || stopOutcome == .timedOut || stopOutcome == .outcomeUnknown {
+            camera.capabilities[.startStopRecording] = .unknown
+            lastError = "3 s test inconclusive; check the iPhone screen."
+        } else {
+            camera.capabilities[.startStopRecording] = .notWorking
+        }
+        camera.capabilities[.battery] = telemetry.batteryPercent != nil ? .confirmed : .unknown
+        camera.capabilities[.storage] = telemetry.storageFreeMB != nil ? .confirmed : .unknown
+        camera.capabilities[.switchLensOrZoom] = availableLenses.count > 1 ? .confirmed : .unknown
+        camera.capabilities[.readTimecode] = timecode != nil ? .confirmed : .unknown
+        admissionRevision &+= 1
+        onCameraUpdated(camera)
+        return camera.isHardwareVerified
+    }
+
+    /// Enables or pauses low-bitrate LAN preview frames for Woodstock mosaic without affecting
+    /// recording or the main Controls card's independent inline preview toggle.
+    public func setLivePreviewActive(_ active: Bool) {
+        isWoodstockPreviewRequested = active
+        syncPreviewStreamingState()
+    }
+
+    /// Toggles inline live preview directly on the main Controls screen card without entering
+    /// Woodstock mosaic and without ever affecting recording stability.
+    public func setInlinePreviewEnabled(_ enabled: Bool) {
+        isInlinePreviewEnabled = enabled
+        syncPreviewStreamingState()
+    }
+
+    private func syncPreviewStreamingState() {
+        let active = isLivePreviewRequested
+        guard linkStatus.isConnected, let handle, !handle.isClosed else {
+            previewState = .idle
+            latestPreviewJPEG = nil
+            return
+        }
+        if active {
+            if !previewPolicy.decodeEnabled {
+                previewState = .pausedForThermal
+                sendPreviewControl(start: false)
+            } else {
+                previewState = latestPreviewJPEG != nil ? .streaming : .waitingForKeyframe
+                sendPreviewControl(start: true)
+            }
+        } else {
+            previewState = .idle
+            latestPreviewJPEG = nil
+            sendPreviewControl(start: false)
+        }
+    }
+
+    public func applyPreviewPolicy(_ policy: PreviewPanePolicy) {
+        guard policy != previewPolicy else { return }
+        previewPolicy = policy
+        guard isLivePreviewRequested, linkStatus.isConnected else { return }
+        if !policy.decodeEnabled {
+            latestPreviewJPEG = nil
+            previewState = .pausedForThermal
+            sendPreviewControl(start: false)
+        } else {
+            previewState = latestPreviewJPEG != nil ? .streaming : .waitingForKeyframe
+            sendPreviewControl(start: true)
+        }
+    }
+
+    // MARK: - Private connection & command machinery
+
+    private func runConnect(
+        explicitHost: String?,
+        explicitPort: UInt16?,
+        generation myGen: Int,
+        isReconnectAttempt: Bool = false
+    ) async {
+        do {
+            let opened = try await openConnection(
+                explicitHost: explicitHost,
+                explicitPort: explicitPort,
+                generation: myGen
+            )
+            guard !Task.isCancelled, generation == myGen, !intentionallyDisconnected else {
+                opened.close()
+                return
+            }
+
+            self.handle = opened
+            self.decoder.reset()
+            self.lastInboundAt = now()
+            self.lastStatusAt = nil
+            self.receivedBytesSinceTick = 0
+            self.receivedFramesSinceTick = 0
+            self.batteryDrainEstimator.reset()
+            self.bufferedWelcomeStatus = nil
+            self.welcomeRejected = false
+
+            // Send hello and wait for authoritative `welcome(status:)` before marking connected.
+            let hello = PhoneCameraCommand.hello(
+                protocolVersion: Int(PhoneCameraProtocol.protocolVersion),
+                controllerID: controllerID,
+                controllerName: controllerName,
+                authToken: authTokenProvider()
+            )
+            let helloData = try PhoneCameraFrameCodec.encodeCommand(hello)
+            try await opened.send(helloData)
+
+            guard let welcomeStatus = await awaitWelcome(generation: myGen) else {
+                guard generation == myGen else { return }
+                opened.close()
+                teardownConnection(resetRecordingToUnknown: true)
+                if lastError == nil {
+                    lastError = "Timed out waiting for iPhone node handshake."
+                }
+                if !isReconnectAttempt {
+                    linkStatus = .disconnected
+                    admissionRevision &+= 1
+                }
+                return
+            }
+
+            guard !Task.isCancelled, generation == myGen, !intentionallyDisconnected else {
+                opened.close()
+                return
+            }
+
+            // Guard against DHCP IP reassignment connecting to a different iPhone node.
+            if let expectedID = camera.phoneNodeID, expectedID != welcomeStatus.nodeID {
+                opened.close()
+                teardownConnection(resetRecordingToUnknown: true)
+                lastError = "A different iPhone answered at \(opened.resolvedHost)."
+                if !isReconnectAttempt {
+                    linkStatus = .disconnected
+                    admissionRevision &+= 1
+                }
+                return
+            }
+
+            adoptAuthenticatedConnection(opened, status: welcomeStatus, generation: myGen)
+        } catch is CancellationError {
+            if generation == myGen && !isReconnectAttempt {
+                teardownConnection(resetRecordingToUnknown: true)
+                linkStatus = .disconnected
+                admissionRevision &+= 1
+            }
+        } catch {
+            guard generation == myGen else { return }
+            teardownConnection(resetRecordingToUnknown: true)
+            lastError = error.localizedDescription
+            if !isReconnectAttempt {
+                linkStatus = .disconnected
+                admissionRevision &+= 1
+            }
+            log("connect failed: \(error.localizedDescription)")
+        }
+    }
+
+    private func openConnection(
+        explicitHost: String?,
+        explicitPort: UInt16?,
+        generation myGen: Int
+    ) async throws -> any PhoneCameraConnectionHandle {
+        let onData: @MainActor (Data) -> Void = { [weak self] chunk in
+            guard let self, self.generation == myGen else { return }
+            self.handleInboundData(chunk, generation: myGen)
+        }
+        let onDisconnect: @MainActor (String?) -> Void = { [weak self] reason in
+            guard let self, self.generation == myGen else { return }
+            self.handleUnexpectedDisconnect(reason: reason ?? "Connection lost", generation: myGen)
+        }
+
+        let preferredHost = explicitHost ?? camera.lastKnownHost
+        let preferredPort = explicitPort ?? camera.lastKnownPort ?? PhoneCameraProtocol.defaultPort
+
+        if let host = preferredHost, !host.isEmpty {
+            do {
+                return try await transport.connect(
+                    host: host,
+                    port: preferredPort,
+                    onData: onData,
+                    onDisconnect: onDisconnect
+                )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let directError {
+                // Fall back to Bonjour service name if DHCP reassigned the iPhone's IP.
+                guard let serviceName = camera.bonjourServiceName, !serviceName.isEmpty else {
+                    throw directError
+                }
+                return try await transport.connect(
+                    bonjourServiceName: serviceName,
+                    onData: onData,
+                    onDisconnect: onDisconnect
+                )
+            }
+        }
+
+        if let serviceName = camera.bonjourServiceName, !serviceName.isEmpty {
+            return try await transport.connect(
+                bonjourServiceName: serviceName,
+                onData: onData,
+                onDisconnect: onDisconnect
+            )
+        }
+
+        throw PhoneCameraTransportError.invalidHost("")
+    }
+
+    private func adoptAuthenticatedConnection(
+        _ opened: any PhoneCameraConnectionHandle,
+        status: PhoneCameraStatus,
+        generation myGen: Int
+    ) {
+        connectionGeneration &+= 1
+        lastError = nil
+        commandStatusMessage = nil
+        linkStatus = .connected(host: opened.resolvedHost)
+        linkMetrics = CameraLinkMetrics(
+            health: .good,
+            datagramsPerSecond: 1,
+            bytesPerSecond: 0,
+            lastCommandRTTMs: linkMetrics.lastCommandRTTMs,
+            receiveErrors: 0
+        )
+
+        var cameraChanged = false
+        if camera.phoneNodeID != status.nodeID {
+            camera.phoneNodeID = status.nodeID
+            cameraChanged = true
+        }
+        if StageControllerStore.isValidIPv4(opened.resolvedHost), camera.lastKnownHost != opened.resolvedHost {
+            camera.lastKnownHost = opened.resolvedHost
+            cameraChanged = true
+        }
+        let reportedPort = status.serverPort > 0 ? status.serverPort : opened.resolvedPort
+        if reportedPort > 0, camera.lastKnownPort != reportedPort {
+            camera.lastKnownPort = reportedPort
+            cameraChanged = true
+        }
+        if !status.modelName.isEmpty, camera.modelName != status.modelName {
+            camera.modelName = status.modelName
+            cameraChanged = true
+        }
+        if camera.capabilities[.joinShowNetwork] != .confirmed {
+            camera.capabilities[.joinShowNetwork] = .confirmed
+            cameraChanged = true
+        }
+        if camera.capabilities[.recordingState] != .confirmed {
+            camera.capabilities[.recordingState] = .confirmed
+            cameraChanged = true
+        }
+        if status.batteryPercent != nil, camera.capabilities[.battery] != .confirmed {
+            camera.capabilities[.battery] = .confirmed
+            cameraChanged = true
+        }
+        if status.storageFreeMB != nil, camera.capabilities[.storage] != .confirmed {
+            camera.capabilities[.storage] = .confirmed
+            cameraChanged = true
+        }
+        if status.availableLenses.count > 1, camera.capabilities[.switchLensOrZoom] != .confirmed {
+            camera.capabilities[.switchLensOrZoom] = .confirmed
+            cameraChanged = true
+        }
+        if status.timecode != nil, camera.capabilities[.readTimecode] != .confirmed {
+            camera.capabilities[.readTimecode] = .confirmed
+            cameraChanged = true
+        }
+        if cameraChanged {
+            onCameraUpdated(camera)
+        }
+
+        applyStatus(status)
+        admissionRevision &+= 1
+        log("connected host=\(opened.resolvedHost):\(reportedPort) recording=\(status.isRecording) lens=\(status.activeLens.rawValue)")
+
+        if isLivePreviewRequested {
+            if previewPolicy.decodeEnabled {
+                previewState = .waitingForKeyframe
+                sendPreviewControl(start: true)
+            } else {
+                previewState = .pausedForThermal
+            }
+        }
+
+        startKeepaliveLoop(generation: myGen)
+    }
+
+    /// Sends explicit `stopRecording` bound to a specific take ID when known (never a toggle).
+    @discardableResult
+    public func stopRecording(expectedTakeID: UUID?) async -> CameraCommandOutcome {
+        await submitRecordingCommand(start: false, expectedTakeID: expectedTakeID)
+    }
+
+    private func submitRecordingCommand(
+        start: Bool,
+        expectedTakeID: UUID? = nil,
+        requireStopped: Bool = false
+    ) async -> CameraCommandOutcome {
+        let cmdLabel = start ? "startRecording" : "stopRecording"
+        let startedAt = now()
+
+        guard linkStatus.isConnected, let handle, !handle.isClosed else {
+            return .notSent("Camera is disconnected.")
+        }
+        guard !isCommandInFlight else {
+            return .notSent("Another command is already in flight.")
+        }
+        if start && telemetry.recording.isConfirmedRecording {
+            return requireStopped ? .refused("Camera is already recording.") : .confirmed
+        }
+        if !start && telemetry.recording.isConfirmedStopped {
+            return .confirmed
+        }
+
+        let boundTakeID: UUID? = start ? nil : (expectedTakeID ?? activeTakeID)
+
+        isCommandInFlight = true
+        commandStatusMessage = start ? "Starting recording…" : "Stopping recording…"
+        defer {
+            isCommandInFlight = false
+            commandStatusMessage = nil
+        }
+
+        let reqID = UUID()
+        let cmd: PhoneCameraCommand = start
+            ? .startRecording(requestID: reqID, requireStopped: requireStopped)
+            : .stopRecording(requestID: reqID, expectedTakeID: boundTakeID)
+
+        guard let reply = await sendCommandAndAwaitReply(cmd, requestID: reqID) else {
+            appendLog(command: cmdLabel, stage: "timeout", startedAt: startedAt)
+            lastError = "No confirmation from \(camera.nickname) · check iPhone screen."
+            let alreadyObservedTarget = start
+                ? telemetry.recording.isConfirmedRecording
+                : telemetry.recording.isConfirmedStopped
+            if !alreadyObservedTarget {
+                telemetry.recording = .unknown
+                activeTakeID = nil
+                admissionRevision &+= 1
+            }
+            return .timedOut
+        }
+
+        guard reply.accepted else {
+            let reason = reply.message ?? reply.errorCode ?? "Command refused"
+            appendLog(command: cmdLabel, stage: "refused", startedAt: startedAt, detail: reason)
+            lastError = reason
+            return .refused(reason)
+        }
+
+        let matched = start
+            ? (reply.status?.isRecording == true || telemetry.recording.isConfirmedRecording)
+            : (reply.status?.isRecording == false || telemetry.recording.isConfirmedStopped)
+        if matched {
+            lastError = nil
+            appendLog(command: cmdLabel, stage: "confirmed", startedAt: startedAt)
+            return .confirmed
+        }
+
+        telemetry.recording = .unknown
+        activeTakeID = nil
+        admissionRevision &+= 1
+        appendLog(command: cmdLabel, stage: "acceptedUnconfirmed", startedAt: startedAt)
+        return .acceptedUnconfirmed
+    }
+
+    private func sendCommandAndAwaitReply(
+        _ command: PhoneCameraCommand,
+        requestID: UUID
+    ) async -> ReplyResult? {
+        guard let handle, !handle.isClosed else { return nil }
+        let encoded: Data
+        do {
+            encoded = try PhoneCameraFrameCodec.encodeCommand(command)
+        } catch {
+            lastError = error.localizedDescription
+            return nil
+        }
+
+        let myGen = generation
+        let timeoutTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            try? await self.sleep(self.timing.commandTimeout)
+            guard !Task.isCancelled, self.generation == myGen else { return }
+            if let waiter = self.pendingReplies.removeValue(forKey: requestID) {
+                waiter.resume(returning: nil)
+            }
+        }
+        defer { timeoutTask.cancel() }
+
+        return await withCheckedContinuation { (continuation: CheckedContinuation<ReplyResult?, Never>) in
+            pendingReplies[requestID] = continuation
+            Task { @MainActor [weak self] in
+                do {
+                    try await handle.send(encoded)
+                } catch {
+                    guard let self else { return }
+                    if let waiter = self.pendingReplies.removeValue(forKey: requestID) {
+                        waiter.resume(returning: nil)
+                    }
+                }
+            }
+        }
+    }
+
+    private func awaitWelcome(generation myGen: Int) async -> PhoneCameraStatus? {
+        if let buffered = bufferedWelcomeStatus {
+            bufferedWelcomeStatus = nil
+            return buffered
+        }
+        if welcomeRejected {
+            return nil
+        }
+        let timeoutTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            try? await self.sleep(self.timing.commandTimeout)
+            guard !Task.isCancelled, self.generation == myGen else { return }
+            if let waiter = self.welcomeWaiter {
+                self.welcomeWaiter = nil
+                waiter.resume(returning: nil)
+            }
+        }
+        defer { timeoutTask.cancel() }
+
+        return await withCheckedContinuation { continuation in
+            welcomeWaiter = continuation
+        }
+    }
+
+    private func sendPreviewControl(start: Bool) {
+        guard let handle, !handle.isClosed else { return }
+        let reqID = UUID()
+        let cmd: PhoneCameraCommand = start
+            ? .startPreview(
+                requestID: reqID,
+                maxFPS: previewPolicy.keyframeOnly ? 2 : 5,
+                maxWidth: previewPolicy.keyframeOnly ? 480 : 640,
+                jpegQuality: 0.45
+            )
+            : .stopPreview(requestID: reqID)
+        guard let data = try? PhoneCameraFrameCodec.encodeCommand(cmd) else { return }
+        Task { @MainActor in
+            try? await handle.send(data)
+        }
+    }
+
+    private func handleInboundData(_ chunk: Data, generation myGen: Int) {
+        guard generation == myGen else { return }
+        let currentNow = now()
+        lastInboundAt = currentNow
+        receivedBytesSinceTick += chunk.count
+
+        let frames: [PhoneCameraWireFrame]
+        do {
+            frames = try decoder.append(chunk)
+        } catch {
+            lastError = error.localizedDescription
+            handleUnexpectedDisconnect(reason: error.localizedDescription, generation: myGen)
+            return
+        }
+
+        for frame in frames {
+            receivedFramesSinceTick += 1
+            switch frame {
+            case .controlJSON(let payload):
+                guard let event = try? PhoneCameraFrameCodec.decodeEvent(payload) else { continue }
+                handleEvent(event, at: currentNow)
+
+            case .preview(let preview):
+                guard isLivePreviewRequested, previewPolicy.decodeEnabled else { continue }
+                if preview.codec == .jpeg, !preview.data.isEmpty {
+                    latestPreviewJPEG = preview.data
+                    previewFramesReceived += 1
+                    if previewState != .streaming {
+                        previewState = .streaming
+                    }
+                    if camera.capabilities[.livePreview] != .confirmed {
+                        camera.capabilities[.livePreview] = .confirmed
+                        onCameraUpdated(camera)
+                    }
+                }
+            }
+        }
+    }
+
+    private func handleEvent(_ event: PhoneCameraEvent, at instant: MonotonicInstant) {
+        switch event {
+        case let .welcome(_, status):
+            if let waiter = welcomeWaiter {
+                welcomeWaiter = nil
+                waiter.resume(returning: status)
+            } else if !linkStatus.isConnected {
+                bufferedWelcomeStatus = status
+            } else {
+                applyStatus(status)
+            }
+
+        case let .status(status):
+            applyStatus(status)
+
+        case let .commandReply(requestID, _, accepted, errorCode, message, status):
+            if let status {
+                applyStatus(status)
+            }
+            if let waiter = pendingReplies.removeValue(forKey: requestID) {
+                waiter.resume(returning: ReplyResult(
+                    accepted: accepted,
+                    errorCode: errorCode,
+                    message: message,
+                    status: status
+                ))
+            }
+
+        case let .pong(timestampMs):
+            if let sentAt = pendingPingSentAt.removeValue(forKey: timestampMs) {
+                let elapsed = instant - sentAt
+                let ms = Int(elapsed.components.seconds * 1000) + Int(elapsed.components.attoseconds / 1_000_000_000_000_000)
+                linkMetrics.lastCommandRTTMs = max(0, ms)
+            }
+
+        case let .error(code, message):
+            lastError = message
+            log("node error code=\(code) message=\(message)")
+            if code == "unauthorized" || code == "unsupported_version" {
+                welcomeRejected = true
+                if let waiter = welcomeWaiter {
+                    welcomeWaiter = nil
+                    waiter.resume(returning: nil)
+                }
+            }
+        }
+    }
+
+    private func applyStatus(_ status: PhoneCameraStatus) {
+        let currentNow = now()
+        lastStatusAt = currentNow
+
+        let previousRecording = telemetry.recording
+        let previousTakeID = activeTakeID
+        let nextRecording: RecordingState = status.isRecording
+            ? .recording(elapsedSeconds: status.recordingElapsedSeconds)
+            : .stopped
+
+        let enteredNewTake = (!previousRecording.isConfirmedRecording && nextRecording.isConfirmedRecording)
+            || (nextRecording.isConfirmedRecording && status.activeTakeID != nil && status.activeTakeID != previousTakeID)
+        if enteredNewTake {
+            recordingEpoch &+= 1
+        }
+        if !previousRecording.isConfirmedStopped && nextRecording.isConfirmedStopped {
+            confirmedStopCount &+= 1
+        }
+        activeTakeID = status.isRecording ? status.activeTakeID : nil
+
+        let estimatedMinutes = batteryDrainEstimator.recordSample(
+            percent: status.batteryPercent,
+            isCharging: status.isCharging,
+            at: currentNow
+        )
+
+        telemetry = CameraTelemetry(
+            recording: nextRecording,
+            batteryPercent: status.batteryPercent,
+            isCharging: status.isCharging,
+            batteryMilliVolts: nil,
+            batteryEstimatedMinutesRemaining: estimatedMinutes,
+            storageFreeMB: status.storageFreeMB,
+            storageTotalMB: status.storageTotalMB,
+            recordRemainingSeconds: status.recordRemainingSeconds,
+            firmware: status.osVersion,
+            frameRate: status.frameRate
+        )
+        timecode = status.timecode
+        if status.audioLeftDBFS != nil || status.audioRightDBFS != nil {
+            audioLevels = AudioChannelLevel(
+                leftDBFS: status.audioLeftDBFS,
+                rightDBFS: status.audioRightDBFS
+            )
+        }
+        activeLens = status.activeLens
+        availableLenses = status.availableLenses
+        thermalState = status.thermalState
+        resolution = status.resolution
+        movieFragmentIntervalSeconds = status.movieFragmentIntervalSeconds
+
+        // Clear stale preview frames whenever the phone reports preview streaming has stopped
+        // (e.g., thermal pause on the phone) so a frozen image never looks live.
+        if isLivePreviewRequested && !status.isPreviewStreaming {
+            latestPreviewJPEG = nil
+            if status.thermalState >= .critical || !previewPolicy.decodeEnabled {
+                previewState = .pausedForThermal
+            } else if previewState == .streaming {
+                previewState = .waitingForKeyframe
+            }
+        }
+
+        // Only advance `admissionRevision` on admission-relevant changes (stopped/recording/unknown
+        // category or active take ID), NEVER on routine 1 Hz elapsedSeconds ticks.
+        let admissionCategoryChanged =
+            (previousRecording.isConfirmedRecording != nextRecording.isConfirmedRecording)
+            || (previousRecording.isConfirmedStopped != nextRecording.isConfirmedStopped)
+            || (previousTakeID != activeTakeID)
+        if admissionCategoryChanged {
+            admissionRevision &+= 1
+        }
+    }
+
+    private func handleUnexpectedDisconnect(reason: String, generation myGen: Int) {
+        guard generation == myGen, !intentionallyDisconnected else { return }
+        if welcomeRejected {
+            return
+        }
+        if let waiter = welcomeWaiter {
+            welcomeWaiter = nil
+            waiter.resume(returning: nil)
+            return
+        }
+        guard linkStatus.isConnected else { return }
+        scheduleReconnect(reason: reason)
+    }
+
+    /// Triggers bounded automatic reconnect after an unexpected drop WITHOUT EVER stopping recording.
+    public func scheduleReconnect(reason: String) {
+        guard !intentionallyDisconnected else { return }
+        guard reconnectTask == nil else { return }
+
+        lastError = reason
+        teardownConnection(resetRecordingToUnknown: true)
+        admissionRevision &+= 1
+        log("scheduleReconnect reason=\(reason) (recording untouched on node)")
+
+        let delays = timing.reconnectDelays
+        guard !delays.isEmpty else {
+            linkStatus = .disconnected
+            return
+        }
+        linkStatus = .reconnecting(attempt: 1, maxAttempts: delays.count)
+        var expectedGen = generation
+        reconnectTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.generation == expectedGen {
+                    self.reconnectTask = nil
+                }
+            }
+
+            for (idx, delay) in delays.enumerated() {
+                guard !Task.isCancelled, !self.intentionallyDisconnected, self.generation == expectedGen else {
+                    return
+                }
+                let attempt = idx + 1
+                self.linkStatus = .reconnecting(attempt: attempt, maxAttempts: delays.count)
+                do {
+                    try await self.sleep(delay)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, !self.intentionallyDisconnected, self.generation == expectedGen else {
+                    return
+                }
+                self.generation += 1
+                expectedGen = self.generation
+                await self.runConnect(
+                    explicitHost: nil,
+                    explicitPort: nil,
+                    generation: expectedGen,
+                    isReconnectAttempt: true
+                )
+                if self.linkStatus.isConnected {
+                    return
+                }
+            }
+
+            guard !self.intentionallyDisconnected, self.generation == expectedGen else { return }
+            self.linkStatus = .disconnected
+            self.admissionRevision &+= 1
+        }
+    }
+
+    private func startKeepaliveLoop(generation myGen: Int) {
+        keepaliveTask?.cancel()
+        guard timing.keepaliveInterval > .zero else { return }
+        keepaliveTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.generation == myGen else { break }
+                do {
+                    try await self.sleep(self.timing.keepaliveInterval)
+                } catch {
+                    break
+                }
+                guard !Task.isCancelled, self.generation == myGen else { break }
+                guard let handle = self.handle, !handle.isClosed else { break }
+
+                let currentNow = self.now()
+                // Update 1-tick throughput metrics.
+                let intervalSeconds = max(
+                    0.1,
+                    Double(self.timing.keepaliveInterval.components.seconds)
+                        + Double(self.timing.keepaliveInterval.components.attoseconds) / 1e18
+                )
+                let bps = Int(Double(self.receivedBytesSinceTick) / intervalSeconds)
+                let pps = Int(Double(self.receivedFramesSinceTick) / intervalSeconds)
+                self.receivedBytesSinceTick = 0
+                self.receivedFramesSinceTick = 0
+
+                if let lastStatus = self.lastStatusAt,
+                   (currentNow - lastStatus) >= self.timing.staleStatusTimeout
+                {
+                    if self.telemetry.recording != .unknown {
+                        self.telemetry.recording = .unknown
+                        self.admissionRevision &+= 1
+                    }
+                    self.scheduleReconnect(reason: "iPhone node stopped responding")
+                    break
+                }
+
+                let health: LinkHealth = if let rtt = self.linkMetrics.lastCommandRTTMs, rtt > 500 {
+                    .fair
+                } else {
+                    .good
+                }
+                self.linkMetrics = CameraLinkMetrics(
+                    health: health,
+                    datagramsPerSecond: pps,
+                    bytesPerSecond: bps,
+                    lastCommandRTTMs: self.linkMetrics.lastCommandRTTMs,
+                    receiveErrors: 0
+                )
+
+                let pingMs = Int64(self.dateNow().timeIntervalSince1970 * 1000)
+                self.pendingPingSentAt[pingMs] = currentNow
+                if self.pendingPingSentAt.count > 8 {
+                    self.pendingPingSentAt.removeAll()
+                    self.pendingPingSentAt[pingMs] = currentNow
+                }
+                if let pingData = try? PhoneCameraFrameCodec.encodeCommand(.ping(timestampMs: pingMs)) {
+                    try? await handle.send(pingData)
+                }
+            }
+        }
+    }
+
+    private func teardownConnection(resetRecordingToUnknown: Bool) {
+        keepaliveTask?.cancel()
+        keepaliveTask = nil
+        bufferedWelcomeStatus = nil
+        welcomeRejected = false
+        if let waiter = welcomeWaiter {
+            welcomeWaiter = nil
+            waiter.resume(returning: nil)
+        }
+        let waiters = pendingReplies
+        pendingReplies.removeAll()
+        for (_, cont) in waiters {
+            cont.resume(returning: nil)
+        }
+        pendingPingSentAt.removeAll()
+        handle?.close()
+        handle = nil
+        decoder.reset()
+        linkMetrics = .offline
+        latestPreviewJPEG = nil
+        previewState = .idle
+        if resetRecordingToUnknown {
+            telemetry.recording = .unknown
+            activeTakeID = nil
+        }
+    }
+
+    private func appendLog(command: String, stage: String, startedAt: MonotonicInstant, detail: String? = nil) {
+        let elapsed = now() - startedAt
+        let ms = Int(elapsed.components.seconds * 1000) + Int(elapsed.components.attoseconds / 1_000_000_000_000_000)
+        commandLog.insert(
+            CommandTimingEntry(
+                timestamp: dateNow(),
+                command: command,
+                stage: stage,
+                elapsedMilliseconds: max(0, ms),
+                detail: detail
+            ),
+            at: 0
+        )
+        if commandLog.count > 50 {
+            commandLog.removeLast(commandLog.count - 50)
+        }
+        log("\(command) -> \(stage) (\(max(0, ms))ms)\(detail.map { " \($0)" } ?? "")")
+    }
+
+    private func log(_ message: String) {
+        logStore?.append("phone:\(camera.nickname)", message)
+    }
+}

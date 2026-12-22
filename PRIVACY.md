@@ -14,7 +14,9 @@ StageCam stores four items locally inside its iOS app sandbox:
 ## Permissions StageCam requests
 
 - Bluetooth (`NSBluetoothAlwaysUsageDescription`): scans for compatible cameras, pairs with them, sends your configured show Wi-Fi credentials, and restores a camera's access point when removed.
-- Local Network (`NSLocalNetworkUsageDescription`): opens direct TCP/UDP control, telemetry, and live-preview links with your cameras on your local show Wi-Fi network.
+- Local Network (`NSLocalNetworkUsageDescription`) & Bonjour (`NSBonjourServices` `_stagecam._tcp`): opens direct TCP/UDP control, telemetry, and live-preview links with your cameras and discovers iPhone Camera Nodes on your local show Wi-Fi network.
+- Camera (`NSCameraUsageDescription`, iPhone Camera Node mode only): captures local on-device video recordings (`Documents/StageCamRecordings/`) and optional low-bitrate LAN viewfinder previews to your local StageCam controller. Footage is never uploaded to external servers.
+- Microphone (`NSMicrophoneUsageDescription`, iPhone Camera Node mode only): records local audio alongside video on-device in Camera Node mode and reports live dBFS audio levels to your local controller.
 - Location When In Use (`NSLocationWhenInUseUsageDescription`, strictly opt-in): never requested unless you turn on `Tag Takes with GPS Location` in Preferences. When enabled, coordinates stay inside your local take sidecars (`show-take.json`, `track.gpx`) and files you explicitly export. StageCam never sends location data to any server.
 - Photos Library Add-Only (`NSPhotoLibraryAddUsageDescription`, on-demand): requested only when you tap Save to Photos during wireless clip offload. StageCam writes only the clips or proxies you explicitly export and never reads your existing Photos library.
 
