@@ -17,6 +17,7 @@ struct ControllerView: View {
     @State private var showingPreferencesSheet: Bool
     @State private var showingWoodstockMosaic: Bool
     @State private var showingAddCameraSheet = false
+    @State private var showingAboutSheet = false
     @State private var editingCamera: KitCamera?
     @State private var wireLogSession: DJIStationSession?
     private let demoMode: Bool
@@ -163,6 +164,12 @@ struct ControllerView: View {
                         Label("Preferences", systemImage: "gearshape")
                     }
                     Button {
+                        showingAboutSheet = true
+                    } label: {
+                        Label("About StageCam", systemImage: "info.circle")
+                    }
+                    .accessibilityLabel("About StageCam")
+                    Button {
                         showingAddCameraSheet = true
                     } label: {
                         Label("Add Camera", systemImage: "plus")
@@ -185,6 +192,13 @@ struct ControllerView: View {
             }
             .sheet(isPresented: $showingAddCameraSheet, onDismiss: { store.refreshLocalStationIP() }) {
                 AddDJICameraSheet(store: store)
+            }
+            .sheet(isPresented: $showingAboutSheet) {
+                AboutSheetView(
+                    info: StageCamAboutInfo.current(
+                        firmwareCatalogDate: store.firmwareCatalog.catalogDate
+                    )
+                )
             }
             .sheet(item: $editingCamera) { camera in
                 EditCameraSheet(store: store, camera: camera)

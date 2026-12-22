@@ -197,6 +197,23 @@ struct PreferencesView: View {
                     }
                 }
 
+                Section("About") {
+                    let aboutInfo = StageCamAboutInfo.current(
+                        firmwareCatalogDate: store.firmwareCatalog.catalogDate
+                    )
+                    NavigationLink {
+                        AboutView(info: aboutInfo)
+                    } label: {
+                        HStack {
+                            Label("About StageCam", systemImage: "info.circle")
+                            Spacer()
+                            Text(aboutInfo.versionDisplay)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
                 if let error = store.lastError {
                     Section {
                         Text(error)
