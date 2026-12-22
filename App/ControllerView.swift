@@ -699,7 +699,12 @@ private struct WoodstockCameraTile: View {
                                 systemImage: "plus.magnifyingglass"
                             )
                         }
-                        .disabled(!session.linkStatus.isConnected)
+                        .disabled(
+                            !session.linkStatus.isConnected
+                                || session.isZoomCommandInFlight
+                                || session.isInPlaybackMode
+                                || session.isPlaybackExitUncertain
+                        )
                     }
 
                     Menu {
@@ -782,6 +787,26 @@ private struct WoodstockCameraTile: View {
                 RoundedRectangle(cornerRadius: 10)
                     .strokeBorder(isRecording ? Color.red.opacity(0.65) : Color.white.opacity(0.08), lineWidth: 1)
             )
+
+            // Multi-lens optical selector pills (hidden on single-lens cameras)
+            if session.availableOpticalLenses.count > 1 {
+                OpticalLensPillBar(
+                    cameraName: session.camera.nickname,
+                    options: session.opticalLensOptions,
+                    activeLens: session.activeOpticalLens,
+                    pendingLensID: session.pendingOpticalLensID,
+                    isZoomBusy: session.isZoomCommandInFlight,
+                    zoomWriteBlockReason: session.opticalLensProfile.zoomWriteBlockReason(in: session.opticalCaptureContext),
+                    currentZoomFactor: session.currentZoomFactor,
+                    isInteractive: session.linkStatus.isConnected
+                        && !session.isInPlaybackMode
+                        && !session.isPlaybackExitUncertain,
+                    showCameraLabel: false,
+                    onSelect: { lens in
+                        Task { _ = await session.selectOpticalLens(lens) }
+                    }
+                )
+            }
 
             if let message = session.commandStatusMessage ?? session.lastError {
                 Text(message)

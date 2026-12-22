@@ -188,6 +188,24 @@ public enum ScreenshotDemoBootstrap {
                         percent: fixture.batteryPercent,
                         milliVolts: fixture.batteryMilliVolts
                     ))
+                    if session.hasMultipleOpticalLenses {
+                        let fovRaw = CamFov.rawAt1x
+                        let fovBytes: [UInt8] = [
+                            UInt8(fovRaw & 0xFF),
+                            UInt8((fovRaw >> 8) & 0xFF),
+                            UInt8((fovRaw >> 16) & 0xFF),
+                            UInt8((fovRaw >> 24) & 0xFF),
+                        ]
+                        deliver(Duml.Frame(
+                            sender: Duml.rxCamera,
+                            receiver: Duml.senderApp,
+                            seq: 4,
+                            flags: 0x00,
+                            cmdSet: 0x00,
+                            cmdId: 0x99,
+                            payload: SubscribePush.pack(name: "cam_fov", value: fovBytes)
+                        ))
+                    }
                 }
                 session.applyDemoOverlay(
                     audioLevels: AudioChannelLevel(leftDBFS: fixture.audioLeftDB, rightDBFS: fixture.audioRightDB),

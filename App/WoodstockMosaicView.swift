@@ -346,6 +346,57 @@ struct WoodstockMosaicView: View {
 
             Spacer()
 
+            let multiLensSessions = store.orderedSessions.filter { $0.availableOpticalLenses.count > 1 }
+            if !multiLensSessions.isEmpty {
+                VStack(spacing: 6) {
+                    if let failedSession = multiLensSessions.first(where: { $0.lastError != nil }),
+                       let error = failedSession.lastError
+                    {
+                        HStack(spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                            Text(error)
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.white)
+                                .lineLimit(2)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.black.opacity(0.84), in: Capsule())
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(Color.orange.opacity(0.55), lineWidth: 1)
+                        )
+                        .padding(.horizontal, 16)
+                    }
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(multiLensSessions, id: \.cameraID) { session in
+                                OpticalLensPillBar(
+                                    cameraName: session.camera.nickname,
+                                    options: session.opticalLensOptions,
+                                    activeLens: session.activeOpticalLens,
+                                    pendingLensID: session.pendingOpticalLensID,
+                                    isZoomBusy: session.isZoomCommandInFlight,
+                                    zoomWriteBlockReason: session.opticalLensProfile.zoomWriteBlockReason(in: session.opticalCaptureContext),
+                                    currentZoomFactor: session.currentZoomFactor,
+                                    isInteractive: session.linkStatus.isConnected
+                                        && !session.isInPlaybackMode
+                                        && !session.isPlaybackExitUncertain,
+                                    showCameraLabel: true,
+                                    onSelect: { lens in
+                                        Task { _ = await session.selectOpticalLens(lens) }
+                                        scheduleHUDAutoHide()
+                                    }
+                                )
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                    }
+                }
+            }
+
             let eligibility = store.groupEligibility
             HStack(spacing: 10) {
                 if store.disconnectedCount > 0 || store.isConnectingAll {
@@ -760,6 +811,24 @@ private struct WoodstockQuickZoomSheet: View {
                                 .font(.subheadline.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
+                        if session.availableOpticalLenses.count > 1 {
+                            OpticalLensPillBar(
+                                cameraName: session.camera.nickname,
+                                options: session.opticalLensOptions,
+                                activeLens: session.activeOpticalLens,
+                                pendingLensID: session.pendingOpticalLensID,
+                                isZoomBusy: session.isZoomCommandInFlight,
+                                zoomWriteBlockReason: session.opticalLensProfile.zoomWriteBlockReason(in: session.opticalCaptureContext),
+                                currentZoomFactor: session.currentZoomFactor,
+                                isInteractive: session.linkStatus.isConnected
+                                    && !session.isInPlaybackMode
+                                    && !session.isPlaybackExitUncertain,
+                                showCameraLabel: false,
+                                onSelect: { lens in
+                                    Task { _ = await session.selectOpticalLens(lens) }
+                                }
+                            )
+                        }
                         HStack(spacing: 8) {
                             ForEach(session.supportedZoomStops, id: \.self) { stop in
                                 Button {
@@ -771,8 +840,19 @@ private struct WoodstockQuickZoomSheet: View {
                                 }
                                 .buttonStyle(.bordered)
                                 .tint(abs(session.currentZoomFactor - stop) < 0.05 ? .blue : .secondary)
-                                .disabled(!session.linkStatus.isConnected)
+                                .disabled(
+                                    !session.linkStatus.isConnected
+                                        || session.isZoomCommandInFlight
+                                        || session.isInPlaybackMode
+                                        || session.isPlaybackExitUncertain
+                                )
                             }
+                        }
+                        if let error = session.lastError {
+                            Text(error)
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                                .lineLimit(2)
                         }
                     }
                     .padding(.vertical, 4)
