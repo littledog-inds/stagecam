@@ -1411,197 +1411,25 @@ private struct WoodstockCameraTile: View {
         return Color.white.opacity(isDimmed ? 0.08 : 0.18)
     }
 
+    private var stageBoxFillColor: Color {
+        if isRecording {
+            return isDimmed ? Color(red: 0.55, green: 0.10, blue: 0.10).opacity(0.12) : Color.red.opacity(0.12)
+        }
+        return Color.black.opacity(isDimmed ? 0.85 : 0.75)
+    }
+
+    private var stageBoxBorderColor: Color {
+        if isRecording {
+            return isDimmed ? Color(red: 0.72, green: 0.18, blue: 0.18).opacity(0.55) : Color.red.opacity(0.65)
+        }
+        return Color.white.opacity(0.08)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            // Header: Brand badge + Name/Role + overflow menu
-            HStack(alignment: .center, spacing: 8) {
-                CameraBrandBadge(family: session.camera.family, modelName: session.camera.modelName, dimmed: isDimmed)
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 5) {
-                        Text(session.camera.nickname)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(isDimmed ? Color(white: 0.78) : .primary)
-                            .lineLimit(1)
-                        if !isDimmed, let fpsLabel = session.telemetry.formattedFrameRate {
-                            Text(session.camera.allowMixedFrameRateOverride ? "\(fpsLabel) OVR" : fpsLabel)
-                                .font(.system(size: 10, weight: .semibold).monospacedDigit())
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 2)
-                                .background(Color.white.opacity(0.10), in: Capsule())
-                                .foregroundStyle(.secondary)
-                        }
-                        if !session.camera.isHardwareVerified {
-                            Button {
-                                Task { await session.runCapabilityTest() }
-                            } label: {
-                                Text(session.isTestingCapabilities ? "Testing…" : "Unverified")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Color.orange.opacity(0.22), in: Capsule())
-                                    .foregroundStyle(.orange)
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(!session.linkStatus.isConnected || !isStopped || isBusy)
-                            .accessibilityLabel("Verify \(session.camera.nickname) with 3 second test")
-                        }
-                    }
-                    if !subtitleText.isEmpty {
-                        Text(subtitleText)
-                            .font(.caption2)
-                            .foregroundStyle(isDimmed ? Color(white: 0.42) : .secondary)
-                            .lineLimit(1)
-                    }
-                }
-                Spacer(minLength: 4)
-                Menu {
-                    Button { onInspect() } label: {
-                        Label("Camera Controls…", systemImage: "dial.medium")
-                    }
-                    .disabled(isRestoring)
-                    Button { onEdit() } label: {
-                        Label("Edit Name / Role / IP", systemImage: "pencil")
-                    }
-                    .disabled(isRestoring)
-                    if !session.supportedZoomStops.isEmpty {
-                        Menu {
-                            ForEach(session.supportedZoomStops, id: \.self) { factor in
-                                Button {
-                                    Task { _ = await session.setZoom(factor: factor) }
-                                } label: {
-                                    let label = factor == floor(factor)
-                                        ? "\(Int(factor))x"
-                                        : String(format: "%.1fx", factor)
-                                    if abs(session.currentZoomFactor - factor) < 0.05 {
-                                        Label(label, systemImage: "checkmark")
-                                    } else {
-                                        Text(label)
-                                    }
-                                }
-                            }
-                        } label: {
-                            Label(
-                                String(format: "Live Zoom (%.1fx)", session.currentZoomFactor),
-                                systemImage: "plus.magnifyingglass"
-                            )
-                        }
-                        .disabled(
-                            !session.linkStatus.isConnected
-                                || session.isZoomCommandInFlight
-                                || session.isInPlaybackMode
-                                || session.isPlaybackExitUncertain
-                        )
-                    }
-
-                    Menu {
-                        ForEach(store.kit.presets) { preset in
-                            Button {
-                                Task { _ = await session.applyPreset(preset) }
-                            } label: {
-                                Text("\(preset.name) (\(preset.summary))")
-                            }
-                        }
-                    } label: {
-                        Label("Pre-Roll Preset", systemImage: "slider.horizontal.3")
-                    }
-                    .disabled(!session.linkStatus.isConnected || !isStopped || isBusy)
-
-                    Button {
-                        Task { await session.runCapabilityTest() }
-                    } label: {
-                        Label("Run 3 s Capability Test", systemImage: "checkmark.seal")
-                    }
-                    .disabled(!session.linkStatus.isConnected || !isStopped || isBusy)
-
-                    Button { onShowWireLog() } label: {
-                        Label("Wire Log (\(session.commandLog.count))", systemImage: "list.bullet.rectangle")
-                    }
-
-                    Divider()
-
-                    if session.linkStatus.isConnected || session.linkStatus.isAttemptingConnection {
-                        Button { store.disconnectCamera(session.cameraID) } label: {
-                            Label("Disconnect (Keeps Recording)", systemImage: "bolt.slash")
-                        }
-                    } else {
-                        Button { Task { await store.connectCamera(session.cameraID) } } label: {
-                            Label("Connect", systemImage: "bolt.fill")
-                        }
-                        .disabled(isRestoring)
-                    }
-
-                    if session.camera.bleIdentifier != nil {
-                        Button(role: .destructive) { confirmRestoreAP = true } label: {
-                            Label("Restore Camera Wi-Fi AP", systemImage: "wifi.exclamationmark")
-                        }
-                        .disabled(isRestoring)
-                    }
-                    Button(role: .destructive) { confirmRemove = true } label: {
-                        Label("Remove from Kit", systemImage: "trash")
-                    }
-                    .disabled(isRestoring)
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                        .font(.title3)
-                        .foregroundStyle(.secondary)
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .accessibilityLabel("Options for \(session.camera.nickname)")
-            }
-
-            // Woodstock 16:9 "stage box": large glanceable REC / STOPPED / UNKNOWN display + live Wi-Fi & telemetry
-            VStack(spacing: 7) {
-                recordingBanner
-
-                // Live Wi-Fi connection health & speed row (hidden in Dim Mode while link is healthy)
-                if showWifiHealthRow {
-                    wifiHealthRow
-                }
-
-                // Battery, ETA, storage/remaining record time, and firmware row
-                telemetryStrip
-
-                // Isolated stereo audio level meters (zero re-render cost on parent tile)
-                AudioMeterBar(session: session, dimmed: isDimmed)
-            }
-            .padding(10)
-            .frame(maxWidth: .infinity, minHeight: 112)
-            .background(
-                isRecording
-                    ? (isDimmed ? Color(red: 0.55, green: 0.10, blue: 0.10).opacity(0.12) : Color.red.opacity(0.12))
-                    : Color.black.opacity(isDimmed ? 0.85 : 0.75),
-                in: RoundedRectangle(cornerRadius: 10)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 10)
-                    .strokeBorder(
-                        isRecording
-                            ? (isDimmed ? Color(red: 0.72, green: 0.18, blue: 0.18).opacity(0.55) : Color.red.opacity(0.65))
-                            : Color.white.opacity(0.08),
-                        lineWidth: 1
-                    )
-            )
-
-            // Multi-lens optical selector pills (hidden on single-lens cameras)
-            if session.availableOpticalLenses.count > 1 {
-                OpticalLensPillBar(
-                    cameraName: session.camera.nickname,
-                    options: session.opticalLensOptions,
-                    activeLens: session.activeOpticalLens,
-                    pendingLensID: session.pendingOpticalLensID,
-                    isZoomBusy: session.isZoomCommandInFlight,
-                    zoomWriteBlockReason: session.opticalLensProfile.zoomWriteBlockReason(in: session.opticalCaptureContext),
-                    currentZoomFactor: session.currentZoomFactor,
-                    isInteractive: session.linkStatus.isConnected
-                        && !session.isInPlaybackMode
-                        && !session.isPlaybackExitUncertain,
-                    showCameraLabel: false,
-                    onSelect: { lens in
-                        Task { _ = await session.selectOpticalLens(lens) }
-                    }
-                )
-            }
+            tileHeader
+            stageBox
+            opticalLensRow
 
             if let message = session.commandStatusMessage ?? session.lastError {
                 Text(message)
@@ -1682,6 +1510,194 @@ private struct WoodstockCameraTile: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Active recording is never stopped. If Restore AP fails, the camera stays in your kit so you can retry.")
+        }
+    }
+
+    private var tileHeader: some View {
+        HStack(alignment: .center, spacing: 8) {
+            CameraBrandBadge(family: session.camera.family, modelName: session.camera.modelName, dimmed: isDimmed)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Text(session.camera.nickname)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(isDimmed ? Color(white: 0.78) : .primary)
+                        .lineLimit(1)
+                    if !isDimmed, let fpsLabel = session.telemetry.formattedFrameRate {
+                        Text(session.camera.allowMixedFrameRateOverride ? "\(fpsLabel) OVR" : fpsLabel)
+                            .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Color.white.opacity(0.10), in: Capsule())
+                            .foregroundStyle(.secondary)
+                    }
+                    if !session.camera.isHardwareVerified {
+                        Button {
+                            Task { await session.runCapabilityTest() }
+                        } label: {
+                            Text(session.isTestingCapabilities ? "Testing…" : "Unverified")
+                                .font(.system(size: 10, weight: .semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.orange.opacity(0.22), in: Capsule())
+                                .foregroundStyle(.orange)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!session.linkStatus.isConnected || !isStopped || isBusy)
+                        .accessibilityLabel("Verify \(session.camera.nickname) with 3 second test")
+                    }
+                }
+                if !subtitleText.isEmpty {
+                    Text(subtitleText)
+                        .font(.caption2)
+                        .foregroundStyle(isDimmed ? Color(white: 0.42) : .secondary)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 4)
+            tileOverflowMenu
+        }
+    }
+
+    private var tileOverflowMenu: some View {
+        Menu {
+            Button { onInspect() } label: {
+                Label("Camera Controls…", systemImage: "dial.medium")
+            }
+            .disabled(isRestoring)
+            Button { onEdit() } label: {
+                Label("Edit Name / Role / IP", systemImage: "pencil")
+            }
+            .disabled(isRestoring)
+            if !session.supportedZoomStops.isEmpty {
+                Menu {
+                    ForEach(session.supportedZoomStops, id: \.self) { factor in
+                        Button {
+                            Task { _ = await session.setZoom(factor: factor) }
+                        } label: {
+                            let label = factor == floor(factor)
+                                ? "\(Int(factor))x"
+                                : String(format: "%.1fx", factor)
+                            if abs(session.currentZoomFactor - factor) < 0.05 {
+                                Label(label, systemImage: "checkmark")
+                            } else {
+                                Text(label)
+                            }
+                        }
+                    }
+                } label: {
+                    Label(
+                        String(format: "Live Zoom (%.1fx)", session.currentZoomFactor),
+                        systemImage: "plus.magnifyingglass"
+                    )
+                }
+                .disabled(
+                    !session.linkStatus.isConnected
+                        || session.isZoomCommandInFlight
+                        || session.isInPlaybackMode
+                        || session.isPlaybackExitUncertain
+                )
+            }
+
+            Menu {
+                ForEach(store.kit.presets) { preset in
+                    Button {
+                        Task { _ = await session.applyPreset(preset) }
+                    } label: {
+                        Text("\(preset.name) (\(preset.summary))")
+                    }
+                }
+            } label: {
+                Label("Pre-Roll Preset", systemImage: "slider.horizontal.3")
+            }
+            .disabled(!session.linkStatus.isConnected || !isStopped || isBusy)
+
+            Button {
+                Task { await session.runCapabilityTest() }
+            } label: {
+                Label("Run 3 s Capability Test", systemImage: "checkmark.seal")
+            }
+            .disabled(!session.linkStatus.isConnected || !isStopped || isBusy)
+
+            Button { onShowWireLog() } label: {
+                Label("Wire Log (\(session.commandLog.count))", systemImage: "list.bullet.rectangle")
+            }
+
+            Divider()
+
+            if session.linkStatus.isConnected || session.linkStatus.isAttemptingConnection {
+                Button { store.disconnectCamera(session.cameraID) } label: {
+                    Label("Disconnect (Keeps Recording)", systemImage: "bolt.slash")
+                }
+            } else {
+                Button { Task { await store.connectCamera(session.cameraID) } } label: {
+                    Label("Connect", systemImage: "bolt.fill")
+                }
+                .disabled(isRestoring)
+            }
+
+            if session.camera.bleIdentifier != nil {
+                Button(role: .destructive) { confirmRestoreAP = true } label: {
+                    Label("Restore Camera Wi-Fi AP", systemImage: "wifi.exclamationmark")
+                }
+                .disabled(isRestoring)
+            }
+            Button(role: .destructive) { confirmRemove = true } label: {
+                Label("Remove from Kit", systemImage: "trash")
+            }
+            .disabled(isRestoring)
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .font(.title3)
+                .foregroundStyle(.secondary)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel("Options for \(session.camera.nickname)")
+    }
+
+    private var stageBox: some View {
+        VStack(spacing: 7) {
+            recordingBanner
+
+            // Live Wi-Fi connection health & speed row (hidden in Dim Mode while link is healthy)
+            if showWifiHealthRow {
+                wifiHealthRow
+            }
+
+            // Battery, ETA, storage/remaining record time, and firmware row
+            telemetryStrip
+
+            // Isolated stereo audio level meters (zero re-render cost on parent tile)
+            AudioMeterBar(session: session, dimmed: isDimmed)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, minHeight: 112)
+        .background(stageBoxFillColor, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(stageBoxBorderColor, lineWidth: 1)
+        )
+    }
+
+    @ViewBuilder
+    private var opticalLensRow: some View {
+        if session.availableOpticalLenses.count > 1 {
+            OpticalLensPillBar(
+                cameraName: session.camera.nickname,
+                options: session.opticalLensOptions,
+                activeLens: session.activeOpticalLens,
+                pendingLensID: session.pendingOpticalLensID,
+                isZoomBusy: session.isZoomCommandInFlight,
+                zoomWriteBlockReason: session.opticalLensProfile.zoomWriteBlockReason(in: session.opticalCaptureContext),
+                currentZoomFactor: session.currentZoomFactor,
+                isInteractive: session.linkStatus.isConnected
+                    && !session.isInPlaybackMode
+                    && !session.isPlaybackExitUncertain,
+                showCameraLabel: false,
+                onSelect: { lens in
+                    Task { _ = await session.selectOpticalLens(lens) }
+                }
+            )
         }
     }
 
