@@ -73,6 +73,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     public private(set) var admissionRevision: UInt64 = 0
 
     @ObservationIgnored private let transport: any DJIStationTransport
+    @ObservationIgnored private let bluetoothGate: BluetoothSerialGate
     @ObservationIgnored private let claimedHosts: @MainActor () -> Set<String>
     @ObservationIgnored private let showNetworkCredentials: @MainActor () throws -> (ssid: String, password: String)?
     @ObservationIgnored private let onCameraUpdated: @MainActor (KitCamera) -> Void
@@ -107,6 +108,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     @ObservationIgnored private var lastLiveViewEnableAt: MonotonicInstant?
     @ObservationIgnored private var liveViewRecoveryAttempts = 0
     @ObservationIgnored private var loggedFirstLiveAU = false
+    @ObservationIgnored private var loggedLatchedParams = false
+    @ObservationIgnored private var loggedNoPictureDiagnostic = false
     @ObservationIgnored private var didFirstPictureFormatPoke = false
     @ObservationIgnored private var awaitingSettingKeys: Set<PendingSettingKey> = []
     @ObservationIgnored private var receivedSettingReplies: [PendingSettingKey: CameraReply] = [:]
@@ -144,6 +147,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     public init(
         camera: KitCamera,
         transport: any DJIStationTransport,
+        bluetoothGate: BluetoothSerialGate = BluetoothSerialGate(),
         claimedHosts: @escaping @MainActor () -> Set<String> = { [] },
         showNetworkCredentials: @escaping @MainActor () throws -> (ssid: String, password: String)? = { nil },
         onCameraUpdated: @escaping @MainActor (KitCamera) -> Void = { _ in },
@@ -158,6 +162,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         self.cameraID = camera.id
         self.camera = camera
         self.transport = transport
+        self.bluetoothGate = bluetoothGate
         self.claimedHosts = claimedHosts
         self.showNetworkCredentials = showNetworkCredentials
         self.onCameraUpdated = onCameraUpdated
@@ -270,38 +275,79 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                 }
 
                 // Camera is likely back in AP mode after a power cycle; shift it onto show Wi-Fi via BLE.
-                log("LAN connect failed (\(lanError.localizedDescription)); shifting camera onto \(creds.ssid) via Bluetooth")
-                linkStatus = .connecting(phase: "Connecting over Bluetooth to join \(creds.ssid) — tap Accept on camera if prompted…")
+                // Serialize all BLE commissioning globally so tapping multiple cameras never collides on CoreBluetooth.
                 let discovered = DJIDiscoveredCamera(
                     id: bleID,
                     name: camera.bleAdvertisedName ?? camera.modelName,
                     modelName: camera.modelName,
                     modelId: camera.modelId
                 )
-                let result = try await transport.commissionToStation(
-                    camera: discovered,
-                    ssid: creds.ssid,
-                    password: creds.password,
-                    excludingHosts: claimedHosts(),
-                    progress: { [weak self] step in
+                var didWaitForBluetooth = false
+                var recoveredViaLAN: (String, any DJIDatalinkHandle)?
+                let result: DJICommissionResult? = try await bluetoothGate.withExclusiveAccess(
+                    onWaiting: { [weak self] in
+                        didWaitForBluetooth = true
                         guard let self, self.generation == myGen else { return }
-                        self.linkStatus = .connecting(phase: step)
+                        self.linkStatus = .connecting(phase: "Waiting for Bluetooth…")
+                        self.log("waiting for Bluetooth commissioning slot")
+                    },
+                    operation: {
+                        guard !Task.isCancelled, self.generation == myGen, !self.intentionallyDisconnected else {
+                            throw CancellationError()
+                        }
+                        // Re-check Wi-Fi and re-read credentials after waiting in the BLE queue.
+                        guard self.transport.localStationAddress() != nil else {
+                            throw DJIStationError.noLocalStationNetwork
+                        }
+                        // If we waited behind another camera (or user switched Wi-Fi while queued),
+                        // retry LAN first so an already-reachable camera skips unnecessary BLE join.
+                        if didWaitForBluetooth,
+                           let lanRetry = try? await self.openVerifiedDatalink(
+                               preferred: explicitHost ?? self.camera.lastKnownHost,
+                               generation: myGen
+                           )
+                        {
+                            recoveredViaLAN = lanRetry
+                            return nil
+                        }
+                        guard let freshCreds = try self.showNetworkCredentials(), !freshCreds.ssid.isEmpty else {
+                            throw lanError
+                        }
+                        self.log("LAN connect failed (\(lanError.localizedDescription)); shifting camera onto \(freshCreds.ssid) via Bluetooth")
+                        self.linkStatus = .connecting(phase: "Connecting over Bluetooth to join \(freshCreds.ssid) — tap Accept on camera if prompted…")
+                        return try await self.transport.commissionToStation(
+                            camera: discovered,
+                            ssid: freshCreds.ssid,
+                            password: freshCreds.password,
+                            excludingHosts: self.claimedHosts(),
+                            progress: { [weak self] step in
+                                guard let self, self.generation == myGen else { return }
+                                self.linkStatus = .connecting(phase: step)
+                            }
+                        )
                     }
                 )
                 guard !Task.isCancelled, generation == myGen, !intentionallyDisconnected else {
+                    recoveredViaLAN?.1.close()
                     throw CancellationError()
                 }
-                if !result.stationIdentity.isEmpty {
-                    camera.stationIdentity = result.stationIdentity
+                if let recoveredViaLAN {
+                    (host, handle) = recoveredViaLAN
+                } else if let result {
+                    if !result.stationIdentity.isEmpty {
+                        camera.stationIdentity = result.stationIdentity
+                    }
+                    if let verifiedHost = result.verifiedHost {
+                        camera.lastKnownHost = verifiedHost
+                    }
+                    onCameraUpdated(camera)
+                    (host, handle) = try await openVerifiedDatalink(
+                        preferred: result.verifiedHost ?? camera.lastKnownHost,
+                        generation: myGen
+                    )
+                } else {
+                    throw lanError
                 }
-                if let verifiedHost = result.verifiedHost {
-                    camera.lastKnownHost = verifiedHost
-                }
-                onCameraUpdated(camera)
-                (host, handle) = try await openVerifiedDatalink(
-                    preferred: result.verifiedHost ?? camera.lastKnownHost,
-                    generation: myGen
-                )
             }
             guard !Task.isCancelled, generation == myGen, !intentionallyDisconnected else {
                 handle.close()
@@ -546,6 +592,18 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             onCameraUpdated(camera)
         }
 
+        // Always attach lightweight video callback from handshake so VPS/SPS/PPS sent at
+        // stream start (critical on Osmo Pocket 3) are latched before Woodstock opens.
+        loggedLatchedParams = false
+        if let initialParams = handle.consumeInitialParameterSets(),
+           liveVideo.latchParameterSetsOnly(initialParams),
+           liveVideo.hasLatchedParameterSets
+        {
+            loggedLatchedParams = true
+            log("livePreview latched handshake parameter sets codec=\(liveVideo.codecLabel ?? "unknown")")
+        }
+        attachVideoCallbacks(on: handle, generation: myGen)
+
         if isLivePreviewRequested {
             wireLivePreview(on: handle, generation: myGen)
         }
@@ -560,7 +618,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         guard let handle = datalink, !handle.isClosed else {
             // Keep offline cameras in `.idle` so Woodstock shows "Offline" rather than a spinner.
             liveVideo.onFirstPictureRendered = nil
-        liveVideo.deactivate()
+            liveVideo.deactivate(preserveParameterSets: false)
             return
         }
         if active {
@@ -569,10 +627,13 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             lastLiveViewEnableAt = nil
             liveViewRecoveryAttempts = 0
             loggedFirstLiveAU = false
+            loggedNoPictureDiagnostic = false
             didFirstPictureFormatPoke = false
             handle.stopLiveView(model: resolvedModel)
             liveVideo.onFirstPictureRendered = nil
-            liveVideo.deactivate()
+            // Keep latched VPS/SPS/PPS for the active datalink so reopening Woodstock mid-take
+            // decodes immediately on the next keyframe without requiring parameter-set repeat.
+            liveVideo.deactivate(preserveParameterSets: true)
             log("livePreview stopped")
         }
     }
@@ -588,9 +649,50 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         }
     }
 
+    private func attachVideoCallbacks(on handle: any DJIDatalinkHandle, generation myGen: Int) {
+        handle.setVideoCallbacks(
+            onAccessUnit: { [weak self] annexB in
+                guard let self, self.generation == myGen else { return }
+                let nowInstant = self.now()
+                self.receivedBytesSinceLastTick += annexB.count
+                if self.isLivePreviewRequested {
+                    let accepted = self.liveVideo.ingestAccessUnit(annexB, at: nowInstant)
+                    if !self.loggedFirstLiveAU {
+                        self.loggedFirstLiveAU = true
+                        let nals = LiveVideo.nalTypeSummary(annexB)
+                        self.log("livePreview firstAU bytes=\(annexB.count) accepted=\(accepted) codec=\(self.liveVideo.codecLabel ?? "detecting") hasParams=\(self.liveVideo.hasLatchedParameterSets) nals=\(nals)")
+                    } else if !self.liveVideo.hasRenderedPicture,
+                              !self.loggedNoPictureDiagnostic,
+                              let started = self.lastLiveViewEnableAt,
+                              (nowInstant - started) >= .seconds(3)
+                    {
+                        self.loggedNoPictureDiagnostic = true
+                        let nals = LiveVideo.nalTypeSummary(annexB)
+                        self.log("livePreview diagnostic 3s noPicture bytes=\(annexB.count) codec=\(self.liveVideo.codecLabel ?? "detecting") hasParams=\(self.liveVideo.hasLatchedParameterSets) enqueued=\(self.liveVideo.enqueuedFrames) dropped=\(self.liveVideo.droppedFrames) nals=\(nals)")
+                    }
+                } else {
+                    if self.liveVideo.latchParameterSetsOnly(annexB),
+                       self.liveVideo.hasLatchedParameterSets,
+                       !self.loggedLatchedParams
+                    {
+                        self.loggedLatchedParams = true
+                        self.log("livePreview latched parameter sets passively codec=\(self.liveVideo.codecLabel ?? "unknown")")
+                    }
+                }
+            },
+            onDiscontinuity: { [weak self] in
+                guard let self, self.generation == myGen else { return }
+                if self.isLivePreviewRequested {
+                    self.liveVideo.noteDiscontinuity()
+                }
+            }
+        )
+    }
+
     private func wireLivePreview(on handle: any DJIDatalinkHandle, generation myGen: Int) {
         liveViewRecoveryAttempts = 0
         loggedFirstLiveAU = false
+        loggedNoPictureDiagnostic = false
         liveVideo.activate()
         liveVideo.onFirstPictureRendered = { [weak self] in
             guard let self, self.generation == myGen else { return }
@@ -601,22 +703,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                 self.onCameraUpdated(self.camera)
             }
         }
-        handle.setVideoCallbacks(
-            onAccessUnit: { [weak self] annexB in
-                guard let self, self.generation == myGen, self.isLivePreviewRequested else { return }
-                let nowInstant = self.now()
-                self.receivedBytesSinceLastTick += annexB.count
-                let accepted = self.liveVideo.ingestAccessUnit(annexB, at: nowInstant)
-                if !self.loggedFirstLiveAU {
-                    self.loggedFirstLiveAU = true
-                    self.log("livePreview firstAU bytes=\(annexB.count) accepted=\(accepted) codec=\(self.liveVideo.codecLabel ?? "detecting")")
-                }
-            },
-            onDiscontinuity: { [weak self] in
-                guard let self, self.generation == myGen else { return }
-                self.liveVideo.noteDiscontinuity()
-            }
-        )
+        attachVideoCallbacks(on: handle, generation: myGen)
         if liveVideo.policy.decodeEnabled {
             lastLiveViewEnableAt = now()
             handle.startLiveView(model: resolvedModel)
@@ -1193,13 +1280,16 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         lastLiveViewEnableAt = nil
         liveViewRecoveryAttempts = 0
         loggedFirstLiveAU = false
+        loggedLatchedParams = false
+        loggedNoPictureDiagnostic = false
         didFirstPictureFormatPoke = false
         awaitingSettingKeys.removeAll()
         receivedSettingReplies.removeAll()
         liveVideo.onFirstPictureRendered = nil
-        liveVideo.deactivate()
+        liveVideo.deactivate(preserveParameterSets: false)
         if let handle = datalink {
             datalink = nil
+            handle.setVideoCallbacks(onAccessUnit: nil, onDiscontinuity: nil)
             // Hard rule: close() never sends recordStop.
             handle.close()
         }

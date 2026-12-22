@@ -81,6 +81,9 @@ struct ControllerView: View {
                 Color.black.ignoresSafeArea()
                 VStack(spacing: 8) {
                     compactTopBar
+                    if let subnetWarning = store.showSubnetAudit.warningMessage(showSSID: store.kit.showNetworkSSID) {
+                        statusBanner(subnetWarning, tint: .orange)
+                    }
                     frameRateAuditBanner
                     if let status = store.commissioningStatus {
                         statusBanner(status, tint: .blue)
@@ -378,16 +381,22 @@ struct ControllerView: View {
     }
 
     private var compactTopBar: some View {
-        HStack(spacing: 12) {
+        let subnetAudit = store.showSubnetAudit
+        return HStack(spacing: 12) {
             HStack(spacing: 6) {
-                Image(systemName: store.localStationIP != nil ? "wifi" : "wifi.slash")
-                    .foregroundStyle(store.localStationIP != nil ? .green : .orange)
+                Image(systemName: store.localStationIP == nil ? "wifi.slash" : (subnetAudit.isMismatch ? "wifi.exclamationmark" : "wifi"))
+                    .foregroundStyle(store.localStationIP != nil && !subnetAudit.isMismatch ? .green : .orange)
                 Text(displayNetworkName)
                     .font(.caption.weight(.semibold))
                 if let ip = store.localStationIP {
                     Text(ip)
                         .font(.caption2.monospaced())
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(subnetAudit.isMismatch ? .orange : .secondary)
+                    if subnetAudit.isMismatch {
+                        Text("Wrong Wi-Fi?")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.orange)
+                    }
                 } else {
                     Text("Not joined")
                         .font(.caption2)
@@ -432,8 +441,8 @@ struct ControllerView: View {
                         .foregroundStyle(.orange)
                 } else if audit.isInfoNotice {
                     Label(audit.harmonicBadgeLabel, systemImage: "film.stack")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.teal)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
                 } else if audit.isOverrideActive {
                     Button {
                         _ = store.resetAllMixedFrameRateOverrides()
@@ -463,16 +472,13 @@ struct ControllerView: View {
     @ViewBuilder
     private var frameRateAuditBanner: some View {
         let audit = store.frameRateAudit
-        if audit.isWarning || audit.isInfoNotice {
-            let isWarning = audit.isWarning
-            let tint: Color = isWarning ? .orange : .teal
-            let headline = isWarning
-                ? "Frame rate mismatch across connected cameras"
-                : "Mixed harmonic frame rates (slow-motion B-cam?)"
+        if audit.isWarning {
+            let tint: Color = .orange
+            let headline = "Frame rate mismatch across connected cameras"
             let suggestedFPS = audit.suggestedAlignmentFPS ?? .fps30
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
-                    Image(systemName: isWarning ? "exclamationmark.triangle.fill" : "info.circle.fill")
+                    Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(tint)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(headline)
