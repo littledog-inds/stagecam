@@ -22,6 +22,7 @@ struct ControllerView: View {
     @State private var showingMediaOffloadSheet = false
     @State private var showingAboutSheet = false
     @State private var editingCamera: KitCamera?
+    @State private var inspectorSession: DJIStationSession?
     @State private var wireLogTarget: WireLogTarget?
     private let demoMode: Bool
 
@@ -149,6 +150,7 @@ struct ControllerView: View {
                                         WoodstockManagedCameraTile(
                                             store: store,
                                             managed: managed,
+                                            onInspectDJI: { inspectorSession = $0 },
                                             onEdit: { editingCamera = managed.camera },
                                             onShowWireLog: {
                                                 wireLogTarget = WireLogTarget(
@@ -260,6 +262,9 @@ struct ControllerView: View {
             .sheet(item: $editingCamera) { camera in
                 EditCameraSheet(store: store, camera: camera)
             }
+            .sheet(item: $inspectorSession) { session in
+                CameraInspectorView(session: session)
+            }
             .sheet(item: $wireLogTarget) { target in
                 WireLogSheet(target: target)
             }
@@ -327,6 +332,7 @@ struct ControllerView: View {
                         WoodstockManagedCameraTile(
                             store: store,
                             managed: row[0],
+                            onInspectDJI: { inspectorSession = $0 },
                             onEdit: { editingCamera = row[0].camera },
                             onShowWireLog: {
                                 wireLogTarget = WireLogTarget(
@@ -339,6 +345,7 @@ struct ControllerView: View {
                         WoodstockManagedCameraTile(
                             store: store,
                             managed: row[1],
+                            onInspectDJI: { inspectorSession = $0 },
                             onEdit: { editingCamera = row[1].camera },
                             onShowWireLog: {
                                 wireLogTarget = WireLogTarget(
@@ -353,6 +360,7 @@ struct ControllerView: View {
                     WoodstockManagedCameraTile(
                         store: store,
                         managed: solo,
+                        onInspectDJI: { inspectorSession = $0 },
                         onEdit: { editingCamera = solo.camera },
                         onShowWireLog: {
                             wireLogTarget = WireLogTarget(
@@ -687,6 +695,7 @@ private struct WireLogTarget: Identifiable {
 private struct WoodstockManagedCameraTile: View {
     let store: StageControllerStore
     let managed: ManagedCameraSession
+    let onInspectDJI: (DJIStationSession) -> Void
     let onEdit: () -> Void
     let onShowWireLog: () -> Void
 
@@ -696,6 +705,7 @@ private struct WoodstockManagedCameraTile: View {
             WoodstockCameraTile(
                 store: store,
                 session: session,
+                onInspect: { onInspectDJI(session) },
                 onEdit: onEdit,
                 onShowWireLog: onShowWireLog
             )
@@ -1251,6 +1261,7 @@ private struct WoodstockPhoneCameraTile: View {
 private struct WoodstockCameraTile: View {
     let store: StageControllerStore
     let session: DJIStationSession
+    let onInspect: () -> Void
     let onEdit: () -> Void
     let onShowWireLog: () -> Void
 
@@ -1319,6 +1330,10 @@ private struct WoodstockCameraTile: View {
                 }
                 Spacer(minLength: 4)
                 Menu {
+                    Button { onInspect() } label: {
+                        Label("Camera Controls…", systemImage: "dial.medium")
+                    }
+                    .disabled(isRestoring)
                     Button { onEdit() } label: {
                         Label("Edit Name / Role / IP", systemImage: "pencil")
                     }
