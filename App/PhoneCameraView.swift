@@ -533,7 +533,10 @@ private struct PhoneCameraNodeSettingsSheet: View {
     @State private var selectedResolution: PresetResolution = .p4K
     @State private var selectedFPS: Int = 30
     @State private var selectedFragmentSeconds: Double = 2.0
+    @State private var shareStorageWithController = false
     @State private var showAllClips = false
+    @State private var confirmEraseNodeData = false
+    @State private var eraseFeedbackMessage: String?
 
     var body: some View {
         NavigationStack {
@@ -573,6 +576,32 @@ private struct PhoneCameraNodeSettingsSheet: View {
                     Text("LAN Control & Discovery")
                 } footer: {
                     Text("Controller iPads find this iPhone automatically via Bonjour or by manual IP:port. Setting a passcode requires matching entry on the controller.")
+                }
+
+                Section {
+                    Toggle("Share Storage Space with Controller", isOn: $shareStorageWithController)
+                    Link(destination: StageCamAboutInfo.defaultPrivacyPolicyURL) {
+                        HStack {
+                            Label("Privacy Policy", systemImage: "hand.raised")
+                            Spacer()
+                            Image(systemName: "arrow.up.right")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Button("Erase Local Camera Node Data", role: .destructive) {
+                        confirmEraseNodeData = true
+                    }
+                    .disabled(recorder.isRecordingOrTransitioning)
+                    if let feedback = eraseFeedbackMessage {
+                        Text(feedback)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } header: {
+                    Text("Privacy & Local Data")
+                } footer: {
+                    Text("Storage capacity stays on this device unless you enable sharing with your connected StageCam controller. Erasing local data clears the saved Keychain passcode and Camera Node preferences without deleting recorded clips.")
                 }
 
                 Section {
@@ -648,6 +677,32 @@ private struct PhoneCameraNodeSettingsSheet: View {
                 selectedResolution = recorder.resolution
                 selectedFPS = recorder.frameRate
                 selectedFragmentSeconds = recorder.movieFragmentIntervalSeconds
+                shareStorageWithController = recorder.shareStorageWithController
+            }
+            .confirmationDialog(
+                "Erase local Camera Node credentials and settings?",
+                isPresented: $confirmEraseNodeData,
+                titleVisibility: .visible
+            ) {
+                Button("Erase Local Data", role: .destructive) {
+                    do {
+                        try recorder.eraseLocalNodeData()
+                        passcode = ""
+                        displayName = recorder.nodeDisplayName
+                        selectedFragmentSeconds = recorder.movieFragmentIntervalSeconds
+                        shareStorageWithController = false
+                        _ = server.start(
+                            preferredPort: PhoneCameraProtocol.defaultPort,
+                            serviceName: recorder.nodeDisplayName
+                        )
+                        eraseFeedbackMessage = "Keychain passcode and Camera Node settings erased."
+                    } catch {
+                        eraseFeedbackMessage = "Could not erase Keychain passcode: \(error.localizedDescription)"
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("This removes the Camera Node Keychain passcode and preferences. Recorded .mov clips remain untouched.")
             }
         }
         .preferredColorScheme(.dark)
@@ -660,6 +715,7 @@ private struct PhoneCameraNodeSettingsSheet: View {
             recorder.nodeDisplayName = trimmedName
         }
         recorder.savePasscode(passcode)
+        recorder.shareStorageWithController = shareStorageWithController
         if !recorder.isRecordingOrTransitioning {
             recorder.setMovieFragmentInterval(seconds: selectedFragmentSeconds)
             if selectedResolution != recorder.resolution || selectedFPS != recorder.frameRate {
