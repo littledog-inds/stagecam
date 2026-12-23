@@ -63,6 +63,15 @@ struct PhoneCameraView: View {
                 }
                 stopTargetTakeID = nil
                 Task {
+                    // Re-validate immediately before dispatch so a remote restart between
+                    // confirmation tap and Task execution can never halt a newer take.
+                    guard recorder.activeTakeID == approvedTake,
+                          recorder.isRecording,
+                          !recorder.isRecordingTransitionInFlight,
+                          !isLocalCommandBusy
+                    else {
+                        return
+                    }
                     isLocalCommandBusy = true
                     _ = await recorder.stopRecording()
                     isLocalCommandBusy = false
@@ -104,6 +113,31 @@ struct PhoneCameraView: View {
                 Text(recorder.isRecording ? "REC \(formattedElapsed)" : "STANDBY")
                     .font(.headline.monospacedDigit())
                     .foregroundStyle(recorder.isRecording ? Color.red.opacity(0.65) : Color.white.opacity(0.28))
+                if !recorder.isAudioAvailable {
+                    Text("NO AUDIO")
+                        .font(.caption2.weight(.bold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(ConsolePalette.amberWarning.opacity(0.25), in: Capsule())
+                        .foregroundStyle(ConsolePalette.amberText)
+                }
+            }
+            if let alert = recorder.unexpectedRecordingAlert {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(ConsolePalette.crimsonBadge)
+                    Text(alert)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .multilineTextAlignment(.leading)
+                }
+                .padding(10)
+                .background(ConsolePalette.crimsonTally.opacity(0.32), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(ConsolePalette.crimsonBadge.opacity(0.75), lineWidth: 1)
+                )
+                .padding(.horizontal, 20)
             }
             Text("Double-tap anywhere to wake viewfinder · Screen stays awake")
                 .font(.caption2)
@@ -116,108 +150,105 @@ struct PhoneCameraView: View {
         .onTapGesture(count: 2) {
             isScreenDimmed = false
         }
+        .accessibilityAddTraits(.isButton)
         .accessibilityLabel("Screen blacked out. Double-tap to wake viewfinder.")
+        .accessibilityAction {
+            isScreenDimmed = false
+        }
     }
 
     private var activeCameraNodeUI: some View {
         GeometryReader { proxy in
             let isLandscape = proxy.size.width > proxy.size.height
-            if isLandscape {
-                landscapeCameraNodeUI
-            } else {
-                portraitCameraNodeUI
+            let outerLayout = isLandscape
+                ? AnyLayout(HStackLayout(spacing: 10))
+                : AnyLayout(VStackLayout(spacing: 10))
+
+            outerLayout {
+                VStack(spacing: isLandscape ? 8 : 10) {
+                    tallyHeader
+                    cameraNodeBanners
+                    viewfinderCard
+                    if !isLandscape, !recorder.availableLenses.isEmpty {
+                        lensSelectorRow
+                    }
+                    telemetryCard
+                    if !isLandscape {
+                        bottomControls
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                if isLandscape {
+                    landscapeControlRail
+                }
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
         }
     }
 
-    private var portraitCameraNodeUI: some View {
+    /// Broadcast cinema-camera side rail for landscape tripod orientation while keeping
+    /// `viewfinderCard` at a single stable SwiftUI identity across rotations.
+    private var landscapeControlRail: some View {
         VStack(spacing: 10) {
-            tallyHeader
-            cameraNodeBanners
-            viewfinderCard
+            Button {
+                showingSettings = true
+            } label: {
+                Image(systemName: "gearshape.fill")
+                    .font(.title3)
+                    .frame(width: 52, height: 48)
+            }
+            .buttonStyle(.bordered)
+            .tint(.white)
+            .accessibilityLabel("Camera Node Settings")
+
             if !recorder.availableLenses.isEmpty {
-                lensSelectorRow
-            }
-            telemetryCard
-            bottomControls
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-    }
-
-    /// Broadcast cinema-camera layout for landscape tripod orientation: full-bleed viewfinder
-    /// on the left with a compact vertical control rail on the right.
-    private var landscapeCameraNodeUI: some View {
-        HStack(spacing: 10) {
-            VStack(spacing: 8) {
-                tallyHeader
-                cameraNodeBanners
-                viewfinderCard
-                telemetryCard
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            VStack(spacing: 10) {
-                Button {
-                    showingSettings = true
-                } label: {
-                    Image(systemName: "gearshape.fill")
-                        .font(.title3)
-                        .frame(width: 52, height: 48)
-                }
-                .buttonStyle(.bordered)
-                .tint(.white)
-                .accessibilityLabel("Camera Node Settings")
-
-                if !recorder.availableLenses.isEmpty {
-                    VStack(spacing: 6) {
-                        ForEach(recorder.availableLenses) { descriptor in
-                            let selected = recorder.activeLens == descriptor.lens
-                            Button {
-                                Task { _ = await recorder.selectLens(descriptor.lens) }
-                            } label: {
-                                Text(descriptor.displayLabel)
-                                    .font(.caption.weight(.bold).monospacedDigit())
-                                    .frame(width: 56, height: 44)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .tint(selected ? ConsolePalette.steelInteractive : ConsolePalette.elevatedSurface)
-                            .disabled(recorder.isRecordingOrTransitioning || !recorder.isConfigured)
+                VStack(spacing: 6) {
+                    ForEach(recorder.availableLenses) { descriptor in
+                        let selected = recorder.activeLens == descriptor.lens
+                        Button {
+                            Task { _ = await recorder.selectLens(descriptor.lens) }
+                        } label: {
+                            Text(descriptor.displayLabel)
+                                .font(.caption.weight(.bold).monospacedDigit())
+                                .frame(width: 56, height: 44)
                         }
+                        .buttonStyle(.borderedProminent)
+                        .tint(selected ? ConsolePalette.steelInteractive : ConsolePalette.elevatedSurface)
+                        .disabled(recorder.isRecordingOrTransitioning || !recorder.isConfigured)
                     }
                 }
-
-                Spacer(minLength: 4)
-
-                landscapeRecordButton
-
-                Spacer(minLength: 4)
-
-                Button {
-                    isScreenDimmed = true
-                } label: {
-                    VStack(spacing: 2) {
-                        Image(systemName: "moon.fill")
-                            .font(.subheadline)
-                        Text("Dim")
-                            .font(.caption2.weight(.semibold))
-                    }
-                    .frame(width: 56, height: 48)
-                }
-                .buttonStyle(.bordered)
-                .tint(.white)
-                .accessibilityLabel("Black out screen for dark auditorium")
             }
-            .padding(.vertical, 6)
-            .padding(.horizontal, 6)
-            .background(ConsolePalette.cardSurface, in: RoundedRectangle(cornerRadius: 14))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14)
-                    .strokeBorder(ConsolePalette.hairline, lineWidth: 1)
-            )
+
+            Spacer(minLength: 4)
+
+            landscapeRecordButton
+
+            Spacer(minLength: 4)
+
+            Button {
+                isScreenDimmed = true
+            } label: {
+                VStack(spacing: 2) {
+                    Image(systemName: "moon.fill")
+                        .font(.subheadline)
+                    Text("Dim")
+                        .font(.caption2.weight(.semibold))
+                }
+                .frame(width: 56, height: 48)
+            }
+            .buttonStyle(.bordered)
+            .tint(.white)
+            .accessibilityLabel("Black out screen for dark auditorium")
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.vertical, 6)
+        .padding(.horizontal, 6)
+        .background(ConsolePalette.cardSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(ConsolePalette.hairline, lineWidth: 1)
+        )
     }
 
     @ViewBuilder
@@ -264,13 +295,43 @@ struct PhoneCameraView: View {
 
     @ViewBuilder
     private var cameraNodeBanners: some View {
+        if let alert = recorder.unexpectedRecordingAlert {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.octagon.fill")
+                    .foregroundStyle(ConsolePalette.crimsonBadge)
+                Text(alert)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(3)
+                Spacer()
+                Button("Dismiss") {
+                    recorder.dismissRecordingAlert()
+                }
+                .font(.caption2.weight(.bold))
+                .buttonStyle(.bordered)
+                .tint(.white)
+            }
+            .padding(9)
+            .background(ConsolePalette.crimsonTally.opacity(0.26), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(ConsolePalette.crimsonBadge.opacity(0.75), lineWidth: 1)
+            )
+        }
+        if !recorder.isAudioAvailable {
+            warningBanner("NO AUDIO — Microphone unavailable or denied. Recording video only.", tint: ConsolePalette.amberWarning)
+        }
         if let permissionError = recorder.permissionError {
             warningBanner(permissionError, tint: ConsolePalette.crimsonBadge)
+        }
+        if let pressure = recorder.systemPressureBanner {
+            warningBanner(pressure, tint: ConsolePalette.amberWarning)
         }
         if let interruption = recorder.interruptionBanner {
             warningBanner(interruption, tint: ConsolePalette.amberWarning)
         }
-        if let error = recorder.lastError ?? server.lastError {
+        if let error = recorder.lastError ?? server.lastError,
+           error != recorder.unexpectedRecordingAlert
+        {
             warningBanner(error, tint: ConsolePalette.amberWarning)
         }
     }
@@ -278,7 +339,12 @@ struct PhoneCameraView: View {
     private var viewfinderCard: some View {
         ZStack(alignment: .bottomLeading) {
             if recorder.isConfigured {
-                CameraPreviewLayerView(session: recorder.captureSession)
+                CameraPreviewLayerView(
+                    session: recorder.captureSession,
+                    onPreviewLayerReady: { layer in
+                        recorder.attachPreviewLayer(layer)
+                    }
+                )
             } else {
                 ZStack {
                     Color(white: 0.06)
@@ -327,7 +393,8 @@ struct PhoneCameraView: View {
                     .frame(width: 11, height: 11)
                 Text(recorder.isRecording ? "REC  \(formattedElapsed)" : "STANDBY")
                     .font(.title3.weight(.heavy).monospacedDigit())
-                    .foregroundStyle(recorder.isRecording ? .red : .white)
+                    .contentTransition(.numericText())
+                    .foregroundStyle(recorder.isRecording ? ConsolePalette.crimsonBadge : .white)
             }
 
             Spacer()
@@ -501,17 +568,20 @@ struct PhoneCameraView: View {
 /// Hosts `AVCaptureVideoPreviewLayer` cleanly for live local iPhone viewfinder preview.
 private struct CameraPreviewLayerView: UIViewRepresentable {
     let session: AVCaptureSession
+    let onPreviewLayerReady: (AVCaptureVideoPreviewLayer) -> Void
 
     func makeUIView(context: Context) -> PreviewContainerView {
         let view = PreviewContainerView()
         view.previewLayer.session = session
         view.previewLayer.videoGravity = .resizeAspectFill
+        onPreviewLayerReady(view.previewLayer)
         return view
     }
 
     func updateUIView(_ uiView: PreviewContainerView, context: Context) {
         if uiView.previewLayer.session !== session {
             uiView.previewLayer.session = session
+            onPreviewLayerReady(uiView.previewLayer)
         }
     }
 
@@ -535,10 +605,17 @@ private struct PhoneCameraNodeSettingsSheet: View {
     @State private var selectedRole: DeviceRoleOverride = .auto
     @State private var displayName = ""
     @State private var passcode = ""
+    @State private var originalPasscode: String?
+    @State private var passcodeLoadError: String?
+    @State private var passcodeSaveError: String?
     @State private var selectedResolution: PresetResolution = .p4K
     @State private var selectedFPS: Int = 30
     @State private var selectedFragmentSeconds: Double = 2.0
+    @State private var shareStorageWithController = false
     @State private var showAllClips = false
+    @State private var confirmEraseNodeData = false
+    @State private var eraseFeedbackMessage: String?
+    @State private var clipPendingDelete: URL?
 
     var body: some View {
         NavigationStack {
@@ -568,9 +645,20 @@ private struct PhoneCameraNodeSettingsSheet: View {
                 Section {
                     TextField("Camera Node Name", text: $displayName)
                         .autocorrectionDisabled()
-                    SecureField("LAN Passcode (optional, Keychain)", text: $passcode)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+                    if let loadError = passcodeLoadError {
+                        Text("Keychain read failed (\(loadError)). Passcode editing disabled until Keychain is accessible.")
+                            .font(.caption)
+                            .foregroundStyle(ConsolePalette.amberText)
+                    } else {
+                        SecureField("LAN Passcode (optional, Keychain)", text: $passcode)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    }
+                    if let saveError = passcodeSaveError {
+                        Text(saveError)
+                            .font(.caption)
+                            .foregroundStyle(ConsolePalette.crimsonBadge)
+                    }
                     LabeledContent("Bonjour Service", value: PhoneCameraProtocol.serviceType)
                     LabeledContent("Local Address", value: recorder.localWiFiIP.map { "\($0):\(server.listeningPort)" } ?? "Port \(server.listeningPort)")
                     LabeledContent("Node ID", value: String(recorder.nodeID.uuidString.prefix(8)))
@@ -578,6 +666,32 @@ private struct PhoneCameraNodeSettingsSheet: View {
                     Text("LAN Control & Discovery")
                 } footer: {
                     Text("Controller iPads find this iPhone automatically via Bonjour or by manual IP:port. Setting a passcode requires matching entry on the controller.")
+                }
+
+                Section {
+                    Toggle("Share Storage Space with Controller", isOn: $shareStorageWithController)
+                    Link(destination: StageCamAboutInfo.defaultPrivacyPolicyURL) {
+                        HStack {
+                            Label("Privacy Policy", systemImage: "hand.raised")
+                            Spacer()
+                            Image(systemName: "arrow.up.right")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Button("Erase Local Camera Node Data", role: .destructive) {
+                        confirmEraseNodeData = true
+                    }
+                    .disabled(recorder.isRecordingOrTransitioning)
+                    if let feedback = eraseFeedbackMessage {
+                        Text(feedback)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } header: {
+                    Text("Privacy & Local Data")
+                } footer: {
+                    Text("Storage capacity stays on this device unless you enable sharing with your connected StageCam controller. Erasing local data clears the saved Keychain passcode and Camera Node preferences without deleting recorded clips.")
                 }
 
                 Section {
@@ -622,8 +736,19 @@ private struct PhoneCameraNodeSettingsSheet: View {
                                 }
                                 Spacer()
                                 ShareLink(item: url) {
-                                    Image(systemName: "square.and.arrow.up")
+                                    Label("Share \(url.lastPathComponent)", systemImage: "square.and.arrow.up")
+                                        .labelStyle(.iconOnly)
+                                        .frame(minWidth: 36, minHeight: 36)
                                 }
+                                Button(role: .destructive) {
+                                    clipPendingDelete = url
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .frame(minWidth: 36, minHeight: 36)
+                                }
+                                .buttonStyle(.borderless)
+                                .disabled(recorder.isRecordingOrTransitioning)
+                                .accessibilityLabel("Delete \(url.lastPathComponent)")
                             }
                         }
                         if recorder.recentClipURLs.count > 10 {
@@ -640,30 +765,112 @@ private struct PhoneCameraNodeSettingsSheet: View {
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") {
-                        saveChanges()
-                        dismiss()
+                        if saveChanges() {
+                            dismiss()
+                        }
                     }
                 }
             }
             .onAppear {
                 selectedRole = roleOverride
                 displayName = recorder.nodeDisplayName
-                passcode = recorder.loadPasscode() ?? ""
+                switch recorder.loadPasscodeResult() {
+                case .success(let stored):
+                    originalPasscode = stored ?? ""
+                    passcode = stored ?? ""
+                    passcodeLoadError = nil
+                case .failure(let error):
+                    originalPasscode = nil
+                    passcode = ""
+                    passcodeLoadError = error.localizedDescription
+                }
+                passcodeSaveError = nil
                 selectedResolution = recorder.resolution
                 selectedFPS = recorder.frameRate
                 selectedFragmentSeconds = recorder.movieFragmentIntervalSeconds
+                shareStorageWithController = recorder.shareStorageWithController
+            }
+            .confirmationDialog(
+                "Delete recorded clip?",
+                isPresented: Binding(
+                    get: { clipPendingDelete != nil },
+                    set: { if !$0 { clipPendingDelete = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                Button("Delete Clip", role: .destructive) {
+                    if let target = clipPendingDelete, !recorder.isRecordingOrTransitioning {
+                        recorder.deleteClip(target)
+                    }
+                    clipPendingDelete = nil
+                }
+                Button("Cancel", role: .cancel) {
+                    clipPendingDelete = nil
+                }
+            } message: {
+                Text("Permanently deletes \(clipPendingDelete?.lastPathComponent ?? "this clip") from this device.")
+            }
+            .confirmationDialog(
+                "Erase local Camera Node credentials and settings?",
+                isPresented: $confirmEraseNodeData,
+                titleVisibility: .visible
+            ) {
+                Button("Erase Local Data", role: .destructive) {
+                    do {
+                        try recorder.eraseLocalNodeData()
+                        originalPasscode = ""
+                        passcode = ""
+                        passcodeLoadError = nil
+                        passcodeSaveError = nil
+                        displayName = recorder.nodeDisplayName
+                        selectedResolution = recorder.resolution
+                        selectedFPS = recorder.frameRate
+                        selectedFragmentSeconds = recorder.movieFragmentIntervalSeconds
+                        shareStorageWithController = false
+                        server.revokeAuthenticatedClients(reason: "Local Camera Node credentials were erased.")
+                        _ = server.start(
+                            preferredPort: PhoneCameraProtocol.defaultPort,
+                            serviceName: recorder.nodeDisplayName
+                        )
+                        eraseFeedbackMessage = "Keychain passcode and Camera Node settings erased."
+                    } catch {
+                        eraseFeedbackMessage = "Could not erase Keychain passcode: \(error.localizedDescription)"
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("This removes the Camera Node Keychain passcode and preferences. Recorded .mov clips remain untouched.")
             }
         }
         .preferredColorScheme(.dark)
     }
 
-    private func saveChanges() {
+    @discardableResult
+    private func saveChanges() -> Bool {
         let trimmedName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
         let nameChanged = !trimmedName.isEmpty && trimmedName != recorder.nodeDisplayName
         if nameChanged {
             recorder.nodeDisplayName = trimmedName
         }
-        recorder.savePasscode(passcode)
+
+        // Only write passcode when initial Keychain load succeeded and the value actually changed,
+        // so a Keychain read failure can never overwrite an existing stored credential with empty text.
+        if passcodeLoadError == nil {
+            let trimmedPasscode = passcode.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedPasscode != (originalPasscode ?? "") {
+                do {
+                    try recorder.savePasscode(trimmedPasscode)
+                    originalPasscode = trimmedPasscode
+                    passcodeSaveError = nil
+                    server.revokeAuthenticatedClients(reason: "Passcode changed on Camera Node.")
+                } catch {
+                    passcodeSaveError = "Could not save passcode to Keychain: \(error.localizedDescription)"
+                    return false
+                }
+            }
+        }
+
+        recorder.shareStorageWithController = shareStorageWithController
         if !recorder.isRecordingOrTransitioning {
             recorder.setMovieFragmentInterval(seconds: selectedFragmentSeconds)
             if selectedResolution != recorder.resolution || selectedFPS != recorder.frameRate {
@@ -675,5 +882,6 @@ private struct PhoneCameraNodeSettingsSheet: View {
         if nameChanged && !recorder.isRecordingOrTransitioning {
             _ = server.start(preferredPort: PhoneCameraProtocol.defaultPort, serviceName: recorder.nodeDisplayName)
         }
+        return true
     }
 }

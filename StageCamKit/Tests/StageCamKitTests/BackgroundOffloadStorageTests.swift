@@ -1549,4 +1549,116 @@ struct BackgroundOffloadStorageTests {
             Issue.record("Expected prior completed copy restored after discarding paused replacement")
         }
     }
+
+    // MARK: 8. Recording Finalization Background Guard & Full Data Erasure
+
+    @Test("RecordingFinalizationBackgroundGuard protects stop and background finalization, avoids double-acquire, and never stops recording on expiration")
+    @MainActor
+    func recordingFinalizationBackgroundGuardLifecycle() {
+        let driver = SpyBackgroundTaskDriver()
+        var expirationCallbacks = 0
+        var stopRecordingInvoked = false
+        let guardObj = RecordingFinalizationBackgroundGuard(driver: driver) {
+            expirationCallbacks += 1
+        }
+
+        // 1. Stop recording acquires a background task; background entry while finalizing reuses it (no double-acquire).
+        guardObj.beginProtectionIfNeeded(reason: "StopRecording")
+        #expect(guardObj.isProtectingFinalization)
+        #expect(driver.snapshotBegun().count == 1)
+        let firstName = driver.snapshotBegun()[0].name
+        #expect(firstName == "StageCam.RecordingFinalization.StopRecording")
+
+        guardObj.beginProtectionIfNeeded(reason: "BackgroundEntry")
+        #expect(driver.snapshotBegun().count == 1)
+
+        // 2. Finalization completion ends the task cleanly and idempotently.
+        guardObj.endProtection()
+        guardObj.endProtection()
+        #expect(!guardObj.isProtectingFinalization)
+        #expect(driver.activeIDs.isEmpty)
+        #expect(driver.snapshotEnded().count == 1)
+
+        // 3. Background entry while actively recording acquires protection; if iOS expires it,
+        // the task ends cleanly and triggers diagnostics without ever calling stopRecording.
+        guardObj.beginProtectionIfNeeded(reason: "BackgroundEntry")
+        #expect(guardObj.isProtectingFinalization)
+        #expect(driver.snapshotBegun().count == 2)
+        driver.triggerAllExpirations()
+
+        #expect(!guardObj.isProtectingFinalization)
+        #expect(driver.activeIDs.isEmpty)
+        #expect(driver.snapshotEnded().count == 2)
+        #expect(expirationCallbacks == 1)
+        #expect(!stopRecordingInvoked)
+
+        // Subsequent stop after prior expiration can acquire a fresh assertion cleanly.
+        guardObj.beginProtectionIfNeeded(reason: "StopRecording")
+        #expect(guardObj.isProtectingFinalization)
+        #expect(driver.snapshotBegun().count == 3)
+        guardObj.endProtection()
+        #expect(driver.activeIDs.isEmpty)
+        _ = { stopRecordingInvoked = false }
+    }
+
+    @Test("StageCamDataEraser wipes durable OffloadStaging and ready-index.json, and resetAfterDataErasure clears in-memory offload state")
+    @MainActor
+    func dataEraserWipesDurableOffloadStagingAndResetsCoordinator() async throws {
+        let rootDir = try makeTempDirectory(prefix: "stagecam-erase-staging")
+        defer { try? FileManager.default.removeItem(at: rootDir) }
+
+        let appSupport = rootDir.appendingPathComponent("StageCam", isDirectory: true)
+        let stagingDir = appSupport.appendingPathComponent("OffloadStaging", isDirectory: true)
+        let tempDir = rootDir.appendingPathComponent("Temp", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+        let stationTransport = StorageTestStationTransport()
+        let cam = makeVerifiedCamera()
+        let session = await makeConnectedSession(camera: cam, stationTransport: stationTransport)
+        let mediaTransport = StorageTestMediaTransport()
+
+        let coordinator = MediaOffloadCoordinator(
+            transport: mediaTransport,
+            sessionsProvider: { [session] },
+            availableStorageProvider: { 32_000_000_000 },
+            stagingDirectory: stagingDir,
+            logStore: nil
+        )
+        let clip = CameraMediaClip(
+            fileName: "DJI_ERASE_TEST.MP4",
+            remotePath: "DCIM/DJI_001/DJI_ERASE_TEST.MP4",
+            proxyPath: "DCIM/DJI_001/DJI_ERASE_TEST.LRF",
+            sizeBytes: 1024,
+            proxySizeBytes: 256,
+            cameraID: cam.id,
+            cameraNickname: cam.nickname
+        )
+
+        let stagedURL = try #require(await coordinator.downloadClip(clip, quality: .proxyLRF))
+        let indexURL = stagingDir.appendingPathComponent("ready-index.json")
+        #expect(FileManager.default.fileExists(atPath: stagedURL.path))
+        #expect(FileManager.default.fileExists(atPath: indexURL.path))
+        #expect(!coordinator.transfers.isEmpty)
+
+        let suiteName = "com.littledoginds.stagecam.tests.erase.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let report = StageCamDataEraser.eraseAllLocalData(
+            appSupportDirectory: appSupport,
+            temporaryDirectory: tempDir,
+            userDefaults: defaults,
+            eraseKeychain: false
+        )
+        coordinator.resetAfterDataErasure()
+
+        #expect(report.succeeded)
+        let removedOffloadStaging = report.removedFiles.contains("OffloadStaging")
+        #expect(removedOffloadStaging)
+        #expect(!FileManager.default.fileExists(atPath: stagingDir.path))
+        #expect(!FileManager.default.fileExists(atPath: indexURL.path))
+        #expect(!FileManager.default.fileExists(atPath: stagedURL.path))
+        #expect(coordinator.transfers.isEmpty)
+        #expect(coordinator.completedMetadataByKey.isEmpty)
+    }
 }

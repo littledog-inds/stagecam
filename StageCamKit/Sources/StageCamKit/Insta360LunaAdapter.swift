@@ -810,7 +810,14 @@ public final class Insta360LunaSession: GroupRecordableSession, Identifiable {
     /// `.recording`. Refuses cleanly (`.notSent`) when state is `.unknown` or `.stopped`.
     @discardableResult
     public func stopRecording() async -> CameraCommandOutcome {
-        await submitRecordingCommand(targetRecording: false)
+        await submitRecordingCommand(targetRecording: false, expectedToken: nil)
+    }
+
+    /// Sends an explicit `stopCapture` bound to an approved `(connectionGeneration, recordingEpoch)`
+    /// take token, re-validated immediately before dispatch.
+    @discardableResult
+    public func stopRecording(expectedToken: TargetTakeToken?) async -> CameraCommandOutcome {
+        await submitRecordingCommand(targetRecording: false, expectedToken: expectedToken)
     }
 
     /// Requests live-preview stall recovery (`requestKeyframe` / `restartLive`) ONLY when the
@@ -1154,7 +1161,10 @@ public final class Insta360LunaSession: GroupRecordableSession, Identifiable {
 
     // MARK: - Private Command Pipeline
 
-    private func submitRecordingCommand(targetRecording: Bool) async -> CameraCommandOutcome {
+    private func submitRecordingCommand(
+        targetRecording: Bool,
+        expectedToken: TargetTakeToken? = nil
+    ) async -> CameraCommandOutcome {
         let label = targetRecording ? "startRecording" : "stopRecording"
         let startedAt = now()
 
@@ -1178,6 +1188,17 @@ public final class Insta360LunaSession: GroupRecordableSession, Identifiable {
         guard linkStatus.isConnected else {
             appendLog(command: label, stage: "notSent", startedAt: startedAt, detail: "not connected")
             return .notSent("Camera is not connected.")
+        }
+        if !targetRecording, let expectedToken {
+            guard connectionGeneration == expectedToken.connectionGeneration,
+                  recordingEpoch == expectedToken.recordingEpoch,
+                  telemetry.recording.isConfirmedRecording
+            else {
+                let reason = "Recording take or connection changed before Stop dispatch."
+                appendLog(command: label, stage: "notSent", startedAt: startedAt, detail: "stale stop token")
+                commandStatusMessage = "Stop not sent (\(reason))"
+                return .notSent(reason)
+            }
         }
         guard shootingMode != nil else {
             let reason = "Awaiting camera shooting mode before sending recording command."

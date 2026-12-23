@@ -5,6 +5,26 @@ import Security
 public protocol ShowKitPersistence: Sendable {
     func load() throws -> ShowKit
     func save(_ kit: ShowKit) throws
+    /// True when an on-disk kit file exists and MUST have a verified `.corrupt` backup matching
+    /// its current bytes before `resetShowKit()` is permitted to overwrite it.
+    var requiresCorruptBackupBeforeReset: Bool { get }
+    /// Preserves a `.corrupt` backup copy containing the EXACT current contents of an unreadable
+    /// kit file without deleting or modifying the original file. Returns `nil` on failure.
+    func preserveCorruptBackup() -> URL?
+    /// Loads take IDs whose GPS opt-out cleanup failed, stored independently of `show-kit.json`
+    /// so corrupt-kit recovery or `resetShowKit()` never loses active GPS export blocks.
+    /// Throws when the on-disk block file exists but cannot be read or decoded so callers fail closed.
+    func loadGPSCleanupBlockedTakeIDs() throws -> Set<UUID>
+    /// Saves take IDs whose GPS opt-out cleanup failed independently of `show-kit.json`.
+    /// Propagates write errors so callers fail closed if backup persistence fails.
+    func saveGPSCleanupBlockedTakeIDs(_ ids: Set<UUID>) throws
+}
+
+public extension ShowKitPersistence {
+    var requiresCorruptBackupBeforeReset: Bool { false }
+    func preserveCorruptBackup() -> URL? { nil }
+    func loadGPSCleanupBlockedTakeIDs() throws -> Set<UUID> { [] }
+    func saveGPSCleanupBlockedTakeIDs(_ ids: Set<UUID>) throws {}
 }
 
 /// JSON file store writing atomically inside Application Support.
@@ -39,6 +59,83 @@ public struct JSONFileShowKitStore: ShowKitPersistence {
         encoder.dateEncodingStrategy = .iso8601
         let data = try encoder.encode(kit)
         try StorageProtection.writeProtectedAtomically(data, to: fileURL)
+    }
+
+    public var requiresCorruptBackupBeforeReset: Bool {
+        FileManager.default.fileExists(atPath: fileURL.path)
+    }
+
+    public func preserveCorruptBackup() -> URL? {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: fileURL.path),
+              let rawData = try? Data(contentsOf: fileURL)
+        else {
+            return nil
+        }
+
+        let primaryBackupURL = fileURL.appendingPathExtension("corrupt")
+        if fm.fileExists(atPath: primaryBackupURL.path) {
+            if let existing = try? Data(contentsOf: primaryBackupURL), existing == rawData {
+                return primaryBackupURL
+            }
+            let fmt = DateFormatter()
+            fmt.locale = Locale(identifier: "en_US_POSIX")
+            fmt.timeZone = TimeZone(secondsFromGMT: 0)
+            fmt.dateFormat = "yyyyMMdd-HHmmss"
+            let stamp = fmt.string(from: Date())
+            let shortID = UUID().uuidString.prefix(8).lowercased()
+            let uniqueBackupURL = fileURL
+                .deletingLastPathComponent()
+                .appendingPathComponent("\(fileURL.lastPathComponent).\(stamp)-\(shortID).corrupt")
+            do {
+                try StorageProtection.writeProtectedAtomically(rawData, to: uniqueBackupURL)
+                guard let verified = try? Data(contentsOf: uniqueBackupURL), verified == rawData else {
+                    return nil
+                }
+                return uniqueBackupURL
+            } catch {
+                // Never fall back to an older backup whose bytes do not match the current file.
+                return nil
+            }
+        }
+
+        do {
+            try StorageProtection.writeProtectedAtomically(rawData, to: primaryBackupURL)
+            guard let verified = try? Data(contentsOf: primaryBackupURL), verified == rawData else {
+                return nil
+            }
+            return primaryBackupURL
+        } catch {
+            return nil
+        }
+    }
+
+    private var gpsCleanupBlockedFileURL: URL {
+        fileURL
+            .deletingLastPathComponent()
+            .appendingPathComponent("gps-cleanup-blocked.json")
+    }
+
+    public func loadGPSCleanupBlockedTakeIDs() throws -> Set<UUID> {
+        guard FileManager.default.fileExists(atPath: gpsCleanupBlockedFileURL.path) else {
+            return []
+        }
+        let data = try Data(contentsOf: gpsCleanupBlockedFileURL)
+        let ids = try JSONDecoder().decode([UUID].self, from: data)
+        return Set(ids)
+    }
+
+    public func saveGPSCleanupBlockedTakeIDs(_ ids: Set<UUID>) throws {
+        let fm = FileManager.default
+        if ids.isEmpty {
+            if fm.fileExists(atPath: gpsCleanupBlockedFileURL.path) {
+                try fm.removeItem(at: gpsCleanupBlockedFileURL)
+            }
+            return
+        }
+        let sorted = ids.sorted { $0.uuidString < $1.uuidString }
+        let data = try JSONEncoder().encode(sorted)
+        try StorageProtection.writeProtectedAtomically(data, to: gpsCleanupBlockedFileURL)
     }
 }
 

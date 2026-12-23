@@ -830,7 +830,7 @@ struct MediaOffloadView: View {
             }
             return "Ready on iPad (raw)"
         }()
-        let isCompact = horizontalSizeClass == .compact
+        let isCompact = horizontalSizeClass != .regular
         if isCompact {
             VStack(alignment: .leading, spacing: 8) {
                 Label(

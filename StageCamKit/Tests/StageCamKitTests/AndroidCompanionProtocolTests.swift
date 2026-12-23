@@ -176,6 +176,12 @@ private final class SimulatedAndroidNodeTransport: PhoneCameraTransport {
 
     private func handleAndroidCommand(_ command: PhoneCameraCommand, on peer: RawAndroidNodeHandle) {
         switch command {
+        case let .probeIdentity(requestID):
+            let identity = """
+            {"type":"identity","requestID":"\(requestID.uuidString)","nodeID":"\(nodeID.uuidString)","deviceName":"Android Test Node","protocolVersion":1}
+            """
+            try? peer.deliverRawJSON(identity)
+
         case .hello:
             let welcome = """
             {"type":"welcome","protocolVersion":1,"status":\(statusJSON())}

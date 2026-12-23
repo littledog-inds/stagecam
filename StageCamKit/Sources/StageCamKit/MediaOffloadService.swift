@@ -2223,6 +2223,33 @@ public final class MediaOffloadCoordinator {
         refreshAvailableStorage()
     }
 
+    /// Resets all in-memory offload state after an explicit full local data erasure
+    /// (`StageCamDataEraser.eraseAllLocalData`) without recreating `OffloadStaging/ready-index.json`.
+    public func resetAfterDataErasure() {
+        browsingOperationID = nil
+        browsingTask?.cancel()
+        for (key, task) in activeDownloadTasks {
+            cancelReasons[key] = .userCancel
+            task.cancel()
+        }
+        clipsByCameraID.removeAll()
+        browseGenerationByCameraID.removeAll()
+        transfers.removeAll()
+        completedMetadataByKey.removeAll()
+        confirmedTakeIDByClipID.removeAll()
+        previousCompletedByKey.removeAll()
+        persistedEntriesByKey.removeAll()
+        unresolvedPersistedEntries.removeAll()
+        ownedTempFiles.removeAll()
+        resumeStateByKey.removeAll()
+        activeWrittenBytesByKey.removeAll()
+        indexLoadFailed = false
+        lastTransferPausedByBackgroundExpiration = false
+        lastNotice = nil
+        lastError = nil
+        refreshAvailableStorage()
+    }
+
     // MARK: - Durable Offload Staging & Index Persistence
 
     private var indexFileURL: URL {

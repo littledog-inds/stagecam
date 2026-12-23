@@ -25,6 +25,8 @@ struct PreferencesView: View {
     @State private var showAllTakes = false
     @State private var presetEditorMode: PresetEditorMode?
     @State private var presetPendingDelete: CameraPreset?
+    @State private var confirmEraseAllData = false
+    @State private var eraseResultMessage: String?
 
     private var roleOverrideBinding: Binding<DeviceRoleOverride> {
         Binding(
@@ -398,24 +400,61 @@ struct PreferencesView: View {
                     Text("GPS tagging is off by default and stays local. Frame-rate warnings are always advisory and never block recording; intentional overrides are recorded in show-take.json.")
                 }
 
+                if store.hasPendingTakeSaveRetries {
+                    Section("Pending Take Sidecar Saves") {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(store.gpsCleanupError ?? store.takeSidecarSaveError ?? "One or more take sidecars failed to save.")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                            Button("Retry Saving Sidecars") {
+                                _ = store.retryFailedTakeSaves()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.orange)
+                            .controlSize(.small)
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+
                 if !store.recentTakes.isEmpty {
                     Section("Take Sidecars (\(store.recentTakes.count))") {
                         let visibleTakes = showAllTakes ? store.recentTakes : Array(store.recentTakes.prefix(5))
                         ForEach(visibleTakes) { take in
+                            let isGPSBlocked = store.isTakeExportBlockedForGPSCleanup(take.id)
+                            let isShowKitLockedGPS = (store.showKitLoadError != nil || store.gpsCleanupStateUnreadable || store.gpsCleanupStateSaveFailed)
+                                && (take.locationTaggingEnabled || take.startLocation != nil || !take.locationTrack.isEmpty)
                             let urls = store.exportURLs(for: take)
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack {
                                     Text(take.displayTitle)
                                         .font(.subheadline.weight(.semibold))
                                     Spacer()
-                                    if !urls.isEmpty {
+                                    if isGPSBlocked {
+                                        Button("Retry Cleanup") {
+                                            _ = store.retryGPSCleanup(for: take.id)
+                                        }
+                                        .font(.caption.weight(.semibold))
+                                        .buttonStyle(.bordered)
+                                        .tint(.red)
+                                        .controlSize(.mini)
+                                    } else if !isShowKitLockedGPS && !urls.isEmpty {
                                         ShareLink(items: urls) {
                                             Label("Export", systemImage: "square.and.arrow.up")
                                                 .font(.caption.weight(.semibold))
                                         }
                                     }
                                 }
-                                Text("\(take.startedAtUTC.formatted(date: .abbreviated, time: .shortened)) · \(take.cameras.count) cam · \(take.markers.count) cue\(take.markers.count == 1 ? "" : "s")\(take.startLocation != nil ? " · GPS" : "")")
+                                if isGPSBlocked {
+                                    Text("Export blocked — stale GPS sidecar cleanup failed. Retry cleanup before sharing.")
+                                        .font(.caption2)
+                                        .foregroundStyle(.red)
+                                } else if isShowKitLockedGPS {
+                                    Text("GPS export paused while show-kit.json is locked. Reload or reset Show Kit first.")
+                                        .font(.caption2)
+                                        .foregroundStyle(.orange)
+                                }
+                                Text(takeSummaryLine(for: take))
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                             }
@@ -429,53 +468,9 @@ struct PreferencesView: View {
                     }
                 }
 
-                Section("Diagnostics, Catalog & Inventory") {
-                    NavigationLink {
-                        GearInventoryView(store: store)
-                    } label: {
-                        HStack {
-                            Label("Gear Inventory & Catalog", systemImage: "camera.on.rectangle")
-                            Spacer()
-                            Text("\(store.gearInventory.units.count) unit\(store.gearInventory.units.count == 1 ? "" : "s")")
-                                .font(.caption.monospaced())
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    LabeledContent("Firmware Table", value: store.firmwareCatalog.catalogDate)
-                    if hasSessionLogToExport {
-                        ShareLink(
-                            item: SanitizedActivityLogExport(logStore: store.activityLog),
-                            preview: SharePreview("StageCam Activity Log")
-                        ) {
-                            Label("Export Session Log", systemImage: "square.and.arrow.up")
-                        }
-                    } else {
-                        Label("No session log yet", systemImage: "doc.text")
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                Section("About") {
-                    let aboutInfo = StageCamAboutInfo.current(
-                        firmwareCatalogDate: store.firmwareCatalog.catalogDate
-                    )
-                    NavigationLink {
-                        AboutView(info: aboutInfo)
-                    } label: {
-                        HStack {
-                            Label("About StageCam", systemImage: "info.circle")
-                            Spacer()
-                            Text(aboutInfo.versionDisplay)
-                                .font(.caption.monospaced())
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    NavigationLink {
-                        LicensesView(info: aboutInfo)
-                    } label: {
-                        Label("Licenses & Third-Party Notices", systemImage: "doc.text.magnifyingglass")
-                    }
-                }
+                diagnosticsSection
+                aboutSection
+                privacyAndLocalDataSection
 
                 if let error = store.lastError {
                     Section {
@@ -517,8 +512,166 @@ struct PreferencesView: View {
             } message: {
                 Text("This removes the preset from your show kit. Cameras already configured are not changed.")
             }
+            .confirmationDialog(
+                "Erase all StageCam local data and Keychain credentials?",
+                isPresented: $confirmEraseAllData,
+                titleVisibility: .visible
+            ) {
+                Button("Erase All Data", role: .destructive) {
+                    Task {
+                        await performFullLocalDataErasure()
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("This permanently deletes your show kit, gear inventory, take sidecars, session logs, and stored Wi-Fi/Camera Node Keychain credentials. Camera memory cards and exported Photos/Files clips are untouched.")
+            }
+            .alert(
+                "Local Data Erasure",
+                isPresented: Binding(
+                    get: { eraseResultMessage != nil },
+                    set: { if !$0 { eraseResultMessage = nil } }
+                )
+            ) {
+                Button("OK", role: .cancel) { eraseResultMessage = nil }
+            } message: {
+                Text(eraseResultMessage ?? "")
+            }
         }
         .preferredColorScheme(.dark)
+    }
+
+    private var isEraseBlocked: Bool {
+        if store.activeTake != nil {
+            return true
+        }
+        return store.allOrderedSessions.contains { session in
+            if session.telemetry.recording.isConfirmedRecording {
+                return true
+            }
+            if session.telemetry.recording == .unknown && session.linkStatus.isConnected {
+                return true
+            }
+            return false
+        }
+    }
+
+    private func performFullLocalDataErasure() async {
+        guard !isEraseBlocked else {
+            eraseResultMessage = "Cannot erase local data while a recording or active take is in progress (or a connected camera's recording state is unknown)."
+            return
+        }
+        let cameraIDs = store.kit.cameras.map(\.id)
+        for id in cameraIDs {
+            _ = await store.removeCamera(id, restoreAccessPoint: false)
+        }
+        for take in store.recentTakes {
+            store.deleteTake(take)
+        }
+        for unit in store.gearInventory.units {
+            _ = store.removeOwnedUnit(unit.id)
+        }
+        _ = store.updatePreferences { prefs in
+            prefs = ControllerPreferences()
+        }
+        onRoleOverrideChanged(.auto)
+        // Drain pending async disk writes before removing session.log, then clear retained entries.
+        store.activityLog.flush()
+        let report = StageCamDataEraser.eraseAllLocalData()
+        store.mediaOffload.resetAfterDataErasure()
+        store.activityLog.clearInMemoryEntries()
+        if report.succeeded {
+            eraseResultMessage = "All local StageCam files, in-memory state, and Keychain credentials have been erased."
+        } else {
+            eraseResultMessage = "Erase completed with warnings:\n" + report.errors.joined(separator: "\n")
+        }
+    }
+
+    @ViewBuilder
+    private var diagnosticsSection: some View {
+        Section("Diagnostics, Catalog & Inventory") {
+            let unitCount = store.gearInventory.units.count
+            NavigationLink {
+                GearInventoryView(store: store)
+            } label: {
+                HStack {
+                    Label("Gear Inventory & Catalog", systemImage: "camera.on.rectangle")
+                    Spacer()
+                    Text("\(unitCount) \(unitCount == 1 ? "unit" : "units")")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+            }
+            LabeledContent("Firmware Table", value: store.firmwareCatalog.catalogDate)
+            if hasSessionLogToExport {
+                ShareLink(
+                    item: SanitizedActivityLogExport(logStore: store.activityLog),
+                    preview: SharePreview("StageCam Activity Log")
+                ) {
+                    Label("Export Session Log", systemImage: "square.and.arrow.up")
+                }
+            } else {
+                Label("No session log yet", systemImage: "doc.text")
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func takeSummaryLine(for take: ShowTakeSidecar) -> String {
+        let timestamp = take.startedAtUTC.formatted(date: .abbreviated, time: .shortened)
+        let cueWord = take.markers.count == 1 ? "cue" : "cues"
+        let gpsSuffix = take.startLocation != nil ? " · GPS" : ""
+        return "\(timestamp) · \(take.cameras.count) cam · \(take.markers.count) \(cueWord)\(gpsSuffix)"
+    }
+
+    @ViewBuilder
+    private var aboutSection: some View {
+        Section("About") {
+            let aboutInfo = StageCamAboutInfo.current(
+                firmwareCatalogDate: store.firmwareCatalog.catalogDate
+            )
+            NavigationLink {
+                AboutView(info: aboutInfo)
+            } label: {
+                HStack {
+                    Label("About StageCam", systemImage: "info.circle")
+                    Spacer()
+                    Text(aboutInfo.versionDisplay)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+            }
+            NavigationLink {
+                LicensesView(info: aboutInfo)
+            } label: {
+                Label("Licenses & Third-Party Notices", systemImage: "doc.text.magnifyingglass")
+            }
+            Link(destination: aboutInfo.privacyPolicyURL) {
+                HStack {
+                    Label("Privacy Policy", systemImage: "hand.raised")
+                    Spacer()
+                    Image(systemName: "arrow.up.right")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var privacyAndLocalDataSection: some View {
+        Section {
+            Button("Erase All StageCam Data", role: .destructive) {
+                confirmEraseAllData = true
+            }
+            .disabled(isEraseBlocked)
+        } header: {
+            Text("Privacy & Local Data")
+        } footer: {
+            Text(isEraseBlocked
+                ? "Stop active recordings and confirm connected camera states before erasing local data."
+                : "Removes saved show kit, gear inventory, take sidecars, activity logs, offload cache, and iOS Keychain credentials (Wi-Fi passwords and Camera Node passcodes). Run this before deleting StageCam if you want Keychain items removed.")
+        }
     }
 }
 

@@ -210,3 +210,67 @@ public final class BackgroundTaskAssertion: @unchecked Sendable {
         end()
     }
 }
+
+/// Manages `UIApplication.shared.beginBackgroundTask` assertions for Camera Node recording
+/// finalization (both explicit `stopRecording()` finalization and iOS background entry while
+/// recording or finalizing).
+///
+/// Hard safety invariant:
+/// - Expiration cleanly ends the background task assertion without ever calling `stopRecording()`
+///   on an active take.
+@MainActor
+public final class RecordingFinalizationBackgroundGuard {
+    private let driver: any BackgroundTaskDriver
+    private let onExpired: (@MainActor () -> Void)?
+    private var assertion: BackgroundTaskAssertion?
+
+    public var isProtectingFinalization: Bool {
+        assertion?.isActive == true
+    }
+
+    public init(
+        driver: any BackgroundTaskDriver = SystemBackgroundTaskDriver.shared,
+        onExpired: (@MainActor () -> Void)? = nil
+    ) {
+        self.driver = driver
+        self.onExpired = onExpired
+    }
+
+    /// Acquires (or retains an already-active) background task assertion to protect movie file
+    /// finalization. Idempotent while already active so Stop + background entry never double-acquire.
+    public func beginProtectionIfNeeded(reason: String) {
+        if let existing = assertion, existing.isActive {
+            return
+        }
+        assertion?.end()
+        let newAssertion = BackgroundTaskAssertion.begin(
+            name: "StageCam.RecordingFinalization.\(reason)",
+            driver: driver
+        ) { [weak self] in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.handleExpiration()
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    self?.handleExpiration()
+                }
+            }
+        }
+        assertion = newAssertion
+    }
+
+    /// Ends any active finalization background task assertion cleanly (called on recording finish
+    /// or when returning to foreground while no stop/finalization is pending).
+    public func endProtection() {
+        assertion?.end()
+        assertion = nil
+    }
+
+    private func handleExpiration() {
+        // Hard safety rule: NEVER stop an active recording on expiration. `BackgroundTaskAssertion`
+        // already ends the UIKit background task; clear our reference and invoke diagnostics only.
+        assertion = nil
+        onExpired?()
+    }
+}

@@ -34,6 +34,7 @@ struct AboutView: View {
     var body: some View {
         Form {
             headerSection
+            whatsNewSection
             buildAndDependenciesSection
             safetyGuaranteesSection
             openSourceSection
@@ -91,10 +92,10 @@ struct AboutView: View {
                             .padding(.horizontal, 10)
                             .padding(.vertical, 4)
                             .background(
-                                (metadata.gitDirty ? Color.orange.opacity(0.20) : Color.white.opacity(0.08)),
+                                (metadata.gitDirty ? ConsolePalette.amberWarning.opacity(0.20) : Color.white.opacity(0.08)),
                                 in: Capsule()
                             )
-                            .foregroundStyle(metadata.gitDirty ? .orange : .secondary)
+                            .foregroundStyle(metadata.gitDirty ? ConsolePalette.amberText : .secondary)
                     }
                 }
             }
@@ -102,6 +103,68 @@ struct AboutView: View {
             .padding(.vertical, 8)
         }
         .listRowBackground(Color.clear)
+    }
+
+    @ViewBuilder
+    private var whatsNewSection: some View {
+        Section {
+            NavigationLink {
+                ChangeHistoryView(info: info)
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "sparkles.rectangle.stack")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(ConsolePalette.steelHighlight)
+                        .frame(width: 24)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("What's New & Change History")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        Text(whatsNewSubtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 8)
+                    if let badge = whatsNewBadge {
+                        Text(badge)
+                            .font(.caption2.monospaced().weight(.semibold))
+                            .monospacedDigit()
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(ConsolePalette.steelInteractive.opacity(0.20), in: Capsule())
+                            .foregroundStyle(ConsolePalette.steelHighlight)
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+            .accessibilityHint("Shows recent commits bundled in this build and full release history")
+        }
+    }
+
+    private var whatsNewSubtitle: String {
+        guard let metadata = info.buildMetadata else {
+            return "Commits in this build and release notes"
+        }
+        if let tag = metadata.validatedLastReleaseTag, !metadata.recentCommits.isEmpty {
+            return "Changes since \(tag) & full release notes"
+        }
+        if !metadata.changelogReleases.isEmpty {
+            return "Release notes & build history"
+        }
+        return "Commits in this build and release notes"
+    }
+
+    private var whatsNewBadge: String? {
+        guard let metadata = info.buildMetadata else { return nil }
+        if !metadata.recentCommits.isEmpty {
+            let count = metadata.recentCommits.count
+            return "\(count) \(count == 1 ? "commit" : "commits")"
+        }
+        if !metadata.changelogReleases.isEmpty {
+            let count = metadata.changelogReleases.count
+            return "\(count) \(count == 1 ? "release" : "releases")"
+        }
+        return nil
     }
 
     @ViewBuilder
@@ -279,6 +342,16 @@ struct AboutView: View {
                     }
                 }
                 .padding(.vertical, 2)
+            }
+
+            Link(destination: info.privacyPolicyURL) {
+                HStack {
+                    Label("Privacy Policy", systemImage: "hand.raised")
+                    Spacer()
+                    Image(systemName: "arrow.up.right")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
     }

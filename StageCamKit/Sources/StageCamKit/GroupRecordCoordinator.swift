@@ -95,6 +95,19 @@ public extension GroupRecordableSession {
     var hasUnresolvedFormatPoke: Bool { false }
     var isFormatPokeInFlight: Bool { false }
     var isStopBlockedByCommandInFlight: Bool { isCommandInFlight }
+
+    @discardableResult
+    func stopRecording(expectedToken: TargetTakeToken?) async -> CameraCommandOutcome {
+        if let expectedToken {
+            guard connectionGeneration == expectedToken.connectionGeneration,
+                  recordingEpoch == expectedToken.recordingEpoch,
+                  telemetry.recording.isConfirmedRecording
+            else {
+                return .notSent("Recording take or connection changed before Stop dispatch.")
+            }
+        }
+        return await stopRecording()
+    }
 }
 
 extension DJIStationSession: GroupRecordableSession {
@@ -401,7 +414,7 @@ public enum GroupRecordCoordinator {
                 }
                 return direction == .start
                     ? await session.startRecording()
-                    : await session.stopRecording()
+                    : await session.stopRecording(expectedToken: token)
             }
             return (cameraID, task)
         }

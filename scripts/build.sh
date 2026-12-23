@@ -41,6 +41,10 @@ if data.get("buildSource") != expected_source:
     raise SystemExit(f"build.sh: expected buildSource={expected_source!r}, got {data.get('buildSource')!r}")
 if not data.get("buildTimestampUTC"):
     raise SystemExit("build.sh: missing buildTimestampUTC in BuildMetadata.json")
+if not isinstance(data.get("recentCommits"), list):
+    raise SystemExit("build.sh: expected recentCommits array in BuildMetadata.json")
+if not isinstance(data.get("changelogReleases"), list) or not data["changelogReleases"]:
+    raise SystemExit("build.sh: expected non-empty changelogReleases array in BuildMetadata.json")
 PY
 }
 
