@@ -6,11 +6,23 @@ on:
     paths-ignore:
       - 'docs/**'
       - 'README.md'
+      - 'CHANGELOG.md'
+      - 'PRIVACY.md'
+      - 'SECURITY.md'
+      - 'ROADMAP.md'
+      - 'CONTRIBUTING.md'
+      - 'CODE_OF_CONDUCT.md'
       - 'THIRD_PARTY_NOTICES.md'
   pull_request:
     paths-ignore:
       - 'docs/**'
       - 'README.md'
+      - 'CHANGELOG.md'
+      - 'PRIVACY.md'
+      - 'SECURITY.md'
+      - 'ROADMAP.md'
+      - 'CONTRIBUTING.md'
+      - 'CODE_OF_CONDUCT.md'
       - 'THIRD_PARTY_NOTICES.md'
   workflow_dispatch:
 
