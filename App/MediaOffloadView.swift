@@ -784,10 +784,12 @@ struct MediaOffloadView: View {
     }
 
     private var pendingProxyClips: [CameraMediaClip] {
-        guard let id = selectedSession?.cameraID else { return [] }
-        let listed = offload.clipsByCameraID[id] ?? []
+        guard let session = selectedSession else { return [] }
+        let listed = offload.clipsByCameraID[session.cameraID] ?? []
         return listed.filter { clip in
-            guard clip.hasProxy else { return false }
+            guard clip.hasProxy,
+                  offload.isClipInCurrentManifest(clip, session: session)
+            else { return false }
             let status = offload.transferRecord(for: clip, quality: .proxyLRF)?.status ?? .idle
             if case .completed = status { return false }
             if case .downloading = status { return false }
@@ -803,7 +805,9 @@ struct MediaOffloadView: View {
         defer { isBatchPullingProxies = false }
         let clipsToPull = pendingProxyClips
         for clip in clipsToPull {
-            guard selectedSession?.linkStatus.isConnected == true,
+            guard let session = selectedSession,
+                  session.linkStatus.isConnected,
+                  offload.isClipInCurrentManifest(clip, session: session),
                   blockReason == nil,
                   !batchPullStoppedByBackground
             else { break }
@@ -947,24 +951,26 @@ struct MediaOffloadView: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
 
-                    if needsTakeConfirmation {
+                    if needsTakeConfirmation || (resolvedMatch != nil && canRePullTagged) {
                         HStack(spacing: 6) {
-                            Menu(resolvedMatch == nil ? "Confirm Take" : "Take: \(resolvedMatch!.take.displayTitle)") {
-                                ForEach(candidates) { candidate in
-                                    Button {
-                                        offload.confirmTakeMatch(candidate.take.id, for: clip)
-                                    } label: {
-                                        Text(takeCandidateLabel(candidate))
+                            if needsTakeConfirmation {
+                                Menu(resolvedMatch == nil ? "Confirm Take" : "Take: \(resolvedMatch!.take.displayTitle)") {
+                                    ForEach(candidates) { candidate in
+                                        Button {
+                                            offload.confirmTakeMatch(candidate.take.id, for: clip)
+                                        } label: {
+                                            Text(takeCandidateLabel(candidate))
+                                        }
+                                    }
+                                    if resolvedMatch != nil || hasStaleConfirmedTake {
+                                        Divider()
+                                        Button("Clear Take Selection", role: .destructive) {
+                                            offload.clearConfirmedTakeMatch(for: clip)
+                                        }
                                     }
                                 }
-                                if resolvedMatch != nil || hasStaleConfirmedTake {
-                                    Divider()
-                                    Button("Clear Take Selection", role: .destructive) {
-                                        offload.clearConfirmedTakeMatch(for: clip)
-                                    }
-                                }
+                                .font(.caption2.weight(.semibold))
                             }
-                            .font(.caption2.weight(.semibold))
 
                             if resolvedMatch != nil, canRePullTagged {
                                 Button("Re-pull Tagged") {

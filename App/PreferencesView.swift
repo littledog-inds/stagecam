@@ -575,7 +575,9 @@ struct PreferencesView: View {
             prefs = ControllerPreferences()
         }
         onRoleOverrideChanged(.auto)
-        // Drain pending async disk writes before removing session.log, then clear retained entries.
+        // Cancel and drain all active offload work (including local metadata remuxing) and pending
+        // async log writes BEFORE removing files on disk so nothing recreates erased metadata.
+        await store.mediaOffload.cancelAndDrainAllForDataErasure()
         store.activityLog.flush()
         let report = StageCamDataEraser.eraseAllLocalData()
         store.mediaOffload.resetAfterDataErasure()

@@ -2004,12 +2004,29 @@ public final class MediaOffloadCoordinator {
             } catch {
                 guard self.activeDownloadOperationIDs[key] == downloadOpID else { return nil }
                 self.lastError = error.localizedDescription
-                self.transfers[key] = MediaOffloadTransferRecord(
-                    id: key,
-                    clip: clip,
-                    quality: resolvedQuality,
-                    status: .failed(error.localizedDescription)
-                )
+                // If a replacement re-pull fails while a previous completed copy still exists on
+                // disk, keep the prior copy exportable while surfacing the error banner!
+                if let prev = self.previousCompletedByKey[key],
+                   FileManager.default.fileExists(atPath: prev.localFileURL.path)
+                {
+                    self.completedMetadataByKey[key] = prev.metadata
+                    self.transfers[key] = MediaOffloadTransferRecord(
+                        id: key,
+                        clip: clip,
+                        quality: resolvedQuality,
+                        status: .completed(
+                            localFileURL: prev.localFileURL,
+                            metadataTagged: prev.metadataTagged
+                        )
+                    )
+                } else {
+                    self.transfers[key] = MediaOffloadTransferRecord(
+                        id: key,
+                        clip: clip,
+                        quality: resolvedQuality,
+                        status: .failed(error.localizedDescription)
+                    )
+                }
                 self.logStore?.append("offload", "download failed \(clip.fileName): \(error.localizedDescription)")
                 return nil
             }
@@ -2221,6 +2238,31 @@ public final class MediaOffloadCoordinator {
             )
         }
         refreshAvailableStorage()
+    }
+
+    /// Cancels and awaits ALL active offload work (including in-flight browse cleanup, downloads,
+    /// and local metadata remuxing) BEFORE erasing local disk data so no in-flight cancellation
+    /// handler can recreate `ready-index.json` after `StageCamDataEraser` wipes `OffloadStaging/`.
+    public func cancelAndDrainAllForDataErasure() async {
+        while true {
+            let browseToDrain = browsingTask
+            let downloadsToDrain = Array(activeDownloadTasks.values)
+            browsingOperationID = nil
+            browsingTask?.cancel()
+            for (key, task) in activeDownloadTasks {
+                cancelReasons[key] = .userCancel
+                task.cancel()
+            }
+            if browseToDrain == nil && downloadsToDrain.isEmpty {
+                break
+            }
+            if let browseToDrain {
+                _ = try? await browseToDrain.value
+            }
+            for downloadTask in downloadsToDrain {
+                _ = await downloadTask.value
+            }
+        }
     }
 
     /// Resets all in-memory offload state after an explicit full local data erasure
@@ -2487,8 +2529,18 @@ public final class MediaOffloadCoordinator {
                 attrs = try fm.attributesOfItem(atPath: url.path)
             } catch {
                 if Self.isConfirmedNotFoundError(error) {
-                    // Confirmed missing on disk (`ENOENT` / `NSFileReadNoSuchFileError`): prune from index.
-                    needsRewrite = true
+                    // If the parent `Ready/<UUID>` folder still exists and is non-empty, the index
+                    // entry may have a damaged filename while a valid recording still lives inside
+                    // that folder — preserve it unresolved instead of letting orphan cleanup delete it!
+                    let parentDir = url.deletingLastPathComponent()
+                    if let siblings = try? fm.contentsOfDirectory(atPath: parentDir.path), !siblings.isEmpty {
+                        sawUnreadableOrDamagedEntry = true
+                        preservedUnresolved.append(entry)
+                        referencedReadyItems.insert(parentCanonical)
+                    } else {
+                        // Confirmed missing on disk with no surviving files in its folder: prune from index.
+                        needsRewrite = true
+                    }
                 } else {
                     // Transient access/permission/I/O error: preserve both the index entry and its
                     // folder on disk instead of deleting or pruning them!

@@ -1644,6 +1644,7 @@ struct BackgroundOffloadStorageTests {
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
+        await coordinator.cancelAndDrainAllForDataErasure()
         let report = StageCamDataEraser.eraseAllLocalData(
             appSupportDirectory: appSupport,
             temporaryDirectory: tempDir,
