@@ -12,9 +12,24 @@ struct PreShowChecklistView: View {
     @State private var chirpDurationSeconds: Double = LTCGenerator.defaultDurationSeconds
     @State private var operatorSelectedFrameRate = false
     @State private var ltcPlayer = LTCAudioPlayer()
+    @State private var voiceControlOutcomeMessages: [UUID: String] = [:]
 
     private var currentCameraIDs: Set<UUID> {
         Set(store.orderedSessions.map(\.cameraID))
+    }
+
+    private var action6Sessions: [DJIStationSession] {
+        store.action6Sessions
+    }
+
+    private var hasEligibleAction6ForVoiceControl: Bool {
+        action6Sessions.contains { session in
+            session.linkStatus.isConnected
+                && session.telemetry.recording.isConfirmedStopped
+                && !session.isCommandInFlight
+                && !session.isControlCommandInFlight
+                && !session.isTestingCapabilities
+        }
     }
 
     private var activeManualChecks: Set<PreShowManualCheck> {
@@ -161,6 +176,10 @@ struct PreShowChecklistView: View {
                 }
             }
 
+            if !action6Sessions.isEmpty {
+                action6VoiceControlSection
+            }
+
             if !report.cameraStatuses.isEmpty {
                 Section("Camera Readiness (\(report.cameraStatuses.count))") {
                     ForEach(report.cameraStatuses) { cam in
@@ -281,5 +300,157 @@ struct PreShowChecklistView: View {
             .padding(.vertical, 3)
             .background(statusColor(for: status).opacity(0.18), in: Capsule())
             .foregroundStyle(statusColor(for: status))
+    }
+
+    // MARK: - Action 6 Voice Control Pre-Show Safety (separate from LED/beep stealth)
+
+    @ViewBuilder
+    private var action6VoiceControlSection: some View {
+        Section {
+            ForEach(action6Sessions) { session in
+                action6VoiceControlRow(for: session)
+            }
+            action6VoiceControlControlsRow
+            if let summary = store.lastVoiceControlSummary {
+                action6VoiceControlSummaryRow(summary)
+            }
+        } header: {
+            Text("Action 6 Voice Control Safety")
+        } footer: {
+            Text("Wire-confirmed Action 6 (0x0018) kill-switch (0x02/0x8E PID 0x000A = 00). Prevents 'Stop Recording' or 'Shut Down' voice triggers during a show. Separate from LED/beep stealth; strictly pre-roll only (requires STOPPED).")
+        }
+    }
+
+    @ViewBuilder
+    private func action6VoiceControlRow(for session: DJIStationSession) -> some View {
+        let canDisable = session.linkStatus.isConnected
+            && session.telemetry.recording.isConfirmedStopped
+            && !session.isCommandInFlight
+            && !session.isControlCommandInFlight
+            && !session.isTestingCapabilities
+            && !store.isApplyingVoiceControlKillSwitch
+        let errorMessage = voiceControlOutcomeMessages[session.cameraID] ?? session.controlError
+
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(session.camera.nickname)
+                        .font(.subheadline.weight(.semibold))
+                    Text("Prevents 'Stop Recording'/'Shut Down' voice triggers")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 8)
+                voiceControlStatusPill(for: session)
+                Button("Disable") {
+                    Task {
+                        let outcome = await session.disableVoiceControl()
+                        if outcome == .confirmedOff {
+                            voiceControlOutcomeMessages.removeValue(forKey: session.cameraID)
+                        } else if let msg = outcome.userMessage {
+                            voiceControlOutcomeMessages[session.cameraID] = msg
+                        }
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(!canDisable)
+            }
+
+            if let errorMessage, !errorMessage.isEmpty {
+                Text(errorMessage)
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    @ViewBuilder
+    private func voiceControlStatusPill(for session: DJIStationSession) -> some View {
+        let (label, color): (String, Color) = {
+            if !session.linkStatus.isConnected {
+                return ("Offline", .secondary)
+            }
+            if session.telemetry.recording.isConfirmedRecording {
+                return ("REC Locked", .red)
+            }
+            if !session.telemetry.recording.isConfirmedStopped {
+                return ("State Unknown", .orange)
+            }
+            switch session.voiceControlState {
+            case .off:
+                return ("Off (Safe)", .green)
+            case .on:
+                return ("On (Risk)", .red)
+            case nil:
+                return ("Unverified", .orange)
+            }
+        }()
+
+        Text(label)
+            .font(.caption2.weight(.semibold))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(color.opacity(0.18), in: Capsule())
+            .foregroundStyle(color)
+    }
+
+    @ViewBuilder
+    private var action6VoiceControlControlsRow: some View {
+        HStack(spacing: 8) {
+            Button {
+                Task {
+                    voiceControlOutcomeMessages.removeAll()
+                    _ = await store.disableAction6VoiceControl()
+                }
+            } label: {
+                Label(
+                    store.isApplyingVoiceControlKillSwitch
+                        ? "Disabling Voice Control…"
+                        : "Disable Voice Control on Action 6",
+                    systemImage: "mic.slash.fill"
+                )
+                .font(.subheadline.weight(.semibold))
+                .frame(maxWidth: .infinity, minHeight: 36)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.orange)
+            .disabled(store.isApplyingVoiceControlKillSwitch || !hasEligibleAction6ForVoiceControl)
+
+            Button {
+                Task {
+                    voiceControlOutcomeMessages.removeAll()
+                    await store.queryAction6VoiceControl()
+                }
+            } label: {
+                Label("Check", systemImage: "arrow.clockwise")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(minHeight: 36)
+            }
+            .buttonStyle(.bordered)
+            .disabled(store.isApplyingVoiceControlKillSwitch || !hasEligibleAction6ForVoiceControl)
+        }
+    }
+
+    @ViewBuilder
+    private func action6VoiceControlSummaryRow(_ summary: DJIVoiceControlBatchSummary) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(summary.summaryText)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(summary.isFullSuccess ? .green : .orange)
+                Spacer()
+                Button("Dismiss") {
+                    store.dismissVoiceControlSummary()
+                }
+                .font(.caption2)
+            }
+            if let detail = summary.detailText {
+                Text(detail)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
     }
 }
