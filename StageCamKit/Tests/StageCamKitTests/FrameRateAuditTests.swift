@@ -318,9 +318,11 @@ struct FrameRateAuditTests {
         #expect(store.frameRateAudit.breakdownSummary.contains("Action 6: 60p (override)"))
 
         // Aligning to 30p touches ONLY Pocket 3 — preserves its 1080p resolution, sends ZERO color
-        // writes (0x02/0x42), skips already-30p Pocket 4P, skips overridden Action 6, and skips unknown-FPS Nano!
+        // writes (0x02/0x42), skips already-30p Pocket 4P, skips overridden Action 6, skips unknown-FPS Nano,
+        // and reports Pocket 3 in `pendingReadbackCameraNames` (not prematurely confirmed in `appliedCameraNames`)!
         let alignResult = await store.alignIdleCamerasToFrameRate(.fps30)
-        #expect(alignResult.appliedCameraNames == ["Pocket 3"])
+        #expect(alignResult.appliedCameraNames.isEmpty)
+        #expect(alignResult.pendingReadbackCameraNames == ["Pocket 3"])
         #expect(alignResult.skippedReasons.contains("Osmo Nano: FPS unknown"))
         #expect(alignResult.skippedReasons.contains("Action 6: override"))
         #expect(transport.handlesByHost["192.168.8.10"]?.sentFrames.filter { $0.frame.cmdId == 0x18 }.isEmpty == true)
@@ -335,9 +337,19 @@ struct FrameRateAuditTests {
         #expect(pocket3FormatWrites.first?.frame.payload.first == VideoResolution.p1080.rawValue)
         #expect(pocket3FormatWrites.first?.frame.payload.dropFirst().first == VideoFrameRate.fps30.rawValue)
         // Stale pre-alignment 24p is cleared immediately after ACK until camera reports fresh telemetry,
+        // requested frame rate is tracked separately, an unrelated battery frame never resurrects 24p,
         // and any prior error is cleared on success.
         #expect(store.sessions[camB.id]?.telemetry.frameRate == nil)
+        #expect(store.sessions[camB.id]?.requestedControlState.frameRate == .fps30)
         #expect(store.sessions[camB.id]?.lastError == nil)
+        var battPayload = [UInt8](repeating: 0, count: 36)
+        battPayload[20] = 88
+        transport.onFrameByHost["192.168.8.11"]?(Duml.Frame(
+            sender: Duml.rxCamera, receiver: Duml.senderApp, seq: 99, flags: 0x40,
+            cmdSet: 0x0D, cmdId: 0x02, payload: battPayload
+        ))
+        #expect(store.sessions[camB.id]?.telemetry.batteryPercent == 88)
+        #expect(store.sessions[camB.id]?.telemetry.frameRate == nil)
 
         // Unsupported SlowMo mode refuses 30p alignment cleanly without sending 0x02/0x18.
         transport.onFrameByHost["192.168.8.11"]?(makeFPSStatusFrame(recording: false, shootingMode: ShootingMode.slowMo.rawValue))
@@ -383,5 +395,76 @@ struct FrameRateAuditTests {
         #expect(store.kit.cameras.allSatisfy { !$0.allowMixedFrameRateOverride })
 
         for s in store.orderedSessions { s.disconnect() }
+    }
+
+    @Test("Issue #103: setFrameRateOutcome rejects contradictory fresh readback while preserving camera truth")
+    @MainActor
+    func setFrameRatePreservesContradictoryReadback() async {
+        let transport = FPSTestTransport()
+        let cam = KitCamera(
+            nickname: "Pocket 3 Contradict",
+            family: .djiStation,
+            modelName: "Osmo Pocket 3",
+            modelId: 0x0020,
+            lastKnownHost: "192.168.8.90",
+            capabilities: [.startStopRecording: .confirmed, .recordingState: .confirmed]
+        )
+        let session = DJIStationSession(
+            camera: cam,
+            transport: transport,
+            timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
+        )
+        await session.connect(explicitHost: "192.168.8.90", allowBLEFallback: false)
+        transport.onFrameByHost["192.168.8.90"]?(makeFPSStatusFrame(recording: false))
+        transport.onFrameByHost["192.168.8.90"]?(makeFPSVideoParamFrame(resolution: .p1080, frameRate: .fps24))
+
+        // Camera ACKs 0x02/0x18 for 30p, yet pushes fresh contradictory cam_video_param_v2(25p) during the ACK window.
+        let handle = transport.handlesByHost["192.168.8.90"]!
+        let previousOnSend = handle.onSend
+        handle.onSend = { seq, frame in
+            previousOnSend?(seq, frame)
+            if frame.cmdSet == 0x02 && frame.cmdId == 0x18 {
+                Task { @MainActor in
+                    transport.onFrameByHost["192.168.8.90"]?(makeFPSVideoParamFrame(resolution: .p1080, frameRate: .fps25))
+                }
+            }
+        }
+        let outcome = await session.setFrameRateOutcome(.fps30)
+        handle.onSend = previousOnSend
+
+        if case .rejected(let detail) = outcome {
+            #expect(detail.contains("25p"))
+        } else {
+            Issue.record("Expected contradictory 25p readback to return .rejected, got \(outcome)")
+        }
+        // Camera truth (25p) MUST remain intact rather than being wiped to nil!
+        #expect(session.telemetry.frameRate == 25)
+        #expect(session.requestedControlState.frameRate == nil)
+
+        // Unknown FPS index (0xFF) after a previous valid format MUST prevent Pocket 3 format-poke
+        // recovery from fabricating the older numeric FPS — assert ZERO 0x02/0x18 writes!
+        let capBody: [UInt8] = [
+            0x02,
+            VideoResolution.p1080.rawValue, VideoFrameRate.fps25.rawValue, 0x00,
+            VideoResolution.p4K.rawValue, VideoFrameRate.fps30.rawValue, 0x00,
+        ]
+        let capLen = UInt16(capBody.count)
+        let capValue: [UInt8] = [0x01, UInt8(capLen & 0xFF), UInt8(capLen >> 8)] + capBody
+        transport.onFrameByHost["192.168.8.90"]?(Duml.Frame(
+            sender: Duml.rxCamera, receiver: Duml.senderApp, seq: 91, flags: 0x00,
+            cmdSet: 0x00, cmdId: 0x99,
+            payload: SubscribePush.pack(name: CamCapVideoFormat.subscribeKey, value: capValue)
+        ))
+        transport.onFrameByHost["192.168.8.90"]?(makeFPSVideoParamFrame(
+            resolution: .p1080,
+            frameRate: VideoFrameRate(rawValue: 0xFF)
+        ))
+        #expect(session.telemetry.frameRate == nil)
+        handle.sentFrames.removeAll()
+        await session.runPocket3FirstPicturePokeIfSafe(generation: session.currentGeneration)
+        let recoveryFormatWrites = handle.sentFrames.filter { $0.frame.cmdSet == 0x02 && $0.frame.cmdId == 0x18 }
+        #expect(recoveryFormatWrites.isEmpty)
+        #expect(!session.hasUnresolvedFormatPoke)
+        session.disconnect()
     }
 }

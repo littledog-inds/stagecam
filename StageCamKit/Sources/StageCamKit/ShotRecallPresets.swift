@@ -16,8 +16,18 @@ import OpenCineDJI
 public struct ShotRecallGimbalFraming: Codable, Equatable, Hashable, Sendable {
     public static let panMinDeg: Double = GimbalReach.panMinDeg
     public static let panMaxDeg: Double = GimbalReach.panMaxDeg
+    /// Union of verified DJI Pocket mechanical pan bounds (`-62°` Pocket 4 Pro … `+225°` Pocket 3)
+    /// used for model-agnostic preset storage before model-specific reach enforcement at recall time.
+    public static let storagePanMinDeg: Double = min(DJIGimbalPanPolicy.pocket4ProPanMinDeg, GimbalReach.panMinDeg)
+    public static let storagePanMaxDeg: Double = max(DJIGimbalPanPolicy.pocket4ProPanMaxDeg, GimbalReach.panMaxDeg)
     public static let tiltMinDeg: Double = GimbalReach.tiltMinDeg
     public static let tiltMaxDeg: Double = GimbalReach.tiltMaxDeg
+
+    /// Returns the model-aware usable mechanical pan bounds (`-62°...+218°` on Pocket 4 Pro;
+    /// `-48°...+225°` on Pocket 3 / default).
+    public static func panRange(for model: CameraModel?) -> ClosedRange<Double> {
+        DJIGimbalPanPolicy.usablePanRange(for: model)
+    }
 
     public var yawDeg: Double
     public var pitchDeg: Double
@@ -65,40 +75,55 @@ public struct ShotRecallGimbalFraming: Codable, Equatable, Hashable, Sendable {
         )
     }
 
-    /// Unwraps raw `0x04/0x05` yaw (`-180°...+180°`) into OpenCine's `GimbalReach` continuous pan
-    /// domain WITHOUT clamping, preserving out-of-range measurements so `canSafelyMove` can reject
-    /// live poses past the mechanical reach.
-    public static func unwrapLiveYaw(_ rawDeg: Double) -> Double {
-        guard rawDeg.isFinite else { return .nan }
-        return rawDeg < GimbalReach.gapMidDeg ? rawDeg + 360.0 : rawDeg
+    /// Unwraps raw `0x04/0x05` yaw (`-180°...+180°`) into the model's continuous pan domain WITHOUT
+    /// clamping, preserving out-of-range measurements so `canSafelyMove` / `canSafelyPan` can
+    /// reject live poses past the mechanical reach.
+    public static func unwrapLiveYaw(_ rawDeg: Double, for model: CameraModel? = nil) -> Double {
+        DJIGimbalPanPolicy.unwrapYaw(rawDeg, for: model)
     }
 
-    /// Unwraps and clamps raw `0x04/0x05` yaw (`-180°...+180°`) into OpenCine's `GimbalReach`
-    /// target pan bounds (`-48°...+225°`).
-    public static func unwrapYaw(_ rawDeg: Double) -> Double {
+    /// Unwraps and clamps raw `0x04/0x05` yaw (`-180°...+180°`) into the model's usable pan bounds
+    /// (`-62°...+218°` on Pocket 4 Pro; `-48°...+225°` on Pocket 3 / default).
+    public static func unwrapYaw(_ rawDeg: Double, for model: CameraModel? = nil) -> Double {
         guard rawDeg.isFinite else { return 0 }
-        return sanitizePan(unwrapLiveYaw(rawDeg))
+        let clamped = DJIGimbalPanPolicy.clampPan(unwrapLiveYaw(rawDeg, for: model), for: model)
+        return (clamped * 10).rounded() / 10
     }
 
-    /// Validates whether a single native `0x04/0x14` timed target from `(liveYawDeg, livePitchDeg)`
-    /// to `target` stays inside `GimbalReach` and avoids crossing the unreachable pan stop.
+    /// Validates whether a single native `0x04/0x14` pan move from `liveYawDeg` to `targetYawDeg`
+    /// stays inside `model`'s usable pan reach and avoids crossing the unreachable pan stop.
     ///
     /// Matches OpenCine's `GimbalMoveEngine.canSendNativeTarget`: any pan delta `>= 180°` could
     /// cause DJI firmware to rotate the short way straight into the mechanical stop.
+    public static func canSafelyPan(
+        fromLiveYaw liveYawDeg: Double,
+        toTargetYaw targetYawDeg: Double,
+        for model: CameraModel? = nil
+    ) -> Bool {
+        let panBounds = panRange(for: model)
+        guard liveYawDeg.isFinite, targetYawDeg.isFinite,
+              panBounds.contains(liveYawDeg),
+              panBounds.contains(targetYawDeg)
+        else { return false }
+        let quantizedTargetYaw = (targetYawDeg * 10).rounded() / 10
+        return abs(quantizedTargetYaw - liveYawDeg) < 180.0
+    }
+
+    /// Validates whether a single native `0x04/0x14` timed target from `(liveYawDeg, livePitchDeg)`
+    /// to `target` stays inside `model`'s usable pan reach and `GimbalReach` tilt bounds while
+    /// avoiding crossing the unreachable pan stop.
     public static func canSafelyMove(
         fromLiveYaw liveYawDeg: Double,
         livePitchDeg: Double,
-        to target: ShotRecallGimbalFraming
+        to target: ShotRecallGimbalFraming,
+        for model: CameraModel? = nil
     ) -> Bool {
-        guard liveYawDeg.isFinite, livePitchDeg.isFinite,
-              target.yawDeg.isFinite, target.pitchDeg.isFinite,
-              (panMinDeg...panMaxDeg).contains(liveYawDeg),
+        guard canSafelyPan(fromLiveYaw: liveYawDeg, toTargetYaw: target.yawDeg, for: model),
+              livePitchDeg.isFinite, target.pitchDeg.isFinite,
               (tiltMinDeg...tiltMaxDeg).contains(livePitchDeg),
-              (panMinDeg...panMaxDeg).contains(target.yawDeg),
               (tiltMinDeg...tiltMaxDeg).contains(target.pitchDeg)
         else { return false }
-        let quantizedTargetYaw = (target.yawDeg * 10).rounded() / 10
-        return abs(quantizedTargetYaw - liveYawDeg) < 180.0
+        return true
     }
 
     public func normalized() -> ShotRecallGimbalFraming {
@@ -122,7 +147,7 @@ public struct ShotRecallGimbalFraming: Codable, Equatable, Hashable, Sendable {
 
     private static func sanitizePan(_ value: Double) -> Double {
         guard value.isFinite else { return 0 }
-        let clamped = GimbalReach.clampPan(value)
+        let clamped = min(max(value, storagePanMinDeg), storagePanMaxDeg)
         return (clamped * 10).rounded() / 10
     }
 
@@ -496,13 +521,15 @@ public enum ShotRecallStageStatus: Equatable, Hashable, Sendable {
     case skipped(reason: String)
     /// Notify-only DJI wire command (such as `0x04/0x14` timed gimbal move) sent with verified pose.
     case sentNoAck(detail: String)
-    /// Camera returned an explicit ACK (`0x00` / accepted reply).
+    /// Camera returned `0x00` ACK for the stage without fresh confirming readback yet.
+    case acceptedAwaitingReadback(detail: String)
+    /// Camera confirmed the target via explicit action ACK or matching fresh readback telemetry.
     case confirmed(detail: String)
     case failed(reason: String)
 
     public var isSuccess: Bool {
         switch self {
-        case .skipped, .sentNoAck, .confirmed: true
+        case .skipped, .sentNoAck, .acceptedAwaitingReadback, .confirmed: true
         case .failed: false
         }
     }
@@ -511,6 +538,7 @@ public enum ShotRecallStageStatus: Equatable, Hashable, Sendable {
         switch self {
         case .skipped(let reason): reason
         case .sentNoAck(let detail): detail
+        case .acceptedAwaitingReadback(let detail): detail
         case .confirmed(let detail): detail
         case .failed(let reason): reason
         }

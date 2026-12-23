@@ -81,11 +81,20 @@ public struct GroupRecordResult: Equatable, Sendable {
 public protocol GroupRecordableSession: CameraSessionController {
     var multicamSessionID: CameraSessionID { get }
     var isTestingCapabilities: Bool { get }
+    var hasUnresolvedFormatPoke: Bool { get }
+    var isFormatPokeInFlight: Bool { get }
+    var isStopBlockedByCommandInFlight: Bool { get }
     var connectionGeneration: UInt64 { get }
     var recordingEpoch: UInt64 { get }
     var admissionRevision: UInt64 { get }
 
     func multicamSnapshot(at now: MonotonicInstant) -> CameraSnapshot
+}
+
+public extension GroupRecordableSession {
+    var hasUnresolvedFormatPoke: Bool { false }
+    var isFormatPokeInFlight: Bool { false }
+    var isStopBlockedByCommandInFlight: Bool { isCommandInFlight }
 }
 
 extension DJIStationSession: GroupRecordableSession {
@@ -113,6 +122,7 @@ public enum GroupRecordCoordinator {
     public static func buildContext(
         sessions: [any GroupRecordableSession],
         busyCameraIDs: Set<UUID> = [],
+        forStop: Bool = false,
         now: MonotonicInstant = .now()
     ) -> EvaluationContext {
         var group = MulticamGroup()
@@ -154,8 +164,11 @@ public enum GroupRecordCoordinator {
             byEntry[entryID] = session
 
             snapshots.append(session.multicamSnapshot(at: now))
+            let commandBusy = forStop
+                ? session.isStopBlockedByCommandInFlight
+                : session.isCommandInFlight
             if busyCameraIDs.contains(session.cameraID)
-                || session.isCommandInFlight
+                || commandBusy
                 || session.isTestingCapabilities
                 || session.linkStatus.isAttemptingConnection
             {
@@ -183,9 +196,15 @@ public enum GroupRecordCoordinator {
     public static func buildContext(
         sessions: [DJIStationSession],
         busyCameraIDs: Set<UUID> = [],
+        forStop: Bool = false,
         now: MonotonicInstant = .now()
     ) -> EvaluationContext {
-        buildContext(sessions: sessions as [any GroupRecordableSession], busyCameraIDs: busyCameraIDs, now: now)
+        buildContext(
+            sessions: sessions as [any GroupRecordableSession],
+            busyCameraIDs: busyCameraIDs,
+            forStop: forStop,
+            now: now
+        )
     }
 
     /// Evaluates an `.eligibleSubset` plan using OpenCine's `RecordPlan.make`.
@@ -209,7 +228,13 @@ public enum GroupRecordCoordinator {
         busyCameraIDs: Set<UUID> = [],
         now: MonotonicInstant = .now()
     ) async -> GroupRecordResult {
-        let context = buildContext(sessions: sessions, busyCameraIDs: busyCameraIDs, now: now)
+        let formatRecoveryIDs = Set(
+            sessions
+                .filter { $0.hasUnresolvedFormatPoke || $0.isFormatPokeInFlight }
+                .map(\.cameraID)
+        )
+        let effectiveBusyIDs = busyCameraIDs.union(formatRecoveryIDs)
+        let context = buildContext(sessions: sessions, busyCameraIDs: effectiveBusyIDs, now: now)
         let plan = makePlan(.start, context: context)
         let startTokens = Dictionary(
             uniqueKeysWithValues: plan.targets.compactMap { target -> (UUID, TargetTakeToken)? in
@@ -243,7 +268,7 @@ public enum GroupRecordCoordinator {
         busyCameraIDs: Set<UUID> = [],
         now: MonotonicInstant = .now()
     ) -> PendingGroupStopPlan? {
-        let context = buildContext(sessions: sessions, busyCameraIDs: busyCameraIDs, now: now)
+        let context = buildContext(sessions: sessions, busyCameraIDs: busyCameraIDs, forStop: true, now: now)
         let plan = makePlan(.stop, context: context)
         guard plan.isExecutable else { return nil }
 
@@ -287,7 +312,7 @@ public enum GroupRecordCoordinator {
         busyCameraIDs: Set<UUID> = [],
         now: MonotonicInstant = .now()
     ) async -> GroupRecordResult? {
-        let context = buildContext(sessions: sessions, busyCameraIDs: busyCameraIDs, now: now)
+        let context = buildContext(sessions: sessions, busyCameraIDs: busyCameraIDs, forStop: true, now: now)
         guard pending.plan.isCurrent(in: context.group, at: context.snapshot) else {
             return nil
         }
@@ -357,9 +382,12 @@ public enum GroupRecordCoordinator {
                 // Re-check approved take/connection preconditions right at dispatch time so a
                 // queued update between task creation and execution never sends Stop to a new take.
                 if let token {
+                    let commandBusy = direction == .stop
+                        ? session.isStopBlockedByCommandInFlight
+                        : session.isCommandInFlight
                     guard session.connectionGeneration == token.connectionGeneration,
                         session.recordingEpoch == token.recordingEpoch,
-                        !session.isCommandInFlight,
+                        !commandBusy,
                         !session.isTestingCapabilities
                     else {
                         return CameraCommandOutcome.notSent("Camera state changed before command dispatch.")
@@ -428,10 +456,18 @@ public enum GroupRecordCoordinator {
     ) -> [GroupExclusion] {
         let planExclusions: [GroupExclusion] = plan.exclusions.compactMap { ex in
             guard let session = context.sessionByEntryID[ex.entry] else { return nil }
+            let reason: String
+            if plan.direction == .start, ex.reason == .busy,
+               session.hasUnresolvedFormatPoke || session.isFormatPokeInFlight
+            {
+                reason = "Preview format recovery awaiting telemetry confirmation"
+            } else {
+                reason = describe(ex.reason)
+            }
             return GroupExclusion(
                 id: session.cameraID,
                 nickname: session.camera.nickname,
-                reason: describe(ex.reason)
+                reason: reason
             )
         }
         return context.unverifiedExclusions + planExclusions

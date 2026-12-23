@@ -719,26 +719,43 @@ public struct CameraPreset: Codable, Equatable, Hashable, Identifiable, Sendable
     ]
 }
 
-/// Summary of pushing a pre-roll preset across connected cameras.
+/// Summary of pushing a pre-roll preset or FPS alignment across connected cameras.
+/// Distinguishes readback-confirmed cameras (`appliedCameraNames`) from cameras that returned
+/// `0x00` ACK and are still awaiting fresh camera telemetry (`pendingReadbackCameraNames`).
 public struct PresetBatchResult: Equatable, Sendable {
     public let presetName: String
     public let appliedCameraNames: [String]
+    public let pendingReadbackCameraNames: [String]
     public let skippedReasons: [String]
 
-    public init(presetName: String, appliedCameraNames: [String], skippedReasons: [String]) {
+    public init(
+        presetName: String,
+        appliedCameraNames: [String],
+        pendingReadbackCameraNames: [String] = [],
+        skippedReasons: [String]
+    ) {
         self.presetName = presetName
         self.appliedCameraNames = appliedCameraNames
+        self.pendingReadbackCameraNames = pendingReadbackCameraNames
         self.skippedReasons = skippedReasons
     }
 
     public var summary: String {
-        if appliedCameraNames.isEmpty {
+        if appliedCameraNames.isEmpty && pendingReadbackCameraNames.isEmpty {
             return skippedReasons.first ?? "No idle connected cameras available for \(presetName)."
         }
-        if skippedReasons.isEmpty {
-            return "Applied \(presetName) to \(appliedCameraNames.count) camera\(appliedCameraNames.count == 1 ? "" : "s")."
+        var parts: [String] = []
+        if !appliedCameraNames.isEmpty {
+            parts.append("Applied \(presetName) to \(appliedCameraNames.count) camera\(appliedCameraNames.count == 1 ? "" : "s")")
         }
-        return "Applied \(presetName) to \(appliedCameraNames.count) camera\(appliedCameraNames.count == 1 ? "" : "s"); skipped \(skippedReasons.count)."
+        if !pendingReadbackCameraNames.isEmpty {
+            let verb = appliedCameraNames.isEmpty ? "Requested \(presetName) on" : "awaiting readback on"
+            parts.append("\(verb) \(pendingReadbackCameraNames.count) camera\(pendingReadbackCameraNames.count == 1 ? "" : "s")")
+        }
+        if !skippedReasons.isEmpty {
+            parts.append("skipped \(skippedReasons.count)")
+        }
+        return parts.joined(separator: "; ") + "."
     }
 }
 

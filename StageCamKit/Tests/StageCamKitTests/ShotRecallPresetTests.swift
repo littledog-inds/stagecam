@@ -612,11 +612,31 @@ struct ShotRecallPresetTests {
         let result = await session.recallShotPreset(preset)
         #expect(result.isSuccess)
         #expect(result.outcome == .succeeded)
-        #expect(session.activeShotPresetID == preset.id)
+        // 0x00 ACK alone returns `.acceptedAwaitingReadback`, keeps requested zoom/lens separate from
+        // camera-reported telemetry, and does NOT highlight `activeShotPresetID` until fresh readback!
+        if case .acceptedAwaitingReadback = result.lensOrZoomStage {} else {
+            Issue.record("Expected .acceptedAwaitingReadback before cam_lens_state, got \(result.lensOrZoomStage)")
+        }
+        #expect(session.activeShotPresetID == nil)
         #expect(session.pendingShotPresetID == nil)
+        #expect(session.requestedControlState.zoomFactor == 3.0)
+        #expect(session.requestedControlState.opticalLensID == "tele-3x")
+        #expect(!session.hasReportedZoomFactor)
+        #expect(session.activeOpticalLens == nil)
+
+        let telePos = CamFov.lensPosition(for: 3.0)
+        var lensState3x = [UInt8](repeating: 0, count: 16)
+        lensState3x[14] = UInt8(telePos & 0xFF)
+        lensState3x[15] = UInt8(telePos >> 8)
+        transport.onFrameByHost["192.168.8.211"]?(
+            makeSubscribePushFrame(key: "cam_lens_state", value: lensState3x)
+        )
+        #expect(session.activeShotPresetID == preset.id)
         #expect(abs(session.currentZoomFactor - 3.0) < 0.01)
         #expect(session.activeOpticalLens?.id == "tele-3x")
         #expect(session.camera.capabilities[.switchLensOrZoom] == .confirmed)
+        #expect(session.requestedControlState.zoomFactor == nil)
+        #expect(session.requestedControlState.opticalLensID == nil)
 
         // Verify exact wire order: Stage 1 `0x04/0x14` timed target -> Stage 2 `0x02/0xB8` zoom 3x (`651`).
         #expect(handle.sentFrames.count == 2)
@@ -691,6 +711,14 @@ struct ShotRecallPresetTests {
         )
         let okResult = await session.recallShotPreset(preset2x)
         #expect(okResult.isSuccess)
+        #expect(session.activeShotPresetID == nil)
+        let lens2xPos = CamFov.lensPosition(for: 2.0)
+        var lensState2x = [UInt8](repeating: 0, count: 16)
+        lensState2x[14] = UInt8(lens2xPos & 0xFF)
+        lensState2x[15] = UInt8(lens2xPos >> 8)
+        transport.onFrameByHost["192.168.8.212"]?(
+            makeSubscribePushFrame(key: "cam_lens_state", value: lensState2x)
+        )
         #expect(session.activeShotPresetID == preset2x.id)
         #expect(session.telemetry.recording.isConfirmedRecording)
         #expect(!handle.hasSentFrame(cmdSet: 0x02, cmdId: 0x02))
@@ -1110,26 +1138,77 @@ struct ShotRecallPresetTests {
             now: { clock.now() }
         )
 
-        // 1. Out-of-range live yaw (-50°) fails closed instead of clamping to -48° and allowing a 181° pan to +131°.
+        // 1. Pocket 4 Pro usable pan reach is -62°...+218°:
+        //    - Live yaw -50° IS valid on Pocket 4 Pro, yet panning -50° -> +131° (181° >= 180°) fails cross-stop guard.
+        //    - Out-of-range live yaw (-65° below -62°, or raw -140° = +220° above +218°) fails closed.
+        //    - Target yaw +222° (> +218° Pocket 4 Pro soft-hang boundary) fails closed with zero wire traffic.
         transport.onFrameByHost["192.168.8.217"]?(
             makeAttitudeFrame(yawTenthDeg: -500, displayPitchTenthDeg: 0, nativePitchTenthDeg: 1800)
         )
-        #expect(session.currentGimbalFramingSnapshot == nil)
+        #expect(session.currentGimbalFramingSnapshot?.yawDeg == -50.0)
         let target131 = ShotRecallPreset(
             name: "Far Right",
             gimbalFraming: ShotRecallGimbalFraming(yawDeg: 131, pitchDeg: 0)
         )
-        let outOfRangeResult = await session.recallShotPreset(target131)
-        if case .failed = outOfRangeResult.outcome {} else {
-            Issue.record("Expected out-of-range live yaw (-50°) to fail, got \(outOfRangeResult.outcome)")
+        let crossStopResult = await session.recallShotPreset(target131)
+        if case .failed = crossStopResult.outcome {} else {
+            Issue.record("Expected 181° cross-stop pan (-50° -> +131°) to fail, got \(crossStopResult.outcome)")
         }
         #expect(handle.sentFrames.isEmpty)
+
+        // Out-of-range live yaw (-65°) fails closed on Pocket 4 Pro.
+        transport.onFrameByHost["192.168.8.217"]?(
+            makeAttitudeFrame(yawTenthDeg: -650, displayPitchTenthDeg: 0, nativePitchTenthDeg: 1800)
+        )
+        #expect(session.currentGimbalFramingSnapshot == nil)
+        let outOfRangeResult = await session.recallShotPreset(ShotRecallPreset(
+            name: "Front",
+            gimbalFraming: ShotRecallGimbalFraming(yawDeg: 0, pitchDeg: 0)
+        ))
+        if case .failed = outOfRangeResult.outcome {} else {
+            Issue.record("Expected out-of-range Pocket 4 Pro live yaw (-65°) to fail, got \(outOfRangeResult.outcome)")
+        }
+        #expect(handle.sentFrames.isEmpty)
+
+        // Target yaw +222° exceeds Pocket 4 Pro's +218° soft-hang boundary -> must fail closed with zero wire traffic!
+        transport.onFrameByHost["192.168.8.217"]?(
+            makeAttitudeFrame(yawTenthDeg: 1800, displayPitchTenthDeg: 0, nativePitchTenthDeg: 1800)
+        )
+        let over218Preset = ShotRecallPreset(
+            name: "Past 218",
+            gimbalFraming: ShotRecallGimbalFraming(yawDeg: 222, pitchDeg: 0)
+        )
+        let over218Result = await session.recallShotPreset(over218Preset)
+        if case .failed = over218Result.outcome {} else {
+            Issue.record("Expected Pocket 4 Pro target +222° to fail closed past +218°, got \(over218Result.outcome)")
+        }
+        #expect(handle.sentFrames.isEmpty)
+
+        // Valid Pocket 4 Pro negative reach (-55° inside -62°...+218°) succeeds cleanly!
+        transport.onFrameByHost["192.168.8.217"]?(
+            makeAttitudeFrame(yawTenthDeg: 0, displayPitchTenthDeg: 0, nativePitchTenthDeg: 1800)
+        )
+        let p4pNeg55 = ShotRecallPreset(
+            name: "Left -55",
+            gimbalFraming: ShotRecallGimbalFraming(yawDeg: -55, pitchDeg: 0)
+        )
+        let neg55Result = await session.recallShotPreset(p4pNeg55)
+        #expect(neg55Result.isSuccess)
+        if let frame = handle.sentFrames.first(where: { $0.frame.cmdSet == 0x04 && $0.frame.cmdId == 0x14 })?.frame,
+           frame.payload.count == 8
+        {
+            let yawTenths = Int16(bitPattern: UInt16(frame.payload[0]) | (UInt16(frame.payload[1]) << 8))
+            #expect(yawTenths == -550)
+        } else {
+            Issue.record("Expected timed gimbal frame for Pocket 4 Pro -55°")
+        }
 
         // 2. FPV gimbal mode blocks timed absolute recall (OpenPocketCine#638) while allowing hardware recenter!
         transport.onFrameByHost["192.168.8.217"]?(
             makeAttitudeFrame(yawTenthDeg: 0, displayPitchTenthDeg: 0, nativePitchTenthDeg: 1800)
         )
-        #expect(await session.controls.setGimbalMode(.fpv) == .confirmed)
+        #expect(await session.controls.setGimbalMode(.fpv) == .acceptedAwaitingReadback)
+        #expect(session.requestedControlState.gimbalMode == .fpv)
         handle.sentFrames.removeAll()
         let fpvTimed = ShotRecallPreset(
             name: "Center",
@@ -1142,7 +1221,13 @@ struct ShotRecallPresetTests {
         #expect(handle.sentFrames.isEmpty)
         let fpvRecenter = ShotRecallPreset(name: "Home", gimbalFraming: .recenter)
         #expect((await session.recallShotPreset(fpvRecenter)).isSuccess)
-        #expect(await session.controls.setGimbalMode(.follow) == .confirmed)
+        #expect(await session.controls.setGimbalMode(.follow) == .acceptedAwaitingReadback)
+        // Fresh 50-byte attitude heartbeat confirming Follow mode clears requestedControlState.gimbalMode.
+        transport.onFrameByHost["192.168.8.217"]?(
+            makeAttitudeFrame(yawTenthDeg: 0, displayPitchTenthDeg: 0, nativePitchTenthDeg: 1800)
+        )
+        #expect(session.controlState.gimbalMode == .follow)
+        #expect(session.requestedControlState.gimbalMode == nil)
 
         // 3. Pocket 4 Pro lens position 650 (~2.99539x, wide sensor) MUST fail Slow-Mo discrete [1x, 3x] check!
         transport.onFrameByHost["192.168.8.217"]?(makeRecordingFrame(recording: false, shootingMode: ShootingMode.slowMo.rawValue))

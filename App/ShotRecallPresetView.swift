@@ -458,7 +458,7 @@ struct ShotRecallPresetEditorSheet: View {
                         Stepper(
                             "",
                             value: $yawDeg,
-                            in: ShotRecallGimbalFraming.panMinDeg...ShotRecallGimbalFraming.panMaxDeg,
+                            in: session.gimbalPanRange,
                             step: 5
                         )
                         .labelsHidden()
@@ -601,10 +601,12 @@ struct ShotRecallPresetEditorSheet: View {
     private func savePreset() {
         let framing: ShotRecallGimbalFraming?
         if capability.supportsGimbalFraming && includeGimbal {
+            let panRange = session.gimbalPanRange
+            let clampedYaw = min(max(yawDeg, panRange.lowerBound), panRange.upperBound)
             framing = useRecenterCommand
                 ? .recenter
                 : ShotRecallGimbalFraming(
-                    yawDeg: yawDeg,
+                    yawDeg: clampedYaw,
                     pitchDeg: pitchDeg,
                     nativePitchDeg: capturedNativePitchDeg,
                     useRecenterCommand: false

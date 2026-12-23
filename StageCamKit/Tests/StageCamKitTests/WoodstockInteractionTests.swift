@@ -396,18 +396,41 @@ struct WoodstockInteractionTests {
         #expect((transport.handlesByHost["192.168.8.103"]?.sentFrames.count ?? 0) == nanoBeforeCount)
         #expect(nano.telemetry.recording.isConfirmedRecording)
 
-        // Pocket 3 in 4K clamps 5.0x -> 2.0x and remains recording.
+        // Pocket 3 in 4K clamps requested 5.0x -> 2.0x without overwriting telemetry before readback,
+        // then updates currentZoomFactor when cam_lens_state arrives, and remains recording.
         let p3ZoomOK = await store.setZoom(for: camPocket3.id, factor: 5.0)
         #expect(p3ZoomOK)
-        #expect(p3.currentZoomFactor == 2.0)
+        #expect(p3.requestedControlState.zoomFactor == 2.0)
+        #expect(!p3.hasReportedZoomFactor)
         #expect(p3.telemetry.recording.isConfirmedRecording)
+        let p3LensPos = CamFov.lensPosition(for: 2.0)
+        var p3LensBytes = [UInt8](repeating: 0, count: 16)
+        p3LensBytes[14] = UInt8(p3LensPos & 0xFF)
+        p3LensBytes[15] = UInt8(p3LensPos >> 8)
+        transport.onFrameByHost["192.168.8.102"]?(Duml.Frame(
+            sender: Duml.rxCamera, receiver: Duml.senderApp, seq: 31, flags: 0x00,
+            cmdSet: 0x00, cmdId: 0x99, payload: SubscribePush.pack(name: "cam_lens_state", value: p3LensBytes)
+        ))
+        #expect(abs(p3.currentZoomFactor - 2.0) < 0.05)
+        #expect(p3.requestedControlState.zoomFactor == nil)
 
         // Pocket 4 Pro zooms cleanly while rolling and clamps values above its profile ceiling.
         let maxP4Zoom = p4.supportedZoomStops.max()!
         let p4ZoomOK = await store.setZoom(for: camPocket4P.id, factor: maxP4Zoom + 10.0)
         #expect(p4ZoomOK)
-        #expect(p4.currentZoomFactor == maxP4Zoom)
+        #expect(p4.requestedControlState.zoomFactor == maxP4Zoom)
+        #expect(!p4.hasReportedZoomFactor)
         #expect(p4.telemetry.recording.isConfirmedRecording)
+        let p4LensPos = CamFov.lensPosition(for: maxP4Zoom)
+        var p4LensBytes = [UInt8](repeating: 0, count: 16)
+        p4LensBytes[14] = UInt8(p4LensPos & 0xFF)
+        p4LensBytes[15] = UInt8(p4LensPos >> 8)
+        transport.onFrameByHost["192.168.8.101"]?(Duml.Frame(
+            sender: Duml.rxCamera, receiver: Duml.senderApp, seq: 32, flags: 0x00,
+            cmdSet: 0x00, cmdId: 0x99, payload: SubscribePush.pack(name: "cam_lens_state", value: p4LensBytes)
+        ))
+        #expect(abs(p4.currentZoomFactor - maxP4Zoom) < 0.05)
+        #expect(p4.requestedControlState.zoomFactor == nil)
 
         // Soloing a camera promotes its preview policy to hero without touching recording.
         store.setWoodstockPreviewActive(true)
