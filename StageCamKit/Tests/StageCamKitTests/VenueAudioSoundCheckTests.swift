@@ -49,6 +49,11 @@ private final class VenueAudioTestTransport: DJIStationTransport {
         var audioDspBlob: [UInt8]
         var commitWritesOnSet: Bool = true
         var answerGetProbes: Bool = true
+        /// Optional cap on how many `0x02/0xA0` GET replies to send (for testing post-write GET timeout).
+        var maxAudioDspGetReplies: Int? = nil
+        var audioDspGetCount: Int = 0
+        /// Optional hook invoked right after a `0x02/0x8E` SET request arrives (for mid-batch safety tests).
+        var onParamSet: (@MainActor (UInt16) -> Void)? = nil
     }
 
     var handlesByHost: [String: VenueAudioTestHandle] = [:]
@@ -86,7 +91,10 @@ private final class VenueAudioTestTransport: DJIStationTransport {
             let replyPayload: [UInt8]?
             if frame.cmdId == 0xA0 {
                 // Audio DSP GET
-                replyPayload = camState.answerGetProbes ? ([0x00] + camState.audioDspBlob) : nil
+                camState.audioDspGetCount += 1
+                self.stateByHost[host] = camState
+                let withinCap = camState.maxAudioDspGetReplies.map { camState.audioDspGetCount <= $0 } ?? true
+                replyPayload = (camState.answerGetProbes && withinCap) ? ([0x00] + camState.audioDspBlob) : nil
             } else if frame.cmdId == 0x9F {
                 // Audio DSP SET
                 if camState.commitWritesOnSet {
@@ -114,6 +122,7 @@ private final class VenueAudioTestTransport: DJIStationTransport {
                 let pidHi = frame.payload.count > 3 ? frame.payload[3] : 0
                 let pid = UInt16(pidLo) | (UInt16(pidHi) << 8)
                 let val = frame.payload.last ?? 0
+                camState.onParamSet?(pid)
                 if camState.commitWritesOnSet {
                     if pid == CameraParam.audioChannel.rawValue, let ch = AudioChannel(rawValue: val) {
                         camState.audioChannel = ch
@@ -287,6 +296,12 @@ struct VenueAudioPresetsAndSoundCheckTests {
         // Empty name rejected
         let empty = VenueAudioPreset(name: "   ", audioChannel: .stereo)
         #expect(!controller.saveVenueAudioPreset(empty))
+        #expect(controller.kit.venueAudioPresets.isEmpty)
+
+        // Overlong (61-character) name rejected before truncation
+        let tooLong = VenueAudioPreset(name: String(repeating: "A", count: 61), audioChannel: .stereo)
+        #expect(controller.validateVenueAudioPreset(tooLong) != nil)
+        #expect(!controller.saveVenueAudioPreset(tooLong))
         #expect(controller.kit.venueAudioPresets.isEmpty)
 
         // Save valid venue preset
@@ -565,6 +580,110 @@ struct VenueAudioPresetsAndSoundCheckTests {
         s1.disconnect()
         s2.disconnect()
     }
+
+    @Test("Codex regressions: post-write DSP GET timeout reports awaiting readback and mid-batch recording aborts remaining writes")
+    @MainActor
+    func postWriteDSPTimeoutAndMidBatchKitSafetyRecheck() async throws {
+        let transport = VenueAudioTestTransport()
+        let p3 = KitCamera(nickname: "Pocket 3", family: .djiStation, modelName: "Osmo Pocket 3", modelId: 0x0020, lastKnownHost: "192.168.8.231")
+        let a6 = KitCamera(nickname: "Action 6", family: .djiStation, modelName: "Osmo Action 6", modelId: 0x0018, lastKnownHost: "192.168.8.232")
+        let controller = StageControllerStore(
+            transport: transport,
+            persistence: InMemoryShowKitStore(initial: ShowKit(cameras: [p3, a6])),
+            secrets: InMemorySecretStore(),
+            timing: DJIStationSession.TimingPolicy(controlReplyTimeout: .milliseconds(200))
+        )
+
+        let s1 = try #require(controller.sessions[p3.id])
+        let s2 = try #require(controller.sessions[a6.id])
+        await s1.connect(explicitHost: p3.lastKnownHost)
+        await s2.connect(explicitHost: a6.lastKnownHost)
+        pushRecordingStatus(to: "192.168.8.231", transport: transport, recording: false)
+        pushRecordingStatus(to: "192.168.8.232", transport: transport, recording: false)
+
+        // 1. Allow ONLY the pre-write 0x02/0xA0 GET (1 reply), time out the post-write confirmation GET.
+        // Must report `.acceptedAwaitingReadback` (never false confirmation or false mismatch from pre-write GET!).
+        transport.stateByHost["192.168.8.231"]?.maxAudioDspGetReplies = 1
+        let dspOnly = VenueAudioPreset(
+            name: "Wind Check",
+            windNoiseReductionEnabled: true,
+            directionalAudio: .front
+        )
+        let timeoutResult = await controller.applyVenueAudioPreset(dspOnly)
+        #expect(timeoutResult.refusedReason == nil)
+        #expect(timeoutResult.pendingReadbackCameraNames == ["Pocket 3"])
+        #expect(timeoutResult.confirmedCameraNames == ["Action 6"])
+        #expect(timeoutResult.failedOutcomes.isEmpty)
+
+        // 2. Mid-batch kit-wide safety recheck: while applying Audio Channel to Pocket 3,
+        // Action 6 transitions to `.recording`. Pocket 3 MUST abort before writing Vocal Boost or DSP!
+        transport.stateByHost["192.168.8.231"]?.maxAudioDspGetReplies = nil
+        transport.stateByHost["192.168.8.231"]?.onParamSet = { pid in
+            if pid == CameraParam.audioChannel.rawValue {
+                pushRecordingStatus(to: "192.168.8.232", transport: transport, recording: true)
+            }
+        }
+        let handle1 = try #require(transport.handlesByHost["192.168.8.231"])
+        handle1.sentFrames.removeAll()
+
+        let multiPreset = VenueAudioPreset(
+            name: "Full Venue",
+            audioChannel: .spatial,
+            vocalBoostEnabled: true,
+            windNoiseReductionEnabled: false
+        )
+        let midBatchResult = await controller.applyVenueAudioPreset(multiPreset)
+        let pocketOutcome = midBatchResult.outcomes.first(where: { $0.cameraID == p3.id })
+        let failedMidBatch: Bool
+        if case .failed(let reason) = pocketOutcome?.status {
+            failedMidBatch = reason.contains("recording")
+        } else {
+            failedMidBatch = false
+        }
+        #expect(failedMidBatch)
+        let sentDSPSet = handle1.sentFrames.contains(where: { $0.frame.cmdSet == 0x02 && $0.frame.cmdId == 0x9F })
+        #expect(!sentDSPSet)
+
+        s1.disconnect()
+        s2.disconnect()
+    }
+
+    @Test("Codex regressions: sampler ignores pre-reset peakHoldSPLdB and preserves microphone clipping")
+    func samplerWindowPeakIsolationAndClippingPreservation() {
+        // 1. Pre-reset peakHoldSPLdB (104 dB) must NOT contaminate a quiet 54 dB sampling window
+        var quietSampler = VenueSoundCheckSampler()
+        quietSampler.recordAmbientReading(
+            AmbientDecibelReading(
+                rmsDBFS: -56.0,
+                estimatedSPLdB: 54.0,
+                peakHoldSPLdB: 104.0,
+                loudnessClass: .quiet,
+                windRumbleDetected: false,
+                calibrationOffsetDB: 0.0,
+                isClipping: false
+            )
+        )
+        let quietRec = quietSampler.makeRecommendation()
+        #expect(quietRec.overallLoudness == .quiet)
+        #expect(quietRec.observedAmbientDB == 54.0)
+
+        // 2. Clipped transient at moderate estimated SPL (75 dB) MUST remain `.veryLoud`
+        var clippedSampler = VenueSoundCheckSampler()
+        clippedSampler.recordAmbientReading(
+            AmbientDecibelReading(
+                rmsDBFS: -35.0,
+                estimatedSPLdB: 75.0,
+                peakHoldSPLdB: 75.0,
+                loudnessClass: .veryLoud,
+                windRumbleDetected: false,
+                calibrationOffsetDB: 0.0,
+                isClipping: true
+            )
+        )
+        let clippedRec = clippedSampler.makeRecommendation()
+        #expect(clippedRec.overallLoudness == .veryLoud)
+        #expect(clippedRec.vocalBoostEnabled == false)
+    }
 }
 
 // MARK: - Suite 2: iPad Ambient Decibel Reader (#149)
@@ -768,5 +887,19 @@ struct AmbientDecibelReaderTests {
         monitor.handleEnteredBackground()
         #expect(monitor.state == .idle)
         #expect(!engine.isRunning)
+
+        // Codex regression: stop() immediately after endLTCPlayback() cancels queued resume task
+        await monitor.start()
+        #expect(monitor.state == .listening)
+        let startsBeforePause = engine.startCount
+        coordinator.beginLTCPlayback(ownerID: ltcOwner)
+        #expect(monitor.state == .pausedForLTC)
+        coordinator.endLTCPlayback(ownerID: ltcOwner)
+        monitor.stop()
+        await Task.yield()
+        await Task.yield()
+        #expect(monitor.state == .idle)
+        #expect(!engine.isRunning)
+        #expect(engine.startCount == startsBeforePause)
     }
 }

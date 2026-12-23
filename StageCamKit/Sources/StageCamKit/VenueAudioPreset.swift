@@ -219,12 +219,17 @@ public struct VenueAudioPreset: Codable, Identifiable, Equatable, Hashable, Send
         return copy
     }
 
-    public static func sanitizedName(_ raw: String) -> String {
-        let collapsed = raw
+    /// Collapses newlines and trims surrounding whitespace without truncating (used for validation).
+    public static func cleanedName(_ raw: String) -> String {
+        raw
             .components(separatedBy: .newlines)
             .joined(separator: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return String(collapsed.prefix(60))
+    }
+
+    /// Sanitizes and clamps a preset name to 60 characters for storage normalization.
+    public static func sanitizedName(_ raw: String) -> String {
+        String(cleanedName(raw).prefix(60))
     }
 }
 
@@ -644,6 +649,7 @@ public struct VenueSoundCheckSampler: Equatable, Sendable {
     private var latestAmbientReading: AmbientDecibelReading?
     private var peakAmbientSPLdB: Double?
     private var windRumbleSeen: Bool = false
+    private var ambientClippingSeen: Bool = false
 
     public init() {}
 
@@ -653,6 +659,7 @@ public struct VenueSoundCheckSampler: Equatable, Sendable {
         latestAmbientReading = nil
         peakAmbientSPLdB = nil
         windRumbleSeen = false
+        ambientClippingSeen = false
     }
 
     /// Registers a connected camera even before its first PPM sample arrives so silent cameras
@@ -709,6 +716,9 @@ public struct VenueSoundCheckSampler: Equatable, Sendable {
         if reading.windRumbleDetected {
             windRumbleSeen = true
         }
+        if reading.isClipping || reading.rmsDBFS >= -3.0 {
+            ambientClippingSeen = true
+        }
     }
 
     public var hasAnySamples: Bool {
@@ -735,18 +745,21 @@ public struct VenueSoundCheckSampler: Equatable, Sendable {
     public func makeRecommendation() -> SoundCheckRecommendation {
         let effectiveAmbient: AmbientDecibelReading?
         if let latest = latestAmbientReading {
-            let peakSPL = max(peakAmbientSPLdB ?? latest.estimatedSPLdB, latest.peakHoldSPLdB)
+            // Use ONLY peaks observed within this sampling window (never pre-reset `peakHoldSPLdB`).
+            let windowPeakSPL = peakAmbientSPLdB ?? latest.estimatedSPLdB
             let peakClass = AmbientLoudnessClassifier.classify(
-                estimatedSPLdB: peakSPL,
-                previous: latest.loudnessClass
+                estimatedSPLdB: windowPeakSPL,
+                previous: nil,
+                isClipping: ambientClippingSeen || latest.isClipping
             )
             effectiveAmbient = AmbientDecibelReading(
                 rmsDBFS: latest.rmsDBFS,
-                estimatedSPLdB: peakSPL,
-                peakHoldSPLdB: peakSPL,
+                estimatedSPLdB: windowPeakSPL,
+                peakHoldSPLdB: windowPeakSPL,
                 loudnessClass: peakClass,
                 windRumbleDetected: windRumbleSeen || latest.windRumbleDetected,
-                calibrationOffsetDB: latest.calibrationOffsetDB
+                calibrationOffsetDB: latest.calibrationOffsetDB,
+                isClipping: ambientClippingSeen || latest.isClipping
             )
         } else {
             effectiveAmbient = nil

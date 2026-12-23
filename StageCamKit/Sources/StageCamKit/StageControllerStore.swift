@@ -4359,7 +4359,7 @@ public final class StageControllerStore {
 
     /// Validates a `VenueAudioPreset` candidate without mutating store state or `lastError`.
     public func validateVenueAudioPreset(_ preset: VenueAudioPreset) -> String? {
-        let trimmed = VenueAudioPreset.sanitizedName(preset.name)
+        let trimmed = VenueAudioPreset.cleanedName(preset.name)
         guard !trimmed.isEmpty else {
             return "Venue preset name cannot be empty."
         }
@@ -4369,7 +4369,7 @@ public final class StageControllerStore {
         let normalizedKey = trimmed.lowercased()
         if kit.venueAudioPresets.contains(where: {
             $0.id != preset.id
-                && VenueAudioPreset.sanitizedName($0.name).lowercased() == normalizedKey
+                && VenueAudioPreset.cleanedName($0.name).lowercased() == normalizedKey
         }) {
             return "A venue audio preset named \"\(trimmed)\" already exists."
         }
@@ -4446,41 +4446,15 @@ public final class StageControllerStore {
             return result
         }
 
-        if isGroupCommandInFlight || activeRecordingPreparationCount > 0 {
+        // Hard recording-safety invariant: if a group command is active or ANY connected camera
+        // is recording or in unknown recording state, refuse the entire batch immediately.
+        if let safetyBlock = kitWidePreRollAudioSafetyBlockReason(presetDisplayName: displayName) {
             let result = VenueAudioPresetApplyResult(
                 presetName: displayName,
-                refusedReason: "Refused: wait for the active group recording command to finish before applying audio settings."
+                refusedReason: safetyBlock
             )
             lastVenueAudioPresetResult = result
-            activityLog.append("audioPreset", result.summary, severity: .warning)
-            return result
-        }
-
-        // Hard recording-safety invariant: if ANY connected camera is recording or unknown, refuse completely.
-        var recordingNames: [String] = []
-        var unknownNames: [String] = []
-        for managed in allOrderedSessions where managed.linkStatus.isConnected {
-            if managed.telemetry.recording.isConfirmedRecording {
-                recordingNames.append(managed.camera.nickname)
-            } else if !managed.telemetry.recording.isConfirmedStopped {
-                unknownNames.append(managed.camera.nickname)
-            }
-        }
-        if !recordingNames.isEmpty || !unknownNames.isEmpty {
-            var blocks: [String] = []
-            if !recordingNames.isEmpty {
-                blocks.append("recording: \(recordingNames.joined(separator: ", "))")
-            }
-            if !unknownNames.isEmpty {
-                blocks.append("state unknown: \(unknownNames.joined(separator: ", "))")
-            }
-            let reason = "Refused \(displayName): all connected cameras must be confirmed stopped (\(blocks.joined(separator: "; ")))."
-            let result = VenueAudioPresetApplyResult(
-                presetName: displayName,
-                refusedReason: reason
-            )
-            lastVenueAudioPresetResult = result
-            activityLog.append("audioPreset", reason, severity: .warning)
+            activityLog.append("audioPreset", safetyBlock, severity: .warning)
             return result
         }
 
@@ -4537,7 +4511,7 @@ public final class StageControllerStore {
 
         let tasks = eligible.map { session in
             Task { @MainActor () -> VenueAudioCameraApplyOutcome in
-                let status = await self.applyVerifiedAudioDSP(preset, to: session)
+                let status = await self.applyVerifiedAudioDSP(preset, presetDisplayName: displayName, to: session)
                 return VenueAudioCameraApplyOutcome(
                     cameraID: session.cameraID,
                     nickname: session.camera.nickname,
@@ -4580,21 +4554,59 @@ public final class StageControllerStore {
         return result
     }
 
+    private func kitWidePreRollAudioSafetyBlockReason(presetDisplayName: String) -> String? {
+        if isGroupCommandInFlight || activeRecordingPreparationCount > 0 {
+            return "Refused \(presetDisplayName): wait for the active group recording command to finish before applying audio settings."
+        }
+        var recordingNames: [String] = []
+        var unknownNames: [String] = []
+        for managed in allOrderedSessions where managed.linkStatus.isConnected {
+            if managed.telemetry.recording.isConfirmedRecording {
+                recordingNames.append(managed.camera.nickname)
+            } else if !managed.telemetry.recording.isConfirmedStopped {
+                unknownNames.append(managed.camera.nickname)
+            }
+        }
+        if !recordingNames.isEmpty || !unknownNames.isEmpty {
+            var blocks: [String] = []
+            if !recordingNames.isEmpty {
+                blocks.append("recording: \(recordingNames.joined(separator: ", "))")
+            }
+            if !unknownNames.isEmpty {
+                blocks.append("state unknown: \(unknownNames.joined(separator: ", "))")
+            }
+            return "Refused \(presetDisplayName): all connected cameras must be confirmed stopped (\(blocks.joined(separator: "; ")))."
+        }
+        return nil
+    }
+
     private func applyVerifiedAudioDSP(
         _ preset: VenueAudioPreset,
+        presetDisplayName: String,
         to session: DJIStationSession
     ) async -> VenueAudioCameraApplyStatus {
         let caps = session.controls.capabilities
-        let revBefore = session.readbackRevisions
 
         var expectedChannel: AudioChannel?
+        var channelConfirmedDuringWrite = false
+        var channelRevAfterWrite: UInt64 = 0
+
         var expectedVocal: VocalBoost?
+        var vocalConfirmedDuringWrite = false
+        var vocalRevAfterWrite: UInt64 = 0
+
         var expectedWind: WindNoiseReduction?
         var expectedDirectional: DirectionalAudio?
+        var dspConfirmedDuringWrite = false
+        var dspRevAfterWrite: UInt64 = 0
+
         var appliedControls: [String] = []
         var notes: [String] = []
 
-        func verifyStillIdleAndStopped() -> String? {
+        func verifyKitAndCameraSafety() -> String? {
+            if let kitBlock = kitWidePreRollAudioSafetyBlockReason(presetDisplayName: presetDisplayName) {
+                return kitBlock
+            }
             guard session.linkStatus.isConnected else {
                 return "\(session.camera.nickname) disconnected before audio settings finished."
             }
@@ -4605,13 +4617,15 @@ public final class StageControllerStore {
         }
 
         if let channel = preset.audioChannel {
-            if let abort = verifyStillIdleAndStopped() { return .failed(reason: abort) }
+            if let abort = verifyKitAndCameraSafety() { return .failed(reason: abort) }
             if caps.supportsAudioChannel {
                 let outcome = await session.controls.setAudioChannel(channel.djiValue)
                 guard outcome.isSuccess else {
                     return .failed(reason: outcome.userMessage ?? "Audio Channel write failed.")
                 }
                 expectedChannel = channel.djiValue
+                channelConfirmedDuringWrite = (outcome == .confirmed)
+                channelRevAfterWrite = session.readbackRevisions.audioChannel
                 appliedControls.append(channel.label)
             } else {
                 notes.append("Audio Channel unsupported on \(session.camera.modelName)")
@@ -4619,7 +4633,7 @@ public final class StageControllerStore {
         }
 
         if let vocalBoost = preset.vocalBoostEnabled {
-            if let abort = verifyStillIdleAndStopped() { return .failed(reason: abort) }
+            if let abort = verifyKitAndCameraSafety() { return .failed(reason: abort) }
             if caps.supportsVocalBoost {
                 let target: VocalBoost = vocalBoost ? .on : .off
                 let outcome = await session.controls.setVocalBoost(target)
@@ -4627,6 +4641,8 @@ public final class StageControllerStore {
                     return .failed(reason: outcome.userMessage ?? "Vocal Boost write failed.")
                 }
                 expectedVocal = target
+                vocalConfirmedDuringWrite = (outcome == .confirmed)
+                vocalRevAfterWrite = session.readbackRevisions.vocalBoost
                 appliedControls.append("Vocal \(vocalBoost ? "On" : "Off")")
             } else {
                 notes.append("Vocal Boost unsupported on \(session.camera.modelName)")
@@ -4635,23 +4651,27 @@ public final class StageControllerStore {
 
         // DJI couples Wind NR and Directional Mic into byte @2 of the 0x02/0x9F Audio DSP blob:
         // Wind NR Off clears directional patterns; Directional patterns require Wind NR On.
+        // Capture `dspRevAfterWrite` AFTER the write finishes because `patchAndWriteAudioDSP`
+        // performs a pre-write 0x02/0xA0 GET that increments `readbackRevisions.audioDsp`.
         if preset.windNoiseReductionEnabled == false {
             if preset.directionalAudio != nil {
                 notes.append("Directional Mic omitted because Wind NR Off takes precedence on DJI DSP")
             }
-            if let abort = verifyStillIdleAndStopped() { return .failed(reason: abort) }
+            if let abort = verifyKitAndCameraSafety() { return .failed(reason: abort) }
             if caps.supportsWindNoiseReduction {
                 let outcome = await session.controls.setWindNoiseReduction(.off)
                 guard outcome.isSuccess else {
                     return .failed(reason: outcome.userMessage ?? "Wind NR Off write failed.")
                 }
                 expectedWind = .off
+                dspConfirmedDuringWrite = (outcome == .confirmed)
+                dspRevAfterWrite = session.readbackRevisions.audioDsp
                 appliedControls.append("Wind NR Off")
             } else {
                 notes.append("Wind NR unsupported on \(session.camera.modelName)")
             }
         } else if let directional = preset.directionalAudio {
-            if let abort = verifyStillIdleAndStopped() { return .failed(reason: abort) }
+            if let abort = verifyKitAndCameraSafety() { return .failed(reason: abort) }
             if caps.supportsDirectionalAudio || session.controlState.directionalAudio != nil {
                 let outcome = await session.controls.setDirectionalAudio(directional.djiValue)
                 guard outcome.isSuccess else {
@@ -4659,6 +4679,8 @@ public final class StageControllerStore {
                 }
                 expectedDirectional = directional.djiValue
                 expectedWind = .on
+                dspConfirmedDuringWrite = (outcome == .confirmed)
+                dspRevAfterWrite = session.readbackRevisions.audioDsp
                 appliedControls.append("Mic \(directional.label)")
             } else if preset.windNoiseReductionEnabled == true, caps.supportsWindNoiseReduction {
                 notes.append("Directional Mic unsupported on \(session.camera.modelName); applied Wind NR On")
@@ -4667,18 +4689,22 @@ public final class StageControllerStore {
                     return .failed(reason: outcome.userMessage ?? "Wind NR On write failed.")
                 }
                 expectedWind = .on
+                dspConfirmedDuringWrite = (outcome == .confirmed)
+                dspRevAfterWrite = session.readbackRevisions.audioDsp
                 appliedControls.append("Wind NR On")
             } else {
                 notes.append("Directional Mic unsupported on \(session.camera.modelName)")
             }
         } else if preset.windNoiseReductionEnabled == true {
-            if let abort = verifyStillIdleAndStopped() { return .failed(reason: abort) }
+            if let abort = verifyKitAndCameraSafety() { return .failed(reason: abort) }
             if caps.supportsWindNoiseReduction {
                 let outcome = await session.controls.setWindNoiseReduction(.on)
                 guard outcome.isSuccess else {
                     return .failed(reason: outcome.userMessage ?? "Wind NR On write failed.")
                 }
                 expectedWind = .on
+                dspConfirmedDuringWrite = (outcome == .confirmed)
+                dspRevAfterWrite = session.readbackRevisions.audioDsp
                 appliedControls.append("Wind NR On")
             } else {
                 notes.append("Wind NR unsupported on \(session.camera.modelName)")
@@ -4689,14 +4715,14 @@ public final class StageControllerStore {
             return .skipped(reason: notes.first ?? "No supported audio DSP controls on \(session.camera.modelName).")
         }
 
-        // Mandatory readback confirmation pass via read-only GET probes.
+        // Mandatory post-write readback confirmation pass via read-only GET probes.
         await session.controls.refreshState()
 
         var allConfirmed = true
         var mismatches: [String] = []
 
         if let expectedChannel {
-            let fresh = session.readbackRevisions.audioChannel != revBefore.audioChannel
+            let fresh = channelConfirmedDuringWrite || session.readbackRevisions.audioChannel != channelRevAfterWrite
             if fresh && session.controlState.audioChannel == expectedChannel {
                 // confirmed
             } else if fresh, let actual = session.controlState.audioChannel {
@@ -4707,7 +4733,7 @@ public final class StageControllerStore {
         }
 
         if let expectedVocal {
-            let fresh = session.readbackRevisions.vocalBoost != revBefore.vocalBoost
+            let fresh = vocalConfirmedDuringWrite || session.readbackRevisions.vocalBoost != vocalRevAfterWrite
             if fresh && session.controlState.vocalBoost == expectedVocal {
                 // confirmed
             } else if fresh, let actual = session.controlState.vocalBoost {
@@ -4718,7 +4744,7 @@ public final class StageControllerStore {
         }
 
         if expectedWind != nil || expectedDirectional != nil {
-            let fresh = session.readbackRevisions.audioDsp != revBefore.audioDsp
+            let fresh = dspConfirmedDuringWrite || session.readbackRevisions.audioDsp != dspRevAfterWrite
             if !fresh {
                 allConfirmed = false
             } else {

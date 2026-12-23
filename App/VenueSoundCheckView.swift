@@ -104,7 +104,9 @@ struct VenueSoundCheckView: View {
         }
         .preferredColorScheme(.dark)
         .onChange(of: scenePhase) { _, newPhase in
-            if newPhase != .active {
+            // Only stop on true background transition — `.inactive` occurs transiently while iOS
+            // displays the first-run Microphone permission alert and must not cancel `start()`.
+            if newPhase == .background {
                 ambientMonitor.handleEnteredBackground()
                 stopCameraSampling(produceRecommendation: false)
             }
@@ -116,10 +118,10 @@ struct VenueSoundCheckView: View {
     }
 
     /// Returns the explicit sampled recommendation, or synthesizes a live ambient-only preview
-    /// when the operator is measuring the room before cameras are connected.
+    /// strictly while the iPad Ambient Decibel Reader is actively listening.
     private var effectiveRecommendation: SoundCheckRecommendation? {
         if let recommendation { return recommendation }
-        if let ambient = ambientMonitor.currentReading {
+        if ambientMonitor.isListening, let ambient = ambientMonitor.currentReading {
             return VenueAudioSoundCheckAdvisor.recommend(
                 cameras: [],
                 ambientReading: ambient,
@@ -800,6 +802,7 @@ struct VenueSoundCheckView: View {
 
     private func startCameraSampling() {
         stopCameraSampling(produceRecommendation: false)
+        recommendation = nil
         sampler.reset()
         for session in connectedCameras {
             sampler.registerCamera(
@@ -826,12 +829,16 @@ struct VenueSoundCheckView: View {
                 if let ambient = ambientMonitor.currentReading, ambientMonitor.isListening {
                     sampler.recordAmbientReading(ambient)
                 }
-                recommendation = sampler.makeRecommendation()
+                if sampler.hasAnySamples {
+                    recommendation = sampler.makeRecommendation()
+                }
                 try? await Task.sleep(for: .milliseconds(100))
                 samplingElapsedSeconds += tickInterval
             }
             if !Task.isCancelled {
-                recommendation = sampler.makeRecommendation()
+                if sampler.hasAnySamples {
+                    recommendation = sampler.makeRecommendation()
+                }
                 isSamplingCameras = false
                 samplingTask = nil
             }

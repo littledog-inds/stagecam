@@ -231,6 +231,7 @@ public struct AmbientDecibelReading: Equatable, Sendable {
     public let loudnessClass: AmbientLoudnessClass
     public let windRumbleDetected: Bool
     public let calibrationOffsetDB: Double
+    public let isClipping: Bool
 
     public init(
         rmsDBFS: Double,
@@ -238,7 +239,8 @@ public struct AmbientDecibelReading: Equatable, Sendable {
         peakHoldSPLdB: Double,
         loudnessClass: AmbientLoudnessClass,
         windRumbleDetected: Bool,
-        calibrationOffsetDB: Double
+        calibrationOffsetDB: Double,
+        isClipping: Bool = false
     ) {
         self.rmsDBFS = rmsDBFS
         self.estimatedSPLdB = estimatedSPLdB
@@ -246,6 +248,7 @@ public struct AmbientDecibelReading: Equatable, Sendable {
         self.loudnessClass = loudnessClass
         self.windRumbleDetected = windRumbleDetected
         self.calibrationOffsetDB = calibrationOffsetDB
+        self.isClipping = isClipping
     }
 }
 
@@ -441,16 +444,15 @@ public final class AppleAmbientDecibelEngine: AmbientDecibelEngine {
         let sampleRate = format.sampleRate
         // 4096 frames at 48 kHz ≈ 85 ms (~11.7 Hz updates) — crisp meter without saturating A12 CPU.
         let bufferSize: AVAudioFrameCount = 4_096
-        inputNode.installTap(onBus: 0, bufferSize: bufferSize, format: format) { buffer, _ in
-            guard let channelData = buffer.floatChannelData else { return }
-            let frameLength = Int(buffer.frameLength)
-            guard frameLength > 0 else { return }
-            let samples = UnsafeBufferPointer(start: channelData[0], count: frameLength)
-            let metrics = AmbientAudioAnalyzer.analyze(samples: samples, sampleRate: sampleRate)
-            Task { @MainActor in
-                onMetrics(metrics)
-            }
-        }
+        // Install tap via a nonisolated helper so the realtime audio callback NEVER inherits
+        // @MainActor isolation (Swift 6 executor checks would otherwise trap on the audio thread).
+        Self.installNonIsolatedTap(
+            on: inputNode,
+            bufferSize: bufferSize,
+            format: format,
+            sampleRate: sampleRate,
+            onMetrics: onMetrics
+        )
         isTapInstalled = true
         self.engine = audioEngine
 
@@ -460,6 +462,28 @@ public final class AppleAmbientDecibelEngine: AmbientDecibelEngine {
         } catch {
             stop()
             throw error
+        }
+    }
+
+    private nonisolated static func installNonIsolatedTap(
+        on inputNode: AVAudioInputNode,
+        bufferSize: AVAudioFrameCount,
+        format: AVAudioFormat,
+        sampleRate: Double,
+        onMetrics: @escaping @MainActor (AmbientAudioFrameMetrics) -> Void
+    ) {
+        let deliver: @Sendable (AmbientAudioFrameMetrics) -> Void = { metrics in
+            Task { @MainActor in
+                onMetrics(metrics)
+            }
+        }
+        inputNode.installTap(onBus: 0, bufferSize: bufferSize, format: format) { buffer, _ in
+            guard let channelData = buffer.floatChannelData else { return }
+            let frameLength = Int(buffer.frameLength)
+            guard frameLength > 0 else { return }
+            let samples = UnsafeBufferPointer(start: channelData[0], count: frameLength)
+            let metrics = AmbientAudioAnalyzer.analyze(samples: samples, sampleRate: sampleRate)
+            deliver(metrics)
         }
     }
 
@@ -578,7 +602,8 @@ public final class AmbientDecibelMonitor {
                     peakHoldSPLdB: updatedPeak,
                     loudnessClass: updatedClass,
                     windRumbleDetected: current.windRumbleDetected,
-                    calibrationOffsetDB: clamped
+                    calibrationOffsetDB: clamped,
+                    isClipping: lastFrameWasClipping
                 )
             }
         }
@@ -595,6 +620,7 @@ public final class AmbientDecibelMonitor {
     @ObservationIgnored private var windRumbleActive: Bool = false
     @ObservationIgnored private var shouldResumeAfterLTC: Bool = false
     @ObservationIgnored private var startAttemptToken: UInt64 = 0
+    @ObservationIgnored private var pendingLTCResumeTask: Task<Void, Never>?
     #if os(iOS)
     @ObservationIgnored private var lifecycleObserver: AmbientLifecycleObserverBox?
     #endif
@@ -699,6 +725,8 @@ public final class AmbientDecibelMonitor {
     public func stop() {
         startAttemptToken &+= 1
         shouldResumeAfterLTC = false
+        pendingLTCResumeTask?.cancel()
+        pendingLTCResumeTask = nil
         engine.stop()
         if state != .permissionDenied {
             state = .idle
@@ -715,7 +743,8 @@ public final class AmbientDecibelMonitor {
                 peakHoldSPLdB: current.estimatedSPLdB,
                 loudnessClass: current.loudnessClass,
                 windRumbleDetected: current.windRumbleDetected,
-                calibrationOffsetDB: current.calibrationOffsetDB
+                calibrationOffsetDB: current.calibrationOffsetDB,
+                isClipping: current.isClipping
             )
         } else {
             peakHoldSPLdB = nil
@@ -727,6 +756,8 @@ public final class AmbientDecibelMonitor {
     public func handleLTCPlaybackBegan() {
         guard state == .listening || state == .starting else { return }
         startAttemptToken &+= 1
+        pendingLTCResumeTask?.cancel()
+        pendingLTCResumeTask = nil
         shouldResumeAfterLTC = true
         engine.stop()
         state = .pausedForLTC
@@ -736,8 +767,16 @@ public final class AmbientDecibelMonitor {
     public func handleLTCPlaybackEnded() {
         guard state == .pausedForLTC, shouldResumeAfterLTC else { return }
         shouldResumeAfterLTC = false
-        Task { @MainActor [weak self] in
-            await self?.start()
+        let resumeToken = startAttemptToken
+        pendingLTCResumeTask?.cancel()
+        pendingLTCResumeTask = Task { @MainActor [weak self] in
+            guard let self,
+                  !Task.isCancelled,
+                  self.startAttemptToken == resumeToken,
+                  self.state == .pausedForLTC
+            else { return }
+            self.pendingLTCResumeTask = nil
+            await self.start()
         }
     }
 
@@ -788,7 +827,8 @@ public final class AmbientDecibelMonitor {
             peakHoldSPLdB: nextPeak,
             loudnessClass: nextClass,
             windRumbleDetected: windRumbleActive,
-            calibrationOffsetDB: calibrationOffsetDB
+            calibrationOffsetDB: calibrationOffsetDB,
+            isClipping: lastFrameWasClipping
         )
     }
 
