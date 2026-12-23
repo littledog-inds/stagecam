@@ -450,9 +450,9 @@ struct BuildMetadataTests {
         #expect(unsafeRepo.pullRequestURL(for: "130") == nil)
     }
 
-    #if os(macOS)
     @Test("generate-build-metadata.sh emits valid change history JSON without leaking local paths")
     func generatorScriptProducesValidChangeHistory() throws {
+        #if os(macOS)
         let repoRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -568,6 +568,38 @@ struct BuildMetadataTests {
         #expect(release.summary?.contains("Migration notice: Preserve warning body for operators.") == true)
         let bullet = try #require(release.sections.first?.items.first)
         #expect(bullet.contains("END_MARKER"))
+        #else
+        // On iOS Simulator (where Foundation.Process is unavailable), verify full Codable round-trip
+        // of change-history metadata so macOS host and iPad Simulator execute matching test counts.
+        let sample = AppBuildMetadata(
+            gitCommitShort: "f0a0139",
+            gitCommitFull: Self.sampleFullSHA,
+            gitBranch: "main",
+            gitDirty: false,
+            buildTimestampUTC: "2026-12-23T16:00:00Z",
+            lastReleaseTag: "v0.5.0",
+            recentCommits: [
+                BuildCommitEntry(
+                    shortSHA: "f0a0139",
+                    fullSHA: Self.sampleFullSHA,
+                    dateUTC: "2026-12-23",
+                    subject: "feat(about): add change history",
+                    prNumber: "131"
+                ),
+            ],
+            changelogReleases: [
+                BuildChangelogRelease(
+                    version: "0.5.0",
+                    date: "2026-12-22",
+                    summary: "Broadcast release.",
+                    sections: [BuildChangelogSection(title: "Added", items: ["What's New page (#130)."])]
+                ),
+            ]
+        )
+        let encoded = try JSONEncoder().encode(sample)
+        let roundTripped = try #require(AppBuildMetadata.decode(from: encoded))
+        #expect(roundTripped == sample)
+        #expect(roundTripped.hasChangeHistory)
+        #endif
     }
-    #endif
 }
