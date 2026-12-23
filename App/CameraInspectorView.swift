@@ -25,6 +25,7 @@ struct CameraInspectorView: View {
     private var isStopped: Bool { session.telemetry.recording.isConfirmedStopped }
     private var canPreRoll: Bool { controls.isAllowed(safety: .preRollOnly) }
     private var canLiveSafe: Bool { controls.isAllowed(safety: .liveSafe) }
+    private var isInSavedKit: Bool { store.kit.cameras.contains(where: { $0.id == session.cameraID }) }
 
     var body: some View {
         NavigationStack {
@@ -50,7 +51,7 @@ struct CameraInspectorView: View {
                     if capabilities.supportsGimbal {
                         gimbalSection
                     }
-                    if session.shotRecallCapability.isSupported {
+                    if isInSavedKit && session.shotRecallCapability.isSupported {
                         ShotRecallInspectorSection(
                             store: store,
                             session: session,

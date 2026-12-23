@@ -622,6 +622,7 @@ public final class MediaOffloadCoordinator {
 
     @ObservationIgnored private let transport: any MediaOffloadTransport
     @ObservationIgnored private let sessionsProvider: @MainActor () -> [DJIStationSession]
+    @ObservationIgnored private let recordingSafetySnapshotsProvider: (@MainActor () -> [DirectSoftAPCameraSnapshot])?
     @ObservationIgnored private let takesProvider: @MainActor () -> [ShowTakeSidecar]
     @ObservationIgnored private let availableStorageProvider: @Sendable () -> UInt64?
     @ObservationIgnored private let metadataInjector: MediaMetadataInjector
@@ -669,6 +670,7 @@ public final class MediaOffloadCoordinator {
     public init(
         transport: any MediaOffloadTransport = DJIMediaOffloadTransport(),
         sessionsProvider: @escaping @MainActor () -> [DJIStationSession],
+        recordingSafetySnapshotsProvider: (@MainActor () -> [DirectSoftAPCameraSnapshot])? = nil,
         takesProvider: @escaping @MainActor () -> [ShowTakeSidecar] = { [] },
         availableStorageProvider: (@Sendable () -> UInt64?)? = nil,
         metadataInjector: MediaMetadataInjector? = nil,
@@ -676,6 +678,7 @@ public final class MediaOffloadCoordinator {
     ) {
         self.transport = transport
         self.sessionsProvider = sessionsProvider
+        self.recordingSafetySnapshotsProvider = recordingSafetySnapshotsProvider
         self.takesProvider = takesProvider
         self.availableStorageProvider = availableStorageProvider ?? DeviceStoragePreflight.systemAvailableCapacityBytes
         self.metadataInjector = metadataInjector ?? defaultLosslessMediaMetadataInject
@@ -683,21 +686,31 @@ public final class MediaOffloadCoordinator {
         self.availableStorageBytes = self.availableStorageProvider()
     }
 
-    /// Evaluates hard recording safety across ALL cameras.
+    /// Evaluates hard recording safety across ALL cameras (saved DJI, iPhone Camera Nodes, and
+    /// any active Direct SoftAP camera when `recordingSafetySnapshotsProvider` is supplied).
     /// Blocks browsing and downloads whenever ANY camera is confirmed recording OR any connected
     /// camera has `.unknown` recording state. Offline/disconnected cameras do not block idle cameras.
     public func recordingBlockReason() -> MediaOffloadBlockReason? {
         if recordingDrainDepth > 0 {
             return .recordingInProgress(cameraNames: ["Recording starting"])
         }
-        let sessions = sessionsProvider()
         var recordingNames: [String] = []
         var unknownNames: [String] = []
-        for session in sessions {
-            if session.telemetry.recording.isConfirmedRecording {
-                recordingNames.append(session.camera.nickname)
-            } else if session.linkStatus.isConnected && session.telemetry.recording == .unknown {
-                unknownNames.append(session.camera.nickname)
+        if let recordingSafetySnapshotsProvider {
+            for snap in recordingSafetySnapshotsProvider() {
+                if snap.recording.isConfirmedRecording {
+                    recordingNames.append(snap.nickname)
+                } else if snap.isConnected && snap.recording == .unknown {
+                    unknownNames.append(snap.nickname)
+                }
+            }
+        } else {
+            for session in sessionsProvider() {
+                if session.telemetry.recording.isConfirmedRecording {
+                    recordingNames.append(session.camera.nickname)
+                } else if session.linkStatus.isConnected && session.telemetry.recording == .unknown {
+                    unknownNames.append(session.camera.nickname)
+                }
             }
         }
         if !recordingNames.isEmpty {
@@ -869,6 +882,9 @@ public final class MediaOffloadCoordinator {
                 browsingOperationID = nil
             }
             if browsingTaskOwnerID == opID {
+                if browsingCameraID == cameraID {
+                    browsingCameraID = nil
+                }
                 browsingTask = nil
                 browsingTaskOwnerID = nil
             }
@@ -1397,9 +1413,10 @@ public final class MediaOffloadCoordinator {
     /// bandwidth for control and live preview.
     public func cancelActiveTransfersForRecording() {
         let hadWork = (browsingTask != nil) || !activeDownloadTasks.isEmpty
+        // Invalidate stale browse publication while keeping `browsingCameraID` owned by
+        // `browsingTaskOwnerID` until `browseClips` drains so `cancelAndDrain(for:)` still awaits it.
         browsingOperationID = nil
         browsingTask?.cancel()
-        browsingCameraID = nil
 
         for (key, task) in activeDownloadTasks {
             cancelReasons[key] = .recordingStarted
@@ -1440,6 +1457,67 @@ public final class MediaOffloadCoordinator {
                 _ = await downloadTask.value
             }
         }
+    }
+
+    /// Cancels any in-flight browse or active downloads belonging to `cameraID` (for example when
+    /// disconnecting an ephemeral Direct Camera Wi-Fi session) without deleting already-completed
+    /// local copies waiting for Photos / Files / SSD export.
+    public func cancelActiveTransfers(for cameraID: UUID) {
+        if browsingCameraID == cameraID {
+            browsingOperationID = nil
+            browsingTask?.cancel()
+        }
+        for (key, task) in activeDownloadTasks {
+            guard transfers[key]?.clip.cameraID == cameraID else { continue }
+            cancelReasons[key] = .userCancel
+            resumeStateByKey.removeValue(forKey: key)
+            task.cancel()
+        }
+    }
+
+    /// Cancels and awaits any in-flight browse cleanup (such as sending `0x02/0x0C` exit-playback)
+    /// and active downloads for `cameraID` BEFORE closing its datalink.
+    public func cancelAndDrain(for cameraID: UUID) async {
+        while true {
+            let browseToDrain = (browsingCameraID == cameraID) ? browsingTask : nil
+            let downloadsToDrain = activeDownloadTasks.compactMap { key, task in
+                transfers[key]?.clip.cameraID == cameraID ? task : nil
+            }
+            cancelActiveTransfers(for: cameraID)
+            if browseToDrain == nil && downloadsToDrain.isEmpty {
+                break
+            }
+            if let browseToDrain {
+                _ = try? await browseToDrain.value
+            }
+            for downloadTask in downloadsToDrain {
+                _ = await downloadTask.value
+            }
+        }
+    }
+
+    /// Prunes transient clip manifests and non-completed transfer entries for a disconnected
+    /// ephemeral camera session while preserving completed local downloads for Photos/Files/SSD export.
+    public func cleanupDisconnectedSession(for cameraID: UUID) {
+        clipsByCameraID.removeValue(forKey: cameraID)
+        for (key, record) in transfers where record.clip.cameraID == cameraID {
+            guard record.status.completedFileURL == nil, !record.status.isInFlight else { continue }
+            transfers.removeValue(forKey: key)
+            resumeStateByKey.removeValue(forKey: key)
+        }
+    }
+
+    /// Completed local downloads whose source camera session is no longer in `activeCameraIDs`
+    /// (for example after disconnecting an ephemeral Direct Camera Wi-Fi session), kept exportable.
+    public func completedTransfersNotIn(cameraIDs activeCameraIDs: Set<UUID>) -> [MediaOffloadTransferRecord] {
+        transfers.values
+            .filter { $0.status.completedFileURL != nil && !activeCameraIDs.contains($0.clip.cameraID) }
+            .sorted { lhs, rhs in
+                if lhs.clip.fileName != rhs.clip.fileName {
+                    return lhs.clip.fileName.localizedStandardCompare(rhs.clip.fileName) == .orderedDescending
+                }
+                return lhs.id < rhs.id
+            }
     }
 
     /// Deletes all completed temporary staging files owned by StageCam and frees local iPad storage.

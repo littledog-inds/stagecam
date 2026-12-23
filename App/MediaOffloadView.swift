@@ -11,23 +11,28 @@ import UIKit
 /// (iCloud Photos), Files / iCloud Drive, or an external USB-C SSD.
 struct MediaOffloadView: View {
     let store: StageControllerStore
+    var initialCameraID: UUID? = nil
     @Environment(\.dismiss) private var dismiss
 
     @State private var selectedCameraID: UUID?
+    @State private var showingDirectSoftAPSheet = false
     @State private var exportingFileURL: URL?
     @State private var photosFeedback: String?
     @State private var photosFeedbackIsError = false
     @State private var isSavingToPhotos = false
 
     private var offload: MediaOffloadCoordinator { store.mediaOffload }
+    private var availableSessions: [DJIStationSession] { store.mediaOffloadSessions }
 
     private var selectedSession: DJIStationSession? {
         if let selectedCameraID,
-           let match = store.orderedSessions.first(where: { $0.cameraID == selectedCameraID })
+           let match = availableSessions.first(where: { $0.cameraID == selectedCameraID })
         {
             return match
         }
-        return store.orderedSessions.first(where: { $0.linkStatus.isConnected }) ?? store.orderedSessions.first
+        return store.activeDirectDJISession
+            ?? availableSessions.first(where: { $0.linkStatus.isConnected })
+            ?? availableSessions.first
     }
 
     private var currentClips: [CameraMediaClip] {
@@ -43,6 +48,11 @@ struct MediaOffloadView: View {
     private var hasCompletedForSelectedCamera: Bool {
         guard let id = selectedSession?.cameraID else { return false }
         return offload.transfers.values.contains { $0.clip.cameraID == id && $0.status.completedFileURL != nil }
+    }
+
+    private var orphanedCompletedTransfers: [MediaOffloadTransferRecord] {
+        let activeIDs = Set(availableSessions.map(\.cameraID))
+        return offload.completedTransfersNotIn(cameraIDs: activeIDs)
     }
 
     private var blockReason: MediaOffloadBlockReason? {
@@ -77,6 +87,8 @@ struct MediaOffloadView: View {
                 Color.black.ignoresSafeArea()
                 VStack(spacing: 10) {
                     headerControls
+
+                    directSoftAPBanner
 
                     if let block = blockReason {
                         banner(
@@ -118,12 +130,19 @@ struct MediaOffloadView: View {
             .navigationTitle("Wireless Clip Offload")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItemGroup(placement: .topBarLeading) {
                     Button("Clear Cache") {
                         offload.clearDownloadedCache()
                         photosFeedback = nil
                     }
                     .disabled(offload.hasActiveTransfers)
+
+                    Button {
+                        showingDirectSoftAPSheet = true
+                    } label: {
+                        Label("Direct Wi-Fi", systemImage: "antenna.radiowaves.left.and.right")
+                    }
+                    .accessibilityLabel("Open Direct Camera Wi-Fi SoftAP setup")
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
@@ -131,16 +150,29 @@ struct MediaOffloadView: View {
             }
             .onAppear {
                 if selectedCameraID == nil {
-                    selectedCameraID = selectedSession?.cameraID
+                    selectedCameraID = initialCameraID ?? selectedSession?.cameraID
                 }
                 offload.refreshAvailableStorage()
             }
-            .onChange(of: store.orderedSessions.map(\.cameraID)) { _, ids in
-                if let current = selectedCameraID, !ids.contains(current) {
+            .onChange(of: availableSessions.map(\.cameraID)) { _, ids in
+                if let directID = store.activeDirectDJISession?.cameraID, ids.contains(directID) {
+                    selectedCameraID = directID
+                } else if let current = selectedCameraID, !ids.contains(current) {
                     selectedCameraID = ids.first
                 } else if selectedCameraID == nil {
                     selectedCameraID = ids.first
                 }
+            }
+            .sheet(isPresented: $showingDirectSoftAPSheet) {
+                DirectSoftAPSheet(
+                    store: store,
+                    onOpenMediaOffload: {
+                        showingDirectSoftAPSheet = false
+                        if let directID = store.activeDirectDJISession?.cameraID {
+                            selectedCameraID = directID
+                        }
+                    }
+                )
             }
             #if canImport(UIKit)
             .sheet(
@@ -170,13 +202,14 @@ struct MediaOffloadView: View {
     private var headerControls: some View {
         VStack(spacing: 10) {
             HStack(spacing: 10) {
-                if !store.orderedSessions.isEmpty {
+                if !availableSessions.isEmpty {
                     Menu {
-                        ForEach(store.orderedSessions, id: \.cameraID) { session in
+                        ForEach(availableSessions, id: \.cameraID) { session in
                             Button {
                                 selectedCameraID = session.cameraID
                             } label: {
-                                let status = session.linkStatus.isConnected ? "Online" : "Offline"
+                                let isDirect = (session.cameraID == store.activeDirectDJISession?.cameraID)
+                                let status = session.linkStatus.isConnected ? (isDirect ? "Direct Wi-Fi" : "Online") : "Offline"
                                 Text("\(session.camera.nickname) (\(status))")
                             }
                         }
@@ -291,20 +324,56 @@ struct MediaOffloadView: View {
     }
 
     @ViewBuilder
+    private var directSoftAPBanner: some View {
+        if let direct = store.directSoftAP.activeSession {
+            HStack(spacing: 8) {
+                Image(systemName: "antenna.radiowaves.left.and.right")
+                    .foregroundStyle(.green)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Direct Wi-Fi: \(direct.cameraName) (\(direct.gatewayHost))")
+                        .font(.caption.weight(.semibold))
+                    Text(direct.joinPath.displayLabel)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 4)
+                Button("Disconnect", role: .destructive) {
+                    Task { await store.directSoftAP.disconnectDirectSoftAP() }
+                }
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(store.directSoftAP.state.isBusy)
+            }
+            .padding(10)
+            .background(Color.green.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .strokeBorder(Color.green.opacity(0.35), lineWidth: 1)
+            )
+        }
+    }
+
+    @ViewBuilder
     private var clipListContent: some View {
-        if store.orderedSessions.isEmpty {
+        if availableSessions.isEmpty && orphanedCompletedTransfers.isEmpty {
             emptyPlaceholder(
                 icon: "video.slash",
                 title: "No cameras configured",
-                detail: "Add and connect a DJI camera on your show Wi-Fi before offloading clips."
+                detail: "Add a camera on your show Wi-Fi or tap Direct Wi-Fi above to connect directly to a camera SoftAP."
             )
-        } else if let session = selectedSession, !session.linkStatus.isConnected, currentClips.isEmpty {
+        } else if availableSessions.isEmpty {
+            ScrollView {
+                orphanedCompletedSection
+                    .padding(.bottom, 12)
+            }
+        } else if let session = selectedSession, !session.linkStatus.isConnected, currentClips.isEmpty, orphanedCompletedTransfers.isEmpty {
             emptyPlaceholder(
                 icon: "wifi.slash",
                 title: "\(session.camera.nickname) is offline",
                 detail: "Connect \(session.camera.nickname) on show Wi-Fi to browse and pull recorded takes."
             )
-        } else if currentClips.isEmpty {
+        } else if currentClips.isEmpty && orphanedCompletedTransfers.isEmpty {
             emptyPlaceholder(
                 icon: "film.stack",
                 title: offload.browsingCameraID != nil ? "Loading camera clips…" : "No clips loaded",
@@ -321,6 +390,9 @@ struct MediaOffloadView: View {
                 }
                 ScrollView {
                     LazyVStack(spacing: 8) {
+                        if !orphanedCompletedTransfers.isEmpty {
+                            orphanedCompletedSection
+                        }
                         ForEach(currentClips) { clip in
                             clipRow(clip, cameraOnline: selectedSession?.linkStatus.isConnected == true)
                         }
@@ -328,6 +400,95 @@ struct MediaOffloadView: View {
                     .padding(.bottom, 12)
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private var orphanedCompletedSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+                Text("Downloaded Clips Ready to Export")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+            ForEach(orphanedCompletedTransfers) { record in
+                orphanedCompletedRow(record)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func orphanedCompletedRow(_ record: MediaOffloadTransferRecord) -> some View {
+        if case .completed(let localURL, let tagged) = record.status {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Text(record.clip.fileName)
+                        .font(.subheadline.weight(.semibold).monospaced())
+                        .lineLimit(1)
+                    Text(record.clip.cameraNickname)
+                        .font(.system(size: 10, weight: .semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.white.opacity(0.10), in: Capsule())
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    Button {
+                        offload.cancelTransfer(for: record.clip, quality: record.quality)
+                    } label: {
+                        Image(systemName: "trash")
+                            .frame(minWidth: 36, minHeight: 36)
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityLabel("Remove temporary downloaded copy of \(record.clip.fileName)")
+                }
+
+                HStack(spacing: 8) {
+                    Label(
+                        tagged ? "Ready (tagged)" : "Ready on iPad",
+                        systemImage: "checkmark.circle.fill"
+                    )
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.green)
+
+                    Spacer()
+
+                    Button {
+                        Task { await saveToPhotos(url: localURL, isVideo: record.clip.isVideo, fileName: record.clip.fileName) }
+                    } label: {
+                        Label("Photos", systemImage: "photo.on.rectangle.angled")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.blue)
+                    .controlSize(.small)
+                    .disabled(isSavingToPhotos)
+
+                    Button {
+                        exportingFileURL = localURL
+                    } label: {
+                        Label("Files / SSD", systemImage: "externaldrive.badge.plus")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    ShareLink(item: localURL) {
+                        Label("Share", systemImage: "square.and.arrow.up")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+            .padding(12)
+            .background(Color(white: 0.09), in: RoundedRectangle(cornerRadius: 12))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12)
+                    .strokeBorder(Color.green.opacity(0.30), lineWidth: 1)
+            )
         }
     }
 
