@@ -1431,9 +1431,11 @@ struct BackgroundOffloadStorageTests {
         )
         // Corrupt index must NOT have deleted KEEP_ME.mp4!
         #expect(FileManager.default.fileExists(atPath: preservedClipFile.path))
-        // Subsequent download must refuse to overwrite the unrecovered index rather than wiping prior clips.
+        // Subsequent download must fail fast BEFORE calling transport and preserve existing files!
+        let requestsBeforeCorrupt = mediaTransport.snapshotRequests().count
         let blockedDownload = await corruptCoord.downloadClip(emptyTagClip, quality: .proxyLRF)
         #expect(blockedDownload == nil)
+        #expect(mediaTransport.snapshotRequests().count == requestsBeforeCorrupt)
         #expect(FileManager.default.fileExists(atPath: preservedClipFile.path))
 
         // 12. Damaged index entry pointing at `Ready` directory MUST NOT recursively delete Ready/ or valid clips!
@@ -1476,5 +1478,26 @@ struct BackgroundOffloadStorageTests {
         )
         #expect(FileManager.default.fileExists(atPath: validFile.path))
         #expect(safeRecovery.transferRecord(for: emptyTagClip, quality: .proxyLRF)?.status.completedFileURL != nil)
+
+        // 13. If an operator confirms Take A and Take A's sidecar is later deleted, matchingTake MUST NOT
+        // silently switch to Take B's GPS coordinates without fresh operator confirmation!
+        final class MutableTakesBox: @unchecked Sendable {
+            var takes: [ShowTakeSidecar]
+            init(_ takes: [ShowTakeSidecar]) { self.takes = takes }
+        }
+        let takesBox = MutableTakesBox([takeA, takeB])
+        let confirmGuardCoord = MediaOffloadCoordinator(
+            transport: mediaTransport,
+            sessionsProvider: { [session] },
+            takesProvider: { takesBox.takes },
+            availableStorageProvider: { 32_000_000_000 },
+            stagingDirectory: stagingDir,
+            logStore: nil
+        )
+        confirmGuardCoord.confirmTakeMatch(takeA.id, for: clip)
+        #expect(confirmGuardCoord.matchingTake(for: clip)?.take.id == takeA.id)
+        // Delete Take A so Take B becomes the sole remaining candidate -> must return nil until reconfirmed!
+        takesBox.takes = [takeB]
+        #expect(confirmGuardCoord.matchingTake(for: clip) == nil)
     }
 }

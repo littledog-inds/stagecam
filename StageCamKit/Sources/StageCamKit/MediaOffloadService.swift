@@ -1087,18 +1087,20 @@ public final class MediaOffloadCoordinator {
     }
 
     public func matchingTake(for clip: CameraMediaClip) -> (take: ShowTakeSidecar, camera: TakeCameraRecord?)? {
-        switch sidecarMatchResolution(for: clip) {
-        case .none:
+        let resolution = sidecarMatchResolution(for: clip)
+        if let confirmedID = confirmedTakeIDByClipID[clip.id] {
+            // Honor explicit operator selection: if that confirmed take disappeared or no longer
+            // matches, return nil rather than silently switching to another take's GPS coordinates.
+            if let confirmed = resolution.candidates.first(where: { $0.take.id == confirmedID }) {
+                return (confirmed.take, confirmed.camera)
+            }
+            return nil
+        }
+        switch resolution {
+        case .none, .ambiguous:
             return nil
         case .unambiguous(let candidate):
             return (candidate.take, candidate.camera)
-        case .ambiguous(let candidates):
-            guard let confirmedID = confirmedTakeIDByClipID[clip.id],
-                  let confirmed = candidates.first(where: { $0.take.id == confirmedID })
-            else {
-                return nil
-            }
-            return (confirmed.take, confirmed.camera)
         }
     }
 
@@ -1303,6 +1305,23 @@ public final class MediaOffloadCoordinator {
             )
             logStore?.append("offload", "download blocked: \(block.message)")
             return nil
+        }
+
+        // Check staging index health BEFORE downloading bytes over Wi-Fi so a corrupt/unreadable
+        // index fails fast without wasting bandwidth or disk space.
+        if indexLoadFailed {
+            loadAndReconcilePersistedIndex()
+            if indexLoadFailed {
+                let err = MediaOffloadError.transferFailed(
+                    "Existing offload staging index could not be recovered; refusing to overwrite staged clips."
+                )
+                lastError = err.localizedDescription
+                transfers[key] = MediaOffloadTransferRecord(
+                    id: key, clip: clip, quality: resolvedQuality, status: .failed(err.localizedDescription)
+                )
+                logStore?.append("offload", "download blocked before transfer: \(err.localizedDescription)")
+                return nil
+            }
         }
 
         if resolvedQuality == .proxyLRF && !clip.hasProxy {
@@ -2347,13 +2366,26 @@ public final class MediaOffloadCoordinator {
             )
             return
         }
+        guard index.schemaVersion >= 1,
+              index.schemaVersion <= PersistedOffloadStagingIndex.currentSchemaVersion
+        else {
+            indexLoadFailed = true
+            logStore?.append(
+                "offload",
+                "unsupported offload staging index schemaVersion=\(index.schemaVersion); preserving existing staging directory",
+                severity: .warning
+            )
+            return
+        }
         indexLoadFailed = false
 
         var needsRewrite = false
+        var sawUnreadableOrDamagedEntry = false
         var truncatedNames: [String] = []
         var referencedReadyItems: Set<String> = []
         for entry in index.entries {
             guard let url = resolvedStagedURL(for: entry.relativePath) else {
+                sawUnreadableOrDamagedEntry = true
                 needsRewrite = true
                 continue
             }
@@ -2373,6 +2405,7 @@ public final class MediaOffloadCoordinator {
                 } else {
                     // Transient access/permission/I/O error: preserve both the index entry and its
                     // folder on disk instead of deleting or pruning them!
+                    sawUnreadableOrDamagedEntry = true
                     referencedReadyItems.insert(parentCanonical)
                     referencedReadyItems.insert(fileCanonical)
                     persistedEntriesByKey[entry.transferID] = entry
@@ -2386,6 +2419,7 @@ public final class MediaOffloadCoordinator {
             }
 
             guard let fileType = attrs[.type] as? FileAttributeType else {
+                sawUnreadableOrDamagedEntry = true
                 referencedReadyItems.insert(parentCanonical)
                 referencedReadyItems.insert(fileCanonical)
                 persistedEntriesByKey[entry.transferID] = entry
@@ -2393,11 +2427,13 @@ public final class MediaOffloadCoordinator {
             }
             guard fileType == .typeRegular else {
                 // Non-regular item (e.g. unexpected directory): prune index entry only; never recursively delete it.
+                sawUnreadableOrDamagedEntry = true
                 referencedReadyItems.insert(parentCanonical)
                 needsRewrite = true
                 continue
             }
             guard let fileSize = (attrs[.size] as? NSNumber)?.uint64Value else {
+                sawUnreadableOrDamagedEntry = true
                 referencedReadyItems.insert(parentCanonical)
                 referencedReadyItems.insert(fileCanonical)
                 persistedEntriesByKey[entry.transferID] = entry
@@ -2451,8 +2487,10 @@ public final class MediaOffloadCoordinator {
         }
 
         // Remove any abandoned folders/files under `Ready/` that are no longer referenced by the
-        // decoded index (for example after a crash between tagged index commit and raw cleanup).
-        if fm.fileExists(atPath: readyClipsDirectoryURL.path),
+        // decoded index — ONLY when every entry in the index was cleanly interpreted so a damaged
+        // entry can never cause orphan cleanup to delete a valid recording.
+        if !sawUnreadableOrDamagedEntry,
+           fm.fileExists(atPath: readyClipsDirectoryURL.path),
            let children = try? fm.contentsOfDirectory(
                at: readyClipsDirectoryURL,
                includingPropertiesForKeys: nil,

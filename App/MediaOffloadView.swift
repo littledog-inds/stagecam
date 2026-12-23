@@ -40,6 +40,11 @@ struct MediaOffloadView: View {
             ?? availableSessions.first
     }
 
+    private var listedClipIDsForSelectedCamera: Set<String> {
+        guard let id = selectedSession?.cameraID else { return [] }
+        return Set((offload.clipsByCameraID[id] ?? []).map(\.id))
+    }
+
     private var currentClips: [CameraMediaClip] {
         guard let id = selectedSession?.cameraID else { return [] }
         let listed = offload.clipsByCameraID[id] ?? []
@@ -454,8 +459,13 @@ struct MediaOffloadView: View {
                         if !orphanedCompletedTransfers.isEmpty {
                             orphanedCompletedSection
                         }
+                        let listedIDs = listedClipIDsForSelectedCamera
                         ForEach(currentClips) { clip in
-                            clipRow(clip, cameraOnline: selectedSession?.linkStatus.isConnected == true)
+                            clipRow(
+                                clip,
+                                cameraOnline: selectedSession?.linkStatus.isConnected == true,
+                                inCurrentManifest: listedIDs.contains(clip.id)
+                            )
                         }
                     }
                     .padding(.bottom, 12)
@@ -523,7 +533,7 @@ struct MediaOffloadView: View {
         }
     }
 
-    private func clipRow(_ clip: CameraMediaClip, cameraOnline: Bool) -> some View {
+    private func clipRow(_ clip: CameraMediaClip, cameraOnline: Bool, inCurrentManifest: Bool) -> some View {
         let quality = offload.selectedQuality
         let record = offload.transferRecord(for: clip, quality: quality)
         let status = record?.status ?? .idle
@@ -532,6 +542,7 @@ struct MediaOffloadView: View {
         // Use side-effect-free cached storage snapshot during SwiftUI body evaluation.
         let preflight = offload.cachedPreflightStorage(for: clip, quality: quality)
         let proxyMissing = (quality == .proxyLRF && !clip.hasProxy)
+        let canPullFromCamera = cameraOnline && inCurrentManifest && blockReason == nil && !proxyMissing && preflight.severity != .blocked
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 8) {
@@ -574,10 +585,12 @@ struct MediaOffloadView: View {
 
                     sidecarMatchBadge(
                         clip: clip,
+                        quality: quality,
                         status: status,
                         completedMetadata: offload.completedMetadata(for: clip, quality: quality),
                         resolution: matchResolution,
-                        resolvedMatch: matched
+                        resolvedMatch: matched,
+                        canRePullTagged: canPullFromCamera
                     )
                 }
 
@@ -588,9 +601,16 @@ struct MediaOffloadView: View {
                     quality: quality,
                     status: status,
                     cameraOnline: cameraOnline,
+                    inCurrentManifest: inCurrentManifest,
                     proxyMissing: proxyMissing,
                     storageBlocked: preflight.severity == .blocked
                 )
+            }
+
+            if !inCurrentManifest && status.completedFileURL == nil && !status.isInFlight {
+                Text("Saved copy is for another quality. Tap Browse to verify this clip is still on the camera before pulling \(quality.label).")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
 
             if preflight.severity != .ok, !status.isInFlight, status.completedFileURL == nil,
@@ -709,6 +729,7 @@ struct MediaOffloadView: View {
         quality: OffloadQuality,
         status: MediaOffloadTransferStatus,
         cameraOnline: Bool,
+        inCurrentManifest: Bool,
         proxyMissing: Bool,
         storageBlocked: Bool
     ) -> some View {
@@ -733,7 +754,7 @@ struct MediaOffloadView: View {
             }
             .buttonStyle(.borderedProminent)
             .tint(ConsolePalette.steelInteractive)
-            .disabled(!cameraOnline || blockReason != nil || storageBlocked)
+            .disabled(!cameraOnline || !inCurrentManifest || blockReason != nil || storageBlocked)
 
         case .completed:
             Button {
@@ -757,8 +778,8 @@ struct MediaOffloadView: View {
                 .frame(minHeight: 44)
             }
             .buttonStyle(.borderedProminent)
-            .tint(proxyMissing ? .gray : ConsolePalette.steelInteractive)
-            .disabled(!cameraOnline || blockReason != nil || proxyMissing || storageBlocked)
+            .tint((proxyMissing || !inCurrentManifest) ? .gray : ConsolePalette.steelInteractive)
+            .disabled(!cameraOnline || !inCurrentManifest || blockReason != nil || proxyMissing || storageBlocked)
         }
     }
 
@@ -900,10 +921,12 @@ struct MediaOffloadView: View {
     @ViewBuilder
     private func sidecarMatchBadge(
         clip: CameraMediaClip,
+        quality: OffloadQuality,
         status: MediaOffloadTransferStatus,
         completedMetadata: CompletedClipMetadata?,
         resolution: TakeSidecarMatchResolution,
-        resolvedMatch: (take: ShowTakeSidecar, camera: TakeCameraRecord?)?
+        resolvedMatch: (take: ShowTakeSidecar, camera: TakeCameraRecord?)?,
+        canRePullTagged: Bool
     ) -> some View {
         if case .completed(_, let tagged) = status {
             if tagged {
@@ -916,12 +939,44 @@ struct MediaOffloadView: View {
                 .font(.caption2)
                 .foregroundStyle(.blue)
             } else {
-                Label(
-                    "Export file raw (no StageCam tags added)",
-                    systemImage: "doc.fill"
-                )
-                .font(.caption2)
-                .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 4) {
+                    Label(
+                        "Export file raw (no StageCam tags added)",
+                        systemImage: "doc.fill"
+                    )
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+
+                    if case .ambiguous(let candidates) = resolution {
+                        HStack(spacing: 6) {
+                            Menu(resolvedMatch == nil ? "Confirm Take" : "Take: \(resolvedMatch!.take.displayTitle)") {
+                                ForEach(candidates) { candidate in
+                                    Button {
+                                        offload.confirmTakeMatch(candidate.take.id, for: clip)
+                                    } label: {
+                                        Text(takeCandidateLabel(candidate))
+                                    }
+                                }
+                                if resolvedMatch != nil {
+                                    Divider()
+                                    Button("Clear Take Selection", role: .destructive) {
+                                        offload.clearConfirmedTakeMatch(for: clip)
+                                    }
+                                }
+                            }
+                            .font(.caption2.weight(.semibold))
+
+                            if resolvedMatch != nil, canRePullTagged {
+                                Button("Re-pull Tagged") {
+                                    Task { _ = await offload.downloadClip(clip, quality: quality) }
+                                }
+                                .font(.caption2.weight(.semibold))
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
+                        }
+                    }
+                }
             }
         } else if let resolvedMatch {
             HStack(spacing: 6) {
