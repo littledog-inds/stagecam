@@ -39,6 +39,7 @@ public enum CameraCatalogSupportStatus: String, Codable, CaseIterable, Hashable,
 public struct CameraCapabilityFlags: Codable, Equatable, Hashable, Sendable {
     public let multiLens: Bool
     public let opticalStops: [Double]
+    public let digitalZoomStops: [Double]
     public let gimbal: Bool
     public let livePreview: Bool
     public let hevc: Bool
@@ -49,6 +50,7 @@ public struct CameraCapabilityFlags: Codable, Equatable, Hashable, Sendable {
     public init(
         multiLens: Bool,
         opticalStops: [Double],
+        digitalZoomStops: [Double] = [],
         gimbal: Bool,
         livePreview: Bool,
         hevc: Bool,
@@ -58,6 +60,7 @@ public struct CameraCapabilityFlags: Codable, Equatable, Hashable, Sendable {
     ) {
         self.multiLens = multiLens
         self.opticalStops = opticalStops
+        self.digitalZoomStops = digitalZoomStops
         self.gimbal = gimbal
         self.livePreview = livePreview
         self.hevc = hevc
@@ -69,6 +72,7 @@ public struct CameraCapabilityFlags: Codable, Equatable, Hashable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case multiLens
         case opticalStops
+        case digitalZoomStops
         case gimbal
         case livePreview
         case hevc
@@ -81,6 +85,7 @@ public struct CameraCapabilityFlags: Codable, Equatable, Hashable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.multiLens = try c.decodeIfPresent(Bool.self, forKey: .multiLens) ?? false
         self.opticalStops = try c.decodeIfPresent([Double].self, forKey: .opticalStops) ?? []
+        self.digitalZoomStops = try c.decodeIfPresent([Double].self, forKey: .digitalZoomStops) ?? []
         self.gimbal = try c.decodeIfPresent(Bool.self, forKey: .gimbal) ?? false
         self.livePreview = try c.decodeIfPresent(Bool.self, forKey: .livePreview) ?? false
         self.hevc = try c.decodeIfPresent(Bool.self, forKey: .hevc) ?? false
@@ -91,12 +96,12 @@ public struct CameraCapabilityFlags: Codable, Equatable, Hashable, Sendable {
 
     /// Compact optical-stop labels, e.g. `["1x", "3x"]` or `["0.5x", "1x", "2x", "4x"]`.
     public var formattedOpticalStops: [String] {
-        opticalStops.map { stop in
-            if abs(stop.rounded() - stop) < 0.001 {
-                return "\(Int(stop.rounded()))x"
-            }
-            return String(format: "%.1fx", stop)
-        }
+        opticalStops.map(OpticalLens.formatZoomLabel)
+    }
+
+    /// Compact digital-zoom stop labels, e.g. `["6x", "12x", "18x"]` or `["2x", "4x"]`.
+    public var formattedDigitalZoomStops: [String] {
+        digitalZoomStops.map(OpticalLens.formatZoomLabel)
     }
 
     /// Human-readable capability badges for Gear Inventory and Catalog views.
@@ -107,6 +112,9 @@ public struct CameraCapabilityFlags: Codable, Equatable, Hashable, Sendable {
             badges.append(stops.isEmpty ? "Multi-Lens" : "Multi-Lens (\(stops))")
         } else if opticalStops.count > 1 {
             badges.append("Zoom (\(formattedOpticalStops.joined(separator: "/")))")
+        }
+        if !digitalZoomStops.isEmpty {
+            badges.append("Digital (\(formattedDigitalZoomStops.joined(separator: "/")))")
         }
         if gimbal { badges.append("Gimbal") }
         if livePreview { badges.append("Live Preview") }
@@ -393,6 +401,7 @@ public struct CameraCatalog: Equatable, Sendable {
                 capabilities: CameraCapabilityFlags(
                     multiLens: true,
                     opticalStops: [1.0, 3.0],
+                    digitalZoomStops: [6.0, 12.0, 18.0],
                     gimbal: true,
                     livePreview: true,
                     hevc: true,
@@ -401,6 +410,30 @@ public struct CameraCatalog: Equatable, Sendable {
                     builtInTracking: true
                 ),
                 notes: "Primary reference gimbal camera over 5 GHz station Wi-Fi via OpenCine."
+            ),
+            CameraCatalogEntry(
+                id: "dji-osmo-pocket-4",
+                vendor: "DJI",
+                modelName: "Osmo Pocket 4",
+                aliases: ["Pocket 4", "OsmoPocket4"],
+                family: .djiStation,
+                bleModelId: 0x0021,
+                controlTransport: .wifiStation,
+                supportStatus: .supported,
+                minimumTestedFirmware: nil,
+                latestKnownFirmware: nil,
+                capabilities: CameraCapabilityFlags(
+                    multiLens: false,
+                    opticalStops: [1.0],
+                    digitalZoomStops: [2.0, 4.0],
+                    gimbal: true,
+                    livePreview: true,
+                    hevc: true,
+                    bleStationCommissioning: true,
+                    timecodeRead: true,
+                    builtInTracking: true
+                ),
+                notes: "Single-lens 3-axis gimbal camera over 5 GHz station Wi-Fi via OpenCine with 1x optical and 2x/4x digital zoom."
             ),
             CameraCatalogEntry(
                 id: "dji-osmo-pocket-3",
@@ -415,7 +448,8 @@ public struct CameraCatalog: Equatable, Sendable {
                 latestKnownFirmware: "01.06.10.04",
                 capabilities: CameraCapabilityFlags(
                     multiLens: false,
-                    opticalStops: [1.0, 2.0],
+                    opticalStops: [1.0],
+                    digitalZoomStops: [2.0, 4.0],
                     gimbal: true,
                     livePreview: true,
                     hevc: true,

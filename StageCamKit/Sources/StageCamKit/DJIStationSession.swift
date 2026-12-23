@@ -215,6 +215,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     public private(set) var lastAcceptedZoomRequest: AcceptedZoomRequest?
     public private(set) var opticalCaptureContext: OpticalCaptureContext = OpticalCaptureContext()
     public private(set) var pendingOpticalLensID: String?
+    /// Identifier of an optical or digital zoom stop currently awaiting camera ACK, if any.
+    public private(set) var pendingZoomStopID: String?
     /// Separate serialization flag for live zoom (`0x02/0xB8`) so concurrent zoom taps across
     /// pill/overflow/Woodstock controls never race while never blocking recording commands.
     public private(set) var isZoomCommandInFlight = false
@@ -276,6 +278,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     @ObservationIgnored private let sleep: @Sendable (Duration) async throws -> Void
     @ObservationIgnored private let logStore: SessionLogStore?
     @ObservationIgnored private let opticalLensProfileOverride: OpticalLensProfile?
+    /// Optional closure reading Gear Inventory's `lastSeenFirmware` for this camera so live
+    /// zoom controls, Shot Recall, and Gear Inventory share one consistent firmware priority.
+    @ObservationIgnored public var lastSeenInventoryFirmwareProvider: (@MainActor () -> String?)?
     @ObservationIgnored private let stealthWireProfileOverride: DJIStealthWireProfile?
 
     @ObservationIgnored private var datalink: (any DJIDatalinkHandle)?
@@ -306,6 +311,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     @ObservationIgnored private var lastCommandRTTMs: Int?
     @ObservationIgnored private var batteryDrainEstimator = BatteryDrainEstimator()
     @ObservationIgnored private var audioMeterDecoder = DJIAudioMeterDecoder.StreamDecoder()
+    @ObservationIgnored private var audioPocketV2Scale: DJIAudioMeterDecoder.PocketV2Scale?
     @ObservationIgnored private var audioMeterBallistics = AudioMeterBallisticsFilter()
     @ObservationIgnored private var lastFallbackAudioMeters: AudioMeterLevels?
     @ObservationIgnored private var lastAudioLevelAt: MonotonicInstant?
@@ -939,6 +945,36 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         opticalLensProfileOverride ?? OpticalLensProfile.from(djiModel: resolvedModel)
     }
 
+    /// Unified, brand-neutral hardware capability profile layering catalog defaults, OpenCine DJI
+    /// driver capability profiles, and live runtime capture/firmware probes.
+    /// Does not observe high-frequency `timecode` or `audioLevels` so A12 tile rendering stays isolated.
+    public var featureProfile: CameraFeatureProfile {
+        _ = zoomStopsRevision
+        return CameraFeatureProfile.resolve(
+            camera: camera,
+            driver: .dji(
+                model: resolvedModel,
+                modelId: camera.modelId,
+                captureProfile: resolvedModel.captureProfile,
+                controlCapabilities: controlCapabilities,
+                stealthCapability: stealthCapability,
+                voiceControlCapability: voiceControlCapability,
+                shotRecallCapability: shotRecallCapability,
+                opticalLensProfileOverride: opticalLensProfileOverride
+            ),
+            probe: CameraFeatureRuntimeProbe(
+                telemetryFirmware: telemetry.firmware,
+                lastSeenInventoryFirmware: lastSeenInventoryFirmwareProvider?(),
+                captureContext: opticalCaptureContext,
+                recordingState: telemetry.recording,
+                linkStatus: linkStatus,
+                isInPlaybackMode: isInPlaybackMode || isPlaybackExitUncertain || isMediaBrowseHoldingCamera,
+                reportedZoomFactor: reportedZoomFactor,
+                lastAcceptedZoomRequest: lastAcceptedZoomRequest
+            )
+        )
+    }
+
     /// Model-aware usable mechanical gimbal pan range (`-62°…+218°` on Pocket 4 Pro;
     /// `-48°…+225°` on Pocket 3 / default).
     public var gimbalPanRange: ClosedRange<Double> {
@@ -1328,8 +1364,23 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             }
             let profile = opticalLensProfile
             let context = opticalCaptureContext
+            let featureZoom = featureProfile.lensAndZoom
             if let blockReason = profile.zoomWriteBlockReason(in: context) {
                 return .blocked(reason: blockReason)
+            }
+            func firmwareCeilingBlockReason(for factor: Double) -> String? {
+                if let matched = featureZoom.matchingStop(forZoomFactor: factor), !matched.isAvailable {
+                    return matched.unavailableReason ?? "\(matched.displayLabel) is unavailable on current firmware."
+                }
+                if let maxLegal = featureZoom.legalZoomFactors.max(), factor > maxLegal + 1e-6 {
+                    if let fwBlocked = featureZoom.stops.first(where: {
+                        !$0.isAvailable && $0.firmwareRequirement != nil && factor >= $0.zoomFactor - OpticalLensProfile.zoomMatchTolerance
+                    }), let reason = fwBlocked.unavailableReason {
+                        return reason
+                    }
+                    return "\(camera.nickname) caps zoom at \(OpticalLens.formatZoomLabel(maxLegal)) on current firmware."
+                }
+                return nil
             }
             if let requestedLensID = normalized.opticalLensID, cap.supportsOpticalLens {
                 guard let matchedLens = profile.lenses.first(where: { $0.id == requestedLensID }) else {
@@ -1347,6 +1398,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                     ) {
                         return .blocked(reason: reason)
                     }
+                    if let fwReason = firmwareCeilingBlockReason(for: targetFactor) {
+                        return .blocked(reason: fwReason)
+                    }
                     let effectiveLens = profile.activeLens(forZoomFactor: targetFactor) ?? matchedLens
                     return .setZoom(factor: targetFactor, lens: effectiveLens)
                 }
@@ -1357,6 +1411,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                 ) {
                     return .blocked(reason: reason)
                 }
+                if let fwReason = firmwareCeilingBlockReason(for: matchedLens.zoomFactor) {
+                    return .blocked(reason: fwReason)
+                }
                 return .setZoom(factor: matchedLens.zoomFactor, lens: matchedLens)
             }
             if let requestedZoom = normalized.zoomFactor, cap.supportsDigitalZoom {
@@ -1366,6 +1423,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                     cameraName: camera.nickname
                 ) {
                     return .blocked(reason: reason)
+                }
+                if let fwReason = firmwareCeilingBlockReason(for: requestedZoom) {
+                    return .blocked(reason: fwReason)
                 }
                 let effectiveLens = profile.isMultiLens ? profile.activeLens(forZoomFactor: requestedZoom) : nil
                 return .setZoom(factor: requestedZoom, lens: effectiveLens)
@@ -1504,10 +1564,13 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                 let myZoomToken = zoomCommandToken
                 isZoomCommandInFlight = true
                 pendingOpticalLensID = targetLens?.id
+                pendingZoomStopID = featureProfile.lensAndZoom.matchingStop(forZoomFactor: targetFactor)?.id
+                    ?? CameraZoomStopOption.digitalID(forZoomFactor: targetFactor)
                 defer {
                     if zoomCommandToken == myZoomToken {
                         isZoomCommandInFlight = false
                         pendingOpticalLensID = nil
+                        pendingZoomStopID = nil
                     }
                 }
 
@@ -1708,9 +1771,27 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         guard opticalLensProfile.zoomWriteBlockReason(in: opticalCaptureContext) == nil else {
             return []
         }
+        let resolvedFW = CameraFeatureProfile.resolveEffectiveFirmware(
+            liveTelemetryFirmware: telemetry.firmware,
+            lastSeenInventoryFirmware: lastSeenInventoryFirmwareProvider?(),
+            recordedFirmwareWhenTested: camera.firmwareWhenTested
+        ).version
+        let stopFWReqs: [Double: FeatureFirmwareRequirement] = resolvedModel.isPocket4Pro
+            ? [18.0: CameraFeatureProfile.pocket4Pro18xFirmwareRequirement]
+            : [:]
         let stops = opticalLensProfile
             .legalZoomStops(in: opticalCaptureContext)
-            .filter { $0 >= 1.0 }
+            .filter { factor in
+                guard factor >= 1.0 else { return false }
+                for (gatedFactor, req) in stopFWReqs
+                    where abs(gatedFactor - factor) <= OpticalLensProfile.zoomMatchTolerance
+                {
+                    if !req.evaluate(effectiveFirmware: resolvedFW).isAllowed {
+                        return false
+                    }
+                }
+                return true
+            }
         return stops.count > 1 ? stops : []
     }
 
@@ -1810,11 +1891,23 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
 
     /// Updates editable metadata (nickname, role, host) in place without resetting an active link.
     public func applyMetadataUpdate(_ updated: KitCamera) {
+        let previousModel = resolvedModel
+        let previousEffectiveAudioScale = effectiveAudioPocketV2Scale
         let verifiedChanged = camera.isHardwareVerified != updated.isHardwareVerified
         let reassignedHostWithoutIdentity = camera.stationIdentity == nil
             && updated.stationIdentity == nil
             && camera.lastKnownHost != updated.lastKnownHost
         camera = updated
+        if resolvedModel != previousModel {
+            audioPocketV2Scale = nil
+            if effectiveAudioPocketV2Scale != previousEffectiveAudioScale {
+                audioMeterBallistics.reset()
+                lastAudioLevelAt = nil
+                if audioLevels != nil {
+                    audioLevels = nil
+                }
+            }
+        }
         if reassignedHostWithoutIdentity && unresolvedFormatPoke != nil {
             // Manual-IP host changed without identity verification: never auto-send the previous
             // camera's format restoration command to an unverified replacement host.
@@ -2321,6 +2414,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         receivedBytesSinceLastTick = 0
         batteryDrainEstimator.reset()
         audioMeterDecoder.reset()
+        audioPocketV2Scale = nil
         audioMeterBallistics.reset()
         lastFallbackAudioMeters = nil
         lastAudioLevelAt = nil
@@ -3050,10 +3144,12 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         let myZoomToken = zoomCommandToken
         isZoomCommandInFlight = true
         pendingOpticalLensID = canonicalLens.id
+        pendingZoomStopID = canonicalLens.id
         defer {
             if zoomCommandToken == myZoomToken {
                 isZoomCommandInFlight = false
                 pendingOpticalLensID = nil
+                pendingZoomStopID = nil
             }
         }
 
@@ -3117,6 +3213,39 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         return true
     }
 
+    /// Selects any optical or digital zoom stop derived from `featureProfile`, validating
+    /// availability (mode, resolution, color, firmware, and playback/recording safety) without
+    /// disrupting active recording.
+    @discardableResult
+    public func selectZoomStop(_ stop: CameraZoomStopOption) async -> Bool {
+        let zoomCaps = featureProfile.lensAndZoom
+        guard zoomCaps.zoomWriteSupport.isInteractive else {
+            let reason = zoomCaps.zoomWriteSupport.detailText
+                ?? "\(camera.nickname) does not support remote zoom writes."
+            lastError = "\(camera.nickname): \(reason)"
+            return false
+        }
+        if let blockReason = zoomCaps.writeBlockReason {
+            lastError = "\(camera.nickname): \(blockReason)"
+            return false
+        }
+        guard let matchedStop = zoomCaps.stops.first(where: { $0.id == stop.id })
+            ?? zoomCaps.matchingStop(forZoomFactor: stop.zoomFactor)
+        else {
+            lastError = "\(camera.nickname) does not offer \(stop.displayLabel)."
+            return false
+        }
+        guard matchedStop.isAvailable else {
+            let reason = matchedStop.unavailableReason ?? "\(matchedStop.displayLabel) is currently unavailable."
+            lastError = "\(camera.nickname): \(reason)"
+            return false
+        }
+        if matchedStop.isOpticalNative, opticalLensProfile.isMultiLens, let opticalLens = matchedStop.opticalLens {
+            return await selectOpticalLens(opticalLens)
+        }
+        return await setZoom(factor: matchedStop.zoomFactor)
+    }
+
     /// Sends a live zoom factor (`0x02/0xB8`) on zoom-capable bodies and confirms the camera reply
     /// before marking zoom supported or updating the displayed stop. Safe while recording or stopped.
     @discardableResult
@@ -3152,9 +3281,12 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         zoomCommandToken &+= 1
         let myZoomToken = zoomCommandToken
         isZoomCommandInFlight = true
+        let pendingStop = featureProfile.lensAndZoom.matchingStop(forZoomFactor: clamped)
+        pendingZoomStopID = pendingStop?.id ?? CameraZoomStopOption.digitalID(forZoomFactor: clamped)
         defer {
             if zoomCommandToken == myZoomToken {
                 isZoomCommandInFlight = false
+                pendingZoomStopID = nil
             }
         }
 
@@ -4892,6 +5024,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         receivedBytesSinceLastTick = 0
         batteryDrainEstimator.reset()
         audioMeterDecoder.reset()
+        audioPocketV2Scale = nil
         audioMeterBallistics.reset()
         lastFallbackAudioMeters = nil
         lastAudioLevelAt = nil
@@ -4965,6 +5098,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         shotRecallToken &+= 1
         isZoomCommandInFlight = false
         pendingOpticalLensID = nil
+        pendingZoomStopID = nil
         activeShotPresetID = nil
         pendingShotPresetID = nil
         lastShotRecallResult = nil
@@ -6427,32 +6561,65 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             if let raw = status.audioStatusRaw {
                 lastFallbackAudioMeters = nil
                 if status.inPlayback {
-                    maybeLogAudioStatusDiagnostic(raw: raw, decoded: nil, at: currentNow)
+                    maybeLogAudioStatusDiagnostic(
+                        raw: raw,
+                        decoded: nil,
+                        pocketV2Scale: raw.count >= 14 ? effectiveAudioPocketV2Scale : nil,
+                        at: currentNow
+                    )
                     audioMeterBallistics.reset()
                     lastAudioLevelAt = nil
                     if audioLevels != nil {
                         audioLevels = nil
-                    }
-                } else if let decoded = audioMeterDecoder.decode(raw: raw) {
-                    maybeLogAudioStatusDiagnostic(raw: raw, decoded: decoded, at: currentNow)
-                    if let previousAudioAt = lastAudioLevelAt,
-                       (currentNow - previousAudioAt) >= Self.audioMeterStaleTimeout
-                    {
-                        audioMeterBallistics.reset()
-                    }
-                    lastAudioLevelAt = currentNow
-                    let smoothed = audioMeterBallistics.process(decoded, at: currentNow)
-                    if smoothed != audioLevels {
-                        audioLevels = smoothed
                     }
                 } else {
-                    maybeLogAudioStatusDiagnostic(raw: raw, decoded: nil, at: currentNow)
-                    // Clear visible levels and ballistics on malformed/unknown payloads, while
-                    // retaining any connection-scoped signed scale until disconnect/reconnect.
-                    audioMeterBallistics.reset()
-                    lastAudioLevelAt = nil
-                    if audioLevels != nil {
-                        audioLevels = nil
+                    var didUpgradePocketV2Scale = false
+                    if effectiveAudioPocketV2Scale == .segment0To14,
+                       !DJIAudioMeterDecoder.isKnownSegmentPocketV2Model(resolvedModel),
+                       DJIAudioMeterDecoder.pocketV2ExceedsSegmentRange(raw)
+                    {
+                        audioPocketV2Scale = .percent0To100
+                        didUpgradePocketV2Scale = true
+                    }
+                    let activePocketV2Scale = effectiveAudioPocketV2Scale
+                    let loggedPocketV2Scale: DJIAudioMeterDecoder.PocketV2Scale? =
+                        raw.count >= 14 ? activePocketV2Scale : nil
+                    if let decoded = audioMeterDecoder.decode(
+                        raw: raw,
+                        pocketV2Scale: activePocketV2Scale
+                    ) {
+                        maybeLogAudioStatusDiagnostic(
+                            raw: raw,
+                            decoded: decoded,
+                            pocketV2Scale: loggedPocketV2Scale,
+                            at: currentNow
+                        )
+                        if didUpgradePocketV2Scale {
+                            audioMeterBallistics.reset()
+                        } else if let previousAudioAt = lastAudioLevelAt,
+                                  (currentNow - previousAudioAt) >= Self.audioMeterStaleTimeout
+                        {
+                            audioMeterBallistics.reset()
+                        }
+                        lastAudioLevelAt = currentNow
+                        let smoothed = audioMeterBallistics.process(decoded, at: currentNow)
+                        if smoothed != audioLevels {
+                            audioLevels = smoothed
+                        }
+                    } else {
+                        maybeLogAudioStatusDiagnostic(
+                            raw: raw,
+                            decoded: nil,
+                            pocketV2Scale: loggedPocketV2Scale,
+                            at: currentNow
+                        )
+                        // Clear visible levels and ballistics on malformed/unknown payloads, while
+                        // retaining any connection-scoped learned scales until disconnect/reconnect.
+                        audioMeterBallistics.reset()
+                        lastAudioLevelAt = nil
+                        if audioLevels != nil {
+                            audioLevels = nil
+                        }
                     }
                 }
             } else if status.inPlayback {
@@ -6892,9 +7059,14 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         }
     }
 
+    private var effectiveAudioPocketV2Scale: DJIAudioMeterDecoder.PocketV2Scale {
+        audioPocketV2Scale ?? DJIAudioMeterDecoder.defaultPocketV2Scale(for: resolvedModel)
+    }
+
     private func maybeLogAudioStatusDiagnostic(
         raw: [UInt8],
         decoded: AudioChannelLevel?,
+        pocketV2Scale: DJIAudioMeterDecoder.PocketV2Scale?,
         at currentNow: MonotonicInstant
     ) {
         guard let logStore else { return }
@@ -6928,9 +7100,10 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         } else {
             decodedSummary = "nil"
         }
+        let scaleField = pocketV2Scale.map { " scale=\($0.diagnosticLabel)" } ?? ""
         logStore.append(
             "audio",
-            "cam=\(camera.nickname) cam_audio_status_v2 len=\(raw.count) decoded=\(decodedSummary) hex=\(hex)",
+            "cam=\(camera.nickname) cam_audio_status_v2 len=\(raw.count)\(scaleField) decoded=\(decodedSummary) hex=\(hex)",
             severity: .info
         )
     }

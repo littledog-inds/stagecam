@@ -87,6 +87,27 @@ public final class Insta360GPSRemoteSession: GroupRecordableSession, Identifiabl
         qualifiedModel != nil
     }
 
+    /// Unified, brand-neutral hardware capability profile layering catalog defaults, CE80 BLE
+    /// driver profile, and live runtime mode/link state.
+    public var featureProfile: CameraFeatureProfile {
+        let mode: OpticalShootingMode? = switch cameraMode {
+        case .video: .video
+        case .photo: .photo
+        case .timelapse: .timeLapse
+        case .unknown: nil
+        }
+        return CameraFeatureProfile.resolve(
+            camera: camera,
+            driver: .insta360GPSRemote(model: qualifiedModel),
+            probe: CameraFeatureRuntimeProbe(
+                telemetryFirmware: telemetry.firmware,
+                captureContext: OpticalCaptureContext(shootingMode: mode),
+                recordingState: telemetry.recording,
+                linkStatus: linkStatus
+            )
+        )
+    }
+
     @ObservationIgnored private let transport: any Insta360BLEPeripheralTransport
     @ObservationIgnored private let onCameraUpdated: @MainActor (KitCamera) -> Void
     @ObservationIgnored private let timing: TimingPolicy

@@ -14,6 +14,7 @@ struct PreShowChecklistView: View {
     @State private var operatorSelectedFrameRate = false
     @State private var ltcPlayer = LTCAudioPlayer()
     @State private var voiceControlOutcomeMessages: [UUID: String] = [:]
+    @State private var showingVenueSoundCheckSheet = false
 
     private var currentCameraIDs: Set<UUID> {
         Set(store.orderedSessions.map(\.cameraID))
@@ -158,6 +159,39 @@ struct PreShowChecklistView: View {
                 Text("Synthesizes 48 kHz biphase-mark SMPTE 12M audio at −12 dBFS headroom. Play before the first piece and after bows while the auditorium is quiet.")
             }
 
+            Section {
+                Button {
+                    ltcPlayer.stop()
+                    showingVenueSoundCheckSheet = true
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "waveform.and.mic")
+                            .font(.title3)
+                            .foregroundStyle(ConsolePalette.steelHighlight)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Sound Check & Venue Audio Presets")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                            Text(
+                                store.kit.venueAudioPresets.isEmpty
+                                    ? "Measure room dB, check camera PPM meters, and save venue presets."
+                                    : "\(store.kit.venueAudioPresets.count) saved venue preset\(store.kit.venueAudioPresets.count == 1 ? "" : "s") · live iPad dB & camera PPM check"
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(minHeight: 44)
+                }
+                .buttonStyle(.plain)
+            } header: {
+                Text("Venue Audio & Sound Check")
+            }
+
             Section("Automated Kit Checks") {
                 ForEach(report.automatedItems) { item in
                     HStack(alignment: .top, spacing: 10) {
@@ -268,6 +302,9 @@ struct PreShowChecklistView: View {
         }
         .onDisappear {
             ltcPlayer.stop()
+        }
+        .sheet(isPresented: $showingVenueSoundCheckSheet) {
+            VenueSoundCheckView(store: store)
         }
         .preferredColorScheme(.dark)
     }

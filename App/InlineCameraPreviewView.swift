@@ -803,47 +803,42 @@ struct ExpandedCameraPreviewView: View {
         VStack(spacing: 8) {
             switch managed {
             case .dji(let session):
-                if session.availableOpticalLenses.count > 1 {
+                let lensAndZoom = session.featureProfile.lensAndZoom
+                if lensAndZoom.hasSelectableStops {
                     OpticalLensPillBar(
                         cameraName: session.camera.nickname,
-                        options: session.opticalLensOptions,
-                        activeLens: session.activeOpticalLens,
-                        pendingLensID: session.pendingOpticalLensID,
-                        isZoomBusy: session.isZoomCommandInFlight,
-                        zoomWriteBlockReason: session.opticalLensProfile.zoomWriteBlockReason(in: session.opticalCaptureContext),
+                        lensAndZoom: lensAndZoom,
                         currentZoomFactor: session.currentZoomFactor,
+                        hasReportedZoomFactor: session.hasReportedZoomFactor,
+                        pendingStopID: session.pendingZoomStopID ?? session.pendingOpticalLensID,
+                        isZoomBusy: session.isZoomCommandInFlight,
                         isInteractive: session.linkStatus.isConnected
                             && !session.isInPlaybackMode
                             && !session.isPlaybackExitUncertain,
                         showCameraLabel: false,
-                        onSelect: { lens in
-                            Task { _ = await session.selectOpticalLens(lens) }
+                        showRestrictionCaption: true,
+                        onSelect: { stop in
+                            Task { _ = await session.selectZoomStop(stop) }
                         }
                     )
                 }
             case .phone(let session):
-                if session.availableLenses.count > 1 {
-                    HStack(spacing: 8) {
-                        ForEach(session.availableLenses) { descriptor in
-                            let isSelected = session.activeLens == descriptor.lens
-                            Button {
-                                Task { _ = await session.selectLens(descriptor.lens) }
-                            } label: {
-                                Text(descriptor.displayLabel)
-                                    .font(.subheadline.weight(.bold).monospacedDigit())
-                                    .frame(minWidth: 44, minHeight: 44)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .tint(isSelected ? .mint.opacity(0.7) : Color(white: 0.18))
-                            .disabled(
-                                !session.linkStatus.isConnected
-                                    || !session.telemetry.recording.isConfirmedStopped
-                                    || session.isCommandInFlight
-                            )
-                            .accessibilityLabel("\(session.camera.nickname) \(descriptor.displayLabel) lens\(isSelected ? ", active" : "")")
-                            .accessibilityAddTraits(isSelected ? .isSelected : [])
+                let lensAndZoom = session.featureProfile.lensAndZoom
+                if lensAndZoom.hasSelectableStops {
+                    OpticalLensPillBar(
+                        cameraName: session.camera.nickname,
+                        lensAndZoom: lensAndZoom,
+                        currentZoomFactor: session.currentZoomFactor,
+                        hasReportedZoomFactor: session.hasReportedZoomFactor,
+                        pendingStopID: session.pendingZoomStopID,
+                        isZoomBusy: session.isCommandInFlight || session.isTestingCapabilities,
+                        isInteractive: session.linkStatus.isConnected,
+                        showCameraLabel: false,
+                        showRestrictionCaption: true,
+                        onSelect: { stop in
+                            Task { _ = await session.selectZoomStop(stop) }
                         }
-                    }
+                    )
                 }
             }
 

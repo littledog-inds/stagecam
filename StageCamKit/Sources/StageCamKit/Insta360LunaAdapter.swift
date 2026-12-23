@@ -545,6 +545,25 @@ public final class Insta360LunaSession: GroupRecordableSession, Identifiable {
         return OpticalCaptureContext(shootingMode: mode)
     }
 
+    /// Unified, brand-neutral hardware capability profile layering catalog defaults, OpenCine
+    /// `LunaModel` capability profiles, and live runtime state.
+    public var featureProfile: CameraFeatureProfile {
+        CameraFeatureProfile.resolve(
+            camera: camera,
+            driver: .insta360Luna(
+                model: connectedModel,
+                transportSupportsZoomWrites: linkStatus.isConnected && connectedModel != nil
+            ),
+            probe: CameraFeatureRuntimeProbe(
+                telemetryFirmware: telemetry.firmware,
+                captureContext: opticalCaptureContext,
+                recordingState: telemetry.recording,
+                linkStatus: linkStatus,
+                reportedZoomFactor: hasReportedZoomFactor ? currentZoomFactor : nil
+            )
+        )
+    }
+
     /// Configured station network used by `connect(explicitHost:)` when no explicit route is passed.
     public var configuredStationNetwork: LunaStationNetwork?
 
@@ -885,6 +904,40 @@ public final class Insta360LunaSession: GroupRecordableSession, Identifiable {
         guard generation == startGen, linkStatus.isConnected else { return false }
         if ok {
             currentZoomFactor = lens.zoomFactor
+            hasReportedZoomFactor = true
+            if camera.capabilities[.switchLensOrZoom] != .confirmed {
+                camera.capabilities[.switchLensOrZoom] = .confirmed
+                onCameraUpdated(camera)
+            }
+        }
+        return ok
+    }
+
+    /// Selects a normalized optical or digital zoom stop from `featureProfile` when the active
+    /// Luna model is hardware-qualified and connected; rejects unverified or foreign stops honestly.
+    @discardableResult
+    public func selectZoomStop(_ stop: CameraZoomStopOption) async -> Bool {
+        let zoomCaps = featureProfile.lensAndZoom
+        guard linkStatus.isConnected,
+              let matchedStop = zoomCaps.stops.first(where: { $0.id == stop.id })
+                  ?? zoomCaps.matchingStop(forZoomFactor: stop.zoomFactor),
+              zoomCaps.isStopInteractive(matchedStop),
+              pendingOpticalLensID == nil
+        else { return false }
+        if matchedStop.isOpticalNative, let opticalLens = matchedStop.opticalLens {
+            return await selectOpticalLens(opticalLens)
+        }
+        let startGen = generation
+        pendingOpticalLensID = matchedStop.id
+        defer {
+            if generation == startGen {
+                pendingOpticalLensID = nil
+            }
+        }
+        let ok = await transport.selectZoomFactor(matchedStop.zoomFactor)
+        guard generation == startGen, linkStatus.isConnected else { return false }
+        if ok {
+            currentZoomFactor = matchedStop.zoomFactor
             hasReportedZoomFactor = true
             if camera.capabilities[.switchLensOrZoom] != .confirmed {
                 camera.capabilities[.switchLensOrZoom] = .confirmed

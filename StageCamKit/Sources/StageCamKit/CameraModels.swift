@@ -930,6 +930,9 @@ public struct ShowKit: Codable, Equatable, Hashable, Sendable {
     /// Take IDs whose GPS opt-out sidecar cleanup failed on disk; persisted across restarts so
     /// unsanitized takes remain export-blocked until cleanup succeeds or the take is deleted.
     public var gpsCleanupBlockedTakeIDs: [UUID]
+    /// Named venue audio presets storing verified DJI pre-roll DSP settings, per-camera manual
+    /// gain guidance, and observed sound-check loudness metadata (no secrets, no audio recordings).
+    public var venueAudioPresets: [VenueAudioPreset]
 
     public init(
         showNetworkSSID: String = "",
@@ -937,7 +940,8 @@ public struct ShowKit: Codable, Equatable, Hashable, Sendable {
         preferences: ControllerPreferences = ControllerPreferences(),
         presets: [CameraPreset] = CameraPreset.defaults,
         woodstockPaneOrder: [UUID] = [],
-        gpsCleanupBlockedTakeIDs: [UUID] = []
+        gpsCleanupBlockedTakeIDs: [UUID] = [],
+        venueAudioPresets: [VenueAudioPreset] = []
     ) {
         self.showNetworkSSID = showNetworkSSID
         self.cameras = cameras
@@ -945,6 +949,7 @@ public struct ShowKit: Codable, Equatable, Hashable, Sendable {
         self.presets = presets.isEmpty ? CameraPreset.defaults : presets
         self.woodstockPaneOrder = woodstockPaneOrder
         self.gpsCleanupBlockedTakeIDs = gpsCleanupBlockedTakeIDs
+        self.venueAudioPresets = venueAudioPresets.map { $0.normalized() }
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -954,6 +959,7 @@ public struct ShowKit: Codable, Equatable, Hashable, Sendable {
         case presets
         case woodstockPaneOrder
         case gpsCleanupBlockedTakeIDs
+        case venueAudioPresets
     }
 
     public init(from decoder: any Decoder) throws {
@@ -965,6 +971,8 @@ public struct ShowKit: Codable, Equatable, Hashable, Sendable {
         self.presets = decodedPresets.isEmpty ? CameraPreset.defaults : decodedPresets
         self.woodstockPaneOrder = try c.decodeIfPresent([UUID].self, forKey: .woodstockPaneOrder) ?? []
         self.gpsCleanupBlockedTakeIDs = try c.decodeIfPresent([UUID].self, forKey: .gpsCleanupBlockedTakeIDs) ?? []
+        let decodedVenuePresets = try c.decodeIfPresent([VenueAudioPreset].self, forKey: .venueAudioPresets) ?? []
+        self.venueAudioPresets = decodedVenuePresets.map { $0.normalized() }
     }
 }
 
@@ -979,6 +987,8 @@ public protocol CameraSessionController: AnyObject {
     var lastError: String? { get }
     var isCommandInFlight: Bool { get }
 
+    /// Unified, brand-neutral hardware capability profile layering catalog, driver, and live runtime probes.
+    var featureProfile: CameraFeatureProfile { get }
     /// Capability-derived physical optical lens profile (never model-name gated in UI).
     var opticalLensProfile: OpticalLensProfile { get }
     /// Current brand-neutral capture mode and resolution context for optical lens gating.
@@ -995,6 +1005,8 @@ public protocol CameraSessionController: AnyObject {
     var hasReportedZoomFactor: Bool { get }
     /// Identifier of an optical lens switch currently awaiting camera ACK, if any.
     var pendingOpticalLensID: String? { get }
+    /// Identifier of an optical or digital zoom stop switch currently awaiting camera ACK, if any.
+    var pendingZoomStopID: String? { get }
 
     func connect(explicitHost: String?) async
     func disconnect()
@@ -1005,10 +1017,25 @@ public protocol CameraSessionController: AnyObject {
     /// Switches to a specific optical lens stop, confirming via transport ACK and cleanly rejecting
     /// unsupported stops in the active mode/resolution without disrupting recording.
     @discardableResult func selectOpticalLens(_ lens: OpticalLens) async -> Bool
+    /// Switches to a normalized optical or digital zoom stop derived from `featureProfile`,
+    /// honoring mode, resolution, color, firmware, and recording-safety guards without disrupting recording.
+    @discardableResult func selectZoomStop(_ stop: CameraZoomStopOption) async -> Bool
 }
 
 @MainActor
 public extension CameraSessionController {
+    var featureProfile: CameraFeatureProfile {
+        CameraFeatureProfile.resolve(
+            camera: camera,
+            probe: CameraFeatureRuntimeProbe(
+                telemetryFirmware: telemetry.firmware,
+                captureContext: opticalCaptureContext,
+                recordingState: telemetry.recording,
+                linkStatus: linkStatus,
+                reportedZoomFactor: hasReportedZoomFactor ? currentZoomFactor : nil
+            )
+        )
+    }
     var opticalLensProfile: OpticalLensProfile { .none }
     var opticalCaptureContext: OpticalCaptureContext { OpticalCaptureContext() }
     var availableOpticalLenses: [OpticalLens] { opticalLensProfile.lenses }
@@ -1023,6 +1050,7 @@ public extension CameraSessionController {
     var currentZoomFactor: Double { 1.0 }
     var hasReportedZoomFactor: Bool { false }
     var pendingOpticalLensID: String? { nil }
+    var pendingZoomStopID: String? { pendingOpticalLensID }
 
     @discardableResult
     func stopRecording(expectedToken: TargetTakeToken?) async -> CameraCommandOutcome {
@@ -1032,5 +1060,13 @@ public extension CameraSessionController {
     @discardableResult
     func selectOpticalLens(_ lens: OpticalLens) async -> Bool {
         false
+    }
+
+    @discardableResult
+    func selectZoomStop(_ stop: CameraZoomStopOption) async -> Bool {
+        if let opticalLens = stop.opticalLens {
+            return await selectOpticalLens(opticalLens)
+        }
+        return false
     }
 }
