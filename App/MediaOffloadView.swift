@@ -781,7 +781,7 @@ struct MediaOffloadView: View {
             if tagged {
                 return completedMetadata?.embeddedGPS == true
                     ? "Ready (tagged · GPS)"
-                    : "Ready (tagged · no GPS)"
+                    : "Ready (tagged · no StageCam GPS)"
             }
             return "Ready on iPad (raw)"
         }()
@@ -880,7 +880,7 @@ struct MediaOffloadView: View {
         if case .completed(_, let tagged) = status {
             if tagged {
                 let title = completedMetadata?.takeTitle ?? "Take metadata"
-                let gpsLabel = completedMetadata?.embeddedGPS == true ? "GPS embedded" : "no GPS"
+                let gpsLabel = completedMetadata?.embeddedGPS == true ? "GPS embedded" : "no StageCam GPS"
                 Label(
                     "Export file tagged: \(title) (\(gpsLabel))",
                     systemImage: "tag.fill"
@@ -889,7 +889,7 @@ struct MediaOffloadView: View {
                 .foregroundStyle(.blue)
             } else {
                 Label(
-                    "Export file untagged (raw · no GPS)",
+                    "Export file raw (no StageCam tags added)",
                     systemImage: "doc.fill"
                 )
                 .font(.caption2)
@@ -919,6 +919,7 @@ struct MediaOffloadView: View {
                         }
                     }
                     .font(.caption2.weight(.semibold))
+                    .disabled(status.isInFlight)
                 }
             }
         } else if case .ambiguous(let candidates) = resolution {
@@ -940,16 +941,18 @@ struct MediaOffloadView: View {
                     }
                 }
                 .font(.caption2.weight(.semibold))
+                .disabled(status.isInFlight)
                 .accessibilityLabel("Confirm matching take for \(clip.fileName)")
             }
         }
     }
 
     private func takeCandidateLabel(_ candidate: TakeSidecarMatchCandidate) -> String {
-        let start = candidate.intervalStart.formatted(date: .omitted, time: .shortened)
-        let end = candidate.intervalEnd.formatted(date: .omitted, time: .shortened)
+        let start = candidate.intervalStart.formatted(date: .omitted, time: .standard)
+        let end = candidate.intervalEnd.formatted(date: .omitted, time: .standard)
+        let shortID = String(candidate.take.id.uuidString.prefix(4))
         let gpsSuffix = candidate.take.locationTaggingEnabled ? " · GPS" : ""
-        return "\(candidate.take.displayTitle) (\(start)–\(end))\(gpsSuffix)"
+        return "\(candidate.take.displayTitle) #\(shortID) (\(start)–\(end))\(gpsSuffix)"
     }
 
     private enum PhotosExportError: LocalizedError {

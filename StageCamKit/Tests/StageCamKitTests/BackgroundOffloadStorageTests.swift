@@ -1215,12 +1215,81 @@ struct BackgroundOffloadStorageTests {
         var cancelIter = cancelRemuxEntered.stream.makeAsyncIterator()
         _ = await cancelIter.next()
 
-        // Operator explicitly cancels, and immediately afterwards iOS background task expires!
+        // Operator explicitly cancels, and immediately afterwards BOTH recording start and iOS
+        // background expiration fire -> explicit userCancel MUST win!
         cancelCoord.cancelTransfer(for: cancelClip, quality: .proxyLRF)
+        cancelCoord.cancelActiveTransfersForRecording()
         driver.triggerAllExpirations()
 
         let cancelledResult = await cancelTask.value
         #expect(cancelledResult == nil)
         #expect(cancelCoord.transferRecord(for: cancelClip, quality: .proxyLRF)?.status == .idle)
+
+        // 6. Unindexed abandoned folders left under Ready/ (e.g. crash between tagged index commit
+        // and raw file removal) are cleaned up during launch reconciliation!
+        let orphanFolder = stagingDir
+            .appendingPathComponent("Ready", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: orphanFolder, withIntermediateDirectories: true)
+        let orphanFile = orphanFolder.appendingPathComponent("ABANDONED_RAW.mp4")
+        try Data("orphan-raw-bytes".utf8).write(to: orphanFile)
+        #expect(FileManager.default.fileExists(atPath: orphanFile.path))
+
+        _ = MediaOffloadCoordinator(
+            transport: mediaTransport,
+            sessionsProvider: { [] },
+            availableStorageProvider: { 32_000_000_000 },
+            stagingDirectory: stagingDir,
+            logStore: nil
+        )
+        #expect(!FileManager.default.fileExists(atPath: orphanFolder.path))
+
+        // 7. If index rollback fails during userCancel of metadata tagging, keep the indexed file
+        // on disk so ready-index.json never points to a deleted file!
+        let rollbackRemuxEntered = AsyncStream<Void>.makeStream()
+        let rollbackCoord = MediaOffloadCoordinator(
+            transport: mediaTransport,
+            sessionsProvider: { [session] },
+            takesProvider: { [takeA] },
+            availableStorageProvider: { 32_000_000_000 },
+            metadataInjector: { _, _, _, _ in
+                rollbackRemuxEntered.continuation.yield()
+                try await hostSleep(for: .seconds(10))
+            },
+            stagingDirectory: stagingDir,
+            backgroundTaskDriver: driver,
+            logStore: nil
+        )
+        let rollbackClip = CameraMediaClip(
+            fileName: "DJI_ROLLBACK_KEEP.MP4",
+            remotePath: "DCIM/DJI_001/DJI_ROLLBACK_KEEP.MP4",
+            proxyPath: "DCIM/DJI_001/DJI_ROLLBACK_KEEP.LRF",
+            sizeBytes: 2048,
+            proxySizeBytes: 512,
+            createdAt: t0.addingTimeInterval(25),
+            durationSeconds: 30,
+            cameraID: cam.id,
+            cameraNickname: cam.nickname
+        )
+        let rollbackTask = Task { @MainActor in
+            await rollbackCoord.downloadClip(rollbackClip, quality: .proxyLRF)
+        }
+        var rbIter = rollbackRemuxEntered.stream.makeAsyncIterator()
+        _ = await rbIter.next()
+
+        // Make stagingDir read-only so rollback cannot rewrite ready-index.json, then cancel!
+        let oldPerms = (try? FileManager.default.attributesOfItem(atPath: stagingDir.path)[.posixPermissions] as? NSNumber)?.intValue ?? 0o755
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: stagingDir.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: oldPerms], ofItemAtPath: stagingDir.path) }
+
+        rollbackCoord.cancelTransfer(for: rollbackClip, quality: .proxyLRF)
+        _ = await rollbackTask.value
+
+        try FileManager.default.setAttributes([.posixPermissions: oldPerms], ofItemAtPath: stagingDir.path)
+        if case .completed(let keptURL, _) = rollbackCoord.transferRecord(for: rollbackClip, quality: .proxyLRF)?.status {
+            #expect(FileManager.default.fileExists(atPath: keptURL.path))
+        } else {
+            Issue.record("Expected indexed file preserved when rollback index write fails")
+        }
     }
 }

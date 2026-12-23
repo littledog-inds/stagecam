@@ -68,17 +68,38 @@ public enum StorageProtection {
     }
 
     /// Atomically writes `data` to `url` with explicit file protection and optional backup exclusion.
+    /// Applies protection and backup-exclusion attributes to a sibling staging file BEFORE atomically
+    /// replacing `url` so an attribute error can never leave an updated file on disk while throwing.
     public static func writeProtectedAtomically(
         _ data: Data,
         to url: URL,
         excludeFromBackup: Bool = false
     ) throws {
+        let fm = FileManager.default
         let parent = url.deletingLastPathComponent()
         try ensureDirectory(at: parent, excludeFromBackup: false, protect: true)
-        try data.write(to: url, options: atomicWriteOptions)
-        try? applyFileProtection(at: url)
+
+        let tempURL = parent.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+        defer {
+            if fm.fileExists(atPath: tempURL.path) {
+                try? fm.removeItem(at: tempURL)
+            }
+        }
+
+        try data.write(to: tempURL, options: atomicWriteOptions)
+        try? applyFileProtection(at: tempURL)
         if excludeFromBackup {
-            try setExcludedFromBackup(true, at: url)
+            try setExcludedFromBackup(true, at: tempURL)
+        }
+
+        var isDir: ObjCBool = false
+        if fm.fileExists(atPath: url.path, isDirectory: &isDir) {
+            if isDir.boolValue {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(EISDIR))
+            }
+            _ = try fm.replaceItemAt(url, withItemAt: tempURL)
+        } else {
+            try fm.moveItem(at: tempURL, to: url)
         }
     }
 }

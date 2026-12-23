@@ -1711,30 +1711,47 @@ public final class MediaOffloadCoordinator {
                             } catch is CancellationError {
                                 try? FileManager.default.removeItem(at: taggedTempURL)
                                 guard self.activeDownloadOperationIDs[key] == downloadOpID else {
-                                    // Roll back superseded staging entry cleanly.
-                                    if let priorEntry {
-                                        self.persistedEntriesByKey[key] = priorEntry
-                                    } else {
-                                        self.persistedEntriesByKey.removeValue(forKey: key)
-                                    }
-                                    try? self.persistReadyIndex()
-                                    self.removeStagedFile(at: activeURL)
+                                    _ = self.rollbackCommittedEntry(
+                                        key: key,
+                                        activeURL: activeURL,
+                                        activeEntry: activeEntry,
+                                        priorEntry: priorEntry
+                                    )
                                     return nil
                                 }
                                 if self.cancelReasons[key] == .userCancel {
-                                    if let priorEntry {
-                                        self.persistedEntriesByKey[key] = priorEntry
-                                    } else {
-                                        self.persistedEntriesByKey.removeValue(forKey: key)
-                                    }
-                                    try? self.persistReadyIndex()
-                                    self.removeStagedFile(at: activeURL)
-                                    self.applyCancellationState(
-                                        key: key, clip: clip, quality: resolvedQuality,
-                                        host: host, connectionGeneration: currentGen,
-                                        resumeData: nil, bytesWritten: 0,
-                                        resolvedStorageSlot: outcome.resolvedStorageSlot
+                                    let rolledBack = self.rollbackCommittedEntry(
+                                        key: key,
+                                        activeURL: activeURL,
+                                        activeEntry: activeEntry,
+                                        priorEntry: priorEntry
                                     )
+                                    if rolledBack {
+                                        self.applyCancellationState(
+                                            key: key, clip: clip, quality: resolvedQuality,
+                                            host: host, connectionGeneration: currentGen,
+                                            resumeData: nil, bytesWritten: 0,
+                                            resolvedStorageSlot: outcome.resolvedStorageSlot
+                                        )
+                                    } else {
+                                        // On-disk index still references `activeURL`; keep memory and UI
+                                        // consistent with the durable copy rather than stranding it.
+                                        self.previousCompletedByKey[key] = CompletedTransferSnapshot(
+                                            localFileURL: activeURL,
+                                            metadataTagged: metadataTagged,
+                                            metadata: activeMetadata,
+                                            persistedEntry: activeEntry
+                                        )
+                                        self.ownedTempFiles.insert(activeURL)
+                                        self.completedMetadataByKey[key] = activeMetadata
+                                        self.transfers[key] = MediaOffloadTransferRecord(
+                                            id: key,
+                                            clip: clip,
+                                            quality: resolvedQuality,
+                                            status: .completed(localFileURL: activeURL, metadataTagged: metadataTagged)
+                                        )
+                                        self.lastError = "Could not roll back offload index after cancellation; kept downloaded clip on disk."
+                                    }
                                     return nil
                                 }
                                 // Background expiration or recording start during local remux: keep
@@ -1759,33 +1776,49 @@ public final class MediaOffloadCoordinator {
                 // Final ownership and explicit user-cancel check before publishing `.completed`.
                 // Intentionally does NOT fail or delete if the camera disconnected during local tagging.
                 guard self.activeDownloadOperationIDs[key] == downloadOpID else {
-                    if let priorEntry {
-                        self.persistedEntriesByKey[key] = priorEntry
-                    } else {
-                        self.persistedEntriesByKey.removeValue(forKey: key)
-                    }
-                    try? self.persistReadyIndex()
-                    self.removeStagedFile(at: activeURL)
+                    _ = self.rollbackCommittedEntry(
+                        key: key,
+                        activeURL: activeURL,
+                        activeEntry: activeEntry,
+                        priorEntry: priorEntry
+                    )
                     return nil
                 }
                 if self.cancelReasons[key] == .userCancel {
-                    if let priorEntry {
-                        self.persistedEntriesByKey[key] = priorEntry
-                    } else {
-                        self.persistedEntriesByKey.removeValue(forKey: key)
-                    }
-                    try? self.persistReadyIndex()
-                    self.removeStagedFile(at: activeURL)
-                    self.applyCancellationState(
+                    let rolledBack = self.rollbackCommittedEntry(
                         key: key,
-                        clip: clip,
-                        quality: resolvedQuality,
-                        host: host,
-                        connectionGeneration: currentGen,
-                        resumeData: nil,
-                        bytesWritten: 0,
-                        resolvedStorageSlot: outcome.resolvedStorageSlot
+                        activeURL: activeURL,
+                        activeEntry: activeEntry,
+                        priorEntry: priorEntry
                     )
+                    if rolledBack {
+                        self.applyCancellationState(
+                            key: key,
+                            clip: clip,
+                            quality: resolvedQuality,
+                            host: host,
+                            connectionGeneration: currentGen,
+                            resumeData: nil,
+                            bytesWritten: 0,
+                            resolvedStorageSlot: outcome.resolvedStorageSlot
+                        )
+                    } else {
+                        self.previousCompletedByKey[key] = CompletedTransferSnapshot(
+                            localFileURL: activeURL,
+                            metadataTagged: metadataTagged,
+                            metadata: activeMetadata,
+                            persistedEntry: activeEntry
+                        )
+                        self.ownedTempFiles.insert(activeURL)
+                        self.completedMetadataByKey[key] = activeMetadata
+                        self.transfers[key] = MediaOffloadTransferRecord(
+                            id: key,
+                            clip: clip,
+                            quality: resolvedQuality,
+                            status: .completed(localFileURL: activeURL, metadataTagged: metadataTagged)
+                        )
+                        self.lastError = "Could not roll back offload index after cancellation; kept downloaded clip on disk."
+                    }
                     return nil
                 }
 
@@ -1943,15 +1976,17 @@ public final class MediaOffloadCoordinator {
         browsingTask?.cancel()
 
         for (key, task) in activeDownloadTasks {
-            cancelReasons[key] = .recordingStarted
-            task.cancel()
-            if var record = transfers[key] {
-                record.status = .paused(
-                    resumeBytes: 0,
-                    reason: "Paused automatically — recording started."
-                )
-                transfers[key] = record
+            if cancelReasons[key] != .userCancel {
+                cancelReasons[key] = .recordingStarted
+                if var record = transfers[key] {
+                    record.status = .paused(
+                        resumeBytes: 0,
+                        reason: "Paused automatically — recording started."
+                    )
+                    transfers[key] = record
+                }
             }
+            task.cancel()
         }
 
         if hadWork {
@@ -2161,6 +2196,34 @@ public final class MediaOffloadCoordinator {
         return candidate
     }
 
+    private func rollbackCommittedEntry(
+        key: String,
+        activeURL: URL,
+        activeEntry: PersistedReadyClipEntry,
+        priorEntry: PersistedReadyClipEntry?
+    ) -> Bool {
+        if let priorEntry {
+            persistedEntriesByKey[key] = priorEntry
+        } else {
+            persistedEntriesByKey.removeValue(forKey: key)
+        }
+        do {
+            try persistReadyIndex()
+            removeStagedFile(at: activeURL)
+            return true
+        } catch {
+            // Keep `activeEntry` and `activeURL` intact when the index cannot be rewritten so the
+            // on-disk index never points to a deleted file.
+            persistedEntriesByKey[key] = activeEntry
+            logStore?.append(
+                "offload",
+                "rollback index write failed for \(key); kept staged file on disk: \(error.localizedDescription)",
+                severity: .warning
+            )
+            return false
+        }
+    }
+
     private func loadAndReconcilePersistedIndex() {
         let fm = FileManager.default
         guard fm.fileExists(atPath: indexFileURL.path),
@@ -2175,6 +2238,7 @@ public final class MediaOffloadCoordinator {
 
         var needsRewrite = false
         var truncatedNames: [String] = []
+        var referencedReadyItems: Set<String> = []
         for entry in index.entries {
             guard let url = resolvedStagedURL(for: entry.relativePath),
                   fm.fileExists(atPath: url.path),
@@ -2206,6 +2270,8 @@ public final class MediaOffloadCoordinator {
             let meta = entry.completedMetadata
             persistedEntriesByKey[entry.transferID] = entry
             ownedTempFiles.insert(url)
+            referencedReadyItems.insert(url.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath().path)
+            referencedReadyItems.insert(url.standardizedFileURL.resolvingSymlinksInPath().path)
             completedMetadataByKey[entry.transferID] = meta
             previousCompletedByKey[entry.transferID] = CompletedTransferSnapshot(
                 localFileURL: url,
@@ -2219,6 +2285,23 @@ public final class MediaOffloadCoordinator {
                 quality: entry.quality,
                 status: .completed(localFileURL: url, metadataTagged: entry.metadataTagged)
             )
+        }
+
+        // Remove any abandoned folders/files under `Ready/` that are no longer referenced by the
+        // decoded index (for example after a crash between tagged index commit and raw cleanup).
+        if fm.fileExists(atPath: readyClipsDirectoryURL.path),
+           let children = try? fm.contentsOfDirectory(
+               at: readyClipsDirectoryURL,
+               includingPropertiesForKeys: nil,
+               options: []
+           )
+        {
+            for child in children {
+                let canonical = child.standardizedFileURL.resolvingSymlinksInPath().path
+                if !referencedReadyItems.contains(canonical) {
+                    try? fm.removeItem(at: child)
+                }
+            }
         }
 
         if !truncatedNames.isEmpty {
