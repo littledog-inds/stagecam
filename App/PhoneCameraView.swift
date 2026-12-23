@@ -116,108 +116,102 @@ struct PhoneCameraView: View {
         .onTapGesture(count: 2) {
             isScreenDimmed = false
         }
+        .accessibilityAddTraits(.isButton)
         .accessibilityLabel("Screen blacked out. Double-tap to wake viewfinder.")
     }
 
     private var activeCameraNodeUI: some View {
         GeometryReader { proxy in
             let isLandscape = proxy.size.width > proxy.size.height
-            if isLandscape {
-                landscapeCameraNodeUI
-            } else {
-                portraitCameraNodeUI
+            let outerLayout = isLandscape
+                ? AnyLayout(HStackLayout(spacing: 10))
+                : AnyLayout(VStackLayout(spacing: 10))
+
+            outerLayout {
+                VStack(spacing: isLandscape ? 8 : 10) {
+                    tallyHeader
+                    cameraNodeBanners
+                    viewfinderCard
+                    if !isLandscape, !recorder.availableLenses.isEmpty {
+                        lensSelectorRow
+                    }
+                    telemetryCard
+                    if !isLandscape {
+                        bottomControls
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                if isLandscape {
+                    landscapeControlRail
+                }
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
         }
     }
 
-    private var portraitCameraNodeUI: some View {
+    /// Broadcast cinema-camera side rail for landscape tripod orientation while keeping
+    /// `viewfinderCard` at a single stable SwiftUI identity across rotations.
+    private var landscapeControlRail: some View {
         VStack(spacing: 10) {
-            tallyHeader
-            cameraNodeBanners
-            viewfinderCard
+            Button {
+                showingSettings = true
+            } label: {
+                Image(systemName: "gearshape.fill")
+                    .font(.title3)
+                    .frame(width: 52, height: 48)
+            }
+            .buttonStyle(.bordered)
+            .tint(.white)
+            .accessibilityLabel("Camera Node Settings")
+
             if !recorder.availableLenses.isEmpty {
-                lensSelectorRow
-            }
-            telemetryCard
-            bottomControls
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-    }
-
-    /// Broadcast cinema-camera layout for landscape tripod orientation: full-bleed viewfinder
-    /// on the left with a compact vertical control rail on the right.
-    private var landscapeCameraNodeUI: some View {
-        HStack(spacing: 10) {
-            VStack(spacing: 8) {
-                tallyHeader
-                cameraNodeBanners
-                viewfinderCard
-                telemetryCard
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            VStack(spacing: 10) {
-                Button {
-                    showingSettings = true
-                } label: {
-                    Image(systemName: "gearshape.fill")
-                        .font(.title3)
-                        .frame(width: 52, height: 48)
-                }
-                .buttonStyle(.bordered)
-                .tint(.white)
-                .accessibilityLabel("Camera Node Settings")
-
-                if !recorder.availableLenses.isEmpty {
-                    VStack(spacing: 6) {
-                        ForEach(recorder.availableLenses) { descriptor in
-                            let selected = recorder.activeLens == descriptor.lens
-                            Button {
-                                Task { _ = await recorder.selectLens(descriptor.lens) }
-                            } label: {
-                                Text(descriptor.displayLabel)
-                                    .font(.caption.weight(.bold).monospacedDigit())
-                                    .frame(width: 56, height: 44)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .tint(selected ? ConsolePalette.steelInteractive : ConsolePalette.elevatedSurface)
-                            .disabled(recorder.isRecordingOrTransitioning || !recorder.isConfigured)
+                VStack(spacing: 6) {
+                    ForEach(recorder.availableLenses) { descriptor in
+                        let selected = recorder.activeLens == descriptor.lens
+                        Button {
+                            Task { _ = await recorder.selectLens(descriptor.lens) }
+                        } label: {
+                            Text(descriptor.displayLabel)
+                                .font(.caption.weight(.bold).monospacedDigit())
+                                .frame(width: 56, height: 44)
                         }
+                        .buttonStyle(.borderedProminent)
+                        .tint(selected ? ConsolePalette.steelInteractive : ConsolePalette.elevatedSurface)
+                        .disabled(recorder.isRecordingOrTransitioning || !recorder.isConfigured)
                     }
                 }
-
-                Spacer(minLength: 4)
-
-                landscapeRecordButton
-
-                Spacer(minLength: 4)
-
-                Button {
-                    isScreenDimmed = true
-                } label: {
-                    VStack(spacing: 2) {
-                        Image(systemName: "moon.fill")
-                            .font(.subheadline)
-                        Text("Dim")
-                            .font(.caption2.weight(.semibold))
-                    }
-                    .frame(width: 56, height: 48)
-                }
-                .buttonStyle(.bordered)
-                .tint(.white)
-                .accessibilityLabel("Black out screen for dark auditorium")
             }
-            .padding(.vertical, 6)
-            .padding(.horizontal, 6)
-            .background(ConsolePalette.cardSurface, in: RoundedRectangle(cornerRadius: 14))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14)
-                    .strokeBorder(ConsolePalette.hairline, lineWidth: 1)
-            )
+
+            Spacer(minLength: 4)
+
+            landscapeRecordButton
+
+            Spacer(minLength: 4)
+
+            Button {
+                isScreenDimmed = true
+            } label: {
+                VStack(spacing: 2) {
+                    Image(systemName: "moon.fill")
+                        .font(.subheadline)
+                    Text("Dim")
+                        .font(.caption2.weight(.semibold))
+                }
+                .frame(width: 56, height: 48)
+            }
+            .buttonStyle(.bordered)
+            .tint(.white)
+            .accessibilityLabel("Black out screen for dark auditorium")
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.vertical, 6)
+        .padding(.horizontal, 6)
+        .background(ConsolePalette.cardSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(ConsolePalette.hairline, lineWidth: 1)
+        )
     }
 
     @ViewBuilder
@@ -327,7 +321,8 @@ struct PhoneCameraView: View {
                     .frame(width: 11, height: 11)
                 Text(recorder.isRecording ? "REC  \(formattedElapsed)" : "STANDBY")
                     .font(.title3.weight(.heavy).monospacedDigit())
-                    .foregroundStyle(recorder.isRecording ? .red : .white)
+                    .contentTransition(.numericText())
+                    .foregroundStyle(recorder.isRecording ? ConsolePalette.crimsonBadge : .white)
             }
 
             Spacer()
@@ -622,7 +617,8 @@ private struct PhoneCameraNodeSettingsSheet: View {
                                 }
                                 Spacer()
                                 ShareLink(item: url) {
-                                    Image(systemName: "square.and.arrow.up")
+                                    Label("Share \(url.lastPathComponent)", systemImage: "square.and.arrow.up")
+                                        .labelStyle(.iconOnly)
                                 }
                             }
                         }

@@ -18,13 +18,13 @@ struct SanitizedActivityLogExport: Transferable {
 
 /// Dark-auditorium palette constants shared by Activity Log and main-screen notification views.
 private enum ActivityLogPalette {
-    static let surface = Color(white: 0.085)
-    static let dimmedSurface = Color(white: 0.06)
+    static let surface = ConsolePalette.cardSurface
+    static let dimmedSurface = ConsolePalette.cardSurfaceDimmed
     static let chipSurface = Color.white.opacity(0.08)
     static let chipSelectedSurface = Color.white.opacity(0.18)
-    static let crimsonAccent = Color(red: 0.86, green: 0.22, blue: 0.24)
-    static let amberAccent = Color(red: 0.90, green: 0.58, blue: 0.16)
-    static let infoAccent = Color(red: 0.45, green: 0.68, blue: 0.92)
+    static let crimsonAccent = ConsolePalette.crimsonBadge
+    static let amberAccent = ConsolePalette.amberWarning
+    static let infoAccent = ConsolePalette.steelHighlight
     static let dimmedInfoAccent = Color(white: 0.56)
 }
 
@@ -55,11 +55,14 @@ struct ActivityLogPageView: View {
 /// Pushed directly in `ControllerView` / `PreferencesView` or shown full-screen via `ActivityLogPageView`.
 struct ActivityLogView: View {
     let store: StageControllerStore
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var selectedSeverity: ActivityLogSeverityFilter = .all
     @State private var selectedCategory: ActivityLogCategory?
     @State private var searchText: String = ""
     @State private var didPerformInitialScroll = false
+    @State private var hasPersistedLogFile = false
 
     private let topAnchorID = "activity-log-top"
     private let bottomAnchorID = "activity-log-bottom"
@@ -98,8 +101,19 @@ struct ActivityLogView: View {
             ScrollViewReader { proxy in
                 VStack(spacing: 8) {
                     searchBar
-                    severityFilterRow
-                    categoryFilterRow
+                    if horizontalSizeClass != .regular {
+                        severityFilterRow
+                        categoryFilterRow
+                    } else {
+                        HStack(spacing: 10) {
+                            severityFilterRow
+                                .fixedSize(horizontal: true, vertical: false)
+                            Rectangle()
+                                .fill(ConsolePalette.hairline)
+                                .frame(width: 1, height: 22)
+                            categoryFilterRow
+                        }
+                    }
                     navigationControlRow(
                         filteredCount: entries.count,
                         totalCount: allEntries.count,
@@ -107,6 +121,7 @@ struct ActivityLogView: View {
                     )
                     logScrollContent(entries: entries, proxy: proxy)
                 }
+                .frame(maxWidth: horizontalSizeClass == .regular ? 860 : .infinity)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
             }
@@ -119,6 +134,7 @@ struct ActivityLogView: View {
             }
         }
         .onAppear {
+            hasPersistedLogFile = FileManager.default.fileExists(atPath: store.activityLog.fileURL.path)
             store.notifications.setActivityLogPresented(true)
         }
         .onDisappear {
@@ -129,14 +145,13 @@ struct ActivityLogView: View {
 
     @ViewBuilder
     private var exportLogButton: some View {
-        let hasFile = FileManager.default.fileExists(atPath: store.activityLog.fileURL.path)
         ShareLink(
             item: SanitizedActivityLogExport(logStore: store.activityLog),
             preview: SharePreview("StageCam Activity Log")
         ) {
             Label("Export Log", systemImage: "square.and.arrow.up")
         }
-        .disabled(!hasFile && allEntries.isEmpty)
+        .disabled(!hasPersistedLogFile && allEntries.isEmpty)
         .accessibilityLabel("Share or export sanitized activity log")
     }
 
@@ -156,13 +171,16 @@ struct ActivityLogView: View {
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(.secondary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Clear search")
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
+        .padding(.leading, 12)
+        .padding(.trailing, searchText.isEmpty ? 12 : 2)
+        .frame(minHeight: 44)
         .background(
             isDimmed ? ActivityLogPalette.dimmedSurface : ActivityLogPalette.surface,
             in: RoundedRectangle(cornerRadius: 10)
@@ -175,13 +193,14 @@ struct ActivityLogView: View {
 
     @ViewBuilder
     private var severityFilterRow: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        ScrollView(.horizontal) {
             HStack(spacing: 6) {
                 ForEach(ActivityLogSeverityFilter.allCases) { filter in
                     severityChip(filter)
                 }
             }
         }
+        .scrollIndicators(.hidden)
     }
 
     @ViewBuilder
@@ -216,7 +235,7 @@ struct ActivityLogView: View {
             }
             .foregroundStyle(isSelected ? .white : .secondary)
             .padding(.horizontal, 11)
-            .frame(minHeight: 34)
+            .frame(minHeight: 36)
             .background(
                 isSelected ? ActivityLogPalette.chipSelectedSurface : ActivityLogPalette.chipSurface,
                 in: Capsule()
@@ -228,6 +247,8 @@ struct ActivityLogView: View {
                         lineWidth: isSelected ? 1 : 0.75
                     )
             )
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
@@ -235,7 +256,7 @@ struct ActivityLogView: View {
 
     @ViewBuilder
     private var categoryFilterRow: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        ScrollView(.horizontal) {
             HStack(spacing: 6) {
                 categoryChip(title: "All", systemImage: "line.3.horizontal.decrease.circle", category: nil)
                 ForEach(ActivityLogCategory.allCases) { category in
@@ -247,6 +268,7 @@ struct ActivityLogView: View {
                 }
             }
         }
+        .scrollIndicators(.hidden)
     }
 
     @ViewBuilder
@@ -267,7 +289,7 @@ struct ActivityLogView: View {
             }
             .foregroundStyle(isSelected ? .white : .secondary)
             .padding(.horizontal, 10)
-            .frame(minHeight: 32)
+            .frame(minHeight: 36)
             .background(
                 isSelected ? ActivityLogPalette.chipSelectedSurface : ActivityLogPalette.chipSurface,
                 in: Capsule()
@@ -279,6 +301,8 @@ struct ActivityLogView: View {
                         lineWidth: 0.75
                     )
             )
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
@@ -313,30 +337,42 @@ struct ActivityLogView: View {
             Spacer()
 
             Button {
-                withAnimation(.easeInOut(duration: 0.2)) {
+                if reduceMotion {
                     proxy.scrollTo(topAnchorID, anchor: .top)
+                } else {
+                    withAnimation(.snappy(duration: 0.24)) {
+                        proxy.scrollTo(topAnchorID, anchor: .top)
+                    }
                 }
             } label: {
                 Label("Top", systemImage: "arrow.up.to.line")
                     .font(.caption2.weight(.semibold))
-                    .padding(.horizontal, 9)
-                    .frame(minHeight: 30)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 36)
                     .background(ActivityLogPalette.chipSurface, in: Capsule())
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(filteredCount == 0)
             .accessibilityLabel("Jump to Top")
 
             Button {
-                withAnimation(.easeInOut(duration: 0.2)) {
+                if reduceMotion {
                     proxy.scrollTo(bottomAnchorID, anchor: .bottom)
+                } else {
+                    withAnimation(.snappy(duration: 0.24)) {
+                        proxy.scrollTo(bottomAnchorID, anchor: .bottom)
+                    }
                 }
             } label: {
                 Label("Latest", systemImage: "arrow.down.to.line")
                     .font(.caption2.weight(.semibold))
-                    .padding(.horizontal, 9)
-                    .frame(minHeight: 30)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 36)
                     .background(ActivityLogPalette.chipSurface, in: Capsule())
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(filteredCount == 0)
@@ -416,11 +452,12 @@ private struct ActivityLogRowView: View {
     let entry: ActivityLogEntry
     let isDimmed: Bool
 
-    private static let timeFormatter: DateFormatter = {
-        let fmt = DateFormatter()
-        fmt.dateFormat = "HH:mm:ss.S"
-        return fmt
-    }()
+    private static let timestampFormat = Date.VerbatimFormatStyle(
+        format: "\(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits):\(second: .twoDigits).\(secondFraction: .fractional(1))",
+        locale: Locale(identifier: "en_US_POSIX"),
+        timeZone: .current,
+        calendar: Calendar(identifier: .gregorian)
+    )
 
     private var accentColor: Color {
         switch entry.severity {
@@ -462,7 +499,7 @@ private struct ActivityLogRowView: View {
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(accentColor)
 
-                    Text(Self.timeFormatter.string(from: entry.timestamp))
+                    Text(entry.timestamp, format: Self.timestampFormat)
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
 
@@ -578,7 +615,7 @@ struct ActivityToastPillView: View {
                     if value.translation.height < -20 || abs(value.translation.width) > 48 {
                         onDismiss()
                     } else {
-                        withAnimation(.easeOut(duration: 0.15)) {
+                        withAnimation(.spring(duration: 0.32, bounce: 0.18)) {
                             dragOffset = .zero
                         }
                     }

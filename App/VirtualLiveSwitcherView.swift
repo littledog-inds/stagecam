@@ -28,7 +28,7 @@ struct VirtualLiveSwitcherView: View {
     var body: some View {
         VStack(spacing: 8) {
             headerBar
-            if horizontalSizeClass == .compact {
+            if horizontalSizeClass != .regular {
                 VStack(spacing: 8) {
                     busRowsSection
                     actionBankSection
@@ -100,7 +100,7 @@ struct VirtualLiveSwitcherView: View {
 
     @ViewBuilder
     private var headerControlsCluster: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        ScrollView(.horizontal) {
             HStack(spacing: 6) {
                 Text(switcher.directTapToCutEnabled ? "Tap pane: Cut" : "Tap pane: Preview")
                     .font(.caption2.weight(.medium))
@@ -115,7 +115,8 @@ struct VirtualLiveSwitcherView: View {
                 exitDirectorButton
             }
         }
-        .fixedSize(horizontal: true, vertical: true)
+        .scrollIndicators(.hidden)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     @ViewBuilder
@@ -128,6 +129,7 @@ struct VirtualLiveSwitcherView: View {
             HStack(spacing: 4) {
                 Image(systemName: locked ? "lock.shield.fill" : "lock.shield")
                     .font(.caption2.weight(.semibold))
+                    .contentTransition(.symbolEffect(.replace))
                 Text(locked ? "SAFE LOCK" : "Safe")
                     .font(.caption2.weight(.semibold))
             }
@@ -161,6 +163,7 @@ struct VirtualLiveSwitcherView: View {
             HStack(spacing: 4) {
                 Image(systemName: enabled ? "hand.tap.fill" : "hand.tap")
                     .font(.caption2.weight(.semibold))
+                    .contentTransition(.symbolEffect(.replace))
                 Text(enabled ? "Tap Cut ON" : "Tap Cut")
                     .font(.caption2.weight(.semibold))
             }
@@ -488,7 +491,8 @@ struct VirtualLiveSwitcherView: View {
                             .foregroundStyle(.white.opacity(0.75))
                     }
                     Text(markerCount > 0 ? "MARK \(markerCount)" : "MARK")
-                        .font(.system(size: 10, weight: .bold).monospacedDigit())
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                        .contentTransition(.numericText(value: Double(markerCount)))
                         .lineLimit(1)
                 }
                 .foregroundStyle(.white)
@@ -571,13 +575,14 @@ private struct SwitcherBusRowView: View {
                 .foregroundStyle(borderTint)
                 .frame(width: 34, alignment: .leading)
 
-            ScrollView(.horizontal, showsIndicators: false) {
+            ScrollView(.horizontal) {
                 HStack(spacing: 6) {
                     ForEach(Array(sessions.enumerated()), id: \.element.cameraID) { idx, managed in
                         busButton(managed: managed, number: idx + 1)
                     }
                 }
             }
+            .scrollIndicators(.hidden)
         }
     }
 
