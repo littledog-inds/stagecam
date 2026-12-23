@@ -42,6 +42,7 @@ struct ControllerView: View {
     @State private var editingCamera: KitCamera?
     @State private var inspectorSession: DJIStationSession?
     @State private var wireLogTarget: WireLogTarget?
+    @State private var expandedPreviewTarget: ExpandedCameraPreviewTarget?
     @State private var lastAlertedBatteryLevels: [UUID: BatteryAlertLevel] = [:]
     @State private var mosaicViewportSize: CGSize = .zero
     private let demoMode: Bool
@@ -210,6 +211,9 @@ struct ControllerView: View {
             }
             .fullScreenCover(isPresented: $showingWoodstockMosaic) {
                 WoodstockMosaicView(store: store, demoMode: demoMode)
+            }
+            .fullScreenCover(item: $expandedPreviewTarget) { target in
+                ExpandedCameraPreviewView(store: store, cameraID: target.id)
             }
             .sheet(isPresented: $showingNetworkSheet, onDismiss: { store.refreshLocalStationIP() }) {
                 ShowNetworkSheet(store: store)
@@ -448,6 +452,10 @@ struct ControllerView: View {
                     compactVertical: compactVertical,
                     onInspectDJI: { inspectorSession = $0 },
                     isDimmed: isDimmed,
+                    isPreviewLayerCovered: showingWoodstockMosaic || expandedPreviewTarget?.id == managed.cameraID,
+                    onExpandPreview: {
+                        expandedPreviewTarget = ExpandedCameraPreviewTarget(id: managed.cameraID)
+                    },
                     onEdit: { editingCamera = managed.camera },
                     onShowWireLog: {
                         wireLogTarget = WireLogTarget(
@@ -663,6 +671,10 @@ struct ControllerView: View {
                             compactVertical: compactVertical,
                             onInspectDJI: { inspectorSession = $0 },
                             isDimmed: isDimmed,
+                            isPreviewLayerCovered: showingWoodstockMosaic || expandedPreviewTarget?.id == row[0].cameraID,
+                            onExpandPreview: {
+                                expandedPreviewTarget = ExpandedCameraPreviewTarget(id: row[0].cameraID)
+                            },
                             onEdit: { editingCamera = row[0].camera },
                             onShowWireLog: {
                                 wireLogTarget = WireLogTarget(
@@ -678,6 +690,10 @@ struct ControllerView: View {
                             compactVertical: compactVertical,
                             onInspectDJI: { inspectorSession = $0 },
                             isDimmed: isDimmed,
+                            isPreviewLayerCovered: showingWoodstockMosaic || expandedPreviewTarget?.id == row[1].cameraID,
+                            onExpandPreview: {
+                                expandedPreviewTarget = ExpandedCameraPreviewTarget(id: row[1].cameraID)
+                            },
                             onEdit: { editingCamera = row[1].camera },
                             onShowWireLog: {
                                 wireLogTarget = WireLogTarget(
@@ -695,6 +711,10 @@ struct ControllerView: View {
                         compactVertical: compactVertical,
                         onInspectDJI: { inspectorSession = $0 },
                         isDimmed: isDimmed,
+                        isPreviewLayerCovered: showingWoodstockMosaic || expandedPreviewTarget?.id == solo.cameraID,
+                        onExpandPreview: {
+                            expandedPreviewTarget = ExpandedCameraPreviewTarget(id: solo.cameraID)
+                        },
                         onEdit: { editingCamera = solo.camera },
                         onShowWireLog: {
                             wireLogTarget = WireLogTarget(
@@ -1061,6 +1081,8 @@ private struct WoodstockManagedCameraTile: View {
     var compactVertical: Bool = false
     let onInspectDJI: (DJIStationSession) -> Void
     let isDimmed: Bool
+    let isPreviewLayerCovered: Bool
+    let onExpandPreview: () -> Void
     let onEdit: () -> Void
     let onShowWireLog: () -> Void
 
@@ -1073,6 +1095,8 @@ private struct WoodstockManagedCameraTile: View {
                 compactVertical: compactVertical,
                 onInspect: { onInspectDJI(session) },
                 isDimmed: isDimmed,
+                isPreviewLayerCovered: isPreviewLayerCovered,
+                onExpandPreview: onExpandPreview,
                 onEdit: onEdit,
                 onShowWireLog: onShowWireLog
             )
@@ -1082,6 +1106,7 @@ private struct WoodstockManagedCameraTile: View {
                 session: session,
                 compactVertical: compactVertical,
                 isDimmed: isDimmed,
+                onExpandPreview: onExpandPreview,
                 onEdit: onEdit,
                 onShowWireLog: onShowWireLog
             )
@@ -1097,13 +1122,13 @@ private struct WoodstockPhoneCameraTile: View {
     let session: PhoneCameraSession
     var compactVertical: Bool = false
     let isDimmed: Bool
+    let onExpandPreview: () -> Void
     let onEdit: () -> Void
     let onShowWireLog: () -> Void
 
     @State private var confirmStop = false
     @State private var stopTargetToken: (connection: UInt64, recording: UInt64, takeID: UUID?)?
     @State private var confirmRemove = false
-    @State private var showingSinglePreviewSheet = false
     @State private var showingPhoneShotRecallSheet = false
 
     private var isRecording: Bool { session.telemetry.recording.isConfirmedRecording }
@@ -1261,9 +1286,6 @@ private struct WoodstockPhoneCameraTile: View {
             confirmStop = false
             stopTargetToken = nil
         }
-        .sheet(isPresented: $showingSinglePreviewSheet) {
-            PhoneSinglePreviewSheet(session: session)
-        }
         .sheet(isPresented: $showingPhoneShotRecallSheet) {
             PhoneShotRecallSheet(store: store, session: session)
         }
@@ -1326,24 +1348,24 @@ private struct WoodstockPhoneCameraTile: View {
             Button { onEdit() } label: {
                 Label("Edit Name / Role / IP", systemImage: "pencil")
             }
-            Button {
-                session.setInlinePreviewEnabled(!session.isInlinePreviewEnabled)
-            } label: {
-                Label(
-                    session.isInlinePreviewEnabled ? "Hide Live Preview" : "Show Live Preview",
-                    systemImage: session.isInlinePreviewEnabled ? "video.slash" : "video.fill"
-                )
-            }
-            .disabled(!session.linkStatus.isConnected)
-            Button {
-                if !session.isInlinePreviewEnabled {
-                    session.setInlinePreviewEnabled(true)
+            if store.isInlinePreviewSupported(for: session.cameraID) {
+                let isInlineOn = store.isInlinePreviewEnabled(for: session.cameraID)
+                Button {
+                    _ = store.toggleInlinePreview(for: session.cameraID)
+                } label: {
+                    Label(
+                        isInlineOn ? "Hide Live Preview" : "Show Live Preview",
+                        systemImage: isInlineOn ? "video.slash" : "video.fill"
+                    )
                 }
-                showingSinglePreviewSheet = true
-            } label: {
-                Label("Open Large Preview", systemImage: "arrow.up.left.and.arrow.down.right")
+                .disabled(!session.linkStatus.isConnected)
+                Button {
+                    onExpandPreview()
+                } label: {
+                    Label("Open Large Preview", systemImage: "arrow.up.left.and.arrow.down.right")
+                }
+                .disabled(!session.linkStatus.isConnected)
             }
-            .disabled(!session.linkStatus.isConnected)
             if session.availableLenses.count > 1 {
                 Menu {
                     ForEach(session.availableLenses) { descriptor in
@@ -1426,8 +1448,13 @@ private struct WoodstockPhoneCameraTile: View {
                 phoneWifiRow
             }
             phoneTelemetryRow
-            if session.linkStatus.isConnected {
-                phoneInlinePreviewSection
+            if session.linkStatus.isConnected && store.isInlinePreviewSupported(for: session.cameraID) {
+                InlinePhoneCameraPreviewSection(
+                    store: store,
+                    session: session,
+                    isDimmed: isDimmed,
+                    onExpand: onExpandPreview
+                )
             }
             if session.linkStatus.isConnected && session.availableLenses.count > 1 && isStopped {
                 phoneLensRow
@@ -1454,98 +1481,6 @@ private struct WoodstockPhoneCameraTile: View {
                 Text("\(Int(frag))s frag")
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var phoneInlinePreviewSection: some View {
-        VStack(spacing: 6) {
-            HStack(spacing: 8) {
-                Button {
-                    session.setInlinePreviewEnabled(!session.isInlinePreviewEnabled)
-                } label: {
-                    Label(
-                        session.isInlinePreviewEnabled ? "Hide Preview" : "Show Live Preview",
-                        systemImage: session.isInlinePreviewEnabled ? "eye.slash" : "video.fill"
-                    )
-                    .font(.caption2.weight(.semibold))
-                }
-                .buttonStyle(.bordered)
-                .tint(session.isInlinePreviewEnabled ? .mint : .blue)
-                .controlSize(.mini)
-                .accessibilityLabel(session.isInlinePreviewEnabled ? "Hide live preview for \(session.camera.nickname)" : "Show live preview for \(session.camera.nickname)")
-
-                Spacer()
-
-                if session.isInlinePreviewEnabled {
-                    Button {
-                        showingSinglePreviewSheet = true
-                    } label: {
-                        Label("Expand", systemImage: "arrow.up.left.and.arrow.down.right")
-                            .font(.caption2.weight(.semibold))
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(.secondary)
-                    .controlSize(.mini)
-                    .accessibilityLabel("Expand live preview for \(session.camera.nickname)")
-                }
-            }
-
-            if session.isInlinePreviewEnabled {
-                ZStack {
-                    Color.black
-                    if session.previewState == .pausedForThermal {
-                        VStack(spacing: 4) {
-                            Image(systemName: "thermometer.high")
-                                .foregroundStyle(.orange)
-                            Text("Preview paused (thermal)")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                    } else if session.previewState == .streaming,
-                              let jpeg = session.latestPreviewJPEG,
-                              let image = UIImage(data: jpeg)
-                    {
-                        Image(uiImage: image)
-                            .resizable()
-                            .scaledToFill()
-                    } else {
-                        VStack(spacing: 4) {
-                            ProgressView()
-                                .controlSize(.small)
-                                .tint(.secondary)
-                            Text("Waiting for preview frames…")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity)
-                .aspectRatio(16.0 / 9.0, contentMode: .fit)
-                .clipped()
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-                .overlay(alignment: .topLeading) {
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(isRecording ? Color.red : Color.mint)
-                            .frame(width: 6, height: 6)
-                        Text(isRecording ? "REC" : "LIVE")
-                            .font(.system(size: 9, weight: .bold))
-                        if let lens = session.activeLens {
-                            Text("· \(lens.shortLabel)")
-                                .font(.system(size: 9, weight: .semibold).monospacedDigit())
-                        }
-                    }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
-                    .background(Color.black.opacity(0.65), in: Capsule())
-                    .padding(6)
-                }
-                .onTapGesture {
-                    showingSinglePreviewSheet = true
-                }
             }
         }
     }
@@ -1725,6 +1660,8 @@ private struct WoodstockCameraTile: View {
     var compactVertical: Bool = false
     let onInspect: () -> Void
     let isDimmed: Bool
+    let isPreviewLayerCovered: Bool
+    let onExpandPreview: () -> Void
     let onEdit: () -> Void
     let onShowWireLog: () -> Void
 
@@ -1826,6 +1763,7 @@ private struct WoodstockCameraTile: View {
                     .frame(height: 1)
 
                 stageBox
+                djiInlinePreviewRow
                 opticalLensRow
 
                 if let message = session.commandStatusMessage ?? session.lastError {
@@ -1971,6 +1909,24 @@ private struct WoodstockCameraTile: View {
                 Label("Edit Name / Role / IP", systemImage: "pencil")
             }
             .disabled(isRestoring)
+            if store.isInlinePreviewSupported(for: session.cameraID) {
+                let isInlineOn = store.isInlinePreviewEnabled(for: session.cameraID)
+                Button {
+                    _ = store.toggleInlinePreview(for: session.cameraID)
+                } label: {
+                    Label(
+                        isInlineOn ? "Hide Live Preview" : "Show Live Preview",
+                        systemImage: isInlineOn ? "video.slash" : "video.fill"
+                    )
+                }
+                .disabled(!session.linkStatus.isConnected || isRestoring)
+                Button {
+                    onExpandPreview()
+                } label: {
+                    Label("Open Large Preview", systemImage: "arrow.up.left.and.arrow.down.right")
+                }
+                .disabled(!session.linkStatus.isConnected || isRestoring)
+            }
             if !session.supportedZoomStops.isEmpty {
                 Menu {
                     ForEach(session.supportedZoomStops, id: \.self) { factor in
@@ -2084,6 +2040,19 @@ private struct WoodstockCameraTile: View {
 
             // Isolated stereo audio level meters (zero re-render cost on parent tile)
             AudioMeterBar(session: session, dimmed: isDimmed)
+        }
+    }
+
+    @ViewBuilder
+    private var djiInlinePreviewRow: some View {
+        if session.linkStatus.isConnected && store.isInlinePreviewSupported(for: session.cameraID) {
+            InlineDJICameraPreviewSection(
+                store: store,
+                session: session,
+                isDimmed: isDimmed,
+                isCoveredByModal: isPreviewLayerCovered,
+                onExpand: onExpandPreview
+            )
         }
     }
 
@@ -3260,108 +3229,6 @@ private struct EditCameraSheet: View {
                 } else {
                     selectedRole = "Custom…"
                     customRole = camera.role
-                }
-            }
-        }
-        .preferredColorScheme(.dark)
-    }
-}
-
-private struct PhoneSinglePreviewSheet: View {
-    let session: PhoneCameraSession
-    @Environment(\.dismiss) private var dismiss
-
-    private var isRecording: Bool { session.telemetry.recording.isConfirmedRecording }
-    private var isStopped: Bool { session.telemetry.recording.isConfirmedStopped }
-
-    var body: some View {
-        NavigationStack {
-            ZStack {
-                Color.black.ignoresSafeArea()
-                VStack(spacing: 12) {
-                    ZStack {
-                        Color(white: 0.06)
-                        if session.previewState == .pausedForThermal {
-                            VStack(spacing: 8) {
-                                Image(systemName: "thermometer.high")
-                                    .font(.title2)
-                                    .foregroundStyle(.orange)
-                                Text("Preview paused due to thermal state")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        } else if session.previewState == .streaming,
-                                  let jpeg = session.latestPreviewJPEG,
-                                  let image = UIImage(data: jpeg)
-                        {
-                            Image(uiImage: image)
-                                .resizable()
-                                .scaledToFit()
-                        } else {
-                            VStack(spacing: 8) {
-                                ProgressView().tint(.secondary)
-                                Text(session.linkStatus.isConnected ? "Waiting for iPhone preview…" : "Camera offline")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12)
-                            .strokeBorder(isRecording ? Color.red : Color.white.opacity(0.15), lineWidth: isRecording ? 2.5 : 1)
-                    )
-
-                    if session.availableLenses.count > 1 {
-                        HStack(spacing: 8) {
-                            ForEach(session.availableLenses) { descriptor in
-                                Button(descriptor.displayLabel) {
-                                    Task { _ = await session.selectLens(descriptor.lens) }
-                                }
-                                .font(.subheadline.weight(.bold).monospacedDigit())
-                                .buttonStyle(.borderedProminent)
-                                .tint(session.activeLens == descriptor.lens ? .mint.opacity(0.7) : Color(white: 0.18))
-                                .disabled(!session.linkStatus.isConnected || !isStopped || session.isCommandInFlight)
-                            }
-                        }
-                    }
-
-                    HStack(spacing: 12) {
-                        if case .recording(let sec) = session.telemetry.recording {
-                            Label(
-                                sec.map { String(format: "REC %02d:%02d", $0 / 60, $0 % 60) } ?? "REC",
-                                systemImage: "record.circle.fill"
-                            )
-                            .font(.subheadline.weight(.bold).monospacedDigit())
-                            .foregroundStyle(.red)
-                        } else if isStopped {
-                            Label("STOPPED", systemImage: "stop.circle")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                        } else {
-                            Label("UNKNOWN", systemImage: "exclamationmark.triangle.fill")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.orange)
-                        }
-                        Spacer()
-                        if let tc = session.timecode {
-                            Text(tc)
-                                .font(.caption.monospaced())
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(Color(white: 0.09), in: RoundedRectangle(cornerRadius: 10))
-                }
-                .padding(12)
-            }
-            .navigationTitle("\(session.camera.nickname) Preview")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
                 }
             }
         }

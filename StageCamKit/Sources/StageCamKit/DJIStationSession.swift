@@ -77,7 +77,12 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     public private(set) var isCommandInFlight = false
     public private(set) var isControlCommandInFlight = false
     public private(set) var isTestingCapabilities = false
-    public private(set) var isLivePreviewRequested = false
+    public private(set) var isWoodstockPreviewRequested = false
+    public private(set) var isInlinePreviewEnabled = false
+    /// True whenever either Woodstock mosaic or the main Controls card's inline/expanded preview is enabled.
+    public var isLivePreviewRequested: Bool {
+        isWoodstockPreviewRequested || isInlinePreviewEnabled
+    }
     public private(set) var currentZoomFactor: Double = 1.0
     public private(set) var hasReportedZoomFactor = false
     /// Live zoom factor reported (or confirmed via `setZoom`) on the current connection; `nil`
@@ -177,6 +182,10 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     /// Hook invoked whenever recording state transitions between stopped, recording, and unknown,
     /// or when a camera first connects in `.unknown` state.
     @ObservationIgnored public var onRecordingStateChanged: (@MainActor (RecordingState) -> Void)?
+    /// Hook invoked when an unexpected link drop tears down the datalink and starts reconnect.
+    @ObservationIgnored public var onLinkDropped: (@MainActor () -> Void)?
+    /// Hook invoked after an authenticated datalink connects or reconnects.
+    @ObservationIgnored public var onLinkConnected: (@MainActor () -> Void)?
     /// Hook invoked on `0x00/0x27` DUML media manifest chunks while media browse is active (macOS fallback).
     @ObservationIgnored public var onMediaChunkFrame: (@MainActor (Duml.Frame) -> Void)?
     @ObservationIgnored private var trackingBoxSequence: UInt16 = 1
@@ -308,11 +317,12 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         throw CancellationError()
     }
 
-    /// Re-enables live preview after exiting playback mode if live preview was requested and the
-    /// camera is still connected and confirmed stopped.
+    /// Re-enables live preview after exiting playback mode if live preview was requested,
+    /// thermally permitted to decode/present, and the camera is still connected and confirmed stopped.
     @discardableResult
     public func restoreLiveViewAfterMediaBrowse() -> Bool {
         guard isLivePreviewRequested,
+              liveVideo.policy.canPresentVideo,
               let handle = datalink,
               !handle.isClosed,
               telemetry.recording.isConfirmedStopped
@@ -1350,10 +1360,12 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         activeConnectTask = nil
         reconnectTask?.cancel()
         reconnectTask = nil
+        isInlinePreviewEnabled = false
         teardownDatalink(resetRecordingToUnknown: true)
         linkStatus = .disconnected
         controlPort.link = .notLinked
         adapter.linkDidChange()
+        onLinkDropped?()
         log("disconnect (local only; no stop sent)")
     }
 
@@ -1451,7 +1463,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         guard reconnectTask == nil else { return }
 
         lastError = reason
+        isInlinePreviewEnabled = false
         teardownDatalink(resetRecordingToUnknown: true)
+        onLinkDropped?()
         controlPort.link = .recovering
         adapter.linkDidChange()
         log("scheduleReconnect reason=\(reason)")
@@ -1615,14 +1629,29 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         }
 
         startKeepaliveLoop(generation: myGen)
+        onLinkConnected?()
     }
 
-    /// Enables or pauses live HEVC/AVC preview decoding for this camera without affecting
-    /// recording state or the control datalink.
+    /// Enables or pauses live HEVC/AVC preview decoding for Woodstock mosaic without affecting
+    /// recording, control datalinks, or an independent inline Controls card preview toggle.
     public func setLivePreviewActive(_ active: Bool) {
-        isLivePreviewRequested = active
+        let wasRequested = isLivePreviewRequested
+        isWoodstockPreviewRequested = active
+        syncLivePreviewState(wasRequested: wasRequested)
+    }
+
+    /// Toggles inline/expanded live HEVC/AVC preview directly on the Controls screen without
+    /// entering Woodstock mosaic, never dropping warm Pocket 3 decode or disrupting recording.
+    public func setInlinePreviewEnabled(_ enabled: Bool) {
+        let wasRequested = isLivePreviewRequested
+        isInlinePreviewEnabled = enabled
+        syncLivePreviewState(wasRequested: wasRequested)
+    }
+
+    private func syncLivePreviewState(wasRequested: Bool) {
+        let active = isLivePreviewRequested
         guard let handle = datalink, !handle.isClosed else {
-            // Keep offline cameras in `.idle` so Woodstock shows "Offline" rather than a spinner.
+            // Keep offline cameras in `.idle` so Woodstock and Controls show "Offline" rather than a spinner.
             liveVideo.onFirstPictureRendered = nil
             if usesContinuousWarmPreview {
                 liveVideo.stopWarmDecoding()
@@ -1632,8 +1661,16 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             return
         }
         if active {
+            // Avoid double-starting decoders or sending redundant startLiveView packets across
+            // Controls <-> Woodstock handoffs when live preview is already actively wired.
+            if wasRequested && (liveVideo.isPresentationActive || liveVideo.state != .idle) {
+                return
+            }
             wireLivePreview(on: handle, generation: generation)
         } else {
+            guard wasRequested || liveVideo.isPresentationActive || liveVideo.state != .idle else {
+                return
+            }
             if !usesContinuousWarmPreview {
                 lastLiveViewEnableAt = nil
             }
@@ -1644,12 +1681,12 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             liveVideo.onFirstPictureRendered = nil
             if usesContinuousWarmPreview {
                 // Presentation-only detach: keep Pocket 3's warm VT decoder and DPB reference
-                // chain intact across Woodstock toggles with ZERO commands sent to the camera.
+                // chain intact across Woodstock/inline toggles with ZERO commands sent to the camera.
                 liveVideo.setPresentationActive(false)
                 log("livePreview presentation detached (warmVT active)")
             } else {
                 handle.stopLiveView(model: resolvedModel)
-                // Keep latched VPS/SPS/PPS for the active datalink so reopening Woodstock mid-take
+                // Keep latched VPS/SPS/PPS for the active datalink so reopening preview mid-take
                 // decodes immediately on the next keyframe without requiring parameter-set repeat.
                 liveVideo.deactivate(preserveParameterSets: true)
                 log("livePreview stopped")
@@ -1661,7 +1698,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     public func applyPreviewPolicy(_ policy: PreviewPanePolicy) {
         let wasDisabled = !liveVideo.policy.decodeEnabled
         liveVideo.applyPolicy(policy)
-        if wasDisabled, policy.decodeEnabled, isLivePreviewRequested,
+        if wasDisabled, policy.canPresentVideo, isLivePreviewRequested,
            let handle = datalink, !handle.isClosed
         {
             wireLivePreview(on: handle, generation: generation)
@@ -1748,7 +1785,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             }
             liveVideo.setPresentationActive(true)
             attachVideoCallbacks(on: handle, generation: myGen)
-            if liveVideo.policy.decodeEnabled {
+            if liveVideo.policy.canPresentVideo {
                 let currentNow = now()
                 // Never send preview commands to Pocket 3 while recording, while recording state
                 // is unknown, while a command/test is in flight, when its warm hardware decoder
@@ -1776,7 +1813,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
 
         liveVideo.activate()
         attachVideoCallbacks(on: handle, generation: myGen)
-        if liveVideo.policy.decodeEnabled {
+        if liveVideo.policy.canPresentVideo {
             lastLiveViewEnableAt = now()
             handle.startLiveView(model: resolvedModel)
             log("livePreview started receiver=0x\(String(resolvedModel.liveViewEnableReceiver, radix: 16))")
@@ -2984,10 +3021,10 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                     }
                 }
                 self.sampleLinkMetrics(handle: handle)
-                // Detect silent stalls of a hidden warm decoder while Woodstock is closed so
+                // Detect silent stalls of a hidden (or presentation-paused) warm decoder so
                 // Pocket 3 re-primes safely before recording starts.
                 if self.usesContinuousWarmPreview,
-                   !self.isLivePreviewRequested,
+                   (!self.isLivePreviewRequested || self.liveVideo.policy.presentationPausedForThermal),
                    self.liveVideo.markStalledIfNeeded(now: currentNow)
                 {
                     self.warmNeedsPrime = true
@@ -3018,6 +3055,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                 // Always detect frozen/stalled previews honestly even while recording or unknown;
                 // hard safety rule restricts recovery commands strictly to confirmed-stopped idle.
                 let previewStalled = self.isLivePreviewRequested
+                    && self.liveVideo.policy.canPresentVideo
                     && self.liveVideo.markStalledIfNeeded(now: currentNow)
                 if previewStalled,
                    self.activeRecordAttempt == nil,

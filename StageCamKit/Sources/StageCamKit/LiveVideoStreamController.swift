@@ -12,13 +12,27 @@ import VideoToolbox
 
 /// Pure thermal degradation policy for running 4 simultaneous HEVC/AVC previews on A12 iPads
 /// without ever starving recording control.
-public struct PreviewPanePolicy: Equatable, Sendable {
+public struct PreviewPanePolicy: Equatable, Hashable, Sendable {
     public let decodeEnabled: Bool
     public let keyframeOnly: Bool
+    /// When `true` alongside `decodeEnabled == true`, keeps continuous warm hardware decoding
+    /// alive in the background (preserving Pocket 3's H.264 DPB reference chain across `.serious`
+    /// inline preview caps) while pausing on-screen presentation and surfacing `.pausedForThermal`.
+    public let presentationPausedForThermal: Bool
 
-    public init(decodeEnabled: Bool, keyframeOnly: Bool) {
+    public init(
+        decodeEnabled: Bool,
+        keyframeOnly: Bool,
+        presentationPausedForThermal: Bool = false
+    ) {
         self.decodeEnabled = decodeEnabled
         self.keyframeOnly = keyframeOnly
+        self.presentationPausedForThermal = presentationPausedForThermal
+    }
+
+    /// `true` when frames may actively decode AND present to screen.
+    public var canPresentVideo: Bool {
+        decodeEnabled && !presentationPausedForThermal
     }
 }
 
@@ -938,7 +952,7 @@ public final class LiveVideoStreamController {
                 decoder.onDeliverOutput = { [weak self] presented in
                     guard let self, self.isWarmDecodingActive, self.policy.decodeEnabled else { return }
                     self.lastFrameAt = self.now()
-                    if presented && self.isPresentationActive {
+                    if presented && self.isPresentationActive && !self.policy.presentationPausedForThermal {
                         self.confirmRenderedPicture()
                     }
                 }
@@ -948,7 +962,7 @@ public final class LiveVideoStreamController {
                 warmDecoder = decoder
             }
         }
-        warmDecoder?.setPresenting(isPresentationActive && policy.decodeEnabled)
+        warmDecoder?.setPresenting(isPresentationActive && policy.canPresentVideo)
     }
 
     /// Toggles on-screen presentation for a warm continuous decoder WITHOUT flushing VideoToolbox
@@ -956,11 +970,11 @@ public final class LiveVideoStreamController {
     public func setPresentationActive(_ presenting: Bool) {
         isPresentationActive = presenting
         active = presenting
-        warmDecoder?.setPresenting(presenting && policy.decodeEnabled)
+        warmDecoder?.setPresenting(presenting && policy.canPresentVideo)
         if presenting {
             didNotifyFirstPicture = false
             hasRenderedPicture = false
-            if !policy.decodeEnabled {
+            if !policy.canPresentVideo {
                 state = .pausedForThermal
             } else {
                 state = .waitingForKeyframe
@@ -989,7 +1003,7 @@ public final class LiveVideoStreamController {
         active = true
         isPresentationActive = true
         parser.resetForDiscontinuity()
-        if !policy.decodeEnabled {
+        if !policy.canPresentVideo {
             state = .pausedForThermal
             return
         }
@@ -1023,25 +1037,43 @@ public final class LiveVideoStreamController {
 
     public func applyPolicy(_ next: PreviewPanePolicy) {
         guard next != policy else { return }
+        let wasDecodeDisabled = !policy.decodeEnabled
+        let wasPresentationPaused = policy.presentationPausedForThermal
         let leavingKeyframeOnly = policy.keyframeOnly && !next.keyframeOnly
         policy = next
         if !next.decodeEnabled {
             let wasWarm = isWarmDecodingActive
             parser.resetForDiscontinuity()
             hasWarmDecodedOutput = false
+            hasRenderedPicture = false
+            didNotifyFirstPicture = false
             warmDecoder?.setPresenting(false)
             warmDecoder?.reset()
             if active || isPresentationActive {
                 state = .pausedForThermal
             }
             #if canImport(AVFoundation) && canImport(CoreMedia)
-            _displayLayer?.sampleBufferRenderer.flush(removingDisplayedImage: false)
+            _displayLayer?.sampleBufferRenderer.flush(removingDisplayedImage: true)
             #endif
             if wasWarm {
                 onWarmDecoderReset?()
             }
-        } else if (active || isPresentationActive) && state == .pausedForThermal {
-            parser.resetForDiscontinuity()
+        } else if next.presentationPausedForThermal {
+            // Pause on-screen presentation without resetting warm hardware decoding or its DPB
+            // reference chain (protects Pocket 3 across `.serious` inline preview cap transitions).
+            hasRenderedPicture = false
+            didNotifyFirstPicture = false
+            warmDecoder?.setPresenting(false)
+            if active || isPresentationActive {
+                state = .pausedForThermal
+            }
+            #if canImport(AVFoundation) && canImport(CoreMedia)
+            _displayLayer?.sampleBufferRenderer.flush(removingDisplayedImage: true)
+            #endif
+        } else if (active || isPresentationActive) && (state == .pausedForThermal || wasDecodeDisabled || wasPresentationPaused) {
+            if wasDecodeDisabled || !isWarmDecodingActive {
+                parser.resetForDiscontinuity()
+            }
             warmDecoder?.setPresenting(isPresentationActive)
             state = .waitingForKeyframe
         } else if leavingKeyframeOnly && !isWarmDecodingActive {
@@ -1060,7 +1092,7 @@ public final class LiveVideoStreamController {
         #if canImport(AVFoundation) && canImport(CoreMedia)
         _displayLayer?.sampleBufferRenderer.flush(removingDisplayedImage: false)
         #endif
-        if (active || isPresentationActive) && policy.decodeEnabled {
+        if (active || isPresentationActive) && policy.canPresentVideo {
             state = .waitingForKeyframe
         }
         if isWarmDecodingActive {
@@ -1070,7 +1102,7 @@ public final class LiveVideoStreamController {
 
     public func markStalledIfNeeded(now: MonotonicInstant, stallThreshold: Duration = .seconds(5)) -> Bool {
         guard policy.decodeEnabled else { return false }
-        if isWarmDecodingActive && !isPresentationActive {
+        if isWarmDecodingActive && (!isPresentationActive || policy.presentationPausedForThermal) {
             guard hasWarmDecodedOutput, let last = lastFrameAt else { return false }
             if (now - last) >= stallThreshold {
                 hasWarmDecodedOutput = false
@@ -1078,6 +1110,7 @@ public final class LiveVideoStreamController {
             }
             return false
         }
+        guard !policy.presentationPausedForThermal else { return false }
         guard (active || isPresentationActive) else { return false }
         if !hasRenderedPicture {
             if let last = lastFrameAt, (now - last) >= stallThreshold, state != .stalled {
@@ -1106,7 +1139,7 @@ public final class LiveVideoStreamController {
         #if canImport(AVFoundation) && canImport(CoreMedia)
         _displayLayer?.sampleBufferRenderer.flush(removingDisplayedImage: false)
         #endif
-        if (active || isPresentationActive) && policy.decodeEnabled {
+        if (active || isPresentationActive) && policy.canPresentVideo {
             state = .stalled
         }
         if isWarmDecodingActive {
@@ -1120,7 +1153,7 @@ public final class LiveVideoStreamController {
         hasRenderedPicture = false
         droppedFrames += 1
         warmDecoder?.reset()
-        if isPresentationActive && policy.decodeEnabled {
+        if isPresentationActive && policy.canPresentVideo {
             state = .stalled
         }
         onWarmDecoderFailure?(status)
@@ -1160,10 +1193,18 @@ public final class LiveVideoStreamController {
             enqueuedFrames += 1
             lastFrameAt = now
             hasWarmDecodedOutput = true
-            if isPresentationActive {
+            if isPresentationActive && !policy.presentationPausedForThermal {
                 confirmRenderedPicture()
             }
             return true
+        }
+
+        guard !policy.presentationPausedForThermal else {
+            if active || isPresentationActive {
+                state = .pausedForThermal
+            }
+            droppedFrames += 1
+            return false
         }
 
         #if canImport(AVFoundation) && canImport(CoreMedia)
@@ -1192,7 +1233,7 @@ public final class LiveVideoStreamController {
 
     #if canImport(AVFoundation) && canImport(CoreMedia)
     private func presentDecodedPixelBuffer(_ pixelBuffer: CVPixelBuffer) {
-        guard isWarmDecodingActive, isPresentationActive, policy.decodeEnabled else { return }
+        guard isWarmDecodingActive, isPresentationActive, policy.canPresentVideo else { return }
         let renderer = displayLayer.sampleBufferRenderer
         if renderer.status == .failed {
             renderer.flush(removingDisplayedImage: false)
@@ -1243,7 +1284,7 @@ public final class LiveVideoStreamController {
 
     private func handleDisplayLayerReadyChanged() {
         #if canImport(AVFoundation) && canImport(CoreMedia)
-        guard (active || isPresentationActive), policy.decodeEnabled, enqueuedFrames > 0 else { return }
+        guard (active || isPresentationActive), policy.canPresentVideo, enqueuedFrames > 0 else { return }
         if #available(macOS 14.4, iOS 17.4, *) {
             if displayLayer.isReadyForDisplay && displayLayer.sampleBufferRenderer.status != .failed {
                 confirmRenderedPicture()

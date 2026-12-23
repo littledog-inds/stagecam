@@ -1608,7 +1608,10 @@ private struct WoodstockVideoPane: View {
                     role: session.camera.role
                 )
             } else {
-                SampleBufferVideoView(displayLayer: session.liveVideo.displayLayer)
+                LiveSampleBufferVideoView(
+                    displayLayer: session.liveVideo.displayLayer,
+                    videoGravity: .resizeAspectFill
+                )
 
                 if session.liveVideo.state != .streaming {
                     placeholderOverlay
@@ -1783,58 +1786,6 @@ private struct DemoStageAnglePreview: View {
                         .foregroundStyle(.white.opacity(0.30))
                 }
             }
-        }
-    }
-}
-
-/// Zero-copy `UIViewRepresentable` hosting a session's retained `AVSampleBufferDisplayLayer`.
-private struct SampleBufferVideoView: UIViewRepresentable {
-    let displayLayer: AVSampleBufferDisplayLayer
-
-    func makeUIView(context: Context) -> DisplayLayerContainerView {
-        let view = DisplayLayerContainerView()
-        view.attach(displayLayer)
-        return view
-    }
-
-    func updateUIView(_ uiView: DisplayLayerContainerView, context: Context) {
-        uiView.attach(displayLayer)
-    }
-
-    final class DisplayLayerContainerView: UIView {
-        private weak var hostedLayer: AVSampleBufferDisplayLayer?
-
-        override init(frame: CGRect) {
-            super.init(frame: frame)
-            backgroundColor = .black
-            clipsToBounds = true
-        }
-
-        required init?(coder: NSCoder) {
-            fatalError("init(coder:) has not been implemented")
-        }
-
-        func attach(_ layer: AVSampleBufferDisplayLayer) {
-            if hostedLayer !== layer {
-                hostedLayer?.removeFromSuperlayer()
-                layer.removeFromSuperlayer()
-                layer.videoGravity = .resizeAspectFill
-                self.layer.addSublayer(layer)
-                hostedLayer = layer
-            }
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            layer.frame = bounds
-            CATransaction.commit()
-        }
-
-        override func layoutSubviews() {
-            super.layoutSubviews()
-            guard let hostedLayer else { return }
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            hostedLayer.frame = bounds
-            CATransaction.commit()
         }
     }
 }

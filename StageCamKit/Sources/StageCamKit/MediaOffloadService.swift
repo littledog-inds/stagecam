@@ -1772,8 +1772,11 @@ private final class SessionDjiAppleMediaPort: DjiAppleMediaPort {
             },
             pictureFresh: { [weak session] in
                 guard let session else { return true }
-                // If live preview isn't active, exiting playback alone completes return cleanly.
-                guard session.isLivePreviewRequested else { return true }
+                // If live preview isn't active or is thermally paused (cannot decode/present),
+                // exiting playback alone completes return cleanly without blocking recording Start.
+                guard session.isLivePreviewRequested, session.liveVideo.policy.canPresentVideo else {
+                    return true
+                }
                 // Require at least one newly decoded/enqueued preview frame AFTER exiting playback
                 // so a stale pre-browse `hasRenderedPicture` never skips re-enabling live view.
                 return session.liveVideo.enqueuedFrames > baselineEnqueuedFrames

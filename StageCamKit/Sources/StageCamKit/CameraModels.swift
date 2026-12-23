@@ -208,6 +208,9 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
     /// When enabled, reduces bright accent luminance and hides non-essential secondary badges in
     /// `ControllerView` while any camera is confirmed rolling (default `false`).
     public var auditoriumDimModeEnabled: Bool
+    /// Optional opt-in setting (default `false`) to remember per-camera inline Controls preview
+    /// toggles across reconnects/launches when thermal headroom is healthy (`.nominal`/`.fair`).
+    public var rememberInlinePreviewPerCamera: Bool
 
     /// Typed Controls screen layout style backed by `woodstockAsymmetricLayout` for backward compatibility.
     public var controlsLayout: ControlsLayoutStyle {
@@ -226,7 +229,8 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
         allowMixedFrameRates: Bool = false,
         woodstockCornerRecTimerEnabled: Bool = false,
         deviceRoleOverride: DeviceRoleOverride = .auto,
-        auditoriumDimModeEnabled: Bool = false
+        auditoriumDimModeEnabled: Bool = false,
+        rememberInlinePreviewPerCamera: Bool = false
     ) {
         self.lowBatteryWarningPercent = lowBatteryWarningPercent
         self.lowBatteryCriticalPercent = lowBatteryCriticalPercent
@@ -239,6 +243,7 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
         self.woodstockCornerRecTimerEnabled = woodstockCornerRecTimerEnabled
         self.deviceRoleOverride = deviceRoleOverride
         self.auditoriumDimModeEnabled = auditoriumDimModeEnabled
+        self.rememberInlinePreviewPerCamera = rememberInlinePreviewPerCamera
         self.normalize()
     }
 
@@ -267,6 +272,7 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
         case woodstockCornerRecTimerEnabled
         case deviceRoleOverride
         case auditoriumDimModeEnabled
+        case rememberInlinePreviewPerCamera
     }
 
     public init(from decoder: any Decoder) throws {
@@ -282,6 +288,7 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
         let cornerRecTimer = try c.decodeIfPresent(Bool.self, forKey: .woodstockCornerRecTimerEnabled) ?? false
         let roleOverride = try c.decodeIfPresent(DeviceRoleOverride.self, forKey: .deviceRoleOverride) ?? .auto
         let dimMode = try c.decodeIfPresent(Bool.self, forKey: .auditoriumDimModeEnabled) ?? false
+        let rememberInline = try c.decodeIfPresent(Bool.self, forKey: .rememberInlinePreviewPerCamera) ?? false
         self.init(
             lowBatteryWarningPercent: warn,
             lowBatteryCriticalPercent: crit,
@@ -293,7 +300,8 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
             allowMixedFrameRates: mixedFPS,
             woodstockCornerRecTimerEnabled: cornerRecTimer,
             deviceRoleOverride: roleOverride,
-            auditoriumDimModeEnabled: dimMode
+            auditoriumDimModeEnabled: dimMode,
+            rememberInlinePreviewPerCamera: rememberInline
         )
     }
 }
@@ -478,6 +486,10 @@ public struct KitCamera: Codable, Equatable, Hashable, Identifiable, Sendable {
     public var allowMixedFrameRateOverride: Bool
     /// Saved Shot Recall presets for motorized gimbal / multi-lens framing (max 5 per camera).
     public var shotPresets: [ShotRecallPreset]
+    /// Per-camera remembered inline Controls preview preference (default `false`; only honored on
+    /// connect when `ControllerPreferences.rememberInlinePreviewPerCamera` is enabled and thermal
+    /// headroom is healthy).
+    public var inlinePreviewPreferred: Bool
 
     public init(
         id: UUID = UUID(),
@@ -497,7 +509,8 @@ public struct KitCamera: Codable, Equatable, Hashable, Identifiable, Sendable {
         firmwareWhenTested: String? = nil,
         lastTestedAt: Date? = nil,
         allowMixedFrameRateOverride: Bool = false,
-        shotPresets: [ShotRecallPreset] = []
+        shotPresets: [ShotRecallPreset] = [],
+        inlinePreviewPreferred: Bool = false
     ) {
         self.id = id
         self.nickname = nickname
@@ -517,6 +530,7 @@ public struct KitCamera: Codable, Equatable, Hashable, Identifiable, Sendable {
         self.lastTestedAt = lastTestedAt
         self.allowMixedFrameRateOverride = allowMixedFrameRateOverride
         self.shotPresets = Array(shotPresets.prefix(ShotRecallPreset.maxPresetsPerCamera)).map { $0.normalized() }
+        self.inlinePreviewPreferred = inlinePreviewPreferred
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -524,7 +538,7 @@ public struct KitCamera: Codable, Equatable, Hashable, Identifiable, Sendable {
         case bleIdentifier, bleAdvertisedName, stationIdentity, lastKnownHost
         case lastKnownPort, bonjourServiceName, phoneNodeID
         case capabilities, firmwareWhenTested, lastTestedAt, allowMixedFrameRateOverride
-        case shotPresets
+        case shotPresets, inlinePreviewPreferred
     }
 
     public init(from decoder: any Decoder) throws {
@@ -548,6 +562,7 @@ public struct KitCamera: Codable, Equatable, Hashable, Identifiable, Sendable {
         self.allowMixedFrameRateOverride = try c.decodeIfPresent(Bool.self, forKey: .allowMixedFrameRateOverride) ?? false
         let decodedShotPresets = try c.decodeIfPresent([ShotRecallPreset].self, forKey: .shotPresets) ?? []
         self.shotPresets = Array(decodedShotPresets.prefix(ShotRecallPreset.maxPresetsPerCamera)).map { $0.normalized() }
+        self.inlinePreviewPreferred = try c.decodeIfPresent(Bool.self, forKey: .inlinePreviewPreferred) ?? false
     }
 
     public func support(for capability: CameraCapability) -> CapabilitySupport {

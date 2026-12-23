@@ -78,6 +78,8 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
     public private(set) var admissionRevision: UInt64 = 0
 
     @ObservationIgnored public let multicamSessionID: CameraSessionID
+    @ObservationIgnored public var onLinkDropped: (@MainActor () -> Void)?
+    @ObservationIgnored public var onLinkConnected: (@MainActor () -> Void)?
     @ObservationIgnored private let transport: any PhoneCameraTransport
     @ObservationIgnored private let controllerID: UUID
     @ObservationIgnored private let controllerName: String
@@ -98,6 +100,8 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
     @ObservationIgnored private var generation: Int = 0
     @ObservationIgnored private var shotRecallToken: UInt64 = 0
     @ObservationIgnored private var activeShotPresetLens: PhoneCameraLens?
+    @ObservationIgnored private var lastSentPreviewCommand: (active: Bool, keyframeOnly: Bool)?
+    @ObservationIgnored private var previewCommandSequence: UInt64 = 0
     @ObservationIgnored private var lastInboundAt: MonotonicInstant?
     @ObservationIgnored private var lastStatusAt: MonotonicInstant?
     @ObservationIgnored private var receivedBytesSinceTick = 0
@@ -251,9 +255,11 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
         activeConnectTask = nil
         reconnectTask?.cancel()
         reconnectTask = nil
+        isInlinePreviewEnabled = false
         teardownConnection(resetRecordingToUnknown: true)
         linkStatus = .disconnected
         admissionRevision &+= 1
+        onLinkDropped?()
         log("disconnect (local only; no stop sent)")
     }
 
@@ -674,20 +680,22 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
         guard linkStatus.isConnected, let handle, !handle.isClosed else {
             previewState = .idle
             latestPreviewJPEG = nil
+            lastSentPreviewCommand = nil
             return
         }
         if active {
             if !previewPolicy.decodeEnabled {
                 previewState = .pausedForThermal
-                sendPreviewControl(start: false)
+                latestPreviewJPEG = nil
+                sendPreviewControlIfChanged(start: false)
             } else {
                 previewState = latestPreviewJPEG != nil ? .streaming : .waitingForKeyframe
-                sendPreviewControl(start: true)
+                sendPreviewControlIfChanged(start: true)
             }
         } else {
             previewState = .idle
             latestPreviewJPEG = nil
-            sendPreviewControl(start: false)
+            sendPreviewControlIfChanged(start: false)
         }
     }
 
@@ -698,10 +706,10 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
         if !policy.decodeEnabled {
             latestPreviewJPEG = nil
             previewState = .pausedForThermal
-            sendPreviewControl(start: false)
+            sendPreviewControlIfChanged(start: false)
         } else {
             previewState = latestPreviewJPEG != nil ? .streaming : .waitingForKeyframe
-            sendPreviewControl(start: true)
+            sendPreviewControlIfChanged(start: true)
         }
     }
 
@@ -912,16 +920,18 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
         admissionRevision &+= 1
         log("connected host=\(opened.resolvedHost):\(reportedPort) recording=\(status.isRecording) lens=\(status.activeLens.rawValue)")
 
+        lastSentPreviewCommand = nil
         if isLivePreviewRequested {
-            if previewPolicy.decodeEnabled {
+            if previewPolicy.canPresentVideo {
                 previewState = .waitingForKeyframe
-                sendPreviewControl(start: true)
+                sendPreviewControlIfChanged(start: true)
             } else {
                 previewState = .pausedForThermal
             }
         }
 
         startKeepaliveLoop(generation: myGen)
+        onLinkConnected?()
     }
 
     /// Sends explicit `stopRecording` bound to a specific take ID when known (never a toggle).
@@ -1065,8 +1075,23 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
         }
     }
 
+    private func sendPreviewControlIfChanged(start: Bool) {
+        let desired = (active: start, keyframeOnly: previewPolicy.keyframeOnly)
+        if let last = lastSentPreviewCommand,
+           last.active == desired.active,
+           (!start || last.keyframeOnly == desired.keyframeOnly)
+        {
+            return
+        }
+        sendPreviewControl(start: start)
+    }
+
     private func sendPreviewControl(start: Bool) {
         guard let handle, !handle.isClosed else { return }
+        lastSentPreviewCommand = (active: start, keyframeOnly: previewPolicy.keyframeOnly)
+        previewCommandSequence &+= 1
+        let mySeq = previewCommandSequence
+        let myGen = generation
         let reqID = UUID()
         let cmd: PhoneCameraCommand = start
             ? .startPreview(
@@ -1076,9 +1101,20 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
                 jpegQuality: 0.45
             )
             : .stopPreview(requestID: reqID)
-        guard let data = try? PhoneCameraFrameCodec.encodeCommand(cmd) else { return }
-        Task { @MainActor in
-            try? await handle.send(data)
+        guard let data = try? PhoneCameraFrameCodec.encodeCommand(cmd) else {
+            lastSentPreviewCommand = nil
+            return
+        }
+        Task { @MainActor [weak self] in
+            do {
+                try await handle.send(data)
+            } catch {
+                guard let self,
+                      self.generation == myGen,
+                      self.previewCommandSequence == mySeq
+                else { return }
+                self.lastSentPreviewCommand = nil
+            }
         }
     }
 
@@ -1266,6 +1302,7 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
             latestPreviewJPEG = nil
             if status.thermalState >= .critical || !previewPolicy.decodeEnabled {
                 previewState = .pausedForThermal
+                lastSentPreviewCommand = nil
             } else if previewState == .streaming {
                 previewState = .waitingForKeyframe
             }
@@ -1302,7 +1339,9 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
         guard reconnectTask == nil else { return }
 
         lastError = reason
+        isInlinePreviewEnabled = false
         teardownConnection(resetRecordingToUnknown: true)
+        onLinkDropped?()
         admissionRevision &+= 1
         log("scheduleReconnect reason=\(reason) (recording untouched on node)")
 
@@ -1440,6 +1479,7 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
         linkMetrics = .offline
         latestPreviewJPEG = nil
         previewState = .idle
+        lastSentPreviewCommand = nil
         shotRecallToken &+= 1
         activeShotPresetID = nil
         activeShotPresetLens = nil
