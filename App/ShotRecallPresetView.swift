@@ -36,7 +36,6 @@ struct ShotRecallInspectorSection: View {
                 emptyStateRow
             } else {
                 numberedPresetButtons
-                presetManageList
             }
 
             actionButtonsRow
@@ -121,122 +120,127 @@ struct ShotRecallInspectorSection: View {
     private var numberedPresetButtons: some View {
         LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
             ForEach(Array(presets.enumerated()), id: \.element.id) { index, preset in
-                shotRecallButton(slotNumber: index + 1, preset: preset)
+                shotRecallButton(slotNumber: index + 1, index: index, preset: preset)
             }
         }
         .padding(.vertical, 2)
     }
 
     @ViewBuilder
-    private func shotRecallButton(slotNumber: Int, preset: ShotRecallPreset) -> some View {
+    private func shotRecallButton(slotNumber: Int, index: Int, preset: ShotRecallPreset) -> some View {
         let isActive = session.activeShotPresetID == preset.id
         let isPending = session.pendingShotPresetID == preset.id
 
-        Button {
-            Task {
-                let result = await store.recallShotPreset(preset.id, for: session.cameraID)
-                onStatusNote(result.isSuccess ? result.summaryMessage : nil)
-            }
-        } label: {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 5) {
-                    Text("\(slotNumber)")
-                        .font(.caption2.weight(.bold).monospacedDigit())
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 2)
-                        .background(
-                            isActive ? Color.white.opacity(0.24) : Color.white.opacity(0.12),
-                            in: Capsule()
-                        )
-                    Text(preset.name)
-                        .font(.subheadline.weight(.semibold))
-                        .lineLimit(1)
-                    Spacer(minLength: 2)
-                    if isPending {
-                        ProgressView()
-                            .controlSize(.mini)
-                            .tint(.white)
-                    } else if isActive {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.caption)
-                    }
+        HStack(spacing: 0) {
+            Button {
+                Task {
+                    let result = await store.recallShotPreset(preset.id, for: session.cameraID)
+                    onStatusNote(result.isSuccess ? result.summaryMessage : nil)
                 }
-                Text(preset.summary(lensProfile: session.opticalLensProfile))
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(isActive ? Color.white.opacity(0.88) : Color.secondary)
-                    .lineLimit(1)
+            } label: {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 5) {
+                        Text("\(slotNumber)")
+                            .font(.caption2.weight(.bold).monospacedDigit())
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(
+                                isActive ? Color.white.opacity(0.24) : Color.white.opacity(0.12),
+                                in: Capsule()
+                            )
+                        Text(preset.name)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                        Spacer(minLength: 2)
+                        if isPending {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(.white)
+                        } else if isActive {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.white)
+                        }
+                    }
+                    Text(preset.summary(lensProfile: session.opticalLensProfile))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(isActive ? Color.white.opacity(0.88) : Color.secondary)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, minHeight: 50, alignment: .leading)
+                .padding(.leading, 10)
+                .padding(.trailing, 4)
+                .padding(.vertical, 6)
+                .contentShape(Rectangle())
             }
-            .frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
+            .buttonStyle(.plain)
+            .disabled(!isConnected || isBusy || session.isInPlaybackMode || session.isPlaybackExitUncertain)
+            .accessibilityLabel("Shot \(slotNumber): \(preset.name)")
+            .accessibilityHint(preset.summary(lensProfile: session.opticalLensProfile))
+
+            Menu {
+                shotManageMenuItems(index: index, preset: preset)
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(isActive ? Color.white.opacity(0.90) : .secondary)
+                    .frame(width: 36, height: 50)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("Manage shot \(preset.name)")
         }
-        .buttonStyle(.borderedProminent)
-        .tint(isActive ? Color.blue.opacity(0.88) : Color(white: 0.18))
-        .disabled(!isConnected || isBusy || session.isInPlaybackMode || session.isPlaybackExitUncertain)
-        .accessibilityLabel("Shot \(slotNumber): \(preset.name)")
-        .accessibilityHint(preset.summary(lensProfile: session.opticalLensProfile))
+        .background(
+            isActive ? ConsolePalette.steelInteractive : ConsolePalette.elevatedSurface,
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(
+                    isActive ? ConsolePalette.steelHighlight.opacity(0.65) : ConsolePalette.hairline,
+                    lineWidth: 1
+                )
+        )
+        .contextMenu {
+            shotManageMenuItems(index: index, preset: preset)
+        }
     }
 
     @ViewBuilder
-    private var presetManageList: some View {
-        ForEach(Array(presets.enumerated()), id: \.element.id) { index, preset in
-            HStack(spacing: 8) {
-                Text("\(index + 1): \(preset.name)")
-                    .font(.caption.weight(.medium))
-                    .lineLimit(1)
-                Spacer()
-                Button {
-                    _ = store.moveShotPreset(preset.id, offset: -1, for: session.cameraID)
-                } label: {
-                    Image(systemName: "chevron.up")
-                        .font(.caption2.weight(.semibold))
-                        .frame(width: 26, height: 26)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
-                .disabled(index == 0)
-                .accessibilityLabel("Move \(preset.name) up")
-
-                Button {
-                    _ = store.moveShotPreset(preset.id, offset: 1, for: session.cameraID)
-                } label: {
-                    Image(systemName: "chevron.down")
-                        .font(.caption2.weight(.semibold))
-                        .frame(width: 26, height: 26)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
-                .disabled(index >= presets.count - 1)
-                .accessibilityLabel("Move \(preset.name) down")
-
-                Menu {
-                    Button {
-                        renameText = preset.name
-                        renamingPreset = preset
-                    } label: {
-                        Label("Rename", systemImage: "pencil")
-                    }
-                    Button {
-                        editorDraft = ShotRecallEditorContext(
-                            preset: preset,
-                            isEditingExisting: true
-                        )
-                    } label: {
-                        Label("Edit Framing", systemImage: "slider.horizontal.3")
-                    }
-                    Divider()
-                    Button(role: .destructive) {
-                        _ = store.deleteShotPreset(preset.id, for: session.cameraID)
-                    } label: {
-                        Label("Delete", systemImage: "trash")
-                    }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                        .font(.subheadline)
-                        .frame(width: 28, height: 26)
-                }
-                .accessibilityLabel("Manage \(preset.name)")
+    private func shotManageMenuItems(index: Int, preset: ShotRecallPreset) -> some View {
+        Button {
+            renameText = preset.name
+            renamingPreset = preset
+        } label: {
+            Label("Rename", systemImage: "pencil")
+        }
+        Button {
+            editorDraft = ShotRecallEditorContext(
+                preset: preset,
+                isEditingExisting: true
+            )
+        } label: {
+            Label("Edit Framing", systemImage: "slider.horizontal.3")
+        }
+        if index > 0 {
+            Button {
+                _ = store.moveShotPreset(preset.id, offset: -1, for: session.cameraID)
+            } label: {
+                Label("Move Earlier", systemImage: "chevron.up")
             }
+        }
+        if index < presets.count - 1 {
+            Button {
+                _ = store.moveShotPreset(preset.id, offset: 1, for: session.cameraID)
+            } label: {
+                Label("Move Later", systemImage: "chevron.down")
+            }
+        }
+        Divider()
+        Button(role: .destructive) {
+            _ = store.deleteShotPreset(preset.id, for: session.cameraID)
+        } label: {
+            Label("Delete", systemImage: "trash")
         }
     }
 

@@ -18,13 +18,13 @@ struct SanitizedActivityLogExport: Transferable {
 
 /// Dark-auditorium palette constants shared by Activity Log and main-screen notification views.
 private enum ActivityLogPalette {
-    static let surface = Color(white: 0.085)
-    static let dimmedSurface = Color(white: 0.06)
+    static let surface = ConsolePalette.cardSurface
+    static let dimmedSurface = ConsolePalette.cardSurfaceDimmed
     static let chipSurface = Color.white.opacity(0.08)
     static let chipSelectedSurface = Color.white.opacity(0.18)
-    static let crimsonAccent = Color(red: 0.86, green: 0.22, blue: 0.24)
-    static let amberAccent = Color(red: 0.90, green: 0.58, blue: 0.16)
-    static let infoAccent = Color(red: 0.45, green: 0.68, blue: 0.92)
+    static let crimsonAccent = ConsolePalette.crimsonBadge
+    static let amberAccent = ConsolePalette.amberWarning
+    static let infoAccent = ConsolePalette.steelHighlight
     static let dimmedInfoAccent = Color(white: 0.56)
 }
 
@@ -55,6 +55,7 @@ struct ActivityLogPageView: View {
 /// Pushed directly in `ControllerView` / `PreferencesView` or shown full-screen via `ActivityLogPageView`.
 struct ActivityLogView: View {
     let store: StageControllerStore
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     @State private var selectedSeverity: ActivityLogSeverityFilter = .all
     @State private var selectedCategory: ActivityLogCategory?
@@ -98,8 +99,19 @@ struct ActivityLogView: View {
             ScrollViewReader { proxy in
                 VStack(spacing: 8) {
                     searchBar
-                    severityFilterRow
-                    categoryFilterRow
+                    if horizontalSizeClass == .compact {
+                        severityFilterRow
+                        categoryFilterRow
+                    } else {
+                        HStack(spacing: 10) {
+                            severityFilterRow
+                                .fixedSize(horizontal: true, vertical: false)
+                            Rectangle()
+                                .fill(ConsolePalette.hairline)
+                                .frame(width: 1, height: 22)
+                            categoryFilterRow
+                        }
+                    }
                     navigationControlRow(
                         filteredCount: entries.count,
                         totalCount: allEntries.count,
@@ -156,13 +168,16 @@ struct ActivityLogView: View {
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(.secondary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Clear search")
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
+        .padding(.leading, 12)
+        .padding(.trailing, searchText.isEmpty ? 12 : 2)
+        .frame(minHeight: 44)
         .background(
             isDimmed ? ActivityLogPalette.dimmedSurface : ActivityLogPalette.surface,
             in: RoundedRectangle(cornerRadius: 10)
@@ -216,7 +231,7 @@ struct ActivityLogView: View {
             }
             .foregroundStyle(isSelected ? .white : .secondary)
             .padding(.horizontal, 11)
-            .frame(minHeight: 34)
+            .frame(minHeight: 36)
             .background(
                 isSelected ? ActivityLogPalette.chipSelectedSurface : ActivityLogPalette.chipSurface,
                 in: Capsule()
@@ -228,6 +243,8 @@ struct ActivityLogView: View {
                         lineWidth: isSelected ? 1 : 0.75
                     )
             )
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
@@ -267,7 +284,7 @@ struct ActivityLogView: View {
             }
             .foregroundStyle(isSelected ? .white : .secondary)
             .padding(.horizontal, 10)
-            .frame(minHeight: 32)
+            .frame(minHeight: 36)
             .background(
                 isSelected ? ActivityLogPalette.chipSelectedSurface : ActivityLogPalette.chipSurface,
                 in: Capsule()
@@ -279,6 +296,8 @@ struct ActivityLogView: View {
                         lineWidth: 0.75
                     )
             )
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
@@ -319,9 +338,11 @@ struct ActivityLogView: View {
             } label: {
                 Label("Top", systemImage: "arrow.up.to.line")
                     .font(.caption2.weight(.semibold))
-                    .padding(.horizontal, 9)
-                    .frame(minHeight: 30)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 36)
                     .background(ActivityLogPalette.chipSurface, in: Capsule())
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(filteredCount == 0)
@@ -334,9 +355,11 @@ struct ActivityLogView: View {
             } label: {
                 Label("Latest", systemImage: "arrow.down.to.line")
                     .font(.caption2.weight(.semibold))
-                    .padding(.horizontal, 9)
-                    .frame(minHeight: 30)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 36)
                     .background(ActivityLogPalette.chipSurface, in: Capsule())
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(filteredCount == 0)
@@ -418,6 +441,7 @@ private struct ActivityLogRowView: View {
 
     private static let timeFormatter: DateFormatter = {
         let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
         fmt.dateFormat = "HH:mm:ss.S"
         return fmt
     }()

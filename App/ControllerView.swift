@@ -4,23 +4,21 @@ import SwiftUI
 import UIKit
 #endif
 
-private let recitalRolePresets = ["Wide", "Close-up", "Stage / Piano", "Handheld", "Overhead", "Custom…"]
-
-/// Dark-auditorium broadcast palette tuned for low-glare night vision.
+/// Dark-auditorium broadcast palette tuned for low-glare night vision (backed by Display P3 `ConsolePalette`).
 private enum AuditoriumPalette {
-    static let cardSurface = Color(white: 0.085)
-    static let crimsonTally = Color(red: 0.72, green: 0.11, blue: 0.14)
-    static let crimsonBorder = Color(red: 0.62, green: 0.11, blue: 0.14)
-    static let crimsonFillTint = Color(red: 0.56, green: 0.06, blue: 0.09).opacity(0.11)
-    static let crimsonBadge = Color(red: 0.86, green: 0.22, blue: 0.24)
-    static let crimsonTransportTint = Color(red: 0.54, green: 0.11, blue: 0.13)
-    static let amberTally = Color(red: 0.86, green: 0.56, blue: 0.12)
-    static let slateTally = Color(red: 0.36, green: 0.42, blue: 0.49)
+    static let cardSurface = ConsolePalette.cardSurface
+    static let crimsonTally = ConsolePalette.crimsonTally
+    static let crimsonBorder = ConsolePalette.crimsonBorder
+    static let crimsonFillTint = ConsolePalette.crimsonSurfaceWash
+    static let crimsonBadge = ConsolePalette.crimsonBadge
+    static let crimsonTransportTint = ConsolePalette.crimsonTally
+    static let amberTally = ConsolePalette.amberWarning
+    static let slateTally = Color(white: 0.42)
     static let offlineTally = Color(white: 0.22)
     static let timerText = Color(white: 0.96)
     static let pillSurface = Color.white.opacity(0.08)
-    static let zoomPillSurface = Color.cyan.opacity(0.14)
-    static let zoomPillBorder = Color.cyan.opacity(0.32)
+    static let zoomPillSurface = ConsolePalette.steelInteractive.opacity(0.22)
+    static let zoomPillBorder = ConsolePalette.steelHighlight.opacity(0.45)
 }
 
 /// Dark, low-brightness Woodstock-style split-screen mosaic controller for iPad mini 5.
@@ -46,6 +44,7 @@ struct ControllerView: View {
     @State private var showingMediaOffloadSheet = false
     @State private var showingDirectSoftAPSheet = false
     @State private var showingLiveDirectorSheet = false
+    @State private var showingPreShowChecklistSheet = false
     @State private var showingAboutSheet = false
     @State private var showingActivityLogPage = false
     @State private var editingCamera: KitCamera?
@@ -77,7 +76,13 @@ struct ControllerView: View {
     }
 
     private var gridColumnCount: Int {
-        (dynamicTypeSize.isAccessibilitySize || isCompactWidth || store.kit.preferences.controlsLayout == .list) ? 1 : 2
+        if dynamicTypeSize.isAccessibilitySize || isCompactWidth || store.kit.preferences.controlsLayout == .list {
+            return 1
+        }
+        if mosaicViewportSize.width > 1080 && store.allOrderedSessions.count >= 5 {
+            return 3
+        }
+        return 2
     }
 
     private var gridColumns: [GridItem] {
@@ -163,39 +168,11 @@ struct ControllerView: View {
                         compactUtilityBar
                     }
                     directSoftAPBanner
-                    if !store.directSoftAP.isDirectModeActive,
-                       let subnetWarning = store.showSubnetAudit.warningMessage(showSSID: store.kit.showNetworkSSID)
-                    {
-                        statusBanner(subnetWarning, tint: .orange)
-                    }
                     if let storageWarning = criticalStorageBannerMessage {
                         let hasFull = lowStorageSessions.contains { $0.telemetry.storageAlertLevel == .full }
-                        statusBanner(storageWarning, tint: hasFull ? .red : .orange)
+                        statusBanner(storageWarning, tint: hasFull ? ConsolePalette.crimsonBadge : ConsolePalette.amberWarning)
                     }
-                    frameRateAuditBanner
-                    if let status = store.commissioningStatus {
-                        statusBanner(status, tint: .blue)
-                    }
-                    if let error = store.lastError {
-                        dismissibleStatusBanner(error, tint: .orange, dismissLabel: "Dismiss error") {
-                            store.dismissLastError()
-                        }
-                    }
-                    if let groupSummary = store.lastGroupSummary, !store.lastGroupOutcomeSucceeded {
-                        groupSummaryBanner(
-                            groupSummary,
-                            succeeded: false,
-                            exclusions: store.lastGroupExclusions
-                        )
-                    }
-                    if let presetSummary = store.lastPresetSummary, !store.lastPresetOutcomeSucceeded {
-                        dismissibleStatusBanner(presetSummary, tint: .orange, dismissLabel: "Dismiss preset warning") {
-                            store.dismissPresetSummary()
-                        }
-                    }
-                    if let stealthSummary = store.lastStealthSummary, !stealthSummary.isFullSuccess {
-                        stealthSummaryBanner(stealthSummary)
-                    }
+                    priorityNonCriticalBanner
                     ForEach(store.notifications.visiblePinnedAlerts) { alert in
                         ActivityPinnedAlertBanner(
                             alert: alert,
@@ -307,6 +284,17 @@ struct ControllerView: View {
                     }
                 )
             }
+            .sheet(isPresented: $showingPreShowChecklistSheet) {
+                NavigationStack {
+                    PreShowChecklistView(store: store)
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("Done") { showingPreShowChecklistSheet = false }
+                            }
+                        }
+                }
+                .preferredColorScheme(.dark)
+            }
             .sheet(isPresented: $showingAddCameraSheet, onDismiss: { store.refreshLocalStationIP() }) {
                 AddCameraSheet(store: store)
             }
@@ -375,7 +363,7 @@ struct ControllerView: View {
                 }
             }
         }
-        .tint(isDimmed ? Color(white: 0.58) : nil)
+        .tint(ConsolePalette.interactiveTint(dimmed: isDimmed))
         .preferredColorScheme(.dark)
     }
 
@@ -463,6 +451,14 @@ struct ControllerView: View {
 
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Menu {
+                    Button {
+                        showingPreShowChecklistSheet = true
+                    } label: {
+                        Label("Pre-Show Checklist & LTC", systemImage: "checklist")
+                    }
+
+                    Divider()
+
                     Menu {
                         ForEach(store.kit.presets) { preset in
                             Button {
@@ -496,19 +492,11 @@ struct ControllerView: View {
                         Label("Wireless Clips & Offload", systemImage: "tray.and.arrow.down")
                     }
                     .disabled(store.mediaOffloadSessions.isEmpty && !store.hasCompletedMediaDownloads)
-
-                    Divider()
-
-                    Button {
-                        showingAboutSheet = true
-                    } label: {
-                        Label("About StageCam", systemImage: "info.circle")
-                    }
                 } label: {
                     Label("Show Tools", systemImage: "slider.horizontal.3")
                         .frame(minWidth: 44, minHeight: 44)
                 }
-                .accessibilityLabel("Show tools: presets, stealth, director, clips, and about")
+                .accessibilityLabel("Show tools: pre-show checklist, presets, stealth, director, and clips")
 
                 Button {
                     showingActivityLogPage = true
@@ -704,12 +692,12 @@ struct ControllerView: View {
                 .accessibilityLabel("Wireless clip and proxy offload")
 
                 Button {
-                    showingDirectSoftAPSheet = true
+                    showingPreShowChecklistSheet = true
                 } label: {
-                    compactUtilityChip(title: "Direct Wi-Fi", systemImage: "antenna.radiowaves.left.and.right")
+                    compactUtilityChip(title: "Pre-Show", systemImage: "checklist")
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Open Direct Camera Wi-Fi SoftAP mode")
+                .accessibilityLabel("Open Pre-Show Checklist and LTC sync")
 
                 Button {
                     showingActivityLogPage = true
@@ -726,14 +714,6 @@ struct ControllerView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Preferences")
-
-                Button {
-                    showingAboutSheet = true
-                } label: {
-                    compactUtilityChip(title: "About", systemImage: "info.circle")
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("About StageCam")
             }
         }
     }
@@ -955,6 +935,37 @@ struct ControllerView: View {
                     lineWidth: 1
                 )
         )
+    }
+
+    /// Consolidates non-critical banners into a single prioritized status slot above the camera
+    /// wall so tiles never get crushed by stacked warnings while critical alerts stay permanent.
+    @ViewBuilder
+    private var priorityNonCriticalBanner: some View {
+        if let status = store.commissioningStatus {
+            statusBanner(status, tint: ConsolePalette.steelInteractive)
+        } else if let groupSummary = store.lastGroupSummary, !store.lastGroupOutcomeSucceeded {
+            groupSummaryBanner(
+                groupSummary,
+                succeeded: false,
+                exclusions: store.lastGroupExclusions
+            )
+        } else if let error = store.lastError {
+            dismissibleStatusBanner(error, tint: ConsolePalette.amberWarning, dismissLabel: "Dismiss error") {
+                store.dismissLastError()
+            }
+        } else if !store.directSoftAP.isDirectModeActive,
+                  let subnetWarning = store.showSubnetAudit.warningMessage(showSSID: store.kit.showNetworkSSID)
+        {
+            statusBanner(subnetWarning, tint: ConsolePalette.amberWarning)
+        } else if store.frameRateAudit.isWarning {
+            frameRateAuditBanner
+        } else if let presetSummary = store.lastPresetSummary, !store.lastPresetOutcomeSucceeded {
+            dismissibleStatusBanner(presetSummary, tint: ConsolePalette.amberWarning, dismissLabel: "Dismiss preset warning") {
+                store.dismissPresetSummary()
+            }
+        } else if let stealthSummary = store.lastStealthSummary, !stealthSummary.isFullSuccess {
+            stealthSummaryBanner(stealthSummary)
+        }
     }
 
     @ViewBuilder
@@ -1322,11 +1333,7 @@ private struct AsymmetricWoodstockRowLayout: Layout {
     }
 }
 
-private struct WireLogTarget: Identifiable {
-    let id: UUID
-    let nickname: String
-    let entries: [CommandTimingEntry]
-}
+
 
 private struct WoodstockManagedCameraTile: View {
     let store: StageControllerStore
@@ -1720,13 +1727,28 @@ private struct WoodstockPhoneCameraTile: View {
         HStack(spacing: 6) {
             ForEach(session.availableLenses) { descriptor in
                 let selected = session.activeLens == descriptor.lens
-                Button(descriptor.displayLabel) {
+                Button {
                     Task { _ = await session.selectLens(descriptor.lens) }
+                } label: {
+                    Text(descriptor.displayLabel)
+                        .font(.caption.weight(selected ? .bold : .semibold).monospacedDigit())
+                        .foregroundStyle(selected ? .white : .white.opacity(0.84))
+                        .padding(.horizontal, 11)
+                        .frame(minWidth: 44, minHeight: 34)
+                        .background(
+                            selected ? ConsolePalette.steelInteractive : ConsolePalette.elevatedSurface,
+                            in: Capsule()
+                        )
+                        .overlay(
+                            Capsule().strokeBorder(
+                                selected ? ConsolePalette.steelHighlight.opacity(0.55) : ConsolePalette.hairline,
+                                lineWidth: 1
+                            )
+                        )
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
-                .font(.caption2.weight(.bold).monospacedDigit())
-                .buttonStyle(.borderedProminent)
-                .tint(selected ? .mint.opacity(0.65) : Color(white: 0.18))
-                .controlSize(.mini)
+                .buttonStyle(.plain)
                 .disabled(isBusy)
             }
             Spacer(minLength: 0)
@@ -1739,18 +1761,43 @@ private struct WoodstockPhoneCameraTile: View {
     }
 
     private var phoneRecordingBanner: some View {
-        let recColor: Color = isDimmed ? Color(red: 0.82, green: 0.24, blue: 0.24) : .red
-        let (icon, label, color): (String, String, Color) = switch session.telemetry.recording {
-        case .recording(let sec):
-            ("record.circle.fill", sec.map { String(format: "REC  %02d:%02d", $0 / 60, $0 % 60) } ?? "REC", recColor)
-        case .stopped:
-            ("stop.circle", "STOPPED", Color(white: isDimmed ? 0.56 : 0.78))
-        case .unknown:
-            ("exclamationmark.triangle.fill", "UNKNOWN", .orange)
-        }
-        return HStack(spacing: 6) {
-            Image(systemName: icon).font(.title3.weight(.bold))
-            Text(label).font(.title3.weight(.heavy).monospacedDigit())
+        let recBadgeColor: Color = isDimmed ? AuditoriumPalette.crimsonBadge.opacity(0.78) : AuditoriumPalette.crimsonBadge
+        let timerColor: Color = isDimmed ? Color(white: 0.78) : AuditoriumPalette.timerText
+        return HStack(spacing: 7) {
+            switch session.telemetry.recording {
+            case .recording(let sec):
+                HStack(spacing: 5) {
+                    Image(systemName: "record.circle.fill")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(recBadgeColor)
+                    Text("REC")
+                        .font(.subheadline.weight(.heavy))
+                        .tracking(0.6)
+                        .foregroundStyle(recBadgeColor)
+                }
+                if let sec {
+                    Text(String(format: "%02d:%02d", sec / 60, sec % 60))
+                        .font(.title3.weight(.bold).monospacedDigit())
+                        .contentTransition(.numericText())
+                        .foregroundStyle(timerColor)
+                }
+            case .stopped:
+                Image(systemName: "stop.circle")
+                    .font(.headline.weight(.semibold))
+                    .foregroundStyle(Color(white: isDimmed ? 0.50 : 0.72))
+                Text("STOPPED")
+                    .font(.headline.weight(.bold))
+                    .tracking(0.4)
+                    .foregroundStyle(Color(white: isDimmed ? 0.56 : 0.78))
+            case .unknown:
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.headline.weight(.semibold))
+                    .foregroundStyle(ConsolePalette.amberText)
+                Text("UNKNOWN")
+                    .font(.headline.weight(.bold))
+                    .tracking(0.4)
+                    .foregroundStyle(ConsolePalette.amberText)
+            }
             Spacer()
             if let tc = session.timecode {
                 Text(tc)
@@ -1758,7 +1805,6 @@ private struct WoodstockPhoneCameraTile: View {
                     .foregroundStyle(.secondary)
             }
         }
-        .foregroundStyle(color)
     }
 
     private var phoneWifiRow: some View {
@@ -2150,6 +2196,19 @@ private struct WoodstockCameraTile: View {
                 }
             }
             Spacer(minLength: 4)
+            if session.linkStatus.isConnected && !isRestoring {
+                Button {
+                    onInspect()
+                } label: {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(isDimmed ? .secondary : ConsolePalette.steelHighlight)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Open camera controls for \(session.camera.nickname)")
+            }
             tileOverflowMenu
         }
     }
@@ -2360,6 +2419,7 @@ private struct WoodstockCameraTile: View {
                 if let sec {
                     Text(String(format: "%02d:%02d", sec / 60, sec % 60))
                         .font(.title3.weight(.bold).monospacedDigit())
+                        .contentTransition(.numericText())
                         .foregroundStyle(timerColor)
                 }
             case .stopped:
@@ -2505,18 +2565,16 @@ private struct WoodstockCameraTile: View {
             Text(text)
                 .font(.caption2.weight(.semibold).monospacedDigit())
         }
-        .foregroundStyle(Color.cyan.opacity(0.95))
-        .padding(.horizontal, 9)
-        .padding(.vertical, 4)
+        .foregroundStyle(ConsolePalette.steelHighlight)
+        .padding(.horizontal, 10)
+        .frame(minWidth: 44, minHeight: 36)
         .background(AuditoriumPalette.zoomPillSurface, in: Capsule())
         .overlay(
             Capsule()
                 .strokeBorder(AuditoriumPalette.zoomPillBorder, lineWidth: 0.75)
         )
         .lineLimit(1)
-        .frame(minWidth: 44, minHeight: 44)
-        .contentShape(Rectangle())
-        .padding(.vertical, compactVertical ? -10 : -8)
+        .contentShape(Capsule())
     }
 
     private var wifiHealthRow: some View {
@@ -3020,523 +3078,3 @@ private struct CameraBrandBadge: View {
     }
 }
 
-private struct ShowNetworkSheet: View {
-    let store: StageControllerStore
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.scenePhase) private var scenePhase
-    @State private var ssid = ""
-    @State private var password = ""
-    @State private var showPassword = false
-    @State private var passwordEdited = false
-    @State private var keychainReadError: String?
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    TextField("Wi-Fi Network Name (SSID)", text: $ssid)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    HStack {
-                        Group {
-                            if showPassword {
-                                TextField("Password (stored in Keychain)", text: $password)
-                                    .textInputAutocapitalization(.never)
-                                    .autocorrectionDisabled()
-                            } else {
-                                SecureField("Password (stored in Keychain)", text: $password)
-                            }
-                        }
-                        .onChange(of: password) { _, _ in passwordEdited = true }
-
-                        Button {
-                            showPassword.toggle()
-                        } label: {
-                            Image(systemName: showPassword ? "eye.slash" : "eye")
-                                .foregroundStyle(.secondary)
-                                .frame(width: 44, height: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(showPassword ? "Hide password" : "Show password")
-                    }
-                } header: {
-                    Text("Show Wi-Fi Network")
-                } footer: {
-                    Text("Works with any 5 GHz Wi-Fi router or travel router (channel 149–165 recommended for Osmo Nano; AP isolation and 802.11k/v off).")
-                }
-                if let keychainReadError {
-                    Section {
-                        Text("Could not read existing password from Keychain (\(keychainReadError)). Leave password untouched to keep existing secret, or type a new one to replace it.")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                    }
-                }
-                if let error = store.lastError {
-                    Section {
-                        Text(error)
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                    }
-                }
-                Section {
-                    Text("Passwords are stored only in iOS Keychain on this device and are never written to disk JSON or git.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .consoleFormStyle()
-            .navigationTitle("Show Network")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") {
-                        let passwordToWrite: String? = (keychainReadError != nil && !passwordEdited) ? nil : password
-                        if store.saveShowNetwork(ssid: ssid, password: passwordToWrite) {
-                            dismiss()
-                        }
-                    }
-                }
-            }
-            .onAppear {
-                ssid = store.kit.showNetworkSSID
-                do {
-                    password = try store.loadShowNetworkPassword() ?? ""
-                    keychainReadError = nil
-                } catch {
-                    password = ""
-                    keychainReadError = error.localizedDescription
-                }
-                passwordEdited = false
-            }
-            .onChange(of: scenePhase) { _, phase in
-                if phase != .active {
-                    showPassword = false
-                }
-            }
-        }
-        .preferredColorScheme(.dark)
-    }
-}
-
-private struct AddCameraSheet: View {
-    enum CameraKindTab: String, CaseIterable {
-        case dji = "DJI Camera"
-        case iphone = "iPhone Node"
-    }
-
-    let store: StageControllerStore
-    @Environment(\.dismiss) private var dismiss
-    @State private var selectedKind: CameraKindTab = .dji
-    @State private var nickname = ""
-    @State private var selectedRole = "Wide"
-    @State private var customRole = ""
-    @State private var roleEdited = false
-    @State private var manualIP = ""
-    @State private var manualPort = String(PhoneCameraProtocol.defaultPort)
-    @State private var phonePasscode = ""
-    @State private var manualModel = "Osmo Pocket 4 Pro"
-
-    private let modelOptions = ["Osmo Pocket 4 Pro", "Osmo Pocket 3", "Osmo Nano"]
-
-    private var resolvedRole: String {
-        selectedRole == "Custom…" ? customRole : selectedRole
-    }
-
-    private func submittedRole(forExistingBLE bleID: UUID) -> String {
-        if !roleEdited, store.kit.cameras.contains(where: { $0.bleIdentifier == bleID }) {
-            return ""
-        }
-        return resolvedRole
-    }
-
-    private func submittedRole(forExistingHost host: String) -> String {
-        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !roleEdited, store.kit.cameras.contains(where: { $0.lastKnownHost == trimmed }) {
-            return ""
-        }
-        return resolvedRole
-    }
-
-    private var parsedManualPort: UInt16 {
-        UInt16(manualPort.trimmingCharacters(in: .whitespacesAndNewlines)) ?? PhoneCameraProtocol.defaultPort
-    }
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    Picker("Camera Type", selection: $selectedKind) {
-                        ForEach(CameraKindTab.allCases, id: \.self) { tab in
-                            Text(tab.rawValue).tag(tab)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .disabled(store.isCommissioning)
-                }
-
-                if let status = store.commissioningStatus {
-                    Section("Connecting") {
-                        HStack(spacing: 10) {
-                            ProgressView()
-                            Text(status)
-                                .font(.caption)
-                        }
-                    }
-                }
-
-                if let error = store.lastError {
-                    Section {
-                        Text(error)
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                    }
-                }
-
-                Section("Name & Role") {
-                    TextField("Nickname (optional)", text: $nickname)
-                    Picker("Role", selection: $selectedRole) {
-                        ForEach(recitalRolePresets, id: \.self) { Text($0).tag($0) }
-                    }
-                    .onChange(of: selectedRole) { _, _ in roleEdited = true }
-                    if selectedRole == "Custom…" {
-                        TextField("Custom role", text: $customRole)
-                            .onChange(of: customRole) { _, _ in roleEdited = true }
-                    }
-                }
-                .disabled(store.isCommissioning)
-
-                if selectedKind == .dji {
-                    djiSections
-                } else {
-                    iphoneSections
-                }
-            }
-            .consoleFormStyle()
-            .navigationTitle("Add Camera")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Close") {
-                        store.stopBLEScan()
-                        store.stopPhoneBonjourBrowse()
-                        dismiss()
-                    }
-                    .disabled(store.isCommissioning)
-                }
-            }
-            .onChange(of: selectedKind) { _, next in
-                if next == .iphone {
-                    store.stopBLEScan()
-                    store.startPhoneBonjourBrowse()
-                } else {
-                    store.stopPhoneBonjourBrowse()
-                }
-            }
-            .onDisappear {
-                store.stopBLEScan()
-                store.stopPhoneBonjourBrowse()
-            }
-        }
-        .interactiveDismissDisabled(store.isCommissioning)
-        .preferredColorScheme(.dark)
-    }
-
-    @ViewBuilder
-    private var djiSections: some View {
-        Section {
-            if store.isScanningBLE {
-                HStack {
-                    ProgressView()
-                    Text("Scanning nearby DJI cameras…")
-                        .font(.caption)
-                    Spacer()
-                    Button("Stop") { store.stopBLEScan() }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                }
-            } else {
-                Button("Scan Nearby DJI Cameras") {
-                    store.startBLEScan()
-                }
-                .disabled(store.isCommissioning)
-            }
-
-            ForEach(store.discoveredCameras) { camera in
-                Button {
-                    Task {
-                        if let outcome = await store.addCameraByCommissioning(
-                            camera,
-                            nickname: nickname,
-                            role: submittedRole(forExistingBLE: camera.id)
-                        ), outcome.connected {
-                            dismiss()
-                        }
-                    }
-                } label: {
-                    VStack(alignment: .leading) {
-                        Text(camera.name)
-                        Text(camera.modelName)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .disabled(store.isCommissioning)
-            }
-        } header: {
-            Text("Join via Bluetooth (Recommended)")
-        } footer: {
-            Text("Force-close DJI Mimo and OpenPocketCine on all nearby devices. Approve any pairing prompt on the camera screen.")
-        }
-
-        Section("Manual IP Fallback (Already on Show Wi-Fi)") {
-            Picker("Model", selection: $manualModel) {
-                ForEach(modelOptions, id: \.self) { Text($0).tag($0) }
-            }
-            TextField("Camera IP (e.g. 192.168.8.203)", text: $manualIP)
-                .keyboardType(.decimalPad)
-            Button("Connect by IP") {
-                Task {
-                    if let outcome = await store.addCameraByManualIP(
-                        host: manualIP,
-                        nickname: nickname,
-                        role: submittedRole(forExistingHost: manualIP),
-                        modelName: manualModel
-                    ), outcome.connected {
-                        dismiss()
-                    }
-                }
-            }
-            .disabled(
-                store.isCommissioning
-                    || manualIP.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            )
-        }
-    }
-
-    @ViewBuilder
-    private var iphoneSections: some View {
-        Section {
-            SecureField("LAN Passcode (if set on iPhone)", text: $phonePasscode)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-        } header: {
-            Text("Optional Node Passcode")
-        } footer: {
-            Text("Stored only in iOS Keychain on this controller; leave blank if the iPhone node has no passcode.")
-        }
-
-        Section {
-            if store.isBrowsingPhoneNodes {
-                HStack {
-                    ProgressView()
-                    Text("Discovering StageCam iPhones (\(PhoneCameraProtocol.serviceType))…")
-                        .font(.caption)
-                    Spacer()
-                    Button("Stop") { store.stopPhoneBonjourBrowse() }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                }
-            } else {
-                Button("Discover iPhone Camera Nodes") {
-                    store.startPhoneBonjourBrowse()
-                }
-                .disabled(store.isCommissioning)
-            }
-
-            ForEach(store.discoveredPhoneNodes) { node in
-                Button {
-                    Task {
-                        let token: String? = phonePasscode.isEmpty ? nil : phonePasscode
-                        if let outcome = await store.addPhoneCameraFromDiscovery(
-                            node,
-                            nickname: nickname,
-                            role: resolvedRole,
-                            authToken: token
-                        ), outcome.connected {
-                            dismiss()
-                        }
-                    }
-                } label: {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(node.displayName)
-                        Text([node.modelName, node.port.map { "port \($0)" }].compactMap { $0 }.joined(separator: " · "))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .disabled(store.isCommissioning)
-            }
-        } header: {
-            Text("Bonjour Discovery (Recommended)")
-        } footer: {
-            Text("Open StageCam on the iPhone (Camera Node mode) on the same 5 GHz show Wi-Fi network.")
-        }
-
-        Section("Manual IP:Port Fallback") {
-            TextField("iPhone IP (e.g. 192.168.8.150)", text: $manualIP)
-                .keyboardType(.decimalPad)
-            TextField("TCP Port (default \(PhoneCameraProtocol.defaultPort))", text: $manualPort)
-                .keyboardType(.numberPad)
-            Button("Connect iPhone by IP") {
-                Task {
-                    let token: String? = phonePasscode.isEmpty ? nil : phonePasscode
-                    if let outcome = await store.addPhoneCameraByManualIP(
-                        host: manualIP,
-                        port: parsedManualPort,
-                        nickname: nickname,
-                        role: submittedRole(forExistingHost: manualIP),
-                        authToken: token
-                    ), outcome.connected {
-                        dismiss()
-                    }
-                }
-            }
-            .disabled(
-                store.isCommissioning
-                    || manualIP.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            )
-        }
-    }
-}
-
-private struct EditCameraSheet: View {
-    let store: StageControllerStore
-    let camera: KitCamera
-    @Environment(\.dismiss) private var dismiss
-    @State private var nickname = ""
-    @State private var selectedRole = "Wide"
-    @State private var customRole = ""
-    @State private var host = ""
-    @State private var initialHost = ""
-    @State private var portText = ""
-    @State private var phonePasscode = ""
-    @State private var passcodeEdited = false
-    @State private var allowMixedFPSOverride = false
-
-    private var resolvedRole: String {
-        selectedRole == "Custom…" ? customRole : selectedRole
-    }
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section("Camera Identity") {
-                    TextField("Nickname", text: $nickname)
-                    Picker("Role", selection: $selectedRole) {
-                        ForEach(recitalRolePresets, id: \.self) { Text($0).tag($0) }
-                    }
-                    if selectedRole == "Custom…" {
-                        TextField("Custom role", text: $customRole)
-                    }
-                    TextField("Last Known IP (optional)", text: $host)
-                        .keyboardType(.decimalPad)
-                    if camera.family == .iPhoneCamera {
-                        TextField("TCP Port", text: $portText)
-                            .keyboardType(.numberPad)
-                        SecureField("LAN Passcode (optional, Keychain)", text: $phonePasscode)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .onChange(of: phonePasscode) { _, _ in passcodeEdited = true }
-                    }
-                }
-                Section {
-                    Toggle("Allow Different Frame Rate (Slow-Mo B-Cam)", isOn: $allowMixedFPSOverride)
-                } header: {
-                    Text("Frame Rate Override")
-                } footer: {
-                    Text("Suppresses pre-roll FPS mismatch warnings for this camera (for example, keeping a 60p slow-motion B-cam alongside 30p cameras) and records the override in show-take.json.")
-                }
-                if let error = store.lastError {
-                    Section {
-                        Text(error).font(.caption).foregroundStyle(.orange)
-                    }
-                }
-            }
-            .consoleFormStyle()
-            .navigationTitle("Edit \(camera.nickname)")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") {
-                        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let hostUpdate: String? = trimmedHost == initialHost ? nil : trimmedHost
-                        let parsedPort: UInt16? = camera.family == .iPhoneCamera
-                            ? UInt16(portText.trimmingCharacters(in: .whitespacesAndNewlines))
-                            : nil
-                        if camera.family == .iPhoneCamera && passcodeEdited {
-                            store.savePhoneAuthToken(phonePasscode, for: camera.id)
-                        }
-                        if store.updateCamera(
-                            camera.id,
-                            nickname: nickname,
-                            role: resolvedRole,
-                            host: hostUpdate,
-                            port: parsedPort,
-                            allowMixedFrameRateOverride: allowMixedFPSOverride
-                        ) {
-                            dismiss()
-                        }
-                    }
-                }
-            }
-            .onAppear {
-                nickname = camera.nickname
-                let currentHost = camera.lastKnownHost ?? ""
-                host = currentHost
-                initialHost = currentHost
-                portText = String(camera.lastKnownPort ?? PhoneCameraProtocol.defaultPort)
-                phonePasscode = camera.family == .iPhoneCamera ? (store.loadPhoneAuthToken(for: camera.id) ?? "") : ""
-                passcodeEdited = false
-                allowMixedFPSOverride = camera.allowMixedFrameRateOverride
-                if recitalRolePresets.contains(camera.role) && camera.role != "Custom…" {
-                    selectedRole = camera.role
-                } else if camera.role.isEmpty {
-                    selectedRole = "Wide"
-                } else {
-                    selectedRole = "Custom…"
-                    customRole = camera.role
-                }
-            }
-        }
-        .preferredColorScheme(.dark)
-    }
-}
-
-private struct WireLogSheet: View {
-    let target: WireLogTarget
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        NavigationStack {
-            List {
-                if target.entries.isEmpty {
-                    Text("No commands sent yet.")
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(target.entries) { entry in
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("[\(entry.elapsedMilliseconds) ms] \(entry.command) → \(entry.stage)")
-                                .font(.caption.monospaced().weight(.semibold))
-                            if let detail = entry.detail, !detail.isEmpty {
-                                Text(detail)
-                                    .font(.caption2.monospaced())
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                }
-            }
-            .navigationTitle("\(target.nickname) Wire Log")
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
-                }
-            }
-        }
-        .preferredColorScheme(.dark)
-    }
-}
