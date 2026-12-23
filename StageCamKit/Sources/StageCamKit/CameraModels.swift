@@ -194,6 +194,102 @@ public enum ControlsLayoutStyle: String, CaseIterable, Hashable, Sendable {
     }
 }
 
+/// Per-item visibility preferences for telemetry displayed inside camera cards and the slide-out
+/// camera info overlay on the Controls screen.
+public struct CameraCardTelemetryVisibility: Codable, Equatable, Hashable, Sendable {
+    public var showRecordingBanner: Bool
+    public var showFormatAndZoom: Bool
+    public var showFirmwareBadge: Bool
+    public var showWiFiPerformance: Bool
+    public var showIPAddress: Bool
+    public var showAudioLevels: Bool
+    public var showBatteryAndStorage: Bool
+    /// When `false` (default), connected camera cards start with live preview prominent and the
+    /// info overlay tucked away until tapped or swiped open.
+    public var defaultInfoExpanded: Bool
+
+    public static let `default` = CameraCardTelemetryVisibility()
+
+    /// Minimal preset: recording status and battery/storage only, info overlay collapsed.
+    public static let minimal = CameraCardTelemetryVisibility(
+        showRecordingBanner: true,
+        showFormatAndZoom: false,
+        showFirmwareBadge: false,
+        showWiFiPerformance: false,
+        showIPAddress: false,
+        showAudioLevels: false,
+        showBatteryAndStorage: true,
+        defaultInfoExpanded: false
+    )
+
+    /// Full preset: every telemetry row enabled (info overlay still starts tucked unless toggled).
+    public static let all = CameraCardTelemetryVisibility(
+        showRecordingBanner: true,
+        showFormatAndZoom: true,
+        showFirmwareBadge: true,
+        showWiFiPerformance: true,
+        showIPAddress: true,
+        showAudioLevels: true,
+        showBatteryAndStorage: true,
+        defaultInfoExpanded: false
+    )
+
+    public init(
+        showRecordingBanner: Bool = true,
+        showFormatAndZoom: Bool = true,
+        showFirmwareBadge: Bool = true,
+        showWiFiPerformance: Bool = true,
+        showIPAddress: Bool = true,
+        showAudioLevels: Bool = true,
+        showBatteryAndStorage: Bool = true,
+        defaultInfoExpanded: Bool = false
+    ) {
+        self.showRecordingBanner = showRecordingBanner
+        self.showFormatAndZoom = showFormatAndZoom
+        self.showFirmwareBadge = showFirmwareBadge
+        self.showWiFiPerformance = showWiFiPerformance
+        self.showIPAddress = showIPAddress
+        self.showAudioLevels = showAudioLevels
+        self.showBatteryAndStorage = showBatteryAndStorage
+        self.defaultInfoExpanded = defaultInfoExpanded
+    }
+
+    public var hasAnyTelemetryEnabled: Bool {
+        showRecordingBanner
+            || showFormatAndZoom
+            || showFirmwareBadge
+            || showWiFiPerformance
+            || showIPAddress
+            || showAudioLevels
+            || showBatteryAndStorage
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case showRecordingBanner
+        case showFormatAndZoom
+        case showFirmwareBadge
+        case showWiFiPerformance
+        case showIPAddress
+        case showAudioLevels
+        case showBatteryAndStorage
+        case defaultInfoExpanded
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            showRecordingBanner: try c.decodeIfPresent(Bool.self, forKey: .showRecordingBanner) ?? true,
+            showFormatAndZoom: try c.decodeIfPresent(Bool.self, forKey: .showFormatAndZoom) ?? true,
+            showFirmwareBadge: try c.decodeIfPresent(Bool.self, forKey: .showFirmwareBadge) ?? true,
+            showWiFiPerformance: try c.decodeIfPresent(Bool.self, forKey: .showWiFiPerformance) ?? true,
+            showIPAddress: try c.decodeIfPresent(Bool.self, forKey: .showIPAddress) ?? true,
+            showAudioLevels: try c.decodeIfPresent(Bool.self, forKey: .showAudioLevels) ?? true,
+            showBatteryAndStorage: try c.decodeIfPresent(Bool.self, forKey: .showBatteryAndStorage) ?? true,
+            defaultInfoExpanded: try c.decodeIfPresent(Bool.self, forKey: .defaultInfoExpanded) ?? false
+        )
+    }
+}
+
 /// Operator preferences persisted inside `ShowKit` (no secrets).
 public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
     public var lowBatteryWarningPercent: Int
@@ -218,12 +314,18 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
     /// When enabled, reduces bright accent luminance and hides non-essential secondary badges in
     /// `ControllerView` while any camera is confirmed rolling (default `false`).
     public var auditoriumDimModeEnabled: Bool
+    /// Automatically enables inline live preview when a preview-capable camera connects under
+    /// healthy thermal headroom (`.nominal`/`.fair`, within `InlinePreviewPolicy` caps; default `true`).
+    public var autoShowInlinePreviewOnConnect: Bool
     /// Optional opt-in setting (default `false`) to remember per-camera inline Controls preview
     /// toggles across reconnects/launches when thermal headroom is healthy (`.nominal`/`.fair`).
     public var rememberInlinePreviewPerCamera: Bool
     /// How long non-critical (`.info`) notifications remain visible on Controls and Woodstock
     /// before dismissing into the Activity Log (default `.off`, Log Only).
     public var notificationLifespan: NotificationLifespan
+    /// Controls which telemetry items are displayed on Controls camera cards and in the slide-out
+    /// camera info overlay, plus whether the overlay starts expanded.
+    public var cardTelemetryVisibility: CameraCardTelemetryVisibility
 
     /// Typed Controls screen layout style backed by `woodstockAsymmetricLayout` for backward compatibility.
     public var controlsLayout: ControlsLayoutStyle {
@@ -243,8 +345,10 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
         woodstockCornerRecTimerEnabled: Bool = false,
         deviceRoleOverride: DeviceRoleOverride = .auto,
         auditoriumDimModeEnabled: Bool = false,
+        autoShowInlinePreviewOnConnect: Bool = true,
         rememberInlinePreviewPerCamera: Bool = false,
-        notificationLifespan: NotificationLifespan = .off
+        notificationLifespan: NotificationLifespan = .off,
+        cardTelemetryVisibility: CameraCardTelemetryVisibility = .default
     ) {
         self.lowBatteryWarningPercent = lowBatteryWarningPercent
         self.lowBatteryCriticalPercent = lowBatteryCriticalPercent
@@ -257,8 +361,10 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
         self.woodstockCornerRecTimerEnabled = woodstockCornerRecTimerEnabled
         self.deviceRoleOverride = deviceRoleOverride
         self.auditoriumDimModeEnabled = auditoriumDimModeEnabled
+        self.autoShowInlinePreviewOnConnect = autoShowInlinePreviewOnConnect
         self.rememberInlinePreviewPerCamera = rememberInlinePreviewPerCamera
         self.notificationLifespan = notificationLifespan
+        self.cardTelemetryVisibility = cardTelemetryVisibility
         self.normalize()
     }
 
@@ -287,8 +393,10 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
         case woodstockCornerRecTimerEnabled
         case deviceRoleOverride
         case auditoriumDimModeEnabled
+        case autoShowInlinePreviewOnConnect
         case rememberInlinePreviewPerCamera
         case notificationLifespan
+        case cardTelemetryVisibility
     }
 
     public init(from decoder: any Decoder) throws {
@@ -304,8 +412,10 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
         let cornerRecTimer = try c.decodeIfPresent(Bool.self, forKey: .woodstockCornerRecTimerEnabled) ?? false
         let roleOverride = try c.decodeIfPresent(DeviceRoleOverride.self, forKey: .deviceRoleOverride) ?? .auto
         let dimMode = try c.decodeIfPresent(Bool.self, forKey: .auditoriumDimModeEnabled) ?? false
+        let autoShowInline = try c.decodeIfPresent(Bool.self, forKey: .autoShowInlinePreviewOnConnect) ?? true
         let rememberInline = try c.decodeIfPresent(Bool.self, forKey: .rememberInlinePreviewPerCamera) ?? false
         let notificationLifespan = try c.decodeIfPresent(NotificationLifespan.self, forKey: .notificationLifespan) ?? .off
+        let cardTelemetryVisibility = try c.decodeIfPresent(CameraCardTelemetryVisibility.self, forKey: .cardTelemetryVisibility) ?? .default
         self.init(
             lowBatteryWarningPercent: warn,
             lowBatteryCriticalPercent: crit,
@@ -318,8 +428,10 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
             woodstockCornerRecTimerEnabled: cornerRecTimer,
             deviceRoleOverride: roleOverride,
             auditoriumDimModeEnabled: dimMode,
+            autoShowInlinePreviewOnConnect: autoShowInline,
             rememberInlinePreviewPerCamera: rememberInline,
-            notificationLifespan: notificationLifespan
+            notificationLifespan: notificationLifespan,
+            cardTelemetryVisibility: cardTelemetryVisibility
         )
     }
 }
@@ -507,10 +619,17 @@ public struct KitCamera: Codable, Equatable, Hashable, Identifiable, Sendable {
     public var allowMixedFrameRateOverride: Bool
     /// Saved Shot Recall presets for motorized gimbal / multi-lens framing (max 5 per camera).
     public var shotPresets: [ShotRecallPreset]
-    /// Per-camera remembered inline Controls preview preference (default `false`; only honored on
-    /// connect when `ControllerPreferences.rememberInlinePreviewPerCamera` is enabled and thermal
-    /// headroom is healthy).
-    public var inlinePreviewPreferred: Bool
+    /// Explicit per-camera inline preview choice (`nil` = unset, falls back to
+    /// `ControllerPreferences.autoShowInlinePreviewOnConnect`; `true`/`false` = explicit operator
+    /// choice honored when `rememberInlinePreviewPerCamera` is enabled).
+    public var inlinePreviewPreferenceOverride: Bool?
+
+    /// Legacy/convenience boolean view over `inlinePreviewPreferenceOverride` (default `false`
+    /// when unset). Setting this records an explicit per-camera override.
+    public var inlinePreviewPreferred: Bool {
+        get { inlinePreviewPreferenceOverride ?? false }
+        set { inlinePreviewPreferenceOverride = newValue }
+    }
 
     public init(
         id: UUID = UUID(),
@@ -531,7 +650,8 @@ public struct KitCamera: Codable, Equatable, Hashable, Identifiable, Sendable {
         lastTestedAt: Date? = nil,
         allowMixedFrameRateOverride: Bool = false,
         shotPresets: [ShotRecallPreset] = [],
-        inlinePreviewPreferred: Bool = false
+        inlinePreviewPreferred: Bool = false,
+        inlinePreviewPreferenceOverride: Bool? = nil
     ) {
         self.id = id
         self.nickname = nickname
@@ -551,7 +671,13 @@ public struct KitCamera: Codable, Equatable, Hashable, Identifiable, Sendable {
         self.lastTestedAt = lastTestedAt
         self.allowMixedFrameRateOverride = allowMixedFrameRateOverride
         self.shotPresets = Array(shotPresets.prefix(ShotRecallPreset.maxPresetsPerCamera)).map { $0.normalized() }
-        self.inlinePreviewPreferred = inlinePreviewPreferred
+        if let inlinePreviewPreferenceOverride {
+            self.inlinePreviewPreferenceOverride = inlinePreviewPreferenceOverride
+        } else if inlinePreviewPreferred {
+            self.inlinePreviewPreferenceOverride = true
+        } else {
+            self.inlinePreviewPreferenceOverride = nil
+        }
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -559,7 +685,7 @@ public struct KitCamera: Codable, Equatable, Hashable, Identifiable, Sendable {
         case bleIdentifier, bleAdvertisedName, stationIdentity, lastKnownHost
         case lastKnownPort, bonjourServiceName, phoneNodeID
         case capabilities, firmwareWhenTested, lastTestedAt, allowMixedFrameRateOverride
-        case shotPresets, inlinePreviewPreferred
+        case shotPresets, inlinePreviewPreferred, inlinePreviewPreferenceOverride
     }
 
     public init(from decoder: any Decoder) throws {
@@ -583,7 +709,37 @@ public struct KitCamera: Codable, Equatable, Hashable, Identifiable, Sendable {
         self.allowMixedFrameRateOverride = try c.decodeIfPresent(Bool.self, forKey: .allowMixedFrameRateOverride) ?? false
         let decodedShotPresets = try c.decodeIfPresent([ShotRecallPreset].self, forKey: .shotPresets) ?? []
         self.shotPresets = Array(decodedShotPresets.prefix(ShotRecallPreset.maxPresetsPerCamera)).map { $0.normalized() }
-        self.inlinePreviewPreferred = try c.decodeIfPresent(Bool.self, forKey: .inlinePreviewPreferred) ?? false
+        if let explicit = try c.decodeIfPresent(Bool.self, forKey: .inlinePreviewPreferenceOverride) {
+            self.inlinePreviewPreferenceOverride = explicit
+        } else if let legacy = try c.decodeIfPresent(Bool.self, forKey: .inlinePreviewPreferred), legacy {
+            self.inlinePreviewPreferenceOverride = true
+        } else {
+            self.inlinePreviewPreferenceOverride = nil
+        }
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(nickname, forKey: .nickname)
+        try c.encode(role, forKey: .role)
+        try c.encode(family, forKey: .family)
+        try c.encode(modelName, forKey: .modelName)
+        try c.encodeIfPresent(modelId, forKey: .modelId)
+        try c.encodeIfPresent(bleIdentifier, forKey: .bleIdentifier)
+        try c.encodeIfPresent(bleAdvertisedName, forKey: .bleAdvertisedName)
+        try c.encodeIfPresent(stationIdentity, forKey: .stationIdentity)
+        try c.encodeIfPresent(lastKnownHost, forKey: .lastKnownHost)
+        try c.encodeIfPresent(lastKnownPort, forKey: .lastKnownPort)
+        try c.encodeIfPresent(bonjourServiceName, forKey: .bonjourServiceName)
+        try c.encodeIfPresent(phoneNodeID, forKey: .phoneNodeID)
+        try c.encode(capabilities, forKey: .capabilities)
+        try c.encodeIfPresent(firmwareWhenTested, forKey: .firmwareWhenTested)
+        try c.encodeIfPresent(lastTestedAt, forKey: .lastTestedAt)
+        try c.encode(allowMixedFrameRateOverride, forKey: .allowMixedFrameRateOverride)
+        try c.encode(shotPresets, forKey: .shotPresets)
+        try c.encode(inlinePreviewPreferred, forKey: .inlinePreviewPreferred)
+        try c.encodeIfPresent(inlinePreviewPreferenceOverride, forKey: .inlinePreviewPreferenceOverride)
     }
 
     public func support(for capability: CameraCapability) -> CapabilitySupport {

@@ -80,6 +80,34 @@ struct LiveSampleBufferVideoView: UIViewRepresentable {
     }
 }
 
+/// Shared compact thermal-throttle / pause badge overlaid on inline viewports when the top
+/// preview toggle bar is hidden.
+private struct InlineViewportThermalBadge: View {
+    let label: String
+    let badge: InlinePreviewThermalBadge
+
+    var body: some View {
+        let tint: Color = badge == .pausedForThermal ? .red : .orange
+        HStack(spacing: 4) {
+            Image(systemName: "thermometer.high")
+                .font(.system(size: 9, weight: .bold))
+            Text(label)
+                .font(.system(size: 9, weight: .bold))
+                .lineLimit(1)
+        }
+        .foregroundStyle(tint)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 3)
+        .background(Color.black.opacity(0.72), in: Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(tint.opacity(0.55), lineWidth: 0.75)
+        )
+        .padding(6)
+        .allowsHitTesting(false)
+    }
+}
+
 /// Shared >= 44 pt on-screen Preview toggle bar for connected preview-capable camera cards.
 struct InlinePreviewToggleBar: View {
     let cameraNickname: String
@@ -172,6 +200,8 @@ struct InlineDJICameraPreviewSection: View {
     let session: DJIStationSession
     let isDimmed: Bool
     let isCoveredByModal: Bool
+    var showToggleBar: Bool = true
+    var showCodecBadge: Bool = true
     let onExpand: () -> Void
 
     private var isEnabled: Bool {
@@ -188,17 +218,19 @@ struct InlineDJICameraPreviewSection: View {
 
     var body: some View {
         VStack(spacing: 6) {
-            InlinePreviewToggleBar(
-                cameraNickname: session.camera.nickname,
-                isEnabled: isEnabled,
-                accentColor: .cyan,
-                thermalBadge: decision.thermalBadge,
-                isDimmed: isDimmed,
-                onToggle: {
-                    _ = store.toggleInlinePreview(for: session.cameraID)
-                },
-                onExpand: onExpand
-            )
+            if showToggleBar {
+                InlinePreviewToggleBar(
+                    cameraNickname: session.camera.nickname,
+                    isEnabled: isEnabled,
+                    accentColor: .cyan,
+                    thermalBadge: decision.thermalBadge,
+                    isDimmed: isDimmed,
+                    onToggle: {
+                        _ = store.toggleInlinePreview(for: session.cameraID)
+                    },
+                    onExpand: onExpand
+                )
+            }
 
             if isEnabled {
                 djiViewport
@@ -244,6 +276,11 @@ struct InlineDJICameraPreviewSection: View {
         .overlay(alignment: .topLeading) {
             liveStatusBadge
         }
+        .overlay(alignment: .topTrailing) {
+            if !showToggleBar, let thermalLabel = decision.thermalBadge.shortLabel {
+                InlineViewportThermalBadge(label: thermalLabel, badge: decision.thermalBadge)
+            }
+        }
         .overlay(alignment: .bottomTrailing) {
             Image(systemName: "arrow.up.left.and.arrow.down.right")
                 .font(.system(size: 10, weight: .bold))
@@ -279,7 +316,7 @@ struct InlineDJICameraPreviewSection: View {
                     }
                     Text(isRecording ? "· LIVE" : "LIVE")
                         .font(.system(size: 9, weight: .bold))
-                    if let codec = session.liveVideo.codecLabel, !isDimmed {
+                    if showCodecBadge, let codec = session.liveVideo.codecLabel, !isDimmed {
                         Text("· \(codec)")
                             .font(.system(size: 9, weight: .semibold).monospaced())
                             .foregroundStyle(.white.opacity(0.78))
@@ -349,6 +386,7 @@ struct InlinePhoneCameraPreviewSection: View {
     let store: StageControllerStore
     let session: PhoneCameraSession
     let isDimmed: Bool
+    var showToggleBar: Bool = true
     let onExpand: () -> Void
 
     private var isEnabled: Bool {
@@ -365,17 +403,19 @@ struct InlinePhoneCameraPreviewSection: View {
 
     var body: some View {
         VStack(spacing: 6) {
-            InlinePreviewToggleBar(
-                cameraNickname: session.camera.nickname,
-                isEnabled: isEnabled,
-                accentColor: .mint,
-                thermalBadge: decision.thermalBadge,
-                isDimmed: isDimmed,
-                onToggle: {
-                    _ = store.toggleInlinePreview(for: session.cameraID)
-                },
-                onExpand: onExpand
-            )
+            if showToggleBar {
+                InlinePreviewToggleBar(
+                    cameraNickname: session.camera.nickname,
+                    isEnabled: isEnabled,
+                    accentColor: .mint,
+                    thermalBadge: decision.thermalBadge,
+                    isDimmed: isDimmed,
+                    onToggle: {
+                        _ = store.toggleInlinePreview(for: session.cameraID)
+                    },
+                    onExpand: onExpand
+                )
+            }
 
             if isEnabled {
                 phoneViewport
@@ -428,6 +468,11 @@ struct InlinePhoneCameraPreviewSection: View {
         )
         .overlay(alignment: .topLeading) {
             phoneLiveBadge
+        }
+        .overlay(alignment: .topTrailing) {
+            if !showToggleBar, let thermalLabel = decision.thermalBadge.shortLabel {
+                InlineViewportThermalBadge(label: thermalLabel, badge: decision.thermalBadge)
+            }
         }
         .overlay(alignment: .bottomTrailing) {
             Image(systemName: "arrow.up.left.and.arrow.down.right")
