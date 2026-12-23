@@ -351,8 +351,23 @@ struct Issue105PreviewTelemetryHintsTests {
         #expect(handle.startLiveViewCount == 3)
         #expect(session.currentWarmPrimeAttempts == 3)
 
-        // Now deliver sustained healthy output spanning >= 10 s reset window!
+        // Codex Finding #6: Two isolated frames separated by >= 5 s (missed outage) MUST restart
+        // the healthy window instead of resetting the warm-prime retry budget!
         fakeDecoder.emitFirstOutput(usingHardware: true)
+        clock.advance(seconds: 12)
+        fakeDecoder.emitOutput(presented: false)
+        #expect(session.currentWarmPrimeAttempts == 3)
+
+        // Codex Finding #5: Hidden stall clears hasWarmDecodedOutput; ordinary decoded output
+        // resuming on the SAME VideoToolbox session (without another onFirstOutput) MUST restore
+        // hasWarmDecodedOutput, clear warmNeedsPrime, and reset the budget after sustained output!
+        clock.advance(seconds: 6)
+        await waitKeepaliveTicks(2)
+        #expect(!session.liveVideo.hasWarmDecodedOutput)
+
+        fakeDecoder.emitOutput(presented: false)
+        #expect(session.liveVideo.hasWarmDecodedOutput)
+        #expect(session.currentWarmPrimeAttempts == 3)
         clock.advance(seconds: 4)
         fakeDecoder.emitOutput(presented: false)
         #expect(session.currentWarmPrimeAttempts == 3)
@@ -361,7 +376,7 @@ struct Issue105PreviewTelemetryHintsTests {
         #expect(session.currentWarmPrimeAttempts == 3)
         clock.advance(seconds: 3)
         fakeDecoder.emitOutput(presented: false)
-        // Sustained 11 s of healthy output resets warmPrimeAttempts back to 0!
+        // Sustained 11 s of continuous healthy output (< 5 s gaps) resets warmPrimeAttempts back to 0!
         #expect(session.currentWarmPrimeAttempts == 0)
 
         // Trigger a subsequent reset after 8 s cooldown -> a 4th prime MUST succeed!
@@ -441,9 +456,16 @@ struct Issue105PreviewTelemetryHintsTests {
         #expect(firstAVC?.codec == .avc)
         #expect(!parser.awaitingKeyframe)
 
-        // Corrupt AU mixing HEVC VPS + AVC SPS must NOT switch codec.
-        #expect(parser.parse(makeIssue105AnnexB(hevcVPS) + makeIssue105AnnexB(avcSPS) + makeIssue105AnnexB(hevcIRAP)) == nil)
+        // Corrupt AU mixing HEVC VPS + DIFFERENT AVC SPS must NOT switch codec OR overwrite cached AVC SPS/gate!
+        let bogusAVCSPS: [UInt8] = [0x67, 0x64, 0x00, 0x28]
+        let mixedUnit = makeIssue105AnnexB(hevcVPS) + makeIssue105AnnexB(bogusAVCSPS) + makeIssue105AnnexB(hevcIRAP)
+        #expect(parser.parse(mixedUnit) == nil)
         #expect(parser.codec == .avc)
+        #expect(parser.sps == avcSPS)
+        #expect(!parser.awaitingKeyframe)
+        let mixedLatched = parser.latchParameterSets(from: mixedUnit)
+        #expect(!mixedLatched)
+        #expect(parser.sps == avcSPS)
 
         // Genuine HEVC parameter-set-only AU switches codec, clears stale AVC SPS/PPS, and arms keyframe gate.
         #expect(parser.parse(makeIssue105AnnexB(hevcVPS) + makeIssue105AnnexB(hevcSPS) + makeIssue105AnnexB(hevcPPS)) == nil)
@@ -573,12 +595,18 @@ struct Issue105PreviewTelemetryHintsTests {
         #expect(nano.rawCameraStatus.docked == false)
         #expect(nano.telemetry.isDocked == false)
 
-        // Pure helper rejects mismatched modelId (0x0018 even with Nano name).
+        // Pure helper rejects mismatched modelId (0x0018 even with Nano name) AND unverified
+        // manual-IP "Osmo Nano" entries lacking hardware modelId == 0x0019 (Codex Finding #8).
         let dockFrame = makeIssue105Battery0D02(percent: 80, dockByte: 0x20)
         #expect(DJIStationSession.decodeNanoDockState(
             fromBatteryFrame: dockFrame,
             modelId: 0x0018,
             model: CameraModel.resolve(modelId: 0x0018, name: "Osmo Nano")
+        ) == nil)
+        #expect(DJIStationSession.decodeNanoDockState(
+            fromBatteryFrame: dockFrame,
+            modelId: nil,
+            model: CameraModel.resolve(modelId: nil, name: "Osmo Nano")
         ) == nil)
         nano.disconnect()
     }
@@ -624,13 +652,14 @@ struct Issue105PreviewTelemetryHintsTests {
         #expect(session.telemetry.storageTotalMB == 64_000)
         #expect(session.telemetry.recordRemainingSeconds == 1_800)
 
-        // 2. Advance 11 s and send capacity-only 0x02/0xDC -> capacity stays fresh, remaining time expires!
+        // 2. Advance 11 s and send capacity-only 0x02/0xDC -> stale aggregate 32,000 MB expires
+        //    so fresh SD 31,000 MB is visible (Codex Finding #4), and remaining time expires independently!
         clock.advance(seconds: 11)
         let t11 = clock.now()
         transport.onFrameByHost["192.168.8.164"]?(makeIssue105Storage02DC(sdTotalMB: 64_000, sdFreeMB: 31_000))
         #expect(session.storageCapacityObservedAt == t11)
         #expect(session.recordRemainingTimeObservedAt == nil)
-        #expect(session.telemetry.storageFreeMB != nil)
+        #expect(session.telemetry.storageFreeMB == 31_000)
         #expect(session.telemetry.recordRemainingSeconds == nil)
 
         // 3. Now send remaining-time-only 0x02/0x80 (total=0, free=0, remain=1720) after another 11 s ->
@@ -659,6 +688,35 @@ struct Issue105PreviewTelemetryHintsTests {
         transport.onFrameByHost["192.168.8.164"]?(makeIssue105Storage02DC(sdTotalMB: 0, sdFreeMB: 0))
         #expect(session.storageCapacityObservedAt == t23)
 
+        // 5. Codex Finding #9: Inferred 0 s remaining time from a 0 MB full card MUST clear to nil
+        //    when capacity expires on keepalive!
+        let keepaliveSession = DJIStationSession(
+            camera: cam,
+            transport: transport,
+            timing: .init(
+                retransmitDelay: .zero,
+                keepaliveInterval: .milliseconds(10),
+                staleLinkTimeout: .seconds(600),
+                storageTelemetryStaleTimeout: .seconds(10)
+            ),
+            now: { clock.now() },
+            logStore: nil
+        )
+        await keepaliveSession.connect(explicitHost: "192.168.8.164", allowBLEFallback: false)
+        let kaHandle = transport.handlesByHost["192.168.8.164"]
+        transport.onFrameByHost["192.168.8.164"]?(makeIssue105Storage02DC(sdTotalMB: 64_000, sdFreeMB: 0))
+        #expect(keepaliveSession.telemetry.storageFreeMB == 0)
+        #expect(keepaliveSession.telemetry.recordRemainingSeconds == 0)
+
+        clock.advance(seconds: 11)
+        let targetTicks = (kaHandle?.keepaliveCount ?? 0) + 2
+        for _ in 0..<80 where (kaHandle?.keepaliveCount ?? 0) < targetTicks {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(keepaliveSession.telemetry.storageFreeMB == nil)
+        #expect(keepaliveSession.telemetry.recordRemainingSeconds == nil)
+        keepaliveSession.disconnect()
+
         session.disconnect()
         #expect(session.storageCapacityObservedAt == nil)
         #expect(session.recordRemainingTimeObservedAt == nil)
@@ -666,25 +724,22 @@ struct Issue105PreviewTelemetryHintsTests {
 
     // MARK: - N14: Manual-IP DHCP reuse clears stale capability verification
 
-    @Test("N14: Manual-IP replacement at an existing DHCP address clears stale capability verification and identity")
+    @Test("N14: Manual-IP DHCP reuse clears identity-free verification (persisted across reload), preserves BLE identity on distinct bodies, and isolates phone auth tokens")
     @MainActor
     func manualIPReuseClearsStaleCapabilityVerification() async throws {
         let transport = Issue105TestTransport()
         let verifiedDate = Date(timeIntervalSince1970: 1_750_000_000)
-        let bleID = UUID()
-        let verifiedCam = KitCamera(
-            nickname: "Old Pocket 3",
+
+        // 1. Identity-free verified manual-IP camera replaced at the same DHCP address (same model)
+        //    MUST clear capabilities AND persist cleared gearInventory even across store reload (Codex #10).
+        let manualVerifiedCam = KitCamera(
+            nickname: "Old Manual Pocket 3",
             role: "Center",
             family: .djiStation,
             modelName: "Osmo Pocket 3",
-            modelId: 0x0020,
-            bleIdentifier: bleID,
-            bleAdvertisedName: "OsmoPocket3-1234",
-            stationIdentity: Data("old-pocket3-identity".utf8),
+            stationIdentity: nil,
             lastKnownHost: "192.168.8.170",
             capabilities: [
-                .discover: .confirmed,
-                .pair: .confirmed,
                 .joinShowNetwork: .confirmed,
                 .startStopRecording: .confirmed,
                 .recordingState: .confirmed,
@@ -693,43 +748,38 @@ struct Issue105PreviewTelemetryHintsTests {
             firmwareWhenTested: "01.04.06.02",
             lastTestedAt: verifiedDate
         )
-        let initialUnit = OwnedCameraUnit(
-            id: verifiedCam.id,
+        let initialManualUnit = OwnedCameraUnit(
+            id: manualVerifiedCam.id,
             catalogModelID: "dji-osmo-pocket-3",
             modelNameFallback: "Osmo Pocket 3",
-            nickname: "Old Pocket 3",
-            bleIdentifier: bleID,
+            nickname: "Old Manual Pocket 3",
             lastSeenFirmware: "01.04.06.02",
-            verifiedCapabilities: verifiedCam.capabilities,
+            verifiedCapabilities: manualVerifiedCam.capabilities,
             verifiedAt: verifiedDate,
             verifiedFirmware: "01.04.06.02"
         )
+        let kitPersistence = InMemoryShowKitStore(initial: ShowKit(showNetworkSSID: "SHOW", cameras: [manualVerifiedCam]))
+        let gearPersistence = InMemoryGearInventoryStore(initial: GearInventory(units: [initialManualUnit]))
         let store = StageControllerStore(
             transport: transport,
-            persistence: InMemoryShowKitStore(initial: ShowKit(showNetworkSSID: "SHOW", cameras: [verifiedCam])),
+            persistence: kitPersistence,
             secrets: InMemorySecretStore(),
             takeSidecars: InMemoryShowTakeSidecarStore(),
-            gearInventoryPersistence: InMemoryGearInventoryStore(initial: GearInventory(units: [initialUnit])),
+            gearInventoryPersistence: gearPersistence,
             locationProvider: NullLocationTaggingProvider(),
             timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
         )
         #expect(store.kit.cameras.first?.isHardwareVerified == true)
 
-        // Reuse DHCP IP 192.168.8.170 via manual IP for a different camera body.
         let addedOutcome = await store.addCameraByManualIP(
             host: "192.168.8.170",
-            nickname: "New Action 6",
+            nickname: "New Manual Pocket 3",
             role: "Side",
-            modelName: "Osmo Action 6"
+            modelName: "Osmo Pocket 3"
         )
         let outcome = try #require(addedOutcome)
         let replaced = outcome.camera
-        #expect(replaced.id == verifiedCam.id)
-        #expect(replaced.modelName == "Osmo Action 6")
-        #expect(replaced.modelId == nil)
-        #expect(replaced.bleIdentifier == nil)
-        #expect(replaced.bleAdvertisedName == nil)
-        #expect(replaced.stationIdentity == nil)
+        #expect(replaced.id == manualVerifiedCam.id)
         #expect(!replaced.isHardwareVerified)
         #expect(replaced.capabilities[.startStopRecording] == nil)
         #expect(replaced.capabilities[.recordingState] == nil)
@@ -737,15 +787,124 @@ struct Issue105PreviewTelemetryHintsTests {
         #expect(replaced.lastTestedAt == nil)
         #expect(replaced.firmwareWhenTested == nil)
 
-        let unit = try #require(store.gearInventory.units.first(where: { $0.id == verifiedCam.id }))
-        #expect(unit.verifiedCapabilities[.startStopRecording] == nil)
-        #expect(unit.verifiedCapabilities[.recordingState] == nil)
-        #expect(unit.verifiedAt == nil)
-        #expect(unit.verifiedFirmware == nil)
-        #expect(unit.lastSeenFirmware == nil)
-        #expect(unit.bleIdentifier == nil)
-
+        // Reload persisted gear inventory to confirm invalidation was saved to storage!
+        let persistedInventory = try gearPersistence.load()
+        let reloadedUnit = try #require(persistedInventory.units.first(where: { $0.id == manualVerifiedCam.id }))
+        #expect(reloadedUnit.verifiedCapabilities[.startStopRecording] == nil)
+        #expect(reloadedUnit.verifiedCapabilities[.recordingState] == nil)
+        #expect(reloadedUnit.verifiedAt == nil)
+        #expect(reloadedUnit.verifiedFirmware == nil)
+        #expect(reloadedUnit.lastSeenFirmware == nil)
         store.disconnectCamera(replaced.id)
+
+        // 2. BLE-commissioned camera with durable stationIdentity at 192.168.8.171:
+        //    Manual-IP reuse of 192.168.8.171 MUST preserve the BLE camera's stationIdentity intact
+        //    (releasing only its stale DHCP host) and create a separate unverified manual-IP entry (Codex #1).
+        let bleID = UUID()
+        let blePairedCam = KitCamera(
+            nickname: "BLE Pocket 3",
+            role: "Hero",
+            family: .djiStation,
+            modelName: "Osmo Pocket 3",
+            modelId: 0x0020,
+            bleIdentifier: bleID,
+            bleAdvertisedName: "OsmoPocket3-1234",
+            stationIdentity: Data("ble-pocket3-identity".utf8),
+            lastKnownHost: "192.168.8.171",
+            capabilities: [
+                .discover: .confirmed,
+                .pair: .confirmed,
+                .joinShowNetwork: .confirmed,
+                .startStopRecording: .confirmed,
+                .recordingState: .confirmed,
+            ],
+            firmwareWhenTested: "01.04.06.02",
+            lastTestedAt: verifiedDate
+        )
+        let bleStore = StageControllerStore(
+            transport: transport,
+            persistence: InMemoryShowKitStore(initial: ShowKit(showNetworkSSID: "SHOW", cameras: [blePairedCam])),
+            secrets: InMemorySecretStore(),
+            takeSidecars: InMemoryShowTakeSidecarStore(),
+            locationProvider: NullLocationTaggingProvider(),
+            timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
+        )
+        let manualAtReusedLease = try #require(await bleStore.addCameraByManualIP(
+            host: "192.168.8.171",
+            nickname: "Replacement Action 6",
+            role: "Side",
+            modelName: "Osmo Action 6"
+        ))
+        // Replacement gets a brand-new unverified entry; original BLE entry retains stationIdentity!
+        #expect(manualAtReusedLease.camera.id != blePairedCam.id)
+        #expect(!manualAtReusedLease.camera.isHardwareVerified)
+        #expect(manualAtReusedLease.camera.stationIdentity == nil)
+        #expect(manualAtReusedLease.camera.lastKnownHost == "192.168.8.171")
+        let preservedBLE = try #require(bleStore.kit.cameras.first(where: { $0.id == blePairedCam.id }))
+        #expect(preservedBLE.stationIdentity == Data("ble-pocket3-identity".utf8))
+        #expect(preservedBLE.lastKnownHost == nil)
+        bleStore.disconnectCamera(manualAtReusedLease.camera.id)
+
+        // 3. Codex Finding #2: Manual-IP phone replacement MUST NOT inherit a previous phone's auth token.
+        let phoneSecrets = InMemorySecretStore()
+        let oldPhone = KitCamera(
+            nickname: "Old Manual iPhone",
+            family: .iPhoneCamera,
+            modelName: "iPhone",
+            lastKnownHost: "192.168.8.172",
+            lastKnownPort: PhoneCameraProtocol.defaultPort,
+            capabilities: [.startStopRecording: .confirmed, .recordingState: .confirmed],
+            lastTestedAt: verifiedDate
+        )
+        let phoneStore = StageControllerStore(
+            transport: transport,
+            persistence: InMemoryShowKitStore(initial: ShowKit(showNetworkSSID: "SHOW", cameras: [oldPhone])),
+            secrets: phoneSecrets,
+            takeSidecars: InMemoryShowTakeSidecarStore(),
+            locationProvider: NullLocationTaggingProvider(),
+            timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
+        )
+        phoneStore.savePhoneAuthToken("old-secret-passcode", for: oldPhone.id)
+        #expect(phoneStore.loadPhoneAuthToken(for: oldPhone.id) == "old-secret-passcode")
+        // Replacing manual-IP phone with nil authToken wipes old passcode from Keychain.
+        // Note: `addPhoneCameraByManualIP` requires `phoneTransport != nil`, so verify via a dummy transport.
+        @MainActor
+        final class DummyPhoneTransport: PhoneCameraTransport {
+            func browseBonjour() -> AsyncStream<PhoneCameraDiscoveryEvent> { AsyncStream { $0.finish() } }
+            func stopBonjourBrowse() {}
+            func connect(
+                host: String,
+                port: UInt16,
+                onData: @escaping @MainActor @Sendable (Data) -> Void,
+                onDisconnect: @escaping @MainActor @Sendable (String?) -> Void
+            ) async throws -> any PhoneCameraConnectionHandle {
+                throw PhoneCameraTransportError.transportUnavailable
+            }
+            func connect(
+                bonjourServiceName: String,
+                onData: @escaping @MainActor @Sendable (Data) -> Void,
+                onDisconnect: @escaping @MainActor @Sendable (String?) -> Void
+            ) async throws -> any PhoneCameraConnectionHandle {
+                throw PhoneCameraTransportError.transportUnavailable
+            }
+        }
+        let phoneStoreWithTransport = StageControllerStore(
+            transport: transport,
+            phoneTransport: DummyPhoneTransport(),
+            persistence: InMemoryShowKitStore(initial: ShowKit(showNetworkSSID: "SHOW", cameras: [oldPhone])),
+            secrets: phoneSecrets,
+            takeSidecars: InMemoryShowTakeSidecarStore(),
+            locationProvider: NullLocationTaggingProvider(),
+            timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
+        )
+        let replacedPhone = try #require(await phoneStoreWithTransport.addPhoneCameraByManualIP(
+            host: "192.168.8.172",
+            nickname: "New iPhone",
+            role: "Side",
+            authToken: nil
+        ))
+        #expect(!replacedPhone.camera.isHardwareVerified)
+        #expect(phoneStoreWithTransport.loadPhoneAuthToken(for: replacedPhone.camera.id) == nil)
     }
 
     // MARK: - N15: Nano 0xD6 record-start refusal hint
@@ -928,16 +1087,29 @@ struct Issue105PreviewTelemetryHintsTests {
         #expect(session.controlState.whiteBalance == .custom(kelvin: 5600, tint: 0))
         #expect(session.requestedControlState.whiteBalance == nil)
 
-        // 3. Request tint +15 -> 0x00 ACK stays .acceptedAwaitingReadback (never falsely confirms tint!).
+        // 3. Request tint +15 at 5600K -> 0x00 ACK stays .acceptedAwaitingReadback (never falsely confirms tint!).
         #expect(await session.controls.setWhiteBalance(.custom(kelvin: 5600, tint: 15)) == .acceptedAwaitingReadback)
         #expect(session.controlState.whiteBalance?.tint == 0)
         #expect(session.requestedControlState.whiteBalance == .custom(kelvin: 5600, tint: 15))
 
-        // Async readback returns tint 0 (Pocket 3 ignored tint) -> controlState stays 0, controlError surfaces mismatch!
+        // Async readback returns 5600K with tint 0 (Pocket 3 ignored tint) -> controlState stays 0, controlError surfaces mismatch!
         transport.onFrameByHost["192.168.8.167"]?(makeIssue105ImageEffectWB(.custom(kelvin: 5600, tint: 0)))
         #expect(session.controlState.whiteBalance == .custom(kelvin: 5600, tint: 0))
         #expect(session.requestedControlState.whiteBalance == nil)
         #expect(session.controlError?.contains("tint 15") == true)
+
+        // Codex Finding #11: Delayed pre-ACK readback carrying the PREVIOUS Kelvin (5600K, tint 0)
+        // while a new request (4800K, tint 15) is pending MUST NOT clear requestedControlState or
+        // report a false tint refusal; a subsequent matching readback confirms cleanly!
+        #expect(await session.controls.setWhiteBalance(.custom(kelvin: 4800, tint: 15)) == .acceptedAwaitingReadback)
+        #expect(session.controlError == nil)
+        transport.onFrameByHost["192.168.8.167"]?(makeIssue105ImageEffectWB(.custom(kelvin: 5600, tint: 0)))
+        #expect(session.requestedControlState.whiteBalance == .custom(kelvin: 4800, tint: 15))
+        #expect(session.controlError == nil)
+        transport.onFrameByHost["192.168.8.167"]?(makeIssue105ImageEffectWB(.custom(kelvin: 4800, tint: 15)))
+        #expect(session.requestedControlState.whiteBalance == nil)
+        #expect(session.controlState.whiteBalance == .custom(kelvin: 4800, tint: 15))
+        #expect(session.controlError == nil)
 
         // 4. Inline readback during ACK reporting tint 0 for a new Kelvin+tint request refuses cleanly!
         transport.customResponder = { seq, frame, onFrame in

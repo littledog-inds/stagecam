@@ -129,10 +129,16 @@ public struct LiveVideoFrameParser: Sendable {
         awaitingKeyframe = true
     }
 
+    private enum CodecDetection {
+        case detected(Codec)
+        case none
+        case mixed
+    }
+
     /// Detects an unambiguous codec solely from parameter-set NAL first bytes (`0x40`/`0x42`/`0x44`
-    /// for HEVC, `0x67`/`0x68` for AVC). Returns `nil` when no parameter-set NAL is present OR if
-    /// a corrupt access unit mixes parameter sets from both codecs.
-    private static func detectUnambiguousCodec(in annexB: [UInt8], ranges: [Range<Int>]) -> Codec? {
+    /// for HEVC, `0x67`/`0x68` for AVC). Distinguishes absent parameter sets (`.none`) from
+    /// corrupted access units mixing parameter sets from both codecs (`.mixed`).
+    private static func detectCodec(in annexB: [UInt8], ranges: [Range<Int>]) -> CodecDetection {
         var sawHEVC = false
         var sawAVC = false
         for range in ranges {
@@ -142,12 +148,13 @@ public struct LiveVideoFrameParser: Sendable {
             case nil: break
             }
         }
-        if sawHEVC && !sawAVC { return .hevc }
-        if sawAVC && !sawHEVC { return .avc }
-        return nil
+        if sawHEVC && sawAVC { return .mixed }
+        if sawHEVC { return .detected(.hevc) }
+        if sawAVC { return .detected(.avc) }
+        return .none
     }
 
-    private static func detectUnambiguousCodec(in nals: [[UInt8]]) -> Codec? {
+    private static func detectCodec(in nals: [[UInt8]]) -> CodecDetection {
         var sawHEVC = false
         var sawAVC = false
         for nal in nals where !nal.isEmpty {
@@ -157,21 +164,26 @@ public struct LiveVideoFrameParser: Sendable {
             case nil: break
             }
         }
-        if sawHEVC && !sawAVC { return .hevc }
-        if sawAVC && !sawHEVC { return .avc }
-        return nil
+        if sawHEVC && sawAVC { return .mixed }
+        if sawHEVC { return .detected(.hevc) }
+        if sawAVC { return .detected(.avc) }
+        return .none
     }
 
     /// Passively extracts and caches codec + parameter sets (`VPS`/`SPS`/`PPS`) from an Annex-B
     /// access unit using zero-copy `Hevc.nalRanges` (never copies slice/picture bytes on A12).
-    /// Resets cached parameter sets and keyframe gating on a genuine AVC <-> HEVC codec switch.
+    /// Resets cached parameter sets and keyframe gating on a genuine AVC <-> HEVC codec switch,
+    /// and rejects mixed-codec corrupt units without mutating parser state.
     @discardableResult
     public mutating func latchParameterSets(from annexB: [UInt8]) -> Bool {
         let ranges = Hevc.nalRanges(annexB)
         guard !ranges.isEmpty else { return false }
 
         var changed = false
-        if let detected = Self.detectUnambiguousCodec(in: annexB, ranges: ranges) {
+        switch Self.detectCodec(in: annexB, ranges: ranges) {
+        case .mixed:
+            return false
+        case .detected(let detected):
             if codec == nil {
                 codec = detected
             } else if codec != detected {
@@ -179,6 +191,8 @@ public struct LiveVideoFrameParser: Sendable {
                 codec = detected
                 changed = true
             }
+        case .none:
+            break
         }
         guard let activeCodec = codec else { return false }
         switch activeCodec {
@@ -231,7 +245,10 @@ public struct LiveVideoFrameParser: Sendable {
         guard !nals.isEmpty else { return nil }
 
         var formatChanged = false
-        if let detected = Self.detectUnambiguousCodec(in: nals) {
+        switch Self.detectCodec(in: nals) {
+        case .mixed:
+            return nil
+        case .detected(let detected):
             if codec == nil {
                 codec = detected
             } else if codec != detected {
@@ -239,6 +256,8 @@ public struct LiveVideoFrameParser: Sendable {
                 codec = detected
                 formatChanged = true
             }
+        case .none:
+            break
         }
         guard let activeCodec = codec else { return nil }
 
@@ -1027,6 +1046,7 @@ public final class LiveVideoStreamController {
                 }
                 decoder.onDeliverOutput = { [weak self] presented in
                     guard let self, self.isWarmDecodingActive, self.policy.decodeEnabled else { return }
+                    self.hasWarmDecodedOutput = true
                     self.lastFrameAt = self.now()
                     if presented && self.isPresentationActive && !self.policy.presentationPausedForThermal {
                         self.confirmRenderedPicture()
@@ -1360,6 +1380,7 @@ public final class LiveVideoStreamController {
         }
 
         renderer.enqueue(sampleBuffer)
+        hasWarmDecodedOutput = true
         lastFrameAt = now()
         if #available(macOS 14.4, iOS 17.4, *) {
             if displayLayer.isReadyForDisplay && renderer.status != .failed {

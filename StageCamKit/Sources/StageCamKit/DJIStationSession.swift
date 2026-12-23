@@ -310,7 +310,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     @ObservationIgnored private var lastFallbackAudioMeters: AudioMeterLevels?
     @ObservationIgnored private var lastBatteryFrameAt: MonotonicInstant?
     @ObservationIgnored private var observedNanoDockState: Bool?
-    @ObservationIgnored private var lastStorageCapacityAt: MonotonicInstant?
+    @ObservationIgnored private var lastAggregateStorageAt: MonotonicInstant?
+    @ObservationIgnored private var lastSDStorageAt: MonotonicInstant?
+    @ObservationIgnored private var lastInternalStorageAt: MonotonicInstant?
     @ObservationIgnored private var lastRecordRemainingTimeAt: MonotonicInstant?
     @ObservationIgnored private var lastObservedAdmissionFingerprint: AdmissionFingerprint?
     @ObservationIgnored private var lastObservedZoomStops: [Double] = []
@@ -325,9 +327,12 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     @ObservationIgnored private var warmNeedsPrime = false
     @ObservationIgnored private var warmPrimeAttempts = 0
     @ObservationIgnored private var warmHealthyOutputStartedAt: MonotonicInstant?
+    @ObservationIgnored private var lastWarmHealthyOutputAt: MonotonicInstant?
 
     /// Last monotonic instant when fresh storage capacity (`0x02/0x80` or `0x02/0xDC`) arrived.
-    public var storageCapacityObservedAt: MonotonicInstant? { lastStorageCapacityAt }
+    public var storageCapacityObservedAt: MonotonicInstant? {
+        [lastAggregateStorageAt, lastSDStorageAt, lastInternalStorageAt].compactMap { $0 }.max()
+    }
     /// Last monotonic instant when fresh remaining-record-time (`0x02/0x80 @17`) arrived.
     public var recordRemainingTimeObservedAt: MonotonicInstant? { lastRecordRemainingTimeAt }
     internal var currentWarmPrimeAttempts: Int { warmPrimeAttempts }
@@ -2321,31 +2326,32 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             warmNeedsPrime = true
             warmPrimeAttempts = 0
             warmHealthyOutputStartedAt = nil
+            lastWarmHealthyOutputAt = nil
             liveVideo.onWarmDecoderFirstOutput = { [weak self] usingHardware in
                 guard let self, self.generation == myGen else { return }
+                let tickNow = self.now()
                 self.warmNeedsPrime = false
-                if self.warmHealthyOutputStartedAt == nil {
-                    self.warmHealthyOutputStartedAt = self.now()
-                }
+                self.recordWarmHealthyOutputTick(at: tickNow)
                 self.log("livePreview warmVT firstOutput hw=\(usingHardware) codec=\(self.liveVideo.codecLabel ?? "unknown")")
             }
             liveVideo.onWarmDecoderOutput = { [weak self] in
                 guard let self, self.generation == myGen else { return }
                 let tickNow = self.now()
-                if self.warmHealthyOutputStartedAt == nil && self.liveVideo.hasWarmDecodedOutput {
-                    self.warmHealthyOutputStartedAt = tickNow
-                }
+                self.warmNeedsPrime = false
+                self.recordWarmHealthyOutputTick(at: tickNow)
                 self.maybeResetWarmPrimeBudgetIfSustained(at: tickNow)
             }
             liveVideo.onWarmDecoderFailure = { [weak self] status in
                 guard let self, self.generation == myGen else { return }
                 self.warmHealthyOutputStartedAt = nil
+                self.lastWarmHealthyOutputAt = nil
                 self.log("livePreview warmVT decodeError status=\(status) codec=\(self.liveVideo.codecLabel ?? "unknown")")
             }
             liveVideo.onWarmDecoderReset = { [weak self] in
                 guard let self, self.generation == myGen else { return }
                 self.warmNeedsPrime = true
                 self.warmHealthyOutputStartedAt = nil
+                self.lastWarmHealthyOutputAt = nil
             }
             liveVideo.startWarmDecoding()
             for au in initialAUs {
@@ -4675,6 +4681,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                 {
                     self.warmNeedsPrime = true
                     self.warmHealthyOutputStartedAt = nil
+                    self.lastWarmHealthyOutputAt = nil
                     self.log("livePreview warmVT stalled while hidden -> re-arming prime")
                 }
                 // Prime Pocket 3's warm decoder while confirmed stopped and idle if the handshake
@@ -4704,6 +4711,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                     && self.liveVideo.markStalledIfNeeded(now: currentNow)
                 if self.liveVideo.state == .stalled {
                     self.warmHealthyOutputStartedAt = nil
+                    self.lastWarmHealthyOutputAt = nil
                 }
                 self.maybeResetWarmPrimeBudgetIfSustained(at: currentNow)
                 if previewStalled,
@@ -4865,8 +4873,11 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         warmNeedsPrime = false
         warmPrimeAttempts = 0
         warmHealthyOutputStartedAt = nil
+        lastWarmHealthyOutputAt = nil
         observedNanoDockState = nil
-        lastStorageCapacityAt = nil
+        lastAggregateStorageAt = nil
+        lastSDStorageAt = nil
+        lastInternalStorageAt = nil
         lastRecordRemainingTimeAt = nil
         awaitingSettingKeys.removeAll()
         receivedSettingReplies.removeAll()
@@ -5516,8 +5527,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         // Capture pre-decode SD capacity before OpenCine applies 0x02/0xDC so blanked playback
         // blocks are not misclassified as fresh capacity observations (N36).
         let previousSDTotalMb = controlPort.rawStatus.sdTotalMb
-        let isStorageCapacityFrame = allowStatusDecode
-            && Self.carriesFreshStorageCapacity(frame, previousSDTotalMb: previousSDTotalMb)
+        let storageUpdateFlags = allowStatusDecode
+            ? Self.storageFreshnessFlags(frame, previousSDTotalMb: previousSDTotalMb)
+            : StorageFreshnessFlags()
         let isRecordRemainingTimeFrame = allowStatusDecode
             && Self.carriesFreshRecordRemainingTime(frame)
 
@@ -5545,8 +5557,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         }
 
         if statusApplied && frame.cmdSet == 0x0D && frame.cmdId == 0x02 {
-            // N35: Gate `0x0D/0x02 @27` dock detection strictly to Osmo Nano (`0x0019`) so
-            // Action 6's constant `0x20` byte never reports a false dock.
+            // N35: Gate `0x0D/0x02 @27` dock detection strictly to verified Osmo Nano (`0x0019`)
+            // so Action 6's constant `0x20` byte (even under an unverified manual-IP name) never
+            // reports a false dock.
             if let nanoDocked = Self.decodeNanoDockState(
                 fromBatteryFrame: frame,
                 modelId: camera.modelId,
@@ -5556,7 +5569,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                 observedNanoDockState = nanoDocked
             } else {
                 controlPort.rawStatus.docked = false
-                if !Self.isOsmoNano(modelId: camera.modelId, model: resolvedModel) {
+                if !Self.isVerifiedOsmoNano(modelId: camera.modelId, model: resolvedModel) {
                     observedNanoDockState = nil
                 }
             }
@@ -5668,7 +5681,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                     isAudioUpdate: isAudioFrame,
                     isZoomUpdate: isZoomFrame,
                     isZoomFeedbackUpdate: isEffectiveZoomFeedback,
-                    isStorageCapacityUpdate: isStorageCapacityFrame,
+                    storageUpdateFlags: storageUpdateFlags,
                     isRecordRemainingTimeUpdate: isRecordRemainingTimeFrame,
                     at: currentNow
                 )
@@ -5802,22 +5815,32 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                 if decodedWB != nil { readbackRevisions.whiteBalance &+= 1 }
                 updateRequestedControlState {
                     $0.colorMode = nil
-                    if decodedWB != nil { $0.whiteBalance = nil }
                 }
-                if resolvedModel.isPocket3,
-                   let pendingWB,
-                   pendingWB.tint != 0,
-                   let decodedWB,
-                   decodedWB.tint != pendingWB.tint
-                {
-                    let mismatch = "\(camera.nickname) did not apply WB tint \(pendingWB.tint) (camera reported tint \(decodedWB.tint))."
-                    recordControlError(mismatch)
-                    appendLog(
-                        command: "setWhiteBalance",
-                        stage: "readbackMismatch",
-                        startedAt: now(),
-                        detail: "requested tint \(pendingWB.tint), reported \(decodedWB.tint)"
-                    )
+                if let decodedWB {
+                    if resolvedModel.isPocket3,
+                       let pendingWB,
+                       pendingWB.tint != 0
+                    {
+                        let modeAndKelvinMatch = decodedWB.mode == pendingWB.mode
+                            && (pendingWB.mode == .auto || decodedWB.kelvin == pendingWB.kelvin)
+                        if decodedWB == pendingWB {
+                            updateRequestedControlState { $0.whiteBalance = nil }
+                        } else if modeAndKelvinMatch {
+                            updateRequestedControlState { $0.whiteBalance = nil }
+                            let mismatch = "\(camera.nickname) did not apply WB tint \(pendingWB.tint) (camera reported tint \(decodedWB.tint))."
+                            recordControlError(mismatch)
+                            appendLog(
+                                command: "setWhiteBalance",
+                                stage: "readbackMismatch",
+                                startedAt: now(),
+                                detail: "requested tint \(pendingWB.tint), reported \(decodedWB.tint)"
+                            )
+                        }
+                        // Ignore delayed pre-ACK pushes carrying an earlier mode/Kelvin so the
+                        // pending request remains live until matching readback arrives.
+                    } else {
+                        updateRequestedControlState { $0.whiteBalance = nil }
+                    }
                 }
                 if var pending = pendingPresetConfirmation {
                     if decodedColor == pending.color {
@@ -5986,6 +6009,17 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         }
     }
 
+    private func recordWarmHealthyOutputTick(at tickNow: MonotonicInstant) {
+        if let prev = lastWarmHealthyOutputAt, (tickNow - prev) >= .seconds(5) {
+            // Restart the sustained-health window after any >= 5 s output gap so two isolated
+            // frames straddling a missed stall can never reset the warm-prime retry budget.
+            warmHealthyOutputStartedAt = tickNow
+        } else if warmHealthyOutputStartedAt == nil {
+            warmHealthyOutputStartedAt = tickNow
+        }
+        lastWarmHealthyOutputAt = tickNow
+    }
+
     private func maybeResetWarmPrimeBudgetIfSustained(at currentNow: MonotonicInstant) {
         guard usesContinuousWarmPreview,
               warmPrimeAttempts > 0,
@@ -5994,17 +6028,26 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
               let lastFrame = liveVideo.lastFrameAt
         else { return }
         let requiredWindow = max(Duration.milliseconds(1), timing.warmPrimeBudgetResetWindow)
-        // Require decoded output spanning the full window AND still arriving recently so a single
-        // frame followed by a silent freeze can never reset the warm-prime retry cap.
+        // Require continuous decoded output spanning the full window AND still arriving recently
+        // so a single frame or two isolated frames across a gap can never reset the retry cap.
         guard (lastFrame - healthyStart) >= requiredWindow,
               (currentNow - lastFrame) < .seconds(5)
         else { return }
         warmPrimeAttempts = 0
         warmHealthyOutputStartedAt = currentNow
+        lastWarmHealthyOutputAt = currentNow
         log("livePreview warmVT prime budget reset after sustained healthy output")
     }
 
-    /// True strictly for DJI Osmo Nano (`0x0019`, or `.nano` family when BLE model ID is absent).
+    /// True strictly when hardware BLE model ID confirms DJI Osmo Nano (`0x0019`, non-drone).
+    /// Used for wire telemetry gates (`0x0D/0x02 @27`) where an unverified manual-IP name must
+    /// never trigger Nano-only decoding on another body such as Action 6.
+    public nonisolated static func isVerifiedOsmoNano(modelId: Int?, model: CameraModel) -> Bool {
+        !model.isDrone && modelId == 0x0019
+    }
+
+    /// True for DJI Osmo Nano (`0x0019`, or `.nano` family when BLE model ID is absent).
+    /// Used for advisory operator hints (such as `0xD6` USB cable hint on refused Start).
     public nonisolated static func isOsmoNano(modelId: Int?, model: CameraModel) -> Bool {
         guard !model.isDrone else { return false }
         if let modelId {
@@ -6013,8 +6056,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         return model.family == .nano
     }
 
-    /// Decodes `0x0D/0x02 @27` dock attachment strictly for Osmo Nano (`0x0019`).
-    /// Returns `nil` for non-Nano bodies (e.g. Action 6's constant `0x20` byte) or short frames.
+    /// Decodes `0x0D/0x02 @27` dock attachment strictly for verified Osmo Nano (`0x0019`).
+    /// Returns `nil` for non-Nano bodies (e.g. Action 6's constant `0x20` byte), unverified
+    /// manual-IP entries without `modelId == 0x0019`, or short frames.
     public nonisolated static func decodeNanoDockState(
         fromBatteryFrame frame: Duml.Frame,
         modelId: Int?,
@@ -6023,7 +6067,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         guard frame.cmdSet == 0x0D,
               frame.cmdId == 0x02,
               frame.payload.count >= 34,
-              isOsmoNano(modelId: modelId, model: model)
+              isVerifiedOsmoNano(modelId: modelId, model: model)
         else { return nil }
         return frame.payload[27] != 0
     }
@@ -6035,26 +6079,33 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             | (UInt32(p[i + 3]) << 24)
     }
 
-    private nonisolated static func carriesFreshStorageCapacity(
+    private struct StorageFreshnessFlags {
+        var aggregate = false
+        var sd = false
+        var internalStore = false
+    }
+
+    private nonisolated static func storageFreshnessFlags(
         _ frame: Duml.Frame,
         previousSDTotalMb: Int
-    ) -> Bool {
+    ) -> StorageFreshnessFlags {
         let p = frame.payload
         switch (frame.cmdSet, frame.cmdId) {
         case (0x02, 0x80) where p.count >= 13:
             let total = Int(u32LE(p, 5))
             let free = Int(u32LE(p, 9))
-            return (1...50_000_000).contains(total) || (1...50_000_000).contains(free)
+            let fresh = (1...50_000_000).contains(total) || (1...50_000_000).contains(free)
+            return StorageFreshnessFlags(aggregate: fresh, sd: false, internalStore: false)
         case (0x02, 0xDC) where p.count >= 22:
             let sdTotal = Int(u32LE(p, 6))
             let sdFree = Int(u32LE(p, 10))
             let firstBlockBlanked = sdTotal == 0 && previousSDTotalMb > 0
-            let hasSD = !firstBlockBlanked
+            let freshSD = !firstBlockBlanked
                 && ((1...50_000_000).contains(sdTotal) || (1...50_000_000).contains(sdFree))
-            let hasInternal = p.count >= 32 && (1...50_000_000).contains(Int(u32LE(p, 24)))
-            return hasSD || hasInternal
+            let freshInternal = p.count >= 32 && (1...50_000_000).contains(Int(u32LE(p, 24)))
+            return StorageFreshnessFlags(aggregate: false, sd: freshSD, internalStore: freshInternal)
         default:
-            return false
+            return StorageFreshnessFlags()
         }
     }
 
@@ -6065,38 +6116,94 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         return (1...86_400).contains(remain)
     }
 
-    private func clearRawStorageCapacity() {
-        controlPort.rawStatus.storageTotalMb = 0
-        controlPort.rawStatus.storageFreeMb = 0
-        controlPort.rawStatus.sdTotalMb = 0
-        controlPort.rawStatus.sdFreeMb = 0
-        controlPort.rawStatus.internalTotalMb = -1
-        controlPort.rawStatus.internalFreeMb = -1
+    private func computeFreshStorageTelemetry() -> (freeMB: Int?, totalMB: Int?, remainingSeconds: Int?) {
+        let liveStatus = controlPort.rawStatus
+        let storageFree: Int?
+        let storageTotal: Int?
+        if lastAggregateStorageAt != nil || lastSDStorageAt != nil {
+            if let readout = liveStatus.storageReadout {
+                storageFree = Int(readout.freeBytes / 1_048_576)
+                storageTotal = readout.totalBytes.map { Int($0 / 1_048_576) }
+            } else if lastInternalStorageAt != nil, liveStatus.internalTotalMb > 0, liveStatus.internalFreeMb >= 0 {
+                storageFree = liveStatus.internalFreeMb
+                storageTotal = liveStatus.internalTotalMb
+            } else {
+                storageFree = nil
+                storageTotal = nil
+            }
+        } else if lastInternalStorageAt != nil, liveStatus.internalTotalMb > 0, liveStatus.internalFreeMb >= 0 {
+            storageFree = liveStatus.internalFreeMb
+            storageTotal = liveStatus.internalTotalMb
+        } else {
+            storageFree = nil
+            storageTotal = nil
+        }
+
+        let hasFreshCapacity = lastAggregateStorageAt != nil || lastSDStorageAt != nil || lastInternalStorageAt != nil
+        let remainSec: Int? = if lastRecordRemainingTimeAt != nil, liveStatus.recordRemainingSec > 0 {
+            liveStatus.recordRemainingSec
+        } else if hasFreshCapacity, storageFree == 0 {
+            0
+        } else {
+            nil
+        }
+        return (storageFree, storageTotal, remainSec)
+    }
+
+    @discardableResult
+    private func applyStorageFreshness(
+        flags: StorageFreshnessFlags,
+        isRecordRemainingTimeUpdate: Bool,
+        at currentNow: MonotonicInstant
+    ) -> Bool {
+        let timeout = timing.storageTelemetryStaleTimeout
+        var anyExpired = false
+        if flags.aggregate {
+            lastAggregateStorageAt = currentNow
+        } else if let ts = lastAggregateStorageAt, (currentNow - ts) >= timeout {
+            lastAggregateStorageAt = nil
+            controlPort.rawStatus.storageTotalMb = 0
+            controlPort.rawStatus.storageFreeMb = 0
+            anyExpired = true
+        }
+        if flags.sd {
+            lastSDStorageAt = currentNow
+        } else if let ts = lastSDStorageAt, (currentNow - ts) >= timeout {
+            lastSDStorageAt = nil
+            controlPort.rawStatus.sdTotalMb = 0
+            controlPort.rawStatus.sdFreeMb = 0
+            anyExpired = true
+        }
+        if flags.internalStore {
+            lastInternalStorageAt = currentNow
+        } else if let ts = lastInternalStorageAt, (currentNow - ts) >= timeout {
+            lastInternalStorageAt = nil
+            controlPort.rawStatus.internalTotalMb = -1
+            controlPort.rawStatus.internalFreeMb = -1
+            anyExpired = true
+        }
+        if isRecordRemainingTimeUpdate {
+            lastRecordRemainingTimeAt = currentNow
+        } else if let ts = lastRecordRemainingTimeAt, (currentNow - ts) >= timeout {
+            lastRecordRemainingTimeAt = nil
+            controlPort.rawStatus.recordRemainingSec = 0
+            anyExpired = true
+        }
+        return anyExpired
     }
 
     private func expireStaleStorageTelemetryIfNeeded(at currentNow: MonotonicInstant) {
-        let timeout = timing.storageTelemetryStaleTimeout
-        var expiredCapacity = false
-        var expiredRemaining = false
-        if let lastCap = lastStorageCapacityAt, (currentNow - lastCap) >= timeout {
-            lastStorageCapacityAt = nil
-            clearRawStorageCapacity()
-            expiredCapacity = true
-        }
-        if let lastRem = lastRecordRemainingTimeAt, (currentNow - lastRem) >= timeout {
-            lastRecordRemainingTimeAt = nil
-            controlPort.rawStatus.recordRemainingSec = 0
-            expiredRemaining = true
-        }
-        guard expiredCapacity || expiredRemaining else { return }
+        let anyExpired = applyStorageFreshness(
+            flags: StorageFreshnessFlags(),
+            isRecordRemainingTimeUpdate: false,
+            at: currentNow
+        )
+        guard anyExpired else { return }
+        let computed = computeFreshStorageTelemetry()
         var updated = telemetry
-        if expiredCapacity {
-            updated.storageFreeMB = nil
-            updated.storageTotalMB = nil
-        }
-        if expiredRemaining {
-            updated.recordRemainingSeconds = (lastStorageCapacityAt != nil && updated.storageFreeMB == 0) ? 0 : nil
-        }
+        updated.storageFreeMB = computed.freeMB
+        updated.storageTotalMB = computed.totalMB
+        updated.recordRemainingSeconds = computed.remainingSeconds
         if updated != telemetry {
             telemetry = updated
             adapter.sessionDidChange()
@@ -6110,7 +6217,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         isAudioUpdate: Bool,
         isZoomUpdate: Bool,
         isZoomFeedbackUpdate: Bool,
-        isStorageCapacityUpdate: Bool,
+        storageUpdateFlags: StorageFreshnessFlags,
         isRecordRemainingTimeUpdate: Bool,
         at currentNow: MonotonicInstant
     ) {
@@ -6153,52 +6260,18 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         } else {
             estimatedMinutes = telemetry.batteryEstimatedMinutesRemaining
         }
-        // N36: Track storage capacity freshness and remaining-record-time freshness independently
-        // so capacity-only frames (`0x02/0xDC`) never keep stale remaining-time telemetry alive
-        // and remaining-time-only updates never keep stale capacity telemetry alive.
-        if isStorageCapacityUpdate {
-            lastStorageCapacityAt = currentNow
-        } else if let lastCap = lastStorageCapacityAt,
-                  (currentNow - lastCap) >= timing.storageTelemetryStaleTimeout
-        {
-            lastStorageCapacityAt = nil
-            clearRawStorageCapacity()
-        }
-        if isRecordRemainingTimeUpdate {
-            lastRecordRemainingTimeAt = currentNow
-        } else if let lastRem = lastRecordRemainingTimeAt,
-                  (currentNow - lastRem) >= timing.storageTelemetryStaleTimeout
-        {
-            lastRecordRemainingTimeAt = nil
-            controlPort.rawStatus.recordRemainingSec = 0
-        }
-
-        let liveStatus = controlPort.rawStatus
-        let storageFree: Int?
-        let storageTotal: Int?
-        if lastStorageCapacityAt != nil {
-            if let readout = liveStatus.storageReadout {
-                storageFree = Int(readout.freeBytes / 1_048_576)
-                storageTotal = readout.totalBytes.map { Int($0 / 1_048_576) }
-            } else if liveStatus.internalTotalMb > 0, liveStatus.internalFreeMb >= 0 {
-                storageFree = liveStatus.internalFreeMb
-                storageTotal = liveStatus.internalTotalMb
-            } else {
-                storageFree = nil
-                storageTotal = nil
-            }
-        } else {
-            storageFree = nil
-            storageTotal = nil
-        }
-
-        let remainSec: Int? = if lastRecordRemainingTimeAt != nil, liveStatus.recordRemainingSec > 0 {
-            liveStatus.recordRemainingSec
-        } else if lastStorageCapacityAt != nil, storageFree == 0 {
-            0
-        } else {
-            nil
-        }
+        // N36: Track aggregate (0x02/0x80), SD (0x02/0xDC), internal (0x02/0xDC), and
+        // remaining-record-time (0x02/0x80 @17) freshness independently so no stale source can
+        // hide behind another source's fresher updates.
+        applyStorageFreshness(
+            flags: storageUpdateFlags,
+            isRecordRemainingTimeUpdate: isRecordRemainingTimeUpdate,
+            at: currentNow
+        )
+        let computedStorage = computeFreshStorageTelemetry()
+        let storageFree = computedStorage.freeMB
+        let storageTotal = computedStorage.totalMB
+        let remainSec = computedStorage.remainingSeconds
 
         if isAudioUpdate {
             if let raw = status.audioStatusRaw {
