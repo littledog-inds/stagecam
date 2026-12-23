@@ -33,6 +33,7 @@ struct ControllerView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var showingNetworkSheet = false
+    @State private var showingBringToCurrentWiFiSheet = false
     @State private var showingPreferencesSheet: Bool
     @State private var showingWoodstockMosaic: Bool
     @State private var showingAddCameraSheet = false
@@ -222,6 +223,9 @@ struct ControllerView: View {
             .sheet(isPresented: $showingNetworkSheet, onDismiss: { store.refreshLocalStationIP() }) {
                 ShowNetworkSheet(store: store)
             }
+            .sheet(isPresented: $showingBringToCurrentWiFiSheet, onDismiss: { store.refreshLocalStationIP() }) {
+                BringToCurrentWiFiSheet(store: store)
+            }
             .sheet(isPresented: $showingPreferencesSheet) {
                 PreferencesView(
                     store: store,
@@ -229,6 +233,9 @@ struct ControllerView: View {
                     onRoleOverrideChanged: onRoleOverrideChanged,
                     onOpenShowNetwork: {
                         showingNetworkSheet = true
+                    },
+                    onOpenBringToCurrentWiFi: {
+                        showingBringToCurrentWiFiSheet = true
                     }
                 )
             }
@@ -339,6 +346,12 @@ struct ControllerView: View {
                     showingNetworkSheet = true
                 } label: {
                     Label("Show Wi-Fi (\(displayNetworkName))", systemImage: "wifi")
+                }
+
+                Button {
+                    showingBringToCurrentWiFiSheet = true
+                } label: {
+                    Label("Bring All Cameras to Current Wi-Fi", systemImage: "wifi.circle.fill")
                 }
 
                 Button {
