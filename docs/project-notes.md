@@ -1,6 +1,6 @@
 # Project notes: hardware findings, show tips, and test log
 
-Hardware notes, router settings, and live test logs supporting [design.md](design.md). `design.md` stays the architecture source of truth; this file holds field notes and device test outcomes. Last updated 2026-12-21.
+Hardware notes, router settings, and live test logs supporting [design.md](design.md). `design.md` stays the architecture source of truth; this file holds field notes and device test outcomes. Last updated 2026-12-22.
 
 ## Origin and goals
 
@@ -11,7 +11,7 @@ StageCam started because juggling three or four cameras from different vendors (
 3. Stream simultaneous live video previews with A12 thermal guardrails so recording control never stalls on older iPads.
 4. Keep the iPad as the dedicated controller so an iPhone or Android phone can run as an extra camera angle.
 5. Keep drivers behind a brand-neutral seam (`CameraSessionController`) for DJI, Insta360, iPhone, Android, and Zoom BTA-1 gear.
-6. Build local Mac post-production sync, FCPXML multicam export, and 100% on-device AI editing with zero cloud uploads.
+6. Run local Mac post-production sync, FCPXML multicam export, and 100% on-device AI editing with zero cloud uploads.
 7. Build on verified open-source protocol work ([OpenCine](https://github.com/erik-sutton95/OpenCine) and [reference-repos.md](reference-repos.md)) instead of reinventing camera protocols.
 
 ## Reference test bench
@@ -20,20 +20,20 @@ StageCam started because juggling three or four cameras from different vendors (
 - Build host: Apple Silicon Mac with Xcode 26+ (verified locally on Xcode 27.3 and in `macos-26` CI on Xcode 26.6).
 - Show Wi-Fi reference profile: any 5 GHz WPA2 router on non-DFS channels 149 to 165 with AP/LAN client isolation and 802.11k/v fast roaming disabled. Verified on a GL.iNet Mudi 7 (`192.168.8.1`, 5 GHz only, channel 149, 80 MHz `802.11ax`, pure `WPA2-Personal`, `random_bssid` off, `ieee80211k=0`, `bss_transition=0`, client isolation off, `br-lan` multicast snooping off, 12h DHCP leases) via `scripts/configure-mudi7.sh`.
 - Hardware-verified DJI cameras: Osmo Pocket 4 Pro, Osmo Pocket 3, Osmo Nano, and Osmo Action 6.
-- Planned hardware targets: Insta360 GO 3S, Insta360 X-series/Luna, iPhone (iOS 26+ camera mode), Android (Samsung/Pixel) companion node, and Zoom H4 / Q8n-4K with BTA-1 Bluetooth adapters.
+- Implemented drivers awaiting physical bench sign-off: Insta360 GO 3S, Insta360 X3/X4/X5/X6 & Luna, iPhone Camera Node (physical endurance soak `#29`), Android (Samsung/Pixel) Camera2 companion node (`AndroidCompanion/`), and Zoom H4essential / Q8n-4K BTA-1 (physical ATT/GATT capture).
 
 ## Practical field notes for live shoots
 
 - Match frame rates across cameras (for example, 4K30) unless an intentional slow-motion override is set, and lock exposure on tripod cameras so stage spotlights do not pump auto exposure.
 - Keep Auto Power Off set to Never or run cameras on USB-C power banks. DJI cameras shut down BLE when powered completely off and cannot cold-wake over Bluetooth.
-- Long takes: Pocket 3 splits files at roughly 16 GB with no dropped frames; multiple clips per take are expected.
+- Long takes: Pocket 3 splits files at roughly 16 GB with no dropped frames; multiple clips per take are expected, and `StageCamSync` groups sequential split files onto a single multicam angle.
 - Audio: pick one master audio track for the final edit instead of cutting audio with every camera angle.
 - Run one controller per camera: force-quit DJI Mimo and the Insta360 app on every nearby phone or iPad before connecting with StageCam.
 - Pocket 4 Pro stuck BLE / station-mode recovery: if Pocket 4 Pro stops advertising on Bluetooth and neither a normal restart nor `Settings > Wireless Connection > Reset Connection` restores it, hold the physical Record button on the Pocket 4 Pro for 10 seconds for a deeper reboot.
 - Disable 802.11k/v fast roaming on the show router (`ieee80211k=0`, `bss_transition=0`). Leaving 802.11k/v enabled caused Pocket 3 live previews to flicker and reconnect even with zero Wi-Fi `tx failed`. Disabling both immediately stabilized dual Pocket previews on the iPad mini 5.
 - Backup start/stop: a DJI Mic 2 or Mic Mini 2S link button can start and stop recording on a connected Pocket 4-series camera.
 - External timecode option: Pocket 4 Pro accepts a Tentacle Sync E mkII; Pocket 3 takes timecode over USB-C.
-- Dark-auditorium UX: all controller screens use dark, low-glare surfaces readable at low display brightness.
+- Dark-auditorium UX: all controller screens use dark, low-glare surfaces with one-tap Auditorium Dim Mode readable at low display brightness.
 - Rehearse before a show: run full-length rehearsals and verify sync in your NLE before relying on a new kit at a live event.
 
 ## Other tools evaluated
@@ -55,7 +55,7 @@ Besides the protocol repositories listed in [reference-repos.md](reference-repos
 
 ### 2026-12-21: Four-camera DJI sign-off, Woodstock live mosaic, metadata sidecars, and Pocket 3 stall root cause
 
-- Tested *Multicam: Action Cam Remote* with Insta360 GO 3S on iPad mini 5; connection proved unreliable, so GO 3S driver work remains scheduled for Phase 1a Chunk 3.
+- Tested *Multicam: Action Cam Remote* with Insta360 GO 3S on iPad mini 5; connection proved unreliable, so GO 3S driver work was built clean-room in Phase 1a Chunk 3.
 - Verified four DJI cameras simultaneously in StageCam on iPad mini 5 (`iPadOS 26`): Osmo Pocket 4 Pro, Osmo Pocket 3, Osmo Nano, and Osmo Action 6.
 - Fixed a UDP retransmit race where Pocket 4 Pro (`587 ms` ACK) and Action 6 (`722 ms` ACK) received a `300 ms` retransmit and answered `0xDF`: raised default retransmit delay to `1200 ms` and ignored late duplicate replies once `0x00` ACK lands.
 - Fixed Pocket 3 elapsed-second jitter (`0x02/0x80` vs `0x00/0x99`) that bumped `recordingEpoch` and blocked `Stop All`.
@@ -64,7 +64,7 @@ Besides the protocol repositories listed in [reference-repos.md](reference-repos
 - Diagnosed the Pocket 3 `stopRecording` `5004 ms outcomeUnknown` stall from live iPad `session.log`: the live-view stall keepalive fired `reRegister()` + `liveViewPrepare()` + `09/A8` 13 times while Pocket 3 was actively recording, wedging its DUML command channel.
 - Fixed in PR `#22` (`#12`): blocked live-view stall recovery and `reRegister()` whenever a camera is recording, never called `reRegister()` on Pocket 3, capped preview recovery to two attempts, and switched Pocket 3 live-view startup to Kaze's hardware-confirmed `01/01 START -> 09/A8 -> 01/01 IDLE` sequence.
 
-### 2026-12-22: 4-camera live Woodstock sign-off, Pocket 3 warm hardware VT decode, storage alerts, and `v0.2.0`
+### 2026-12-22: 4-camera live Woodstock sign-off, Pocket 3 warm hardware VT decode, `v0.2.0`, and `v0.5.0` software completion
 
 - Completed `v0.2.0` feature set on `main`: About StageCam (`#45`), pre-roll Frame Rate Mismatch guard (`#46`), global BLE serialization + Wi-Fi subnet mismatch audit + harmonic 2x/4x/8x FPS quiet mode (`#48`), and wireless clip / `.LRF` proxy offload (`#50`).
 - Diagnosed Pocket 3 blank live preview while recording on physical iPad mini 5 (`iPadOS 26`) using live telemetry, OpenCine issue `#177`, Kaze's `POCKET3_DUML_PROTOCOL.md`, and Apple `AVSampleBufferDisplayLayer` docs:
@@ -73,3 +73,5 @@ Besides the protocol repositories listed in [reference-repos.md](reference-repos
 - Implemented `WarmHardwareVideoDecoder` (persistent hardware-accelerated `VTDecompressionSession` started at `adoptDatalink`, bounded pending frame queue, presentation-only Woodstock attach/detach, `0x41` idle priming while confirmed stopped) in PR `#61` (`#60`).
 - Verified live on all four physical DJI cameras simultaneously on iPad mini 5 (`session-p3-verified.log`): `startAll targets=4 confirmed=4 failed=0`, Pocket 3 rendered live hardware-decoded AVC in `39 ms` while recording (`warmVT firstOutput hw=true codec=AVC`, zero commands sent while rolling), alongside Pocket 4 Pro (`67 ms`, HEVC), Action 6 (`101 ms`, AVC), and Osmo Nano (`426 ms`, AVC).
 - Observed DUML `0xD8` refusal when Action 6's SD card filled mid-soak; added prominent storage fill bars, `LOW`/`FULL` badges in Controls and Woodstock, and `"Storage full or missing SD card (0xD8)"` mapping, plus persistent `Role · Camera` labels on every Woodstock cell (`#61`).
+- Completed the `v0.5.0` software milestones across 23 merged PRs (`#49`, `#51`, `#53` to `#59`, `#67` to `#71`, `#73`, `#74`, `#76` to `#78`, `#80`, `#82`, `#84`, `#85`): multi-vendor drivers (Insta360 GO 3S & X3/X4/X5/X6 & Luna, iPhone Camera Node, Android Camera2 Companion, Zoom BTA-1 transmit-guarded driver), Controls & Woodstock UX polish (inline live preview, DJI Camera Inspector, Auditorium Stealth `Unverified DUML` gating, multi-lens selector, PPM audio meters, embedded Git/CI build metadata), Broadcast Control Room (Virtual Live Switcher, EVS-style Highlight & Typed Cue Pad, Shot Recall Presets), SMPTE 12M LTC chirp, OpenCine `TimecodeJam`, and local macOS post-production CLIs (`StageCamSync` and `StageCamAI`).
+- Open physical bench gates tracked explicitly: `#14` (sustained A12 4-camera live Woodstock soak telemetry + preset/zoom sign-off), `#29` (two full-length 4-camera endurance rehearsals + iPhone endurance soak), and `#79` (isolated physical DUML packet capture for Osmo tally LED / beep mute).
