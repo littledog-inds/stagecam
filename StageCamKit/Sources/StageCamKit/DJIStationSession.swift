@@ -4197,7 +4197,10 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
               hasHealthyDatalink,
               verifyFreshStoppedRecordingTelemetry(),
               !isTestingCapabilities,
-              !isCommandInFlight
+              !isCommandInFlight,
+              !isMediaBrowseHoldingCamera,
+              !isInPlaybackMode,
+              !isPlaybackExitUncertain
         else {
             if generation == myGen, var pending = unresolvedFormatPoke {
                 pending.phase = .restoreFailed
@@ -4250,6 +4253,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
               canSendLiveViewCommand(),
               let liveHandle = datalink,
               !liveHandle.isClosed,
+              !isMediaBrowseHoldingCamera,
+              !isInPlaybackMode,
+              !isPlaybackExitUncertain,
               verifyFreshStoppedRecordingTelemetry()
         else { return }
         liveHandle.startLiveView(model: resolvedModel)
@@ -4269,6 +4275,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
               !isCommandInFlight,
               !isControlCommandInFlight,
               !isTestingCapabilities,
+              !isMediaBrowseHoldingCamera,
+              !isInPlaybackMode,
+              !isPlaybackExitUncertain,
               verifyFreshStoppedRecordingTelemetry(),
               controlPort.currentShootingMode == pending.shootingMode,
               controlPort.rawStatus.availableVideoFormats.contains(pending.originalFormat)
