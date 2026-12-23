@@ -208,7 +208,7 @@ public extension NativeTimecodeEndpoint {
 
 /// Adapts a `DJIStationSession` onto `NativeTimecodeEndpoint`.
 ///
-/// OpenCine DJI at pinned SHA `936570cc3841` reads live `timecode_info` HUD telemetry but does not
+/// OpenCine DJI at pinned SHA `eb302d290a2f` reads live `timecode_info` HUD telemetry but does not
 /// yet expose a hardware-captured DUML timecode-SET command. Unless a verified `timecodeWriter` is
 /// supplied AND `camera.support(for: .setTimecode) == .confirmed`, this adapter honestly reports
 /// `supportsNativeTimecodeWrite == false` while still supplying live `currentRunningTimecode` for

@@ -8,7 +8,7 @@ import PackageDescription
 // every Package.resolved must match it, which scripts/check-pin.sh enforces. Upgrade only
 // between shows, to a commit that a shipping OpenPocketCine build has run on hardware
 // (see docs/plans/phase1-chunk1-skeleton.md).
-let openCineRevision = "936570cc38416701be5669f7d33c838b574d478f"
+let openCineRevision = "eb302d290a2f49c6a878e988350ad5c50cf1c9a8"
 
 let package = Package(
     name: "StageCamKit",
