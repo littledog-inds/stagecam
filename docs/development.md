@@ -1,6 +1,6 @@
 # StageCam development guide
 
-One iPad controls multiple cameras from different vendors during live shoots: coordinated `Start All` and `Stop All`, live multi-angle video, per-camera telemetry, per-take metadata sidecars, a sync chirp, and later a local Mac post-production pipeline. StageCam is a universal iOS app: the iPad runs the controller, and an iPhone runs the same app in camera mode.
+One iPad controls cameras from multiple vendors during live shoots: coordinated `Start All` and `Stop All`, live multi-angle video, per-camera telemetry, Virtual Live Switcher, typed cue markers, per-take metadata sidecars, a sync chirp, and local Mac post-production sync and AI editing (`StageCamSync` and `StageCamAI`). StageCam is a universal iOS app: the iPad runs the controller, and an iPhone runs the same app in Camera Node mode (with an open-source Kotlin Android Camera2 companion app in `AndroidCompanion/`).
 
 This file is tracked in git. Local agent instruction files (`AGENTS.md`, `CLAUDE.md`) stay gitignored, so durable project conventions live here.
 
@@ -9,7 +9,7 @@ Read these files first: [design.md](design.md) (architecture source of truth), [
 ## Engineering workflow
 
 1. Plan the chunk in `docs/plans/phase<N>-chunk<M>-<slug>.md` or `docs/plans/v<ver>-<slug>.md` with goal, decisions, layout, acceptance criteria, and out-of-scope items. Check [reference-repos.md](reference-repos.md) before writing protocol code so you reuse proven work from OpenCine or permissive MIT/Apache references.
-2. Build in small steps. Run `scripts/build.sh` and `scripts/test.sh` as you go; verify every claim with fresh command output.
+2. Build in small steps. Run `scripts/build.sh`, `scripts/test.sh`, and the macOS package tests as you go; verify every claim with fresh command output.
 3. Run an adversarial code review with an independent reviewer (Codex CLI `gpt-6.3-astra` at `high` reasoning effort or the `adversarial-reviewer` agent tracked in `docs/claude-code/`). Supply the plan and the diff rather than your own reasoning.
 4. Fix every in-scope finding, rebuild, retest, and run a second review pass when fixes are substantial.
 5. Track out-of-scope work in GitHub Issues (and update `docs/future-work.md` when applicable).
@@ -27,23 +27,30 @@ Read these files first: [design.md](design.md) (architecture source of truth), [
 StageCam requires macOS with Xcode 26 or later (verified on Xcode 27.3 locally and Xcode 26.6 in `macos-26` CI) and an iPad simulator on iPadOS 26 or later. Record `xcodebuild -version` in each chunk's Review section.
 
 ```sh
-scripts/check-pin.sh --strict   # Exact OpenCine pin and zero Team ID leaks
-scripts/build.sh                # iOS Simulator Debug + unsigned arm64 Device Release
-scripts/test.sh                 # macOS host swift test + iPad Simulator xcodebuild test (46 tests, 5 suites)
+scripts/check-pin.sh --strict            # Exact OpenCine pin and zero Team ID leaks
+scripts/build.sh                         # iOS Simulator Debug + unsigned arm64 Device Release + BuildMetadata.json check
+scripts/test.sh                          # macOS host swift test + iPad Simulator xcodebuild test (274 tests, 29 suites)
+swift test --package-path StageCamSync   # macOS post-production sync & FCPXML v1.11 tests (28 tests, 5 suites)
+swift test --package-path StageCamAI     # macOS offline AI editor tests (16 tests, 2 suites)
 ```
+
+For `AndroidCompanion/` (16 Kotlin unit tests across 5 JUnit 4 suites), run `gradle testDebugUnitTest` and `gradle assembleDebug` with JDK 17 and Android SDK 35.
 
 Physical device deployment requires `Config/Local.xcconfig` (copied from `Config/Local.xcconfig.example`, gitignored) containing your `DEVELOPMENT_TEAM` and `BUNDLE_ID_PREFIX`. Set the team only in `Config/Local.xcconfig`, never in Xcode's Signing & Capabilities pane, which writes `DEVELOPMENT_TEAM` into `project.pbxproj` and fails `scripts/check-pin.sh`.
 
 Keep `StageCam.xcodeproj/project.xcworkspace/` (`contents.xcworkspacedata` and `xcshareddata/swiftpm/Package.resolved`) tracked in git and ignore only `xcuserdata/`. A paid Apple Developer Program account avoids 7-day provisioning expiry on show devices.
 
-Reference hardware: iPad mini 5th gen (A12, iPadOS 26) as the controller baseline and an iPhone on iOS 26+ for camera mode. Keep decode and UI performance fast enough for the A12.
+Reference hardware: iPad mini 5th gen (A12, iPadOS 26) as the controller baseline and an iPhone on iOS 26+ for Camera Node mode. Keep decode and UI performance fast enough for the A12.
 
 ## Project layout
 
 - `StageCam.xcodeproj`: thin app target. `App/` is a synchronized folder, so new files appear automatically without `.pbxproj` edits.
-- `StageCamKit/`: local Swift 6 package holding all app logic, transport adapters, video parsing, presets, metadata export, and tests. Keep new logic here so `swift test` covers it on macOS.
+- `StageCamKit/`: local Swift 6 package holding all iOS app logic, transport adapters, video parsing, switcher/cue/shot-recall state, presets, metadata export, and tests. Keep new iOS logic here so `swift test` covers it on macOS.
+- `StageCamSync/`: macOS Swift 6 CLI and library (`stagecam-sync`) for deterministic timecode, LTC, and waveform multicam sync + FCPXML v1.11 export.
+- `StageCamAI/`: macOS Swift 6 CLI and library (`stagecam-edit`) for 100% offline Apple Silicon Vision and SoundAnalysis rough cuts.
+- `AndroidCompanion/`: Kotlin + Android Camera2 Camera Node companion app.
 - `Config/*.xcconfig`: build settings (iOS 26.0 deployment target, devices `1,2`, Swift 6 language mode). Change settings here so diffs stay reviewable.
-- `docs/`: design document, chunk plans, hardware notes, screenshots, protocol references, and future work.
+- `docs/`: design document, chunk plans, protocol specs, hardware notes, screenshots, protocol references, and future work.
 
 ## Swift 6.2 and CI compatibility rules
 
@@ -52,10 +59,10 @@ Reference hardware: iPad mini 5th gen (A12, iPadOS 26) as the controller baselin
 
 ## OpenCine pin policy
 
-[OpenCine](https://github.com/erik-sutton95/OpenCine) (Apache 2.0) provides the DJI driver, media HTTP helpers, and multicam engine. It is pinned to an exact 40-character commit SHA in `openCineRevision` inside `StageCamKit/Package.swift`. `OpenCinePin.revision` and both `Package.resolved` files must match; `scripts/check-pin.sh --strict` enforces this.
+[OpenCine](https://github.com/erik-sutton95/OpenCine) (Apache 2.0) provides the DJI driver, Insta360 Luna protocol, media HTTP helpers, and multicam engine. It is pinned to an exact 40-character commit SHA in `openCineRevision` inside `StageCamKit/Package.swift`. `OpenCinePin.revision` and both `Package.resolved` files must match; `scripts/check-pin.sh --strict` enforces this.
 
 - Current pin `936570cc38416701be5669f7d33c838b574d478f` is hardware-verified across four DJI cameras.
-- Upgrade OpenCine only between shows, in its own reviewed PR verified on physical hardware.
+- Upgrade OpenCine only between shows using `scripts/bump-opencine.sh`, in its own reviewed PR verified on physical hardware.
 - Never point OpenCine at a branch or version range, and obey the module import rules in OpenCine's `Package.swift`.
 
 ## Hard safety rules
@@ -64,15 +71,15 @@ Reference hardware: iPad mini 5th gen (A12, iPadOS 26) as the controller baselin
 - Never run live-view stall recovery or `reRegister()` while a camera is recording.
 - Keep `Start All` and `Stop All` separate (never use OpenCine's `RecordAll` toggle helper directly). Bind `Stop All` confirmation to exact active takes (`connectionGeneration` and `recordingEpoch`), skip cameras already in the target state, and isolate unknown or failed cameras.
 - Unknown recording state stays unknown. Never guess stopped or recording when telemetry is absent.
-- Keep show devices awake while armed or recording (`StageCamApp` owns `isIdleTimerDisabled`), and write fragmented QuickTime movies (`movieFragmentInterval`) in iPhone camera mode.
-- Gate capabilities on real hardware verification rather than model names.
+- Keep show devices awake while armed or recording (`StageCamApp` owns `isIdleTimerDisabled`), and write fragmented QuickTime movies (`movieFragmentInterval`) in iPhone Camera Node mode (and rolling IDR-aligned MP4 segments in `AndroidCompanion/`).
+- Gate capabilities on real hardware verification rather than model names, and never transmit unverified wire bytes (DJI stealth DUML and Zoom BTA-1 remain blocked until isolated hardware captures confirm opcodes).
 - Keep GPS location tagging strictly opt-in (default off) and never log Wi-Fi passwords or coordinates.
 - Respect third-party licenses (`THIRD_PARTY_NOTICES.md`) and never commit proprietary vendor SDKs (Insta360 iOS SDK, Atomos AirGlu BT SDK).
-- Write the iOS LTC encoder in-house (avoid static `libltc` due to LGPL); dynamic `libltc` is fine on macOS.
-- Keep Phase 2b AI analysis 100% on-device on Apple Silicon macOS so footage never leaves the machine.
+- Keep the iOS and macOS LTC encoders/decoders pure Swift (avoid GPL/LGPL dependencies).
+- Keep `StageCamAI` 100% on-device on Apple Silicon macOS with runtime zero-network enforcement so footage never leaves the machine.
 
-Controller screens use dark, low-glare surfaces readable at low brightness in a dark auditorium.
+Controller screens use dark, low-glare surfaces (plus Auditorium Dim Mode) readable at low brightness in a dark auditorium.
 
 ## Reference test bench
 
-Apple Silicon Mac with Xcode 26+. Reference show network: any 5 GHz WPA2 router on channels 149 to 165 (Osmo Nano requires 5.725 to 5.850 GHz) with client isolation and 802.11k/v fast roaming disabled (Mudi 7 profile in `scripts/configure-mudi7.sh`). Tested cameras: DJI Osmo Pocket 4 Pro, Pocket 3, Action 6, and Nano. Planned targets: Insta360 GO 3S, Insta360 X-series/Luna, iOS 26+ iPhones, Android (Samsung/Pixel) companion nodes, and Zoom H4 / Q8n-4K BTA-1 recorders.
+Apple Silicon Mac with Xcode 26+. Reference show network: any 5 GHz WPA2 router on channels 149 to 165 (Osmo Nano requires 5.725 to 5.850 GHz) with client isolation and 802.11k/v fast roaming disabled (Mudi 7 profile in `scripts/configure-mudi7.sh`). Hardware-verified cameras: DJI Osmo Pocket 4 Pro, Pocket 3, Action 6, and Nano. Implemented drivers awaiting physical bench sign-off: Insta360 GO 3S, Insta360 X3/X4/X5/X6 & Luna, iOS 26+ iPhones, Android (Samsung/Pixel) companion nodes, and Zoom H4essential / Q8n-4K BTA-1 recorders.

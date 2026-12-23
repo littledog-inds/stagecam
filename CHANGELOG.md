@@ -6,6 +6,54 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-22
+
+StageCam v0.5.0 rolls up the v0.3.0 multi-vendor core, v0.4.0 dark-auditorium UX and camera drivers, Phase 2 local macOS post-production tools, and v0.5.0 Broadcast Control Room features into one release on top of v0.2.0.
+
+### Highlights
+
+- Broadcast Control Room workflows: Virtual Live Switcher (Director Mode) logging live `CUT` and `AUTO` switches to FCPXML v1.11 (#80), EVS-style Highlight & Typed Cue Pad (`Mark`, `Highlight`, `Slo-Mo`, `Segment`, `Bad Take`) (#74), robotic gimbal and lens Shot Recall Presets (#78), and inline per-camera live preview toggles on the Controls screen (#84).
+- Multi-vendor camera and audio drivers: universal iPhone Camera Node mode with crash-safe fragmented QuickTime recording (#55), open-source Kotlin Android Camera2 companion app (`AndroidCompanion/`) (#73), plus `StageCamKit` library drivers for Insta360 GO 3S and X3/X4/X5/X6 `CE80` BLE, OpenCine Luna (#51, #70), and Zoom BTA-1 BLE transmit-guarded until physical GATT capture (#68).
+- Dark-auditorium Controls and Woodstock polish: flattened tally cards, metadata and zoom pills, labeled `Controls | Woodstock` toolbar switcher (#58), Woodstock solo angle, inline zoom, drag-to-swap, and REC timer (#54), custom pre-roll preset manager and Auditorium Dim Mode (#56), capability-gated DJI Camera Inspector (#57), multi-lens optical selector (#59), and smooth PPM DJI audio meters (#85).
+- Local Apple Silicon macOS post-production CLIs (100% offline, zero cloud uploads): `StageCamSync` (`stagecam-sync`) deterministic timecode, LTC, and audio waveform multicam sync to FCPXML v1.11 (#71), `StageCamAI` (`stagecam-edit`) on-device Vision/SoundAnalysis rough-cut planner (#69), plus SMPTE 12M LTC chirp generator, pre-show checklist (#49), and OpenCine `TimecodeJam` pre-roll sync (#67).
+
+### Added
+
+- Virtual Live Switcher (Director Mode) (`VirtualLiveSwitcherService`, `VirtualLiveSwitcherView`) with live `CUT`/`AUTO` program switching, sidecar logging, and editable FCPXML v1.11 multicam timeline export in `StageCamSync` (#80).
+- EVS-style Highlight & Typed Cue Pad (`TypedCuePadView`) with `Mark`, `Highlight` (`-10/+5s`), `Slo-Mo` (`-5/+5s`), `Segment`, and `Bad Take` cue types persisted to `show-take.json` and exported as FCPXML v1.11 markers (#74).
+- Robotic gimbal and lens Shot Recall Presets (`ShotRecallPresets`, `ShotRecallPresetView`) with capability-gated DJI gimbal attitude and lens preset recall (#78).
+- Inline per-camera live preview toggle on Controls cards (`InlineCameraPreviewView`, `InlinePreviewPolicy`) with A12 thermal and concurrent-stream caps (#84).
+- Clean-room Insta360 GO 3S `CE80` GPS Remote BLE peripheral driver (#51) and Insta360 X3/X4/X5/X6 `CE80` display parsing plus OpenCine Luna adapter (#70).
+- Universal iPhone Camera Node mode (`PhoneCameraView`, `PhoneCameraRecorder`, `PhoneCameraServer`, `PhoneCameraSession`) writing crash-safe fragmented QuickTime movies with Bonjour (`_stagecam._tcp`) discovery, manual IP fallback, and reconnect safety (#55).
+- Open-source Kotlin + Android Camera2 companion app (`AndroidCompanion/`) and open [StageCam Camera Node LAN Protocol](docs/protocols/stagecam-camera-node.md) with 4-timestamp LAN clock sync and Swift/Kotlin wire-protocol tests (#73).
+- Clean-room Zoom BTA-1 BLE protocol capture guide (`docs/protocols/zoom-bta1.md`) and `ZoomBLEDriver` (`ZoomBTA1Protocol`, `ZoomBTA1Session`, `ZoomBTA1Transport`) gated by `ZoomBTA1CommandGuard` until physical hardware capture confirms opcodes (#68).
+- Capability-gated DJI Camera Inspector sheet (`CameraInspectorView`, `DJICameraControls`) for `0x02/0x8E` settings, tap-to-focus, gimbal virtual stick nudges, and ActiveTrack (#57).
+- DJI Auditorium Stealth DUML protocol research (`docs/protocols/dji-stealth-duml.md`), capability-gated `DJIStealthControls` refusing unverified wire writes (`Unverified DUML`), and onboard dark-auditorium checklist UI (#76).
+- Brand-neutral multi-lens optical selector (`OpticalLensSelector`, `OpticalLensPillBar`) supporting `0.5x`/`0.6x`/`1x`/`3x`/`5x` optical lenses across DJI, iPhone, and Android nodes (#59).
+- Woodstock full-screen direct gestures (`WoodstockInteractionState`): double-tap solo angle, inline pinch/slider zoom, drag-to-swap pane ordering, and live REC timer (#54).
+- Custom pre-roll preset CRUD manager, renamed `Controls Layout` (`Asymmetric | List`), and toolbar-accessible Auditorium Dim Mode (#56).
+- Pure-Swift SMPTE 12M LTC audio sync chirp generator (`LTCGenerator`) and pre-show readiness checklist (`PreShowChecklist`, `PreShowChecklistView`) (#49).
+- OpenCine `TimecodeJam` pre-roll sync service and guardrailed `LiveDirectorSheet` (`TimecodeJamService`, `LiveDirectorService`) (#67).
+- Deterministic macOS post-production package `StageCamSync` (`stagecam-sync`) aligning embedded `tmcd`, BWF `bext`, SMPTE 12M LTC chirps, and Accelerate FFT audio cross-correlation into validated FCPXML v1.11 multicam timelines (#71).
+- Local on-device macOS AI editor package `StageCamAI` (`stagecam-edit`) using Apple Silicon Vision and SoundAnalysis with minimum-shot, audio-led cut, wide-safety fallback, and zero-network guardrails (#69).
+- Data-driven camera catalog (`CameraCatalog`), owned-unit gear inventory (`GearInventoryStore`, `GearInventoryView`), AppIcon artwork, bundled upstream license texts, and `scripts/bump-opencine.sh` (#53).
+- Embedded non-secret Git and GitHub Actions build provenance (`BuildMetadata`, `scripts/generate-build-metadata.sh`) displayed in About StageCam and verified by `scripts/build.sh` (#82).
+
+### Changed
+
+- Polished Controls tally cards with flattened surfaces, compact metadata/zoom pills, refined crimson dark-auditorium palette, and a labeled `Controls | Woodstock` segmented toolbar switcher (#58).
+- Bumped app marketing version to `0.5.0` (build `5`), aligned `stagecam-sync` and `stagecam-edit` CLI version strings and `AndroidCompanion` version metadata to `0.5.0`, and refreshed all iPad Simulator screenshots and documentation.
+
+### Fixed
+
+- Replaced DJI's raw 14/15 audio meter level cliff with `DJIAudioMeterDecoder` and smooth PPM ballistics so audio bars read accurately instead of snapping between low and full scale (#85).
+- Made `ZoomBTA1DriverTests` deterministically wait for the initial connect `statusPoll` before clearing recorded frames, eliminating an async test race (#77).
+
+### Internal
+
+- Expanded automated verification to 274 `StageCamKit` Swift tests across 29 suites (macOS host + iPad Simulator), 28 `StageCamSync` tests across 5 suites, 16 `StageCamAI` tests across 2 suites, and 16 `AndroidCompanion` Kotlin unit tests across 5 JUnit 4 suites (#49, #51, #53, #54, #55, #56, #57, #58, #59, #67, #68, #69, #70, #71, #73, #74, #76, #77, #78, #80, #82, #84, #85).
+- Verified every feature PR with multi-round independent Codex `gpt-6.3-astra` High adversarial reviews before merge.
+
 ## [0.2.0] - 2026-12-22
 
 Hardware-verified 4-camera live Woodstock multi-angle video monitoring (including Osmo Pocket 3 warm hardware decode while recording), wireless clip and proxy offload, pre-roll frame-rate mismatch protection, camera storage alerts, per-take metadata sidecars, and serialized BLE/subnet safety hardening.
@@ -94,6 +142,7 @@ First public milestone of StageCam, delivering 4-camera DJI station-mode control
 - 37 Swift Testing unit tests across 3 suites running on macOS host and iPad Simulator in `.github/workflows/ci.yml` (`macos-26`) (#4, #6).
 - Completed independent adversarial code reviews (including Codex `gpt-6.3-astra` High) across Chunks 1, 2, 4, and the StageCam rename (#4, #6).
 
-[Unreleased]: https://github.com/littledog-inds/stagecam/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/littledog-inds/stagecam/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/littledog-inds/stagecam/compare/v0.2.0...v0.5.0
 [0.2.0]: https://github.com/littledog-inds/stagecam/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/littledog-inds/stagecam/releases/tag/v0.1.0

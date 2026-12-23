@@ -1,6 +1,6 @@
 # StageCam roadmap
 
-StageCam ships in hardware-verified chunks so recording safety always precedes new controls. Milestones and epics live in [GitHub Milestones](https://github.com/littledog-inds/stagecam/milestones), [GitHub Issues](https://github.com/littledog-inds/stagecam/issues), and [docs/plans/README.md](docs/plans/README.md).
+StageCam ships in tested chunks so recording safety precedes new controls. Milestones and epics live in [GitHub Milestones](https://github.com/littledog-inds/stagecam/milestones), [GitHub Issues](https://github.com/littledog-inds/stagecam/issues), and [docs/plans/README.md](docs/plans/README.md).
 
 ## `v0.1.0`: Core DJI 4-camera controller and open-source launch (Shipped)
 
@@ -20,22 +20,22 @@ StageCam ships in hardware-verified chunks so recording safety always precedes n
 - Per-take metadata sidecars (`show-take.json`, GPX 1.1 `track.gpx`, Final Cut Pro `take.fcpxml` v1.11), live `Mark` cue markers, strictly opt-in CoreLocation GPS tagging, and lossless QuickTime/MP4 passthrough metadata injection (`#12`, PR `#22`).
 - In-app dark-auditorium About StageCam screen with version, OpenCine pin, safety summary, and third-party licenses (`#44`, PR `#45`), plus verified protocol catalog (`#23`, PR `#24`) and full documentation refresh (`#25`, PR `#43`).
 
-## `v0.3.0`: Multi-vendor core, sync chirp, and endurance gate (Epic `#39`)
+## `v0.5.0`: Multi-vendor control, Broadcast Control Room, and local Mac post-production (Shipped)
 
-- Insta360 GO 3S Bluetooth driver (Phase 1a Chunk 3, `#26`): clean-room MIT `CE80` GPS Remote BLE peripheral control behind `CameraSessionController` with strict unknown-state rules alongside active DJI Wi-Fi sessions.
-- iPhone camera mode (Phase 1a Chunk 5, `#27`): run StageCam on an iPhone as a remote-controlled camera node on the show network writing crash-safe fragmented QuickTime movies (`movieFragmentInterval`), with multi-lens selection, live preview, reconnect, and manual IP fallback.
-- Custom iOS SMPTE 12M LTC audio sync chirp and pre-show readiness checklist (Phase 1a Chunk 6, `#28`).
-- Endurance reliability gate and physical preset/zoom sign-off (Phase 1a Chunk 7, `#14`, `#29`): two consecutive full-length 4-camera rehearsals with deliberate controller disconnects and app restarts, plus physical verification of DJI pre-roll presets and live zoom.
+Software features from `v0.3.0`, `v0.4.0`, `Phase 2`, and `v0.5.0` shipped together into `v0.5.0`:
 
-## `v0.4.0`: Dark-auditorium UX, expanded camera controls, and ecosystem (Epics `#40` and `#41`)
+- Multi-vendor drivers and sync (`#26` to `#28`, `#31` to `#34`): clean-room Insta360 GO 3S and X3/X4/X5/X6 `CE80` BLE drivers plus OpenCine Luna adapter (PRs `#51`, `#70`), universal iPhone Camera Node mode with fragmented local QuickTime recording (PR `#55`), Kotlin + Camera2 `AndroidCompanion/` app and open LAN protocol spec (PR `#73`), clean-room Zoom BTA-1 BLE driver transmit-guarded pending physical GATT capture (PR `#68`), pure-Swift SMPTE 12M LTC audio sync chirp and pre-show readiness checklist (PR `#49`), and data-driven camera catalog, owned-unit gear inventory, AppIcon, bundled licenses, and `scripts/bump-opencine.sh` (PR `#53`).
+- Dark-auditorium UX and camera controls (`#15` to `#20`, `#30`, `#52`, `#81`, `#83`, Epic `#40`): flattened tally cards, metadata/zoom pills, and labeled `Controls | Woodstock` toolbar switcher (PR `#58`), Woodstock solo angle, inline zoom, drag-to-swap, and REC timer (PR `#54`), renamed `Controls Layout`, custom preset CRUD, and Auditorium Dim Mode (PR `#56`), capability-gated DJI Camera Inspector (PR `#57`), capability-gated DJI Auditorium Stealth UI gated as `Unverified DUML` (PR `#76`), brand-neutral multi-lens optical selector (PR `#59`), inline per-camera live preview toggle on Controls (PR `#84`), smooth PPM DJI audio meters (PR `#85`), and embedded Git + GitHub Actions build metadata in About (PR `#82`).
+- Broadcast Control Room (`#63` to `#66`, Epic `#66`): Virtual Live Switcher (Director Mode) logging `CUT` and `AUTO` switches to `show-take.json` and editable FCPXML v1.11 multicam timelines (PR `#80`), EVS-style Highlight & Typed Cue Pad (`Mark`, `Highlight`, `Slo-Mo`, `Segment`, `Bad Take`) (PR `#74`), and robotic gimbal and lens Shot Recall Presets (PR `#78`).
+- Local macOS post-production and timecode jam (`#35` to `#37`, Epic `#42`): `StageCamSync` (`stagecam-sync`) deterministic timecode, LTC, and audio waveform sync to FCPXML v1.11 (PR `#71`), `StageCamAI` (`stagecam-edit`) 100% offline Apple Silicon Vision and SoundAnalysis rough-cut planner (PR `#69`), and OpenCine `TimecodeJam` pre-roll sync with guardrailed live director (PR `#67`).
 
-- Controls and Woodstock UX polish (Epic `#40`): flattened tally cards (`#15`), labeled view switcher (`#16`), Woodstock direct gestures (`#17`), custom preset CRUD and Auditorium Dim Mode (`#18`), expanded OpenCine DJI controls (`#19`), camera tally LED and beep mute (`#20`), multi-lens selector (`#30`), and inline per-camera live preview toggle on Controls (`#52`).
-- Expanded camera and audio ecosystem (Epic `#41`): Android (Samsung / Pixel) Camera2 companion node (`#31`), Zoom H4 and Q8n-4K BTA-1 Bluetooth protocol capture and driver (`#32`), extra Insta360 models including X-series BLE and OpenCine Luna (`#33`), and data-driven camera catalog, owned-unit inventory, and TestFlight hygiene (`#34`).
+## Open physical hardware verification gates
 
-## `Phase 2`: Local Mac post-production, AI editor, and timecode jam (Epic `#42`)
+These hardware bench tasks stay open until verified on physical gear:
 
-- Deterministic Mac post-production sync (Phase 2a, `#35`): LTC/audio alignment and Final Cut Pro multicam FCPXML export.
-- Local on-device AI editor on macOS (Phase 2b, `#36`): 100% local Apple Silicon Vision and SoundAnalysis cut lists with strict guardrails and zero cloud uploads.
-- Live director and hardware timecode (Phase 3, `#37`): OpenCine `TimecodeJam`, native camera timecode alignment, and guardrailed live-switching tools.
+- `#14` (Epic `#39`): Measure physical iPad mini 5 (A12, 3 GB RAM) memory, thermal state, and command latency across a sustained 4-camera live HEVC Woodstock soak, plus physical sign-off of DJI pre-roll presets and live zoom.
+- `#29` (Epic `#39`): Two consecutive full-length 4-camera endurance rehearsals with deliberate controller disconnects and app restarts (Phase 1a reliability gate), plus physical iPhone Camera Node endurance soak.
+- `#79` (`Backlog`): Isolated packet capture on physical DJI Osmo bodies to confirm DUML tally LED and system beep mute bytes before enabling wire transmission.
+- Physical hardware bench verification for Insta360 GO 3S / X-series / Luna, Android Companion APK on Samsung Galaxy / Pixel, and Zoom H4essential / Q8n-4K BTA-1 ATT/GATT capture (`docs/protocols/zoom-bta1.md`).
 
 Have a camera model or workflow you want StageCam to support? Open a [Camera Compatibility Request](https://github.com/littledog-inds/stagecam/issues/new?template=camera_support.yml) or join [GitHub Discussions](https://github.com/littledog-inds/stagecam/discussions).
