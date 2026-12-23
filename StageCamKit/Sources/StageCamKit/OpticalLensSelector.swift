@@ -44,8 +44,10 @@ public struct OpticalLens: Identifiable, Codable, Equatable, Hashable, Sendable 
     )
 
     /// Locale-independent compact zoom stop label (`0.5x`, `0.6x`, `1x`, `2x`, `3x`, `5x`).
+    /// Rejects non-finite, non-positive, or absurdly large factors so untrusted payloads can never
+    /// trap during integer conversion.
     public static func formatZoomLabel(_ factor: Double) -> String {
-        guard factor.isFinite, factor > 0 else { return "1x" }
+        guard factor.isFinite, factor > 0, factor <= 1_000.0 else { return "1x" }
         let rounded = factor.rounded()
         if abs(factor - rounded) < 0.005 {
             return "\(Int(rounded))x"

@@ -476,6 +476,7 @@ struct EditCameraSheet: View {
                 } footer: {
                     Text("Suppresses pre-roll FPS mismatch warnings for this camera (for example, keeping a 60p slow-motion B-cam alongside 30p cameras) and records the override in show-take.json.")
                 }
+                CameraCapabilitiesSectionView(profile: store.featureProfile(for: camera))
                 if let error = store.lastError {
                     Section {
                         Text(error).font(.caption).foregroundStyle(ConsolePalette.amberText)

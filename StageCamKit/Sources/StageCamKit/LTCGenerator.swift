@@ -941,11 +941,14 @@ public final class LTCAudioPlayer {
     @ObservationIgnored private var delegateBridge: LTCAudioPlayerDelegateBridge?
     @ObservationIgnored private var synthesisTask: Task<Void, Never>?
     @ObservationIgnored private var playbackToken: UInt64 = 0
+    @ObservationIgnored private let audioSessionOwnerID = UUID()
+    @ObservationIgnored private let audioSessionCoordinator: StageCamAudioSessionCoordinator
     #if os(iOS)
     @ObservationIgnored private var interruptionObserver: LTCInterruptionObserverBox?
     #endif
 
-    public init() {
+    public init(audioSessionCoordinator: StageCamAudioSessionCoordinator = .shared) {
+        self.audioSessionCoordinator = audioSessionCoordinator
         #if os(iOS)
         interruptionObserver = LTCInterruptionObserverBox { [weak self] in
             Task { @MainActor [weak self] in
@@ -974,6 +977,7 @@ public final class LTCAudioPlayer {
         let token = playbackToken
         isPlaying = true
 
+        audioSessionCoordinator.beginLTCPlayback(ownerID: audioSessionOwnerID)
         configureAudioSessionIfNeeded()
         let isLiveWallClock = (startDate == nil)
 
@@ -990,6 +994,7 @@ public final class LTCAudioPlayer {
                 switch result {
                 case .failure(let error):
                     self.isPlaying = false
+                    self.audioSessionCoordinator.endLTCPlayback(ownerID: self.audioSessionOwnerID)
                     self.lastError = error.localizedDescription
                 case .success(let payload):
                     _ = self.startPreparedPlayback(
@@ -1018,6 +1023,7 @@ public final class LTCAudioPlayer {
                 switch result {
                 case .failure(let error):
                     self.isPlaying = false
+                    self.audioSessionCoordinator.endLTCPlayback(ownerID: self.audioSessionOwnerID)
                     self.lastError = error.localizedDescription
                     return
                 case .success(let payload):
@@ -1033,6 +1039,7 @@ public final class LTCAudioPlayer {
                     case .missedDeadline:
                         if attempt + 1 >= leadTimes.count {
                             self.isPlaying = false
+                            self.audioSessionCoordinator.endLTCPlayback(ownerID: self.audioSessionOwnerID)
                             self.lastError = "Audio hardware missed the LTC frame deadline. Tap Play to retry."
                             SessionLogStore.shared.append("ltc", "aborted stale chirp after \(leadTimes.count) scheduling attempts")
                             return
@@ -1052,6 +1059,7 @@ public final class LTCAudioPlayer {
         audioPlayer = nil
         delegateBridge = nil
         isPlaying = false
+        audioSessionCoordinator.endLTCPlayback(ownerID: audioSessionOwnerID)
     }
 
     private enum ScheduleOutcome {
@@ -1105,6 +1113,7 @@ public final class LTCAudioPlayer {
                     self.isPlaying = false
                     self.audioPlayer = nil
                     self.delegateBridge = nil
+                    self.audioSessionCoordinator.endLTCPlayback(ownerID: self.audioSessionOwnerID)
                     if !succeeded {
                         self.lastError = errorDetail ?? "LTC audio playback failed to complete."
                         SessionLogStore.shared.append("ltc", "playback failed: \(self.lastError ?? "unknown")")
@@ -1131,6 +1140,7 @@ public final class LTCAudioPlayer {
 
             guard started else {
                 isPlaying = false
+                audioSessionCoordinator.endLTCPlayback(ownerID: audioSessionOwnerID)
                 lastError = "Unable to start LTC audio playback on this device."
                 return .failed
             }
@@ -1147,6 +1157,7 @@ public final class LTCAudioPlayer {
             return .started
         } catch {
             isPlaying = false
+            audioSessionCoordinator.endLTCPlayback(ownerID: audioSessionOwnerID)
             lastError = "LTC playback error: \(error.localizedDescription)"
             return .failed
         }

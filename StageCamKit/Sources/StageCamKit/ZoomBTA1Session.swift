@@ -166,6 +166,20 @@ public final class ZoomBTA1Session: CameraSessionController, GroupRecordableSess
         profile.isCommandTransmissionPermitted
     }
 
+    /// Unified, brand-neutral hardware capability profile layering catalog defaults, `ZoomBTA1GATTProfile`
+    /// wire-confirmation evidence, and live runtime telemetry.
+    public var featureProfile: CameraFeatureProfile {
+        CameraFeatureProfile.resolve(
+            camera: camera,
+            driver: .zoomBTA1(profile: profile),
+            probe: CameraFeatureRuntimeProbe(
+                telemetryFirmware: telemetry.firmware,
+                recordingState: telemetry.recording,
+                linkStatus: linkStatus
+            )
+        )
+    }
+
     /// Connects to the Zoom BTA-1 recorder over BLE without disrupting concurrent DJI Wi-Fi links.
     /// If `explicitHost` is a valid UUID string, it overrides `camera.bleIdentifier` for this attempt.
     public func connect(explicitHost: String? = nil) async {

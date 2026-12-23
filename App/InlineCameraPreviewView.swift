@@ -776,42 +776,42 @@ struct ExpandedCameraPreviewView: View {
         VStack(spacing: 8) {
             switch managed {
             case .dji(let session):
-                if session.availableOpticalLenses.count > 1 {
+                let lensAndZoom = session.featureProfile.lensAndZoom
+                if lensAndZoom.hasSelectableStops {
                     OpticalLensPillBar(
                         cameraName: session.camera.nickname,
-                        options: session.opticalLensOptions,
-                        activeLens: session.activeOpticalLens,
-                        pendingLensID: session.pendingOpticalLensID,
-                        isZoomBusy: session.isZoomCommandInFlight,
-                        zoomWriteBlockReason: session.opticalLensProfile.zoomWriteBlockReason(in: session.opticalCaptureContext),
+                        lensAndZoom: lensAndZoom,
                         currentZoomFactor: session.currentZoomFactor,
+                        hasReportedZoomFactor: session.hasReportedZoomFactor,
+                        pendingStopID: session.pendingZoomStopID ?? session.pendingOpticalLensID,
+                        isZoomBusy: session.isZoomCommandInFlight,
                         isInteractive: session.linkStatus.isConnected
                             && !session.isInPlaybackMode
                             && !session.isPlaybackExitUncertain,
                         showCameraLabel: false,
-                        onSelect: { lens in
-                            Task { _ = await session.selectOpticalLens(lens) }
+                        showRestrictionCaption: true,
+                        onSelect: { stop in
+                            Task { _ = await session.selectZoomStop(stop) }
                         }
                     )
                 }
             case .phone(let session):
-                if session.availableLenses.count > 1 {
-                    HStack(spacing: 8) {
-                        ForEach(session.availableLenses) { descriptor in
-                            Button(descriptor.displayLabel) {
-                                Task { _ = await session.selectLens(descriptor.lens) }
-                            }
-                            .font(.subheadline.weight(.bold).monospacedDigit())
-                            .buttonStyle(.borderedProminent)
-                            .tint(session.activeLens == descriptor.lens ? .mint.opacity(0.7) : Color(white: 0.18))
-                            .frame(minHeight: 44)
-                            .disabled(
-                                !session.linkStatus.isConnected
-                                    || !session.telemetry.recording.isConfirmedStopped
-                                    || session.isCommandInFlight
-                            )
+                let lensAndZoom = session.featureProfile.lensAndZoom
+                if lensAndZoom.hasSelectableStops {
+                    OpticalLensPillBar(
+                        cameraName: session.camera.nickname,
+                        lensAndZoom: lensAndZoom,
+                        currentZoomFactor: session.currentZoomFactor,
+                        hasReportedZoomFactor: session.hasReportedZoomFactor,
+                        pendingStopID: session.pendingZoomStopID,
+                        isZoomBusy: session.isCommandInFlight || session.isTestingCapabilities,
+                        isInteractive: session.linkStatus.isConnected,
+                        showCameraLabel: false,
+                        showRestrictionCaption: true,
+                        onSelect: { stop in
+                            Task { _ = await session.selectZoomStop(stop) }
                         }
-                    }
+                    )
                 }
             }
 

@@ -1,5 +1,7 @@
 import Foundation
+import OpenCineCameraVocabulary
 import OpenCineCore
+import OpenCineDJI
 import OpenCineMedia
 
 /// Monotonic decoder for DJI `cam_audio_status_v2` subscribe payloads.
@@ -10,12 +12,39 @@ import OpenCineMedia
 /// 2. A `bestU8Window` scan across unknown 114-byte structs that latched onto arbitrary non-audio
 ///    metadata bytes.
 ///
-/// Real Pocket hardware captures (`live1.pcap` 487x, `mimo-audio.pcapng` 134x, 114 B) emit
-/// `0...14` (15-segment scale: quiet room tone `2`, loud speech `8...9`, full scale `14`) at
-/// `@2/@6/@8` with `@10/@12 == 100`. No real capture has ever exceeded `14`, so Pocket V2 values
-/// decode monotonically via `decibels(forSegment:)` (`0 -> -60 dBFS`, `14 -> 0 dBFS`), clamping
-/// `15...100` safely to `0 dBFS` with zero `14 -> 15` drop-off cliff and rejecting `> 100`.
+/// Physical hardware captures (`session.log` in the same room) proved that DJI bodies share the
+/// same 114-byte `@10/@12 == 100` Pocket V2 layout while using two model-specific numeric scales:
+/// - **15-segment (`0...14`)**: Osmo Action 6 (`0x0018`), Osmo Nano (`0x0019`), and Osmo Pocket 4
+///   Pro (`0x0022`) emit `0...14` (quiet `2...5`, speech `8...9`, full scale `14`).
+/// - **Percent (`0...100`)**: Osmo Pocket 3 (`0x0020`, including Xtra Muse) emits `0...100`
+///   percentage values (e.g. room speech `32...55` / `0x20...0x37` -> `-40.8...-27.0 dBFS`).
+///
+/// Callers select the scale via `PocketV2Scale` (defaulting per model via
+/// `defaultPocketV2Scale(for:)` and latching `.percent0To100` monotonically per connection for
+/// unmapped models when `pocketV2ExceedsSegmentRange(_:)` observes values in `15...100`). Verified
+/// models never switch scale mid-stream (`0...14` bodies clamp stray `> 14` values to `0.0 dBFS`;
+/// Pocket 3 starts in `.percent0To100` on frame 1). Unmapped models may perform a single one-time
+/// recalibration on the first `> 14` frame (e.g. `14` -> `0.0 dBFS`, then `15` -> `-51.0 dBFS`),
+/// after which `.percent0To100` remains latched for the rest of the connection with zero repeated
+/// `14 <-> 15` oscillation.
 public enum DJIAudioMeterDecoder {
+    /// Fixed scale used when decoding Pocket/Osmo `cam_audio_status_v2` payloads
+    /// (`count >= 14`, `@10/@12 == 100`).
+    public enum PocketV2Scale: Equatable, Hashable, Sendable {
+        /// 15-segment scale (`0...14` onto `floorDB...0.0 dBFS`, clamping `15...100` to `0.0 dBFS`).
+        case segment0To14
+        /// Percentage scale (`0...100` linearly onto `floorDB...0.0 dBFS`).
+        case percent0To100
+
+        /// Compact diagnostic label for `session.log` entries.
+        public var diagnosticLabel: String {
+            switch self {
+            case .segment0To14: "seg14"
+            case .percent0To100: "pct100"
+            }
+        }
+    }
+
     /// Fixed scale used when decoding small signed little-endian `Int16` dBFS frames.
     /// Keeping the scale fixed per source avoids any `-61 -> -60` scale-flip discontinuity.
     public enum SignedInt16Scale: Equatable, Hashable, Sendable {
@@ -29,19 +58,76 @@ public enum DJIAudioMeterDecoder {
     public static let floorDB: Double = MonitorAudioMeterBallistics.floorDB
     /// Expected `scale` marker at `@10` and `@12` in DJI Pocket/Osmo `cam_audio_status_v2`.
     public static let pocketV2Scale: UInt16 = 100
-    /// Maximum segment index in the exact 4-byte 15-segment stereo layout (`0...14`).
+    /// Maximum segment index in the 15-segment stereo layout (`0...14`).
     public static let maxSegment: Int = 14
+
+    private static func normalizedModelName(_ name: String) -> String {
+        name
+            .lowercased()
+            .replacingOccurrences(of: " ", with: "")
+            .replacingOccurrences(of: "-", with: "")
+            .replacingOccurrences(of: "_", with: "")
+    }
+
+    /// Returns the default Pocket V2 numeric scale for a resolved DJI camera model.
+    ///
+    /// Osmo Pocket 3 (including rebadged Xtra Muse) emits `0...100` percent values immediately on
+    /// frame 1; Osmo Action 6, Osmo Nano, Osmo Pocket 4 Pro, and unknown models default to
+    /// `0...14` segments.
+    public static func defaultPocketV2Scale(for model: CameraModel?) -> PocketV2Scale {
+        guard let model, !model.isDrone else { return .segment0To14 }
+        if model.isPocket3 { return .percent0To100 }
+        let normalized = normalizedModelName(model.name)
+        if normalized.contains("pocket3") || normalized.contains("muse") {
+            return .percent0To100
+        }
+        return .segment0To14
+    }
+
+    /// Returns `true` when `model` is a hardware-verified `0...14` segment-scale DJI body
+    /// (Osmo Action 6, Osmo Nano / Xtra Atto, Osmo Pocket 4 / 4 Pro) whose scale stays fixed to
+    /// `.segment0To14` rather than auto-latching `.percent0To100` on a stray `> 14` value.
+    public static func isKnownSegmentPocketV2Model(_ model: CameraModel?) -> Bool {
+        guard let model, !model.isDrone else { return false }
+        if model.isAction6 || model.family == .nano || model.isPocket4Pro {
+            return true
+        }
+        let normalized = normalizedModelName(model.name)
+        return normalized.contains("pocket4")
+            || normalized.contains("action6")
+            || normalized.contains("nano")
+            || normalized.contains("atto")
+    }
+
+    /// Returns `true` iff `raw` is a valid Pocket V2 payload (`count >= 14`, `@10/@12 == 100`,
+    /// channels and peak in `0...100`) whose left, left-peak, or right reading exceeds
+    /// `maxSegment` (`14`), indicating the camera is emitting a `0...100` percentage scale.
+    public static func pocketV2ExceedsSegmentRange(_ raw: [UInt8]) -> Bool {
+        guard raw.count >= 14 else { return false }
+        guard u16be(raw, 10) == pocketV2Scale, u16be(raw, 12) == pocketV2Scale else {
+            return false
+        }
+        let left = Int(u16be(raw, 2))
+        let leftPeak = Int(u16be(raw, 6))
+        let right = Int(u16be(raw, 8))
+        guard (0...100).contains(left),
+              (0...100).contains(leftPeak),
+              (0...100).contains(right)
+        else { return false }
+        return max(left, max(leftPeak, right)) > maxSegment
+    }
 
     /// Decodes a raw DJI `cam_audio_status_v2` payload into instantaneous stereo dBFS levels
     /// (plus camera-reported peak markers when present in the payload).
     /// Returns `nil` when the payload does not match a verified layout or fails bounds checks.
     public static func decode(
         raw: [UInt8],
-        signedInt16Scale: SignedInt16Scale = .wholeDB
+        signedInt16Scale: SignedInt16Scale = .wholeDB,
+        pocketV2Scale: PocketV2Scale = .segment0To14
     ) -> AudioChannelLevel? {
         guard raw.count >= 4 else { return nil }
         if raw.count >= 14 {
-            return decodePocketV2(raw)
+            return decodePocketV2(raw, scale: pocketV2Scale)
         }
         if let segments = decodeFourByteSegments(raw) {
             return segments
@@ -73,12 +159,16 @@ public enum DJIAudioMeterDecoder {
     /// Decodes Pocket/Osmo `cam_audio_status_v2` (`count >= 14`, `u16be(@10) == 100`, `u16be(@12) == 100`).
     /// Reads `@2` (left current), `@6` (left peak), and `@8` (right current).
     ///
-    /// Hardware captures of DJI Pocket bodies (`live1.pcap`, `mimo-audio.pcapng`) emit `0...14`
-    /// (15-segment scale: quiet `2`, loud `8...9`, full scale `14`) despite the `100` scale markers
-    /// at `@10/@12`. Maps `0...14` monotonically onto `-60...0 dBFS` via `decibels(forSegment:)`
-    /// and clamps `15...100` cleanly to `0.0 dBFS` so there is never a `14 -> 15` drop-off cliff.
+    /// - `.segment0To14`: Maps `0...14` monotonically onto `-60...0 dBFS` via `decibels(forSegment:)`
+    ///   and clamps `15...100` cleanly to `0.0 dBFS` (Osmo Action 6, Osmo Nano, Osmo Pocket 4 Pro).
+    /// - `.percent0To100`: Maps `0...100` monotonically onto `-60...0 dBFS` via `decibels(forPercent:)`
+    ///   (Osmo Pocket 3 / Xtra Muse, or monotonic session fallback when values exceed `14`).
+    ///
     /// Rejects non-100 scales and out-of-range readings (`> 100`) by returning `nil`.
-    private static func decodePocketV2(_ raw: [UInt8]) -> AudioChannelLevel? {
+    private static func decodePocketV2(
+        _ raw: [UInt8],
+        scale: PocketV2Scale
+    ) -> AudioChannelLevel? {
         guard raw.count >= 14 else { return nil }
         let scaleLeft = u16be(raw, 10)
         let scaleRight = u16be(raw, 12)
@@ -91,12 +181,22 @@ public enum DJIAudioMeterDecoder {
               (0...100).contains(right)
         else { return nil }
         let effectiveLeftPeak = max(left, leftPeak)
-        return AudioChannelLevel(
-            leftDBFS: decibels(forSegment: left),
-            rightDBFS: decibels(forSegment: right),
-            leftPeakDBFS: decibels(forSegment: effectiveLeftPeak),
-            rightPeakDBFS: decibels(forSegment: right)
-        )
+        switch scale {
+        case .segment0To14:
+            return AudioChannelLevel(
+                leftDBFS: decibels(forSegment: left),
+                rightDBFS: decibels(forSegment: right),
+                leftPeakDBFS: decibels(forSegment: effectiveLeftPeak),
+                rightPeakDBFS: decibels(forSegment: right)
+            )
+        case .percent0To100:
+            return AudioChannelLevel(
+                leftDBFS: decibels(forPercent: left),
+                rightDBFS: decibels(forPercent: right),
+                leftPeakDBFS: decibels(forPercent: effectiveLeftPeak),
+                rightPeakDBFS: decibels(forPercent: right)
+            )
+        }
     }
 
     /// Decodes the exact 4-byte 15-segment stereo layout (`[currentL, currentR, peakL, peakR]`)
@@ -204,10 +304,13 @@ public enum DJIAudioMeterDecoder {
             latchedSignedScale = fixedSignedScale
         }
 
-        public mutating func decode(raw: [UInt8]) -> AudioChannelLevel? {
+        public mutating func decode(
+            raw: [UInt8],
+            pocketV2Scale: PocketV2Scale = .segment0To14
+        ) -> AudioChannelLevel? {
             guard raw.count >= 4 else { return nil }
             if raw.count >= 14 {
-                return DJIAudioMeterDecoder.decode(raw: raw)
+                return DJIAudioMeterDecoder.decode(raw: raw, pocketV2Scale: pocketV2Scale)
             }
             if let segments = DJIAudioMeterDecoder.decodeFourByteSegments(raw) {
                 return segments

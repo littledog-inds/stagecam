@@ -43,6 +43,9 @@ struct CameraInspectorView: View {
                         .foregroundStyle(.secondary)
                     }
                 } else {
+                    if session.featureProfile.lensAndZoom.hasSelectableStops {
+                        lensAndZoomSection
+                    }
                     if capabilities.hasExposureSection {
                         exposureAndWhiteBalanceSection
                     }
@@ -66,6 +69,8 @@ struct CameraInspectorView: View {
                     }
                     auditoriumStealthSection
                 }
+
+                CameraCapabilitiesSectionView(profile: session.featureProfile)
             }
             .consoleFormStyle(dimmed: store.isAuditoriumDimActive)
             .navigationTitle(session.camera.nickname)
@@ -132,7 +137,7 @@ struct CameraInspectorView: View {
                 )
             }
 
-            if session.isControlCommandInFlight {
+            if session.isControlCommandInFlight || session.isZoomCommandInFlight {
                 HStack(spacing: 8) {
                     ProgressView()
                         .controlSize(.small)
@@ -140,8 +145,14 @@ struct CameraInspectorView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-            } else if let error = session.controlError {
+            } else if let error = session.controlError ?? session.lastError {
                 noticeRow(error, icon: "exclamationmark.triangle.fill", tint: .orange)
+            } else if let pendingZoom = session.requestedControlState.zoomFactor {
+                noticeRow(
+                    "Requested zoom \(OpticalLens.formatZoomLabel(pendingZoom)) — awaiting camera readback…",
+                    icon: "clock",
+                    tint: ConsolePalette.amberText
+                )
             } else if let note = lastActionNote {
                 noticeRow(note, icon: "checkmark.circle.fill", tint: .green)
             }
@@ -191,6 +202,48 @@ struct CameraInspectorView: View {
             Text(text)
                 .font(.caption)
                 .foregroundStyle(.secondary)
+        }
+    }
+
+    // MARK: - Section 0: Optical & Digital Zoom
+
+    private var lensAndZoomSection: some View {
+        let lensAndZoom = session.featureProfile.lensAndZoom
+        return Section {
+            OpticalLensPillBar(
+                cameraName: session.camera.nickname,
+                lensAndZoom: lensAndZoom,
+                currentZoomFactor: session.currentZoomFactor,
+                hasReportedZoomFactor: session.hasReportedZoomFactor,
+                pendingStopID: session.pendingZoomStopID ?? session.pendingOpticalLensID,
+                isZoomBusy: session.isZoomCommandInFlight,
+                isInteractive: isConnected
+                    && !session.isInPlaybackMode
+                    && !session.isPlaybackExitUncertain,
+                showCameraLabel: false,
+                showRestrictionCaption: true,
+                onSelect: { stop in
+                    Task {
+                        let ok = await session.selectZoomStop(stop)
+                        if !ok {
+                            lastActionNote = nil
+                        } else if session.requestedControlState.zoomFactor != nil {
+                            lastActionNote = nil
+                        } else if session.hasReportedZoomFactor,
+                                  session.featureProfile.lensAndZoom.matchingStop(forZoomFactor: session.currentZoomFactor)?.id == stop.id
+                        {
+                            lastActionNote = "Zoom \(stop.displayLabel) confirmed"
+                        } else {
+                            lastActionNote = nil
+                        }
+                    }
+                }
+            )
+            .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
+        } header: {
+            Text("Lens & Zoom")
+        } footer: {
+            Text("Solid capsules are native optical lenses; outlined chips are digital/hybrid zoom stops. Safe during active recording.")
         }
     }
 

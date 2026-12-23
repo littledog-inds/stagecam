@@ -363,6 +363,12 @@ private struct OwnedUnitDetailView: View {
                                 value: entry.capabilities.formattedOpticalStops.joined(separator: " · ")
                             )
                         }
+                        if !entry.capabilities.formattedDigitalZoomStops.isEmpty {
+                            LabeledContent(
+                                "Digital Zoom",
+                                value: entry.capabilities.formattedDigitalZoomStops.joined(separator: " · ")
+                            )
+                        }
                         if !entry.capabilities.summaryBadges.isEmpty {
                             Text(entry.capabilities.summaryBadges.joined(separator: " · "))
                                 .font(.caption)
@@ -375,6 +381,8 @@ private struct OwnedUnitDetailView: View {
                         }
                     }
                 }
+
+                CameraCapabilitiesSectionView(profile: store.featureProfile(for: unit))
 
                 Section("Operator Notes") {
                     TextField("Rigging, ND filter, cage, or mic pairing notes…", text: $notes, axis: .vertical)
@@ -560,6 +568,12 @@ struct CameraCatalogReferenceView: View {
                         LabeledContent(
                             "Optical Stops",
                             value: model.capabilities.formattedOpticalStops.joined(separator: " · ")
+                        )
+                    }
+                    if !model.capabilities.formattedDigitalZoomStops.isEmpty {
+                        LabeledContent(
+                            "Digital Zoom",
+                            value: model.capabilities.formattedDigitalZoomStops.joined(separator: " · ")
                         )
                     }
                     if !model.capabilities.summaryBadges.isEmpty {
