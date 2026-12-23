@@ -432,7 +432,7 @@ struct ControllerView: View {
                     Label("Clips", systemImage: "tray.and.arrow.down")
                         .frame(minWidth: 44, minHeight: 44)
                 }
-                .disabled(store.mediaOffloadSessions.isEmpty)
+                .disabled(store.mediaOffloadSessions.isEmpty && !store.hasCompletedMediaDownloads)
                 .accessibilityLabel("Wireless clip and proxy offload")
             }
 
@@ -628,8 +628,8 @@ struct ControllerView: View {
                     compactUtilityChip(title: "Clips", systemImage: "tray.and.arrow.down")
                 }
                 .buttonStyle(.plain)
-                .disabled(store.mediaOffloadSessions.isEmpty)
-                .opacity(store.mediaOffloadSessions.isEmpty ? 0.45 : 1)
+                .disabled(store.mediaOffloadSessions.isEmpty && !store.hasCompletedMediaDownloads)
+                .opacity((store.mediaOffloadSessions.isEmpty && !store.hasCompletedMediaDownloads) ? 0.45 : 1)
                 .accessibilityLabel("Wireless clip and proxy offload")
 
                 Button {

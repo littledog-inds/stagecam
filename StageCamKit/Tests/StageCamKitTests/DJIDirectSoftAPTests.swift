@@ -443,7 +443,62 @@ struct DJIDirectSoftAPTests {
         #expect(transport1.joinedHotspots.isEmpty)
         #expect(coord1.temporaryJoinedSSID == nil)
 
-        // Stage 2: recording begins during datalink open AFTER temporary hotspot applied -> provisional session closed & hotspot removed.
+        // Stage 2: recording cancels Auto-Join mid-hotspot-join via controlled continuation ->
+        // entry aborts cleanly AND subsequent join succeeds after recording stops (no leaked activeEntryTask!).
+        snapshots = [
+            DirectSoftAPCameraSnapshot(cameraID: camID, nickname: "Stage Wide", isConnected: true, recording: .stopped)
+        ]
+        let transportHotspot = MockDirectSoftAPTransport()
+        var hotspotEnteredContinuation: CheckedContinuation<Void, Never>?
+        var hotspotReleaseContinuation: CheckedContinuation<Void, Never>?
+        var allowedDuringHotspot = true
+        transportHotspot.onHotspotJoin = { isAllowed in
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                hotspotReleaseContinuation = cont
+                hotspotEnteredContinuation?.resume()
+            }
+            allowedDuringHotspot = isAllowed()
+            if !allowedDuringHotspot {
+                throw CancellationError()
+            }
+        }
+        let coordHotspot = DirectSoftAPCoordinator(
+            transport: transportHotspot,
+            cameraSnapshotsProvider: { snapshots },
+            logStore: nil
+        )
+        let enteredHotspot = Task { @MainActor in
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                hotspotEnteredContinuation = cont
+            }
+        }
+        let joinTask = Task { @MainActor in
+            await coordHotspot.joinViaBLE(camera: cam)
+        }
+        await enteredHotspot.value
+        snapshots = [
+            DirectSoftAPCameraSnapshot(cameraID: camID, nickname: "Stage Wide", isConnected: true, recording: .recording(elapsedSeconds: 1))
+        ]
+        let cancelDrainTask = Task { @MainActor in
+            await coordHotspot.cancelAndDrainPendingEntryForRecording()
+        }
+        hotspotReleaseContinuation?.resume()
+        await cancelDrainTask.value
+        let resHotspot = await joinTask.value
+        #expect(resHotspot == nil)
+        #expect(!allowedDuringHotspot)
+        #expect(coordHotspot.activeDJISession == nil)
+
+        // Verify a subsequent join succeeds once recording stops (activeEntryTask was cleanly cleared).
+        snapshots = [
+            DirectSoftAPCameraSnapshot(cameraID: camID, nickname: "Stage Wide", isConnected: true, recording: .stopped)
+        ]
+        transportHotspot.onHotspotJoin = nil
+        let recovered = await coordHotspot.joinViaBLE(camera: cam)
+        #expect(recovered != nil)
+        await coordHotspot.disconnectDirectSoftAP()
+
+        // Stage 3: recording begins during datalink open AFTER temporary hotspot applied -> provisional session closed & hotspot removed.
         snapshots = [
             DirectSoftAPCameraSnapshot(cameraID: camID, nickname: "Stage Wide", isConnected: true, recording: .stopped)
         ]
@@ -466,7 +521,7 @@ struct DJIDirectSoftAPTests {
         #expect(transport2.removedHotspotSSIDs == ["OsmoAction6-4F2A"])
     }
 
-    @Test("Recording on active Direct SoftAP camera blocks switching to another Direct camera")
+    @Test("Recording on active Direct SoftAP camera blocks switching while preserving active .connected state")
     @MainActor
     func activeDirectRecordingBlocksSwitchingCameras() async throws {
         let softAPTransport = MockDirectSoftAPTransport()
@@ -487,9 +542,52 @@ struct DJIDirectSoftAPTests {
         let camB = DJIDiscoveredCamera(id: UUID(), name: "OsmoPocket3-B", modelName: "Osmo Pocket 3", modelId: 0x0014)
         let blockedSwitch = await coordinator.joinViaBLE(camera: camB)
         #expect(blockedSwitch == nil)
-        // Original recording Direct session must remain untouched and open!
+        // Original recording Direct session AND `.connected` state MUST remain intact!
+        #expect(coordinator.state == .connected(connected))
+        #expect(coordinator.isDirectModeActive)
+        #expect(coordinator.lastRefusalMessage != nil)
         #expect(softAPTransport.bleReadCalls.count == 1)
         #expect(softAPTransport.openedHandles.first?.isClosed == false)
+    }
+
+    @Test("External Bluetooth gate ownership (e.g. saved camera BLE fallback) blocks Manual Direct entry")
+    @MainActor
+    func externalBluetoothGateOwnershipBlocksManualDirectEntry() async {
+        let gate = BluetoothSerialGate()
+        let softAPTransport = MockDirectSoftAPTransport()
+        softAPTransport.localIPv4s = ["192.168.2.2"]
+        let coordinator = DirectSoftAPCoordinator(
+            transport: softAPTransport,
+            cameraSnapshotsProvider: { [] },
+            bluetoothGate: gate,
+            logStore: nil
+        )
+
+        var gateAcquiredContinuation: CheckedContinuation<Void, Never>?
+        var gateReleaseContinuation: CheckedContinuation<Void, Never>?
+        let acquired = Task { @MainActor in
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                gateAcquiredContinuation = cont
+            }
+        }
+        let externalOwner = Task { @MainActor in
+            try? await gate.withExclusiveAccess {
+                gateAcquiredContinuation?.resume()
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    gateReleaseContinuation = cont
+                }
+            }
+        }
+        await acquired.value
+
+        #expect(coordinator.entryBlockReason() == .commissioningInProgress)
+        let manualResult = await coordinator.connectManualSoftAP(preferredVendor: .djiOsmo)
+        #expect(manualResult == nil)
+        #expect(softAPTransport.probedGateways.isEmpty)
+
+        gateReleaseContinuation?.resume()
+        await externalOwner.value
+        #expect(coordinator.entryBlockReason() == nil)
     }
 
     // MARK: 2. BLE Auto-Join, Zero SHOW Credential Leakage & Clean Teardown
@@ -669,13 +767,23 @@ struct DJIDirectSoftAPTests {
     func permanentLinkLossCleansUpDirectMode() async throws {
         let softAPTransport = MockDirectSoftAPTransport()
         var fastTiming = DJIStationSession.TimingPolicy()
-        fastTiming.reconnectDelays = [.milliseconds(10)]
+        fastTiming.reconnectDelays = [.milliseconds(1)]
 
         var disconnectedIDs: [UUID?] = []
+        var disconnectDoneContinuation: CheckedContinuation<Void, Never>?
+        let disconnectCompleted = Task { @MainActor in
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                disconnectDoneContinuation = cont
+            }
+        }
         let coordinator = DirectSoftAPCoordinator(
             transport: softAPTransport,
             cameraSnapshotsProvider: { [] },
-            onDisconnected: { disconnectedIDs.append($0) },
+            onDisconnected: { id in
+                disconnectedIDs.append(id)
+                disconnectDoneContinuation?.resume()
+                disconnectDoneContinuation = nil
+            },
             timing: fastTiming,
             logStore: nil
         )
@@ -683,14 +791,10 @@ struct DJIDirectSoftAPTests {
         let session = try #require(await coordinator.joinViaBLE(camera: cam))
         let activeSession = try #require(coordinator.activeDJISession)
 
-        // Simulate powered-off camera: reconnect fails and exhausts its attempts.
+        // Simulate powered-off camera: reconnect fails and exhausts its attempts deterministically.
         softAPTransport.openDatalinkError = DirectSoftAPError.datalinkFailed("unreachable")
         activeSession.scheduleReconnect(reason: "camera powered off")
-
-        for _ in 0..<40 {
-            if !coordinator.isDirectModeActive { break }
-            try await Task.sleep(for: .milliseconds(15))
-        }
+        await disconnectCompleted.value
 
         #expect(!coordinator.isDirectModeActive)
         #expect(coordinator.activeDJISession == nil)
@@ -792,32 +896,71 @@ struct DJIDirectSoftAPTests {
         let orphanedCompleted = store.mediaOffload.completedTransfersNotIn(cameraIDs: Set(store.mediaOffloadSessions.map(\.cameraID)))
         #expect(orphanedCompleted.count == 1)
         #expect(orphanedCompleted.first?.status.completedFileURL == downloadedURL)
+        #expect(store.hasCompletedMediaDownloads)
         #expect(store.kit.showNetworkSSID == "SHOW")
         #expect(try secretStore.readSecret(account: StageControllerStore.showPasswordAccount) == "ShowPass!")
     }
 
-    @Test("Disconnect awaits playback browse drain before closing Direct datalink")
+    @Test("Disconnect drains real in-flight MediaOffloadCoordinator browse cleanup before closing Direct datalink")
     @MainActor
     func disconnectDrainsBrowseBeforeClosingDatalink() async throws {
+        let kitStore = DirectSoftAPInMemoryKitStore(ShowKit(showNetworkSSID: "SHOW"))
+        let secretStore = DirectSoftAPInMemorySecretStore()
+        let stationTransport = DirectSoftAPMockStationTransport()
         let softAPTransport = MockDirectSoftAPTransport()
         let offloadTransport = DirectSoftAPMockOffloadTransport()
 
-        var datalinkWasOpenDuringDrain = false
-        let coordinator = DirectSoftAPCoordinator(
-            transport: softAPTransport,
-            cameraSnapshotsProvider: { [] },
-            onBeforeDisconnect: { _ in
-                datalinkWasOpenDuringDrain = (softAPTransport.openedHandles.first?.isClosed == false)
-            },
-            logStore: nil
+        var browseEnteredContinuation: CheckedContinuation<Void, Never>?
+        var browseReleaseContinuation: CheckedContinuation<Void, Never>?
+        var datalinkOpenDuringBrowseCleanup = false
+
+        offloadTransport.onListClips = { _ in
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                browseReleaseContinuation = cont
+                browseEnteredContinuation?.resume()
+            }
+            // Simulate playback-exit frame cleanup running after cancellation before listClips returns.
+            datalinkOpenDuringBrowseCleanup = (softAPTransport.openedHandles.first?.isClosed == false)
+            throw CancellationError()
+        }
+
+        let store = StageControllerStore(
+            transport: stationTransport,
+            persistence: kitStore,
+            secrets: secretStore,
+            mediaOffloadTransport: offloadTransport,
+            directSoftAPTransport: softAPTransport
         )
         let cam = DJIDiscoveredCamera(id: UUID(), name: "OsmoAction6-4F2A", modelName: "Osmo Action 6", modelId: 0x0018)
-        _ = try #require(await coordinator.joinViaBLE(camera: cam))
-        await coordinator.disconnectDirectSoftAP()
+        let directSession = try #require(await store.directSoftAP.joinViaBLE(camera: cam))
+        softAPTransport.lastFrameHandler?(makeDirectStatusFrame(recording: false))
 
-        #expect(datalinkWasOpenDuringDrain)
+        let entered = Task { @MainActor in
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                browseEnteredContinuation = cont
+            }
+        }
+        let browseTask = Task { @MainActor in
+            await store.mediaOffload.browseClips(for: directSession.id)
+        }
+        await entered.value
+
+        // Even if recording cancel fired first, disconnectDirectSoftAP MUST still drain browse cleanup
+        // BEFORE closing the datalink!
+        store.mediaOffload.cancelActiveTransfersForRecording()
+        let disconnectTask = Task { @MainActor in
+            await store.directSoftAP.disconnectDirectSoftAP()
+        }
+        // Datalink must still be open while browse cleanup has not yet returned.
+        await Task.yield()
+        #expect(softAPTransport.openedHandles.first?.isClosed == false)
+
+        browseReleaseContinuation?.resume()
+        _ = await browseTask.value
+        await disconnectTask.value
+
+        #expect(datalinkOpenDuringBrowseCleanup)
         #expect(softAPTransport.openedHandles.first?.isClosed == true)
-        _ = offloadTransport
     }
 
     @Test("MediaOffloadCoordinator respects iPhone/multi-vendor recording safety snapshots")

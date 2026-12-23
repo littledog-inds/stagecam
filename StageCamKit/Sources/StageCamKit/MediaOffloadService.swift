@@ -882,6 +882,9 @@ public final class MediaOffloadCoordinator {
                 browsingOperationID = nil
             }
             if browsingTaskOwnerID == opID {
+                if browsingCameraID == cameraID {
+                    browsingCameraID = nil
+                }
                 browsingTask = nil
                 browsingTaskOwnerID = nil
             }
@@ -1410,9 +1413,10 @@ public final class MediaOffloadCoordinator {
     /// bandwidth for control and live preview.
     public func cancelActiveTransfersForRecording() {
         let hadWork = (browsingTask != nil) || !activeDownloadTasks.isEmpty
+        // Invalidate stale browse publication while keeping `browsingCameraID` owned by
+        // `browsingTaskOwnerID` until `browseClips` drains so `cancelAndDrain(for:)` still awaits it.
         browsingOperationID = nil
         browsingTask?.cancel()
-        browsingCameraID = nil
 
         for (key, task) in activeDownloadTasks {
             cancelReasons[key] = .recordingStarted
@@ -1460,8 +1464,8 @@ public final class MediaOffloadCoordinator {
     /// local copies waiting for Photos / Files / SSD export.
     public func cancelActiveTransfers(for cameraID: UUID) {
         if browsingCameraID == cameraID {
+            browsingOperationID = nil
             browsingTask?.cancel()
-            browsingCameraID = nil
         }
         for (key, task) in activeDownloadTasks {
             guard transfers[key]?.clip.cameraID == cameraID else { continue }
@@ -1472,12 +1476,23 @@ public final class MediaOffloadCoordinator {
     }
 
     /// Cancels and awaits any in-flight browse cleanup (such as sending `0x02/0x0C` exit-playback)
-    /// for `cameraID` BEFORE closing its datalink, and cancels active downloads for that camera.
+    /// and active downloads for `cameraID` BEFORE closing its datalink.
     public func cancelAndDrain(for cameraID: UUID) async {
-        let browseToDrain = (browsingCameraID == cameraID) ? browsingTask : nil
-        cancelActiveTransfers(for: cameraID)
-        if let browseToDrain {
-            _ = try? await browseToDrain.value
+        while true {
+            let browseToDrain = (browsingCameraID == cameraID) ? browsingTask : nil
+            let downloadsToDrain = activeDownloadTasks.compactMap { key, task in
+                transfers[key]?.clip.cameraID == cameraID ? task : nil
+            }
+            cancelActiveTransfers(for: cameraID)
+            if browseToDrain == nil && downloadsToDrain.isEmpty {
+                break
+            }
+            if let browseToDrain {
+                _ = try? await browseToDrain.value
+            }
+            for downloadTask in downloadsToDrain {
+                _ = await downloadTask.value
+            }
         }
     }
 

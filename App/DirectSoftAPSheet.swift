@@ -80,6 +80,20 @@ struct DirectSoftAPSheet: View {
 
     @ViewBuilder
     private var progressOrErrorBanner: some View {
+        if let refusal = coordinator.lastRefusalMessage, coordinator.state.isActive {
+            VStack(alignment: .leading, spacing: 8) {
+                banner(text: refusal, icon: "exclamationmark.triangle.fill", tint: .orange)
+                HStack {
+                    Spacer()
+                    Button("Dismiss") {
+                        coordinator.clearError()
+                    }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+        }
         switch coordinator.state {
         case .joiningBLE(let cameraName):
             busyBanner(title: "Joining \(cameraName) Direct Wi-Fi…", detail: coordinator.statusDetail)

@@ -554,6 +554,12 @@ public final class StageControllerStore {
         return orderedSessions
     }
 
+    /// True when at least one completed local clip download exists on disk awaiting Photos / Files / SSD export,
+    /// even if its source ephemeral Direct SoftAP session has since disconnected.
+    public var hasCompletedMediaDownloads: Bool {
+        mediaOffload.transfers.values.contains { $0.status.completedFileURL != nil }
+    }
+
     /// Unified recording-safety snapshots across saved DJI cameras, iPhone Camera Nodes, and any
     /// active ephemeral Direct SoftAP camera.
     private func allRecordingSafetySnapshots() -> [DirectSoftAPCameraSnapshot] {

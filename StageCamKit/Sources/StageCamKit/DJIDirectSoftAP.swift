@@ -7,6 +7,7 @@ import OpenCineDJI
 import Network
 #endif
 #if os(iOS)
+import NetworkExtension
 import OpenCineDJIApple
 #endif
 
@@ -593,6 +594,9 @@ private final class DirectSoftAPSessionTransport: DJIStationTransport {
 public final class DirectSoftAPCoordinator {
     public private(set) var state: DirectSoftAPState = .idle
     public private(set) var statusDetail: String?
+    /// Non-nil when an entry/switch attempt was refused while an existing Direct session remained
+    /// `.connected` (preserves `.connected` state and disconnect controls without clobbering them).
+    public private(set) var lastRefusalMessage: String?
     /// Ephemeral `DJIStationSession` for an active DJI Direct SoftAP connection (`192.168.2.1`),
     /// feeding directly into `MediaOffloadCoordinator`, `CameraInspectorView`, and live preview.
     public private(set) var activeDJISession: DJIStationSession?
@@ -615,8 +619,10 @@ public final class DirectSoftAPCoordinator {
     @ObservationIgnored private let logStore: SessionLogStore?
 
     @ObservationIgnored private var activeEntryTask: Task<DirectSoftAPSession?, Never>?
+    @ObservationIgnored private var activeEntryTaskID: UUID?
     @ObservationIgnored private var entryCancelledForRecording = false
     @ObservationIgnored private var entryToken = UUID()
+    @ObservationIgnored private var ownsBluetoothGate = false
     @ObservationIgnored private var isIntentionalTeardown = false
 
     public init(
@@ -666,10 +672,11 @@ public final class DirectSoftAPCoordinator {
                 )
             )
         }
+        let externalBluetoothCommissioning = bluetoothGate.isBusy && !ownsBluetoothGate
         return DirectSoftAPPolicy.entryBlockReason(
             cameras: snapshots,
             isGroupCommandInFlight: isGroupCommandInFlightProvider(),
-            isCommissioningInProgress: isCommissioningProvider()
+            isCommissioningInProgress: isCommissioningProvider() || externalBluetoothCommissioning
         )
     }
 
@@ -686,6 +693,7 @@ public final class DirectSoftAPCoordinator {
     }
 
     public func clearError() {
+        lastRefusalMessage = nil
         if case .failed = state {
             state = .idle
             statusDetail = nil
@@ -719,36 +727,35 @@ public final class DirectSoftAPCoordinator {
             return nil
         }
         if let block = entryBlockReason() {
-            let message = block.localizedDescription
-            state = .failed(message)
-            statusDetail = nil
-            log("BLE auto-join blocked: \(message)")
+            recordEntryRefusal(block.localizedDescription, context: "BLE auto-join")
             return nil
         }
         if activeSession != nil || activeDJISession != nil || temporaryJoinedSSID != nil {
             await disconnectDirectSoftAP()
         }
         if let block = entryBlockReason() {
-            let message = block.localizedDescription
-            state = .failed(message)
-            statusDetail = nil
-            log("BLE auto-join blocked after teardown: \(message)")
+            recordEntryRefusal(block.localizedDescription, context: "BLE auto-join after teardown")
             return nil
         }
 
+        lastRefusalMessage = nil
         let myToken = UUID()
+        let myTaskID = UUID()
         entryToken = myToken
         entryCancelledForRecording = false
         let task = Task<DirectSoftAPSession?, Never> { @MainActor [weak self] in
             guard let self else { return nil }
+            defer {
+                if self.activeEntryTaskID == myTaskID {
+                    self.activeEntryTask = nil
+                    self.activeEntryTaskID = nil
+                }
+            }
             return await self.performBLEAutoJoin(camera: camera, token: myToken)
         }
+        activeEntryTaskID = myTaskID
         activeEntryTask = task
-        let result = await task.value
-        if entryToken == myToken {
-            activeEntryTask = nil
-        }
-        return result
+        return await task.value
     }
 
     /// Manual-join fallback: detects an already-joined camera SoftAP (`192.168.2.1` DJI Osmo or
@@ -764,28 +771,30 @@ public final class DirectSoftAPCoordinator {
             return nil
         }
         if let block = entryBlockReason() {
-            let message = block.localizedDescription
-            state = .failed(message)
-            statusDetail = nil
-            log("manual SoftAP blocked: \(message)")
+            recordEntryRefusal(block.localizedDescription, context: "manual SoftAP")
             return nil
         }
         if activeSession != nil || activeDJISession != nil || temporaryJoinedSSID != nil {
             await disconnectDirectSoftAP()
         }
         if let block = entryBlockReason() {
-            let message = block.localizedDescription
-            state = .failed(message)
-            statusDetail = nil
-            log("manual SoftAP blocked after teardown: \(message)")
+            recordEntryRefusal(block.localizedDescription, context: "manual SoftAP after teardown")
             return nil
         }
 
+        lastRefusalMessage = nil
         let myToken = UUID()
+        let myTaskID = UUID()
         entryToken = myToken
         entryCancelledForRecording = false
         let task = Task<DirectSoftAPSession?, Never> { @MainActor [weak self] in
             guard let self else { return nil }
+            defer {
+                if self.activeEntryTaskID == myTaskID {
+                    self.activeEntryTask = nil
+                    self.activeEntryTaskID = nil
+                }
+            }
             return await self.performManualSoftAPConnect(
                 preferredVendor: preferredVendor,
                 cameraName: cameraName,
@@ -794,12 +803,20 @@ public final class DirectSoftAPCoordinator {
                 token: myToken
             )
         }
+        activeEntryTaskID = myTaskID
         activeEntryTask = task
-        let result = await task.value
-        if entryToken == myToken {
-            activeEntryTask = nil
+        return await task.value
+    }
+
+    private func recordEntryRefusal(_ message: String, context: String) {
+        if state.isActive {
+            // Preserve active `.connected` state so disconnect controls and SHOW isolation remain intact.
+            lastRefusalMessage = message
+        } else {
+            state = .failed(message)
+            statusDetail = nil
         }
-        return result
+        log("\(context) blocked: \(message)")
     }
 
     /// Cleanly drains playback mode, closes any active Direct SoftAP session, removes ONLY a
@@ -811,7 +828,9 @@ public final class DirectSoftAPCoordinator {
             pendingTask.cancel()
             _ = await pendingTask.value
             activeEntryTask = nil
+            activeEntryTaskID = nil
         }
+        lastRefusalMessage = nil
 
         let hadSession = activeDJISession != nil || activeSession != nil
         let ssidToRemove = temporaryJoinedSSID
@@ -874,6 +893,8 @@ public final class DirectSoftAPCoordinator {
                 },
                 operation: { [weak self] in
                     guard let self, self.entryToken == myToken else { throw CancellationError() }
+                    self.ownsBluetoothGate = true
+                    defer { self.ownsBluetoothGate = false }
                     if let block = self.entryBlockReason() {
                         throw DirectSoftAPError.blocked(block)
                     }
@@ -1281,22 +1302,187 @@ public final class DirectSoftAPCoordinator {
 // MARK: - Real iOS Direct SoftAP Transport (OpenCineDJIApple)
 
 #if os(iOS)
+/// Serialized native `NEHotspotConfigurationManager` owner implementing `OpenCineCore.CameraHotspotHost`
+/// with `.awaitNativeCompletion` semantics:
+/// 1. Only one native `apply` runs at a time; cancellation awaits native completion so recording
+///    Start never races against a late iOS Wi-Fi switch.
+/// 2. Tracks exact per-attempt ownership (`appliedSSIDs`) so teardown and error cleanup remove ONLY
+///    configurations actually applied by this attempt (never user-created Settings Wi-Fi profiles).
+/// 3. If a native `apply` completes after `isCurrent` becomes false or cancellation occurred,
+///    immediately removes that temporary SSID before throwing `CancellationError`.
+@MainActor
+private final class DirectHotspotOwner {
+    private var inFlightNativeApply: Task<Void, Never>?
+    private(set) var appliedSSIDsInLastAttempt: Set<String> = []
+    private let journal: @Sendable (String) -> Void
+
+    init(journal: @escaping @Sendable (String) -> Void) {
+        self.journal = journal
+    }
+
+    var host: CameraHotspotHost {
+        CameraHotspotHost(
+            withAttempt: { [weak self] isCurrent, body in
+                guard let self else { throw CancellationError() }
+                try await self.withAttempt(isCurrent: isCurrent, body: body)
+            },
+            remove: { [weak self] ssid, isCurrent in
+                guard let self, isCurrent() else { return }
+                self.removeNative(ssid)
+            },
+            currentSSID: {
+                await Self.fetchCurrentSSID()
+            },
+            configuredSSIDs: {
+                await Self.fetchConfiguredSSIDs()
+            }
+        )
+    }
+
+    private func withAttempt(
+        isCurrent: @escaping CameraNetworkIsCurrent,
+        body: @escaping CameraHotspotAttemptBody
+    ) async throws {
+        // Wait for any previous native apply to settle before starting a new attempt.
+        await inFlightNativeApply?.value
+        try Task.checkCancellation()
+        guard isCurrent() else { throw CancellationError() }
+
+        appliedSSIDsInLastAttempt = []
+        let operations = CameraHotspotOperations(
+            apply: { [weak self] configuration in
+                guard let self else { throw CancellationError() }
+                try await self.applyNative(configuration, isCurrent: isCurrent)
+            },
+            remove: { [weak self] ssid in
+                self?.removeNative(ssid)
+            }
+        )
+        try await body(operations)
+        guard !Task.isCancelled, isCurrent() else {
+            for ssid in appliedSSIDsInLastAttempt {
+                removeNative(ssid)
+            }
+            appliedSSIDsInLastAttempt.removeAll()
+            throw CancellationError()
+        }
+    }
+
+    private func applyNative(
+        _ value: CameraHotspotConfiguration,
+        isCurrent: @escaping CameraNetworkIsCurrent
+    ) async throws {
+        await inFlightNativeApply?.value
+        try Task.checkCancellation()
+        guard isCurrent() else { throw CancellationError() }
+
+        let configuration: NEHotspotConfiguration
+        let network: String
+        let exactSSID: String?
+        switch (value.selection, value.security) {
+        case (.ssid(let ssid), .open):
+            configuration = NEHotspotConfiguration(ssid: ssid)
+            network = ssid
+            exactSSID = ssid
+        case (.prefix(let prefix), .open):
+            configuration = NEHotspotConfiguration(ssidPrefix: prefix)
+            network = "\(prefix)…"
+            exactSSID = nil
+        case (.ssid(let ssid), .personal(let passphrase)):
+            configuration = NEHotspotConfiguration(ssid: ssid, passphrase: passphrase, isWEP: false)
+            network = ssid
+            exactSSID = ssid
+        case (.prefix(let prefix), .personal(let passphrase)):
+            configuration = NEHotspotConfiguration(ssidPrefix: prefix, passphrase: passphrase, isWEP: false)
+            network = "\(prefix)…"
+            exactSSID = nil
+        }
+        configuration.joinOnce = value.joinOnce
+
+        if let exactSSID {
+            appliedSSIDsInLastAttempt.insert(exactSSID)
+        }
+
+        // Await native NEHotspotConfigurationManager completion unconditionally (`.awaitNativeCompletion`),
+        // so cancellation / Start Recording never returns while iOS is still switching Wi-Fi.
+        var nativeResult: Result<Void, Error> = .success(())
+        let nativeTask = Task { @MainActor in
+            nativeResult = await withCheckedContinuation { continuation in
+                NEHotspotConfigurationManager.shared.apply(configuration) { error in
+                    let resolved: Result<Void, Error>
+                    if let error {
+                        if let refusal = CameraHotspotJoinRefusal(error: error as NSError, network: network) {
+                            resolved = refusal.reason == .alreadyAssociated ? .success(()) : .failure(refusal)
+                        } else {
+                            resolved = .failure(error)
+                        }
+                    } else {
+                        resolved = .success(())
+                    }
+                    continuation.resume(returning: resolved)
+                }
+            }
+        }
+        inFlightNativeApply = nativeTask
+        await nativeTask.value
+        if inFlightNativeApply == nativeTask {
+            inFlightNativeApply = nil
+        }
+
+        // If cancelled or recording started while native apply ran, immediately undo the temporary
+        // hotspot configuration before returning CancellationError so SHOW is protected.
+        if Task.isCancelled || !isCurrent() {
+            if let exactSSID {
+                journal("direct-softap: removing temporary hotspot \(exactSSID) after native apply settled during cancellation")
+                removeNative(exactSSID)
+                appliedSSIDsInLastAttempt.remove(exactSSID)
+            }
+            throw CancellationError()
+        }
+
+        if case .failure(let error) = nativeResult {
+            throw error
+        }
+    }
+
+    func removeNative(_ ssid: String) {
+        NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
+    }
+
+    private static func fetchCurrentSSID() async -> String? {
+        #if targetEnvironment(simulator)
+        return nil
+        #else
+        return await DjiAppleWiFiJoiner.currentSSID()
+        #endif
+    }
+
+    private static func fetchConfiguredSSIDs() async -> [String] {
+        await DjiAppleWiFiJoiner.configuredSSIDs()
+    }
+}
+
 /// Real iOS Direct Camera Wi-Fi (SoftAP) transport built directly over OpenCine's verified
-/// `DjiAppleBluetoothLink`, `DjiAppleWiFiJoiner` (`joinOnce = true`), and `DjiAppleDatalink`
-/// (`stationHost: nil` -> native `192.168.2.1` SoftAP interface pinning).
+/// `DjiAppleBluetoothLink`, `DjiAppleWiFiJoiner` (`joinOnce = true` via retained `CameraHotspotHost`),
+/// and `DjiAppleDatalink` (`stationHost: nil` -> native `192.168.2.1` SoftAP interface pinning).
 @MainActor
 public final class DJIAppleDirectSoftAPTransport: DirectSoftAPTransport {
+    private let hotspotOwner: DirectHotspotOwner
     private let transportHost: DjiAppleTransportHost
 
     public init(logSubsystem: String = "com.littledoginds.stagecam") {
+        let journal: @Sendable (String) -> Void = { line in
+            if line.hasPrefix("flip: ") || line.hasPrefix("feed: delivery ") {
+                return
+            }
+            SessionLogStore.shared.append("softap", line)
+        }
+        let owner = DirectHotspotOwner(journal: journal)
+        self.hotspotOwner = owner
         self.transportHost = DjiAppleTransportHost(
             logSubsystem: logSubsystem,
-            journal: { line in
-                if line.hasPrefix("flip: ") || line.hasPrefix("feed: delivery ") {
-                    return
-                }
-                SessionLogStore.shared.append("softap", line)
-            }
+            journal: journal,
+            hotspot: owner.host
         )
     }
 
@@ -1331,27 +1517,10 @@ public final class DJIAppleDirectSoftAPTransport: DirectSoftAPTransport {
     ) async throws -> DirectSoftAPHotspotJoinOutcome {
         guard isAllowedToContinue() else { throw CancellationError() }
 
-        let current = await DjiAppleWiFiJoiner.currentSSID(host: transportHost)
-        try Task.checkCancellation()
-        guard isAllowedToContinue() else { throw CancellationError() }
-
-        // If the device is already joined to this camera SoftAP (e.g. via Settings), reuse it
-        // without applying or owning a temporary NEHotspotConfiguration.
-        if CameraSoftAPSwitch.isAlreadyJoined(
-            currentSSID: current,
-            target: ssid,
-            pathReady: DjiAppleWiFiJoiner.isCameraPathReady()
-        ) {
-            return DirectSoftAPHotspotJoinOutcome(
-                localIPv4: DjiAppleWiFiJoiner.cameraLocalIPv4(),
-                appliedTemporaryConfiguration: false
-            )
-        }
-
         progress("Joining \(ssid) (temporary SoftAP)…")
         do {
-            // `persist: false` sets `NEHotspotConfiguration.joinOnce = true` in OpenCine's
-            // `DjiAppleWiFiJoiner` so the camera SoftAP stays temporary and never replaces SHOW.
+            // `persist: false` sets `NEHotspotConfiguration.joinOnce = true` through `hotspotOwner`
+            // (serialized, awaiting native completion on cancel, and tracking exact `appliedSSIDs`).
             try await DjiAppleWiFiJoiner.joinCameraAP(
                 ssid: ssid,
                 passphrase: passphrase,
@@ -1361,15 +1530,20 @@ public final class DJIAppleDirectSoftAPTransport: DirectSoftAPTransport {
                 host: transportHost,
                 isCurrent: isAllowedToContinue
             )
+            let didApply = hotspotOwner.appliedSSIDsInLastAttempt.contains(ssid)
             return DirectSoftAPHotspotJoinOutcome(
                 localIPv4: DjiAppleWiFiJoiner.cameraLocalIPv4(),
-                appliedTemporaryConfiguration: true
+                appliedTemporaryConfiguration: didApply
             )
         } catch is CancellationError {
-            DjiAppleWiFiJoiner.leave(ssid: ssid, host: transportHost)
+            if hotspotOwner.appliedSSIDsInLastAttempt.contains(ssid) {
+                hotspotOwner.removeNative(ssid)
+            }
             throw CancellationError()
         } catch {
-            DjiAppleWiFiJoiner.leave(ssid: ssid, host: transportHost)
+            if hotspotOwner.appliedSSIDsInLastAttempt.contains(ssid) {
+                hotspotOwner.removeNative(ssid)
+            }
             throw DirectSoftAPError.hotspotJoinFailed(error.localizedDescription)
         }
     }
@@ -1794,15 +1968,19 @@ private final class DirectBLECredentialReader {
     }
 
     private func fetchSoftAPCredentials() async throws -> DirectSoftAPCredentials {
-        var ssidReplyPayload: [UInt8]?
+        var verifiedIdentityPayload: [UInt8]?
         var ssid = ""
         if let frame = try? await exchangeWithRetry(
             build: { Commands.getWifiSsid(id: $0) },
             attempts: 3,
             perAttemptTimeout: 3.5
         ) {
-            ssidReplyPayload = frame.payload
-            ssid = Duml.unpackStatusString(frame.payload).trimmingCharacters(in: .whitespacesAndNewlines)
+            let status = frame.payload.first
+            let unpacked = Duml.unpackStatusString(frame.payload).trimmingCharacters(in: .whitespacesAndNewlines)
+            if status == 0x00, !unpacked.isEmpty {
+                verifiedIdentityPayload = frame.payload
+                ssid = unpacked
+            }
         }
         if ssid.isEmpty {
             let advertised = sighting.name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1834,7 +2012,7 @@ private final class DirectBLECredentialReader {
             ssid: ssid,
             passphrase: passphrase,
             wpa3: sighting.model.wpa3,
-            stationIdentity: ssidReplyPayload.map { Data($0) }
+            stationIdentity: verifiedIdentityPayload.map { Data($0) }
         )
     }
 

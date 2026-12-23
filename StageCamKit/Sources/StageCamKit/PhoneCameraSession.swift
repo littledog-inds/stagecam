@@ -964,14 +964,23 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
         }
 
         let boundTakeID: UUID? = start ? nil : (expectedTakeID ?? activeTakeID)
+        let startGen = generation
 
         if start {
             await onRecordingWillStart?()
-            guard linkStatus.isConnected, let liveHandle = self.handle, !liveHandle.isClosed else {
-                return .notSent("Camera is disconnected.")
+            guard !Task.isCancelled,
+                  generation == startGen,
+                  linkStatus.isConnected,
+                  let liveHandle = self.handle,
+                  !liveHandle.isClosed
+            else {
+                return .notSent("Camera reconnected or disconnected before recording started.")
             }
             guard !isCommandInFlight else {
                 return .notSent("Another command is already in flight.")
+            }
+            if telemetry.recording.isConfirmedRecording {
+                return requireStopped ? .refused("Camera is already recording.") : .confirmed
             }
         }
 
