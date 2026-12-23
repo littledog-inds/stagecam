@@ -11,23 +11,28 @@ import UIKit
 /// (iCloud Photos), Files / iCloud Drive, or an external USB-C SSD.
 struct MediaOffloadView: View {
     let store: StageControllerStore
+    var initialCameraID: UUID? = nil
     @Environment(\.dismiss) private var dismiss
 
     @State private var selectedCameraID: UUID?
+    @State private var showingDirectSoftAPSheet = false
     @State private var exportingFileURL: URL?
     @State private var photosFeedback: String?
     @State private var photosFeedbackIsError = false
     @State private var isSavingToPhotos = false
 
     private var offload: MediaOffloadCoordinator { store.mediaOffload }
+    private var availableSessions: [DJIStationSession] { store.mediaOffloadSessions }
 
     private var selectedSession: DJIStationSession? {
         if let selectedCameraID,
-           let match = store.orderedSessions.first(where: { $0.cameraID == selectedCameraID })
+           let match = availableSessions.first(where: { $0.cameraID == selectedCameraID })
         {
             return match
         }
-        return store.orderedSessions.first(where: { $0.linkStatus.isConnected }) ?? store.orderedSessions.first
+        return store.activeDirectDJISession
+            ?? availableSessions.first(where: { $0.linkStatus.isConnected })
+            ?? availableSessions.first
     }
 
     private var currentClips: [CameraMediaClip] {
@@ -78,6 +83,8 @@ struct MediaOffloadView: View {
                 VStack(spacing: 10) {
                     headerControls
 
+                    directSoftAPBanner
+
                     if let block = blockReason {
                         banner(
                             block.message,
@@ -118,12 +125,19 @@ struct MediaOffloadView: View {
             .navigationTitle("Wireless Clip Offload")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItemGroup(placement: .topBarLeading) {
                     Button("Clear Cache") {
                         offload.clearDownloadedCache()
                         photosFeedback = nil
                     }
                     .disabled(offload.hasActiveTransfers)
+
+                    Button {
+                        showingDirectSoftAPSheet = true
+                    } label: {
+                        Label("Direct Wi-Fi", systemImage: "antenna.radiowaves.left.and.right")
+                    }
+                    .accessibilityLabel("Open Direct Camera Wi-Fi SoftAP setup")
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
@@ -131,16 +145,29 @@ struct MediaOffloadView: View {
             }
             .onAppear {
                 if selectedCameraID == nil {
-                    selectedCameraID = selectedSession?.cameraID
+                    selectedCameraID = initialCameraID ?? selectedSession?.cameraID
                 }
                 offload.refreshAvailableStorage()
             }
-            .onChange(of: store.orderedSessions.map(\.cameraID)) { _, ids in
-                if let current = selectedCameraID, !ids.contains(current) {
+            .onChange(of: availableSessions.map(\.cameraID)) { _, ids in
+                if let directID = store.activeDirectDJISession?.cameraID, ids.contains(directID) {
+                    selectedCameraID = directID
+                } else if let current = selectedCameraID, !ids.contains(current) {
                     selectedCameraID = ids.first
                 } else if selectedCameraID == nil {
                     selectedCameraID = ids.first
                 }
+            }
+            .sheet(isPresented: $showingDirectSoftAPSheet) {
+                DirectSoftAPSheet(
+                    store: store,
+                    onOpenMediaOffload: {
+                        showingDirectSoftAPSheet = false
+                        if let directID = store.activeDirectDJISession?.cameraID {
+                            selectedCameraID = directID
+                        }
+                    }
+                )
             }
             #if canImport(UIKit)
             .sheet(
@@ -170,13 +197,14 @@ struct MediaOffloadView: View {
     private var headerControls: some View {
         VStack(spacing: 10) {
             HStack(spacing: 10) {
-                if !store.orderedSessions.isEmpty {
+                if !availableSessions.isEmpty {
                     Menu {
-                        ForEach(store.orderedSessions, id: \.cameraID) { session in
+                        ForEach(availableSessions, id: \.cameraID) { session in
                             Button {
                                 selectedCameraID = session.cameraID
                             } label: {
-                                let status = session.linkStatus.isConnected ? "Online" : "Offline"
+                                let isDirect = (session.cameraID == store.activeDirectDJISession?.cameraID)
+                                let status = session.linkStatus.isConnected ? (isDirect ? "Direct Wi-Fi" : "Online") : "Offline"
                                 Text("\(session.camera.nickname) (\(status))")
                             }
                         }
@@ -291,12 +319,43 @@ struct MediaOffloadView: View {
     }
 
     @ViewBuilder
+    private var directSoftAPBanner: some View {
+        if let direct = store.directSoftAP.activeSession {
+            HStack(spacing: 8) {
+                Image(systemName: "antenna.radiowaves.left.and.right")
+                    .foregroundStyle(.green)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Direct Wi-Fi: \(direct.cameraName) (\(direct.gatewayHost))")
+                        .font(.caption.weight(.semibold))
+                    Text(direct.joinPath.displayLabel)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 4)
+                Button("Disconnect", role: .destructive) {
+                    Task { await store.directSoftAP.disconnectDirectSoftAP() }
+                }
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(store.directSoftAP.state.isBusy)
+            }
+            .padding(10)
+            .background(Color.green.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .strokeBorder(Color.green.opacity(0.35), lineWidth: 1)
+            )
+        }
+    }
+
+    @ViewBuilder
     private var clipListContent: some View {
-        if store.orderedSessions.isEmpty {
+        if availableSessions.isEmpty {
             emptyPlaceholder(
                 icon: "video.slash",
                 title: "No cameras configured",
-                detail: "Add and connect a DJI camera on your show Wi-Fi before offloading clips."
+                detail: "Add a camera on your show Wi-Fi or tap Direct Wi-Fi above to connect directly to a camera SoftAP."
             )
         } else if let session = selectedSession, !session.linkStatus.isConnected, currentClips.isEmpty {
             emptyPlaceholder(

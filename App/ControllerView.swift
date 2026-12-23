@@ -37,6 +37,7 @@ struct ControllerView: View {
     @State private var showingWoodstockMosaic: Bool
     @State private var showingAddCameraSheet = false
     @State private var showingMediaOffloadSheet = false
+    @State private var showingDirectSoftAPSheet = false
     @State private var showingLiveDirectorSheet = false
     @State private var showingAboutSheet = false
     @State private var editingCamera: KitCamera?
@@ -153,7 +154,10 @@ struct ControllerView: View {
                     if isCompactWidth {
                         compactUtilityBar
                     }
-                    if let subnetWarning = store.showSubnetAudit.warningMessage(showSSID: store.kit.showNetworkSSID) {
+                    directSoftAPBanner
+                    if !store.directSoftAP.isDirectModeActive,
+                       let subnetWarning = store.showSubnetAudit.warningMessage(showSSID: store.kit.showNetworkSSID)
+                    {
                         statusBanner(subnetWarning, tint: .orange)
                     }
                     if let storageWarning = criticalStorageBannerMessage {
@@ -230,6 +234,15 @@ struct ControllerView: View {
             }
             .sheet(isPresented: $showingMediaOffloadSheet) {
                 MediaOffloadView(store: store)
+            }
+            .sheet(isPresented: $showingDirectSoftAPSheet) {
+                DirectSoftAPSheet(
+                    store: store,
+                    onOpenMediaOffload: {
+                        showingDirectSoftAPSheet = false
+                        showingMediaOffloadSheet = true
+                    }
+                )
             }
             .sheet(isPresented: $showingLiveDirectorSheet) {
                 LiveDirectorSheet(store: store)
@@ -321,13 +334,42 @@ struct ControllerView: View {
     @ToolbarContentBuilder
     private var controllerToolbar: some ToolbarContent {
         ToolbarItem(placement: .topBarLeading) {
-            Button {
-                showingNetworkSheet = true
+            Menu {
+                Button {
+                    showingNetworkSheet = true
+                } label: {
+                    Label("Show Wi-Fi (\(displayNetworkName))", systemImage: "wifi")
+                }
+
+                Button {
+                    showingDirectSoftAPSheet = true
+                } label: {
+                    Label(
+                        store.directSoftAP.isDirectModeActive
+                            ? "Direct Camera Wi-Fi (Active)"
+                            : "Direct Camera Wi-Fi (SoftAP)",
+                        systemImage: "antenna.radiowaves.left.and.right"
+                    )
+                }
+
+                if store.directSoftAP.isDirectModeActive {
+                    Divider()
+                    Button(role: .destructive) {
+                        Task { await store.directSoftAP.disconnectDirectSoftAP() }
+                    } label: {
+                        Label("Disconnect Direct Wi-Fi", systemImage: "wifi.slash")
+                    }
+                }
             } label: {
-                Label(displayNetworkName, systemImage: store.localStationIP != nil ? "wifi" : "wifi.slash")
-                    .frame(minWidth: 44, minHeight: 44)
+                Label(
+                    store.directSoftAP.activeSession?.cameraName ?? displayNetworkName,
+                    systemImage: store.directSoftAP.isDirectModeActive
+                        ? "antenna.radiowaves.left.and.right"
+                        : (store.localStationIP != nil ? "wifi" : "wifi.slash")
+                )
+                .frame(minWidth: 44, minHeight: 44)
             }
-            .accessibilityLabel("Show Wi-Fi settings: \(displayNetworkName)")
+            .accessibilityLabel("Wi-Fi and Direct Camera SoftAP options")
         }
 
         if isCompactWidth {
@@ -390,7 +432,7 @@ struct ControllerView: View {
                     Label("Clips", systemImage: "tray.and.arrow.down")
                         .frame(minWidth: 44, minHeight: 44)
                 }
-                .disabled(store.orderedSessions.isEmpty)
+                .disabled(store.mediaOffloadSessions.isEmpty)
                 .accessibilityLabel("Wireless clip and proxy offload")
             }
 
@@ -586,9 +628,17 @@ struct ControllerView: View {
                     compactUtilityChip(title: "Clips", systemImage: "tray.and.arrow.down")
                 }
                 .buttonStyle(.plain)
-                .disabled(store.orderedSessions.isEmpty)
-                .opacity(store.orderedSessions.isEmpty ? 0.45 : 1)
+                .disabled(store.mediaOffloadSessions.isEmpty)
+                .opacity(store.mediaOffloadSessions.isEmpty ? 0.45 : 1)
                 .accessibilityLabel("Wireless clip and proxy offload")
+
+                Button {
+                    showingDirectSoftAPSheet = true
+                } label: {
+                    compactUtilityChip(title: "Direct Wi-Fi", systemImage: "antenna.radiowaves.left.and.right")
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Open Direct Camera Wi-Fi SoftAP mode")
 
                 Button {
                     showingPreferencesSheet = true
@@ -787,6 +837,54 @@ struct ControllerView: View {
                     lineWidth: 1
                 )
         )
+    }
+
+    @ViewBuilder
+    private var directSoftAPBanner: some View {
+        if let direct = store.directSoftAP.activeSession {
+            HStack(spacing: 8) {
+                Image(systemName: "antenna.radiowaves.left.and.right")
+                    .foregroundStyle(.green)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Direct Wi-Fi: \(direct.cameraName) (\(direct.gatewayHost))")
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                    Text("SHOW kit credentials untouched")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 4)
+                if store.activeDirectDJISession != nil {
+                    Button("Clips") {
+                        showingMediaOffloadSheet = true
+                    }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.borderedProminent)
+                    .tint(.blue)
+                    .controlSize(.small)
+                }
+                Button("Manage") {
+                    showingDirectSoftAPSheet = true
+                }
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                Button("Disconnect", role: .destructive) {
+                    Task { await store.directSoftAP.disconnectDirectSoftAP() }
+                }
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(store.directSoftAP.state.isBusy)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(Color.green.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .strokeBorder(Color.green.opacity(0.35), lineWidth: 1)
+            )
+        }
     }
 
     private func groupSummaryBanner(_ text: String, succeeded: Bool, exclusions: [GroupExclusion]) -> some View {

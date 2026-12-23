@@ -189,6 +189,7 @@ public final class StageControllerStore {
     public var cameraCatalog: CameraCatalog = .bundled
     public var firmwareCatalog: FirmwareCatalog = .bundled
     public private(set) var mediaOffload: MediaOffloadCoordinator!
+    public private(set) var directSoftAP: DirectSoftAPCoordinator!
     public private(set) var gearInventory: GearInventory = GearInventory()
     /// Non-nil when `gear-inventory.json` failed to load; locks persistence until reloaded or explicitly reset
     /// so corrupt/unreadable saved gear data is never silently overwritten.
@@ -230,6 +231,7 @@ public final class StageControllerStore {
         cameraCatalog: CameraCatalog = .bundled,
         locationProvider: (any LocationTaggingProvider)? = nil,
         mediaOffloadTransport: (any MediaOffloadTransport)? = nil,
+        directSoftAPTransport: (any DirectSoftAPTransport)? = nil,
         availableStorageProvider: (@Sendable () -> UInt64?)? = nil,
         dateNow: @escaping @Sendable () -> Date = Date.init,
         timing: DJIStationSession.TimingPolicy = .init(),
@@ -280,7 +282,7 @@ public final class StageControllerStore {
         self.recentTakes = (try? takeSidecars.loadAll()) ?? []
         self.mediaOffload = MediaOffloadCoordinator(
             transport: mediaOffloadTransport ?? DJIMediaOffloadTransport(),
-            sessionsProvider: { [weak self] in self?.orderedSessions ?? [] },
+            sessionsProvider: { [weak self] in self?.mediaOffloadSessions ?? [] },
             takesProvider: { [weak self] in
                 guard let self else { return [] }
                 if let active = self.activeTake {
@@ -289,6 +291,70 @@ public final class StageControllerStore {
                 return self.recentTakes
             },
             availableStorageProvider: availableStorageProvider
+        )
+        let resolvedDirectSoftAPTransport: any DirectSoftAPTransport
+        if let directSoftAPTransport {
+            resolvedDirectSoftAPTransport = directSoftAPTransport
+        } else {
+            #if os(iOS)
+            resolvedDirectSoftAPTransport = DJIAppleDirectSoftAPTransport()
+            #else
+            resolvedDirectSoftAPTransport = UnavailableDirectSoftAPTransport()
+            #endif
+        }
+        self.directSoftAP = DirectSoftAPCoordinator(
+            transport: resolvedDirectSoftAPTransport,
+            cameraSnapshotsProvider: { [weak self] in
+                guard let self else { return [] }
+                return self.allOrderedSessions.map { managed in
+                    DirectSoftAPCameraSnapshot(
+                        cameraID: managed.cameraID,
+                        nickname: managed.camera.nickname,
+                        isConnected: managed.linkStatus.isConnected,
+                        recording: managed.telemetry.recording
+                    )
+                }
+            },
+            kitCamerasProvider: { [weak self] in
+                self?.kit.cameras ?? []
+            },
+            bluetoothGate: self.bluetoothGate,
+            onBeforeEnteringDirectMode: { [weak self] in
+                self?.stopBLEScan()
+            },
+            onSessionCreated: { [weak self] directSession in
+                guard let self else { return }
+                directSession.onRecordingWillStart = { [weak self] in
+                    await self?.mediaOffload.cancelAndDrainForRecording()
+                }
+                directSession.onRecordingStateChanged = { [weak self, weak directSession] nextState in
+                    guard let self, let directSession else { return }
+                    if nextState.isConfirmedRecording
+                        || (directSession.linkStatus.isConnected && nextState == .unknown)
+                    {
+                        self.mediaOffload.cancelActiveTransfersForRecording()
+                    }
+                }
+                directSession.applyPreviewPolicy(
+                    PreviewThermalPolicy.policy(
+                        for: self.thermalLevel,
+                        paneIndex: 0,
+                        continuousDecode: directSession.usesContinuousWarmPreview
+                    )
+                )
+            },
+            onDisconnected: { [weak self] disconnectedID in
+                guard let self else { return }
+                if let disconnectedID {
+                    self.mediaOffload.cancelActiveTransfers(for: disconnectedID)
+                    if self.expandedInlinePreviewCameraID == disconnectedID {
+                        self.setExpandedInlinePreviewCamera(nil)
+                    }
+                }
+                self.refreshLocalStationIP()
+            },
+            timing: timing,
+            dateNow: dateNow
         )
         self.timecodeJam = TimecodeJamService(
             endpointsProvider: { [weak self] in
@@ -444,6 +510,31 @@ public final class StageControllerStore {
         kit.cameras.compactMap { sessions[$0.id] }
     }
 
+    /// Active ephemeral DJI session opened over Direct Camera Wi-Fi (SoftAP), if any.
+    /// Never stored in `ShowKit` and never included in group `Start All` / `Stop All`.
+    public var activeDirectDJISession: DJIStationSession? {
+        directSoftAP?.activeDJISession
+    }
+
+    /// DJI sessions eligible for wireless clip offload (`MediaOffloadView` / `MediaOffloadCoordinator`),
+    /// placing an active Direct SoftAP camera first alongside saved station cameras.
+    public var mediaOffloadSessions: [DJIStationSession] {
+        if let direct = activeDirectDJISession {
+            return [direct] + orderedSessions.filter { $0.cameraID != direct.cameraID }
+        }
+        return orderedSessions
+    }
+
+    /// Resolves any saved or active Direct SoftAP session for single-camera expanded live preview.
+    public func previewSession(for id: UUID) -> ManagedCameraSession? {
+        if let dji = sessions[id] { return .dji(dji) }
+        if let phone = phoneSessions[id] { return .phone(phone) }
+        if let direct = activeDirectDJISession, direct.cameraID == id {
+            return .dji(direct)
+        }
+        return nil
+    }
+
     /// Sessions ordered for the full-screen Woodstock mosaic (index 0 = 62% hero top-left box),
     /// applying persisted `kit.woodstockPaneOrder` reconciled against active DJI cameras.
     public var woodstockOrderedSessions: [DJIStationSession] {
@@ -480,10 +571,15 @@ public final class StageControllerStore {
     }
 
     /// Keeps the iPad display awake whenever enabled in Preferences and at least one camera is
-    /// connected or confirmed recording.
+    /// connected or confirmed recording (including an active Direct SoftAP session).
     public var shouldKeepScreenAwake: Bool {
-        kit.preferences.keepScreenAwake
-            && allOrderedSessions.contains { $0.linkStatus.isConnected || $0.telemetry.recording.isConfirmedRecording }
+        let kitActive = allOrderedSessions.contains {
+            $0.linkStatus.isConnected || $0.telemetry.recording.isConfirmedRecording
+        }
+        let directActive = activeDirectDJISession.map {
+            $0.linkStatus.isConnected || $0.telemetry.recording.isConfirmedRecording
+        } ?? false
+        return kit.preferences.keepScreenAwake && (kitActive || directActive)
     }
 
     /// True when Auditorium Dim Mode is enabled and at least one camera is confirmed recording,
@@ -2162,7 +2258,7 @@ public final class StageControllerStore {
     /// Returns `true` when `cameraID` belongs to a preview-capable family (DJI station or
     /// iPhone/Android Camera Node) and can display an inline Controls preview.
     public func isInlinePreviewSupported(for cameraID: UUID) -> Bool {
-        if let managed = managedSession(for: cameraID) {
+        if let managed = previewSession(for: cameraID) {
             return InlinePreviewPolicy.supportsInlinePreview(camera: managed.camera)
         }
         guard let saved = kit.cameras.first(where: { $0.id == cameraID }) else {
@@ -2189,6 +2285,17 @@ public final class StageControllerStore {
                 orderedCameraIDs: orderedIDs,
                 thermal: thermalLevel,
                 continuousDecode: dji.usesContinuousWarmPreview
+            )
+        }
+        if let direct = activeDirectDJISession, direct.cameraID == cameraID {
+            return InlinePreviewPolicy.decision(
+                for: cameraID,
+                family: direct.camera.family,
+                enabledIDs: inlinePreviewEnabledIDs,
+                expandedCameraID: expandedInlinePreviewCameraID,
+                orderedCameraIDs: [cameraID] + orderedIDs,
+                thermal: thermalLevel,
+                continuousDecode: direct.usesContinuousWarmPreview
             )
         }
         if let phone = phoneSessions[cameraID] {
@@ -2262,7 +2369,7 @@ public final class StageControllerStore {
     /// priority and cleanly releases transient preview streams on dismiss without affecting recording.
     public func setExpandedInlinePreviewCamera(_ cameraID: UUID?) {
         let previousID = expandedInlinePreviewCameraID
-        if let cameraID, managedSession(for: cameraID) != nil, isInlinePreviewSupported(for: cameraID) {
+        if let cameraID, previewSession(for: cameraID) != nil, isInlinePreviewSupported(for: cameraID) {
             expandedInlinePreviewCameraID = cameraID
         } else {
             expandedInlinePreviewCameraID = nil
@@ -2370,6 +2477,9 @@ public final class StageControllerStore {
         let active = inlinePreviewEnabledIDs.contains(cameraID) || (expandedInlinePreviewCameraID == cameraID)
         sessions[cameraID]?.setInlinePreviewEnabled(active)
         phoneSessions[cameraID]?.setInlinePreviewEnabled(active)
+        if let direct = activeDirectDJISession, direct.cameraID == cameraID {
+            direct.setInlinePreviewEnabled(active)
+        }
     }
 
     /// Swaps two camera panes in Woodstock mosaic order and persists `woodstockPaneOrder` into
@@ -2499,6 +2609,18 @@ public final class StageControllerStore {
                 )
                 session.applyPreviewPolicy(decision.panePolicy)
             }
+        }
+        if let direct = activeDirectDJISession {
+            let decision = InlinePreviewPolicy.decision(
+                for: direct.cameraID,
+                family: direct.camera.family,
+                enabledIDs: inlinePreviewEnabledIDs,
+                expandedCameraID: expandedInlinePreviewCameraID,
+                orderedCameraIDs: [direct.cameraID] + orderedIDs,
+                thermal: thermalLevel,
+                continuousDecode: direct.usesContinuousWarmPreview
+            )
+            direct.applyPreviewPolicy(decision.panePolicy)
         }
     }
 

@@ -1442,6 +1442,22 @@ public final class MediaOffloadCoordinator {
         }
     }
 
+    /// Cancels any in-flight browse or active downloads belonging to `cameraID` (for example when
+    /// disconnecting an ephemeral Direct Camera Wi-Fi session) without deleting already-completed
+    /// local copies waiting for Photos / Files / SSD export.
+    public func cancelActiveTransfers(for cameraID: UUID) {
+        if browsingCameraID == cameraID {
+            browsingTask?.cancel()
+            browsingCameraID = nil
+        }
+        for (key, task) in activeDownloadTasks {
+            guard transfers[key]?.clip.cameraID == cameraID else { continue }
+            cancelReasons[key] = .userCancel
+            resumeStateByKey.removeValue(forKey: key)
+            task.cancel()
+        }
+    }
+
     /// Deletes all completed temporary staging files owned by StageCam and frees local iPad storage.
     public func clearDownloadedCache() {
         for url in ownedTempFiles {

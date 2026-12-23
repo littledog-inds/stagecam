@@ -36,6 +36,7 @@ PRODUCT_BUNDLE_IDENTIFIER = $(BUNDLE_ID_PREFIX).stagecam
 MARKETING_VERSION = 0.5.0
 CURRENT_PROJECT_VERSION = 5
 CODE_SIGN_STYLE = Automatic
+CODE_SIGN_ENTITLEMENTS = Config/StageCam.entitlements
 DEVELOPMENT_TEAM =
 
 // Info.plist, generated + minimal partial plist for array keys (NSBonjourServices)
