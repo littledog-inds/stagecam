@@ -346,7 +346,27 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     @ObservationIgnored private var hasPendingZoomCapabilityConfirmation = false
     @ObservationIgnored private var pendingPresetConfirmation: PendingPresetConfirmation?
     @ObservationIgnored private var pendingActiveShotPreset: PendingActiveShotPreset?
+    @ObservationIgnored private var pendingPocket3TintCheck: PendingPocket3TintCheck?
     @ObservationIgnored private var activeFormatPokeSleepTask: Task<Void, Never>?
+
+    private struct PendingPocket3TintCheck {
+        let target: WhiteBalance
+        let isTintOnlyChange: Bool
+        let deadline: MonotonicInstant
+        var observedMismatchedPushes: Int = 0
+    }
+
+    internal func armPendingPocket3TintCheck(target: WhiteBalance, isTintOnlyChange: Bool) {
+        pendingPocket3TintCheck = PendingPocket3TintCheck(
+            target: target,
+            isTintOnlyChange: isTintOnlyChange,
+            deadline: now() + timing.controlReplyTimeout
+        )
+    }
+
+    internal func clearPendingPocket3TintCheck() {
+        pendingPocket3TintCheck = nil
+    }
 
     private struct PendingPresetConfirmation {
         let name: String
@@ -4673,6 +4693,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                 }
                 self.sampleLinkMetrics(handle: handle)
                 self.expireStaleStorageTelemetryIfNeeded(at: currentNow)
+                self.expirePendingPocket3TintCheckIfNeeded(at: currentNow)
                 // Detect silent stalls of a hidden (or presentation-paused) warm decoder so
                 // Pocket 3 re-primes safely before recording starts.
                 if self.usesContinuousWarmPreview,
@@ -4867,6 +4888,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         }
         pendingPresetConfirmation = nil
         pendingActiveShotPreset = nil
+        pendingPocket3TintCheck = nil
         hasPendingZoomCapabilityConfirmation = false
         readbackRevisions = ControlReadbackRevisions()
         lastAppliedPresetName = nil
@@ -5524,9 +5546,12 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             }
         }
 
-        // Capture pre-decode SD capacity before OpenCine applies 0x02/0xDC so blanked playback
-        // blocks are not misclassified as fresh capacity observations (N36).
+        // Capture pre-decode storage fields before OpenCine applies 0x02/0x80 or 0x02/0xDC so:
+        // (1) blanked 0/0 playback blocks are not misclassified as fresh SD capacity, and
+        // (2) time-only 0x02/0x80 frames with 0/0 capacity never zero out a fresh cached freeMB (N36).
         let previousSDTotalMb = controlPort.rawStatus.sdTotalMb
+        let previousAggregateTotalMb = controlPort.rawStatus.storageTotalMb
+        let previousAggregateFreeMb = controlPort.rawStatus.storageFreeMb
         let storageUpdateFlags = allowStatusDecode
             ? Self.storageFreshnessFlags(frame, previousSDTotalMb: previousSDTotalMb)
             : StorageFreshnessFlags()
@@ -5556,10 +5581,17 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             statusApplied = allowStatusDecode && CameraStatusDecoder.apply(frame, to: &controlPort.rawStatus, model: resolvedModel)
         }
 
+        if statusApplied && frame.cmdSet == 0x02 && frame.cmdId == 0x80 && !storageUpdateFlags.aggregate {
+            // Preserve prior aggregate capacity when a time-only 0x02/0x80 frame carries 0/0 (or an
+            // invalid capacity pair) so OpenCine's `storageFreeMb = 0` write cannot fake a full card.
+            controlPort.rawStatus.storageTotalMb = previousAggregateTotalMb
+            controlPort.rawStatus.storageFreeMb = previousAggregateFreeMb
+        }
+
         if statusApplied && frame.cmdSet == 0x0D && frame.cmdId == 0x02 {
             // N35: Gate `0x0D/0x02 @27` dock detection strictly to verified Osmo Nano (`0x0019`)
             // so Action 6's constant `0x20` byte (even under an unverified manual-IP name) never
-            // reports a false dock.
+            // reports a false dock. Preserve prior dock state on short (21..33 B) verified Nano frames.
             if let nanoDocked = Self.decodeNanoDockState(
                 fromBatteryFrame: frame,
                 modelId: camera.modelId,
@@ -5567,11 +5599,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             ) {
                 controlPort.rawStatus.docked = nanoDocked
                 observedNanoDockState = nanoDocked
-            } else {
+            } else if !Self.isVerifiedOsmoNano(modelId: camera.modelId, model: resolvedModel) {
                 controlPort.rawStatus.docked = false
-                if !Self.isVerifiedOsmoNano(modelId: camera.modelId, model: resolvedModel) {
-                    observedNanoDockState = nil
-                }
+                observedNanoDockState = nil
             }
         }
 
@@ -5824,21 +5854,35 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                         let modeAndKelvinMatch = decodedWB.mode == pendingWB.mode
                             && (pendingWB.mode == .auto || decodedWB.kelvin == pendingWB.kelvin)
                         if decodedWB == pendingWB {
+                            pendingPocket3TintCheck = nil
                             updateRequestedControlState { $0.whiteBalance = nil }
                         } else if modeAndKelvinMatch {
-                            updateRequestedControlState { $0.whiteBalance = nil }
-                            let mismatch = "\(camera.nickname) did not apply WB tint \(pendingWB.tint) (camera reported tint \(decodedWB.tint))."
-                            recordControlError(mismatch)
-                            appendLog(
-                                command: "setWhiteBalance",
-                                stage: "readbackMismatch",
-                                startedAt: now(),
-                                detail: "requested tint \(pendingWB.tint), reported \(decodedWB.tint)"
-                            )
+                            let currentNow = now()
+                            if var tintCheck = pendingPocket3TintCheck,
+                               tintCheck.target == pendingWB,
+                               tintCheck.isTintOnlyChange
+                            {
+                                // On a tint-only change (same mode & Kelvin), tolerate 1 delayed
+                                // pre-ACK push carrying the previous tint within the bounded window;
+                                // reject once a second mismatched push arrives or the deadline expires.
+                                tintCheck.observedMismatchedPushes += 1
+                                if tintCheck.observedMismatchedPushes >= 2 || currentNow >= tintCheck.deadline {
+                                    pendingPocket3TintCheck = nil
+                                    updateRequestedControlState { $0.whiteBalance = nil }
+                                    reportPocket3TintMismatch(requested: pendingWB.tint, reported: decodedWB.tint)
+                                } else {
+                                    pendingPocket3TintCheck = tintCheck
+                                }
+                            } else {
+                                pendingPocket3TintCheck = nil
+                                updateRequestedControlState { $0.whiteBalance = nil }
+                                reportPocket3TintMismatch(requested: pendingWB.tint, reported: decodedWB.tint)
+                            }
                         }
                         // Ignore delayed pre-ACK pushes carrying an earlier mode/Kelvin so the
                         // pending request remains live until matching readback arrives.
                     } else {
+                        pendingPocket3TintCheck = nil
                         updateRequestedControlState { $0.whiteBalance = nil }
                     }
                 }
@@ -6085,6 +6129,29 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         var internalStore = false
     }
 
+    private func reportPocket3TintMismatch(requested: Int, reported: Int) {
+        let mismatch = "\(camera.nickname) did not apply WB tint \(requested) (camera reported tint \(reported))."
+        recordControlError(mismatch)
+        appendLog(
+            command: "setWhiteBalance",
+            stage: "readbackMismatch",
+            startedAt: now(),
+            detail: "requested tint \(requested), reported \(reported)"
+        )
+    }
+
+    private func expirePendingPocket3TintCheckIfNeeded(at currentNow: MonotonicInstant) {
+        guard let tintCheck = pendingPocket3TintCheck, currentNow >= tintCheck.deadline else { return }
+        pendingPocket3TintCheck = nil
+        if requestedControlState.whiteBalance == tintCheck.target {
+            updateRequestedControlState { $0.whiteBalance = nil }
+            let reportedTint = controlState.whiteBalance?.tint ?? 0
+            if reportedTint != tintCheck.target.tint {
+                reportPocket3TintMismatch(requested: tintCheck.target.tint, reported: reportedTint)
+            }
+        }
+    }
+
     private nonisolated static func storageFreshnessFlags(
         _ frame: Duml.Frame,
         previousSDTotalMb: Int
@@ -6094,15 +6161,28 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         case (0x02, 0x80) where p.count >= 13:
             let total = Int(u32LE(p, 5))
             let free = Int(u32LE(p, 9))
-            let fresh = (1...50_000_000).contains(total) || (1...50_000_000).contains(free)
+            let fresh = (1...50_000_000).contains(total)
+                && (0...50_000_000).contains(free)
+                && free <= total
             return StorageFreshnessFlags(aggregate: fresh, sd: false, internalStore: false)
         case (0x02, 0xDC) where p.count >= 22:
             let sdTotal = Int(u32LE(p, 6))
             let sdFree = Int(u32LE(p, 10))
             let firstBlockBlanked = sdTotal == 0 && previousSDTotalMb > 0
             let freshSD = !firstBlockBlanked
-                && ((1...50_000_000).contains(sdTotal) || (1...50_000_000).contains(sdFree))
-            let freshInternal = p.count >= 32 && (1...50_000_000).contains(Int(u32LE(p, 24)))
+                && (1...50_000_000).contains(sdTotal)
+                && (0...50_000_000).contains(sdFree)
+                && sdFree <= sdTotal
+            let freshInternal: Bool
+            if p.count >= 32 {
+                let it = Int(u32LE(p, 24))
+                let ifree = Int(u32LE(p, 28))
+                freshInternal = (1...50_000_000).contains(it)
+                    && (0...50_000_000).contains(ifree)
+                    && ifree <= it
+            } else {
+                freshInternal = false
+            }
             return StorageFreshnessFlags(aggregate: false, sd: freshSD, internalStore: freshInternal)
         default:
             return StorageFreshnessFlags()

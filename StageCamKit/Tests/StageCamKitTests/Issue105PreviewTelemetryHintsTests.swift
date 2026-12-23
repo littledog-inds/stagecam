@@ -479,6 +479,14 @@ struct Issue105PreviewTelemetryHintsTests {
         #expect(hevcKey?.isKeyframe == true)
         #expect(hevcKey?.parameterSets.vps == hevcVPS)
 
+        // Codex Pass 2 #8: Mixed AU containing HEVC VPS + AVC P-slice (`0x41`, whose shifted bits
+        // equal Hevc.vps == 32) MUST be rejected without overwriting cached HEVC VPS!
+        let mixedHEVCAndAVCSlice = makeIssue105AnnexB(hevcVPS) + makeIssue105AnnexB(avcP) + makeIssue105AnnexB(hevcIRAP)
+        #expect(parser.parse(mixedHEVCAndAVCSlice) == nil)
+        let mixedHEVCLatched = parser.latchParameterSets(from: mixedHEVCAndAVCSlice)
+        #expect(!mixedHEVCLatched)
+        #expect(parser.vps == hevcVPS)
+
         // Switch back HEVC -> AVC in a single AU clears VPS and flags formatChanged.
         let backToAVC = parser.parse(makeIssue105AnnexB(avcSPS) + makeIssue105AnnexB(avcPPS) + makeIssue105AnnexB(avcIDR))
         #expect(backToAVC?.codec == .avc)
@@ -591,6 +599,18 @@ struct Issue105PreviewTelemetryHintsTests {
         #expect(nano.rawCameraStatus.docked == true)
         #expect(nano.telemetry.isDocked == true)
 
+        // Codex Pass 2 #10: Short verified Nano battery frame (24 B, without @27) preserves both
+        // `rawCameraStatus.docked` and `telemetry.isDocked` consistently.
+        var shortNanoPayload = [UInt8](repeating: 0, count: 24)
+        shortNanoPayload[20] = 75
+        transport.onFrameByHost["192.168.8.163"]?(Duml.Frame(
+            sender: Duml.rxCamera, receiver: Duml.senderApp, seq: 9, flags: 0x40,
+            cmdSet: 0x0D, cmdId: 0x02, payload: shortNanoPayload
+        ))
+        #expect(nano.telemetry.batteryPercent == 75)
+        #expect(nano.rawCameraStatus.docked == true)
+        #expect(nano.telemetry.isDocked == true)
+
         transport.onFrameByHost["192.168.8.163"]?(makeIssue105Battery0D02(percent: 75, dockByte: 0x00))
         #expect(nano.rawCameraStatus.docked == false)
         #expect(nano.telemetry.isDocked == false)
@@ -651,6 +671,31 @@ struct Issue105PreviewTelemetryHintsTests {
         #expect(session.telemetry.storageFreeMB == 32_000)
         #expect(session.telemetry.storageTotalMB == 64_000)
         #expect(session.telemetry.recordRemainingSeconds == 1_800)
+
+        // Codex Pass 2 #6 & #7: A time-only 0x02/0x80 (0/0 capacity) before expiry MUST NOT
+        // overwrite cached 32,000 MB with 0 (fake full card!), and an invalid partial capacity
+        // (free > total) MUST NOT refresh storageCapacityObservedAt!
+        clock.advance(seconds: 2)
+        let t2 = clock.now()
+        transport.onFrameByHost["192.168.8.164"]?(makeIssue105Status0280(
+            recording: false,
+            totalMB: 0,
+            freeMB: 0,
+            remainingSec: 1_795
+        ))
+        #expect(session.storageCapacityObservedAt == t0)
+        #expect(session.recordRemainingTimeObservedAt == t2)
+        #expect(session.telemetry.storageFreeMB == 32_000)
+        #expect(session.telemetry.recordRemainingSeconds == 1_795)
+
+        transport.onFrameByHost["192.168.8.164"]?(makeIssue105Status0280(
+            recording: false,
+            totalMB: 64_000,
+            freeMB: 99_999,
+            remainingSec: 1_790
+        ))
+        #expect(session.storageCapacityObservedAt == t0)
+        #expect(session.telemetry.storageFreeMB == 32_000)
 
         // 2. Advance 11 s and send capacity-only 0x02/0xDC -> stale aggregate 32,000 MB expires
         //    so fresh SD 31,000 MB is visible (Codex Finding #4), and remaining time expires independently!
@@ -1087,12 +1132,17 @@ struct Issue105PreviewTelemetryHintsTests {
         #expect(session.controlState.whiteBalance == .custom(kelvin: 5600, tint: 0))
         #expect(session.requestedControlState.whiteBalance == nil)
 
-        // 3. Request tint +15 at 5600K -> 0x00 ACK stays .acceptedAwaitingReadback (never falsely confirms tint!).
+        // 3. Request tint +15 at 5600K (tint-only change) -> 0x00 ACK stays .acceptedAwaitingReadback.
         #expect(await session.controls.setWhiteBalance(.custom(kelvin: 5600, tint: 15)) == .acceptedAwaitingReadback)
         #expect(session.controlState.whiteBalance?.tint == 0)
         #expect(session.requestedControlState.whiteBalance == .custom(kelvin: 5600, tint: 15))
 
-        // Async readback returns 5600K with tint 0 (Pocket 3 ignored tint) -> controlState stays 0, controlError surfaces mismatch!
+        // Codex Pass 2 #9: First delayed same-Kelvin push (5600K, tint 0) stays pending without false
+        // refusal; a second persistent mismatched push confirms Pocket 3 ignored tint and surfaces error!
+        transport.onFrameByHost["192.168.8.167"]?(makeIssue105ImageEffectWB(.custom(kelvin: 5600, tint: 0)))
+        #expect(session.requestedControlState.whiteBalance == .custom(kelvin: 5600, tint: 15))
+        #expect(session.controlError == nil)
+
         transport.onFrameByHost["192.168.8.167"]?(makeIssue105ImageEffectWB(.custom(kelvin: 5600, tint: 0)))
         #expect(session.controlState.whiteBalance == .custom(kelvin: 5600, tint: 0))
         #expect(session.requestedControlState.whiteBalance == nil)

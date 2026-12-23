@@ -674,11 +674,19 @@ public struct DJICameraControls {
             sanitized = .custom(kelvin: clampedK, tint: wb.tint)
             detail = sanitized.tint == 0 ? "\(clampedK)K" : "\(clampedK)K (tint \(sanitized.tint))"
         }
+        let priorWB = session.controlState.whiteBalance
         // N20: Gate Pocket 3 WB tint writes on camera WB readback so non-zero tint is never
         // transmitted before readback establishes live WB state, and never confirmed unless fresh
         // `cam_image_effect` readback echoes the requested tint.
-        if session.resolvedModel.isPocket3 && sanitized.tint != 0 && session.controlState.whiteBalance == nil {
+        if session.resolvedModel.isPocket3 && sanitized.tint != 0 && priorWB == nil {
             return fail(.invalidParameter("Wait for camera white balance readback before adjusting tint on \(session.camera.nickname)."))
+        }
+        let isTintOnlyChange: Bool = if let priorWB {
+            priorWB.mode == sanitized.mode
+                && (sanitized.mode == .auto || priorWB.kelvin == sanitized.kelvin)
+                && priorWB.tint != sanitized.tint
+        } else {
+            false
         }
         return await executeAckedWrite(
             name: "setWhiteBalance",
@@ -688,12 +696,26 @@ public struct DJICameraControls {
             safety: .liveSafe,
             frame: Commands.setWhiteBalance(sanitized),
             readbackRevision: { session.readbackRevisions.whiteBalance },
-            recordRequest: { $0.whiteBalance = sanitized },
-            clearRequest: { $0.whiteBalance = nil },
+            recordRequest: {
+                $0.whiteBalance = sanitized
+                if session.resolvedModel.isPocket3 && sanitized.tint != 0 {
+                    session.armPendingPocket3TintCheck(target: sanitized, isTintOnlyChange: isTintOnlyChange)
+                } else {
+                    session.clearPendingPocket3TintCheck()
+                }
+            },
+            clearRequest: {
+                $0.whiteBalance = nil
+                session.clearPendingPocket3TintCheck()
+            },
             isConfirmedByReadback: { session.controlState.whiteBalance == sanitized },
             readbackMismatchReason: {
+                // For a tint-only change, an inline push arriving before/with the 0x00 ACK may
+                // still be a delayed pre-ACK push carrying the old tint; allow the bounded
+                // post-ACK window in `DJIStationSession` instead of immediately refusing inline.
                 guard session.resolvedModel.isPocket3,
                       sanitized.tint != 0,
+                      !isTintOnlyChange,
                       let reported = session.controlState.whiteBalance,
                       reported.mode == sanitized.mode,
                       (sanitized.mode == .auto || reported.kelvin == sanitized.kelvin),

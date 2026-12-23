@@ -135,20 +135,49 @@ public struct LiveVideoFrameParser: Sendable {
         case mixed
     }
 
-    /// Detects an unambiguous codec solely from parameter-set NAL first bytes (`0x40`/`0x42`/`0x44`
-    /// for HEVC, `0x67`/`0x68` for AVC). Distinguishes absent parameter sets (`.none`) from
-    /// corrupted access units mixing parameter sets from both codecs (`.mixed`).
+    /// True when `nal` carries a valid base-layer HEVC parameter-set header (`VPS`/`SPS`/`PPS`:
+    /// `forbidden_zero_bit == 0`, `nuh_layer_id == 0`, `nuh_temporal_id_plus1 >= 1`, so byte 0 is
+    /// strictly `0x40`/`0x42`/`0x44` and `nal.count >= 2`). Rejects AVC P-slices (`0x41`) whose
+    /// shifted bits `(0x41 >> 1) & 0x3F == 32` would otherwise collide with HEVC VPS.
+    private static func isValidHEVCParameterSetNAL(_ slice: ArraySlice<UInt8>) -> Bool {
+        guard slice.count >= 2 else { return false }
+        let b0 = slice[slice.startIndex]
+        let b1 = slice[slice.index(after: slice.startIndex)]
+        return (b0 == 0x40 || b0 == 0x42 || b0 == 0x44) && (b1 & 0x07) >= 1
+    }
+
+    private static func isValidHEVCParameterSetNAL(_ nal: [UInt8]) -> Bool {
+        guard nal.count >= 2 else { return false }
+        return (nal[0] == 0x40 || nal[0] == 0x42 || nal[0] == 0x44) && (nal[1] & 0x07) >= 1
+    }
+
+    /// Detects an unambiguous codec solely from parameter-set NAL headers (`0x40`/`0x42`/`0x44`
+    /// with valid HEVC 2-byte header for HEVC; `0x67`/`0x68` for AVC). Distinguishes absent
+    /// parameter sets (`.none`) from corrupted access units mixing codecs or placing AVC P-slices
+    /// (`0x41`) / invalid VPS headers alongside HEVC parameter sets (`.mixed`).
     private static func detectCodec(in annexB: [UInt8], ranges: [Range<Int>]) -> CodecDetection {
         var sawHEVC = false
         var sawAVC = false
+        var sawSuspiciousAVCSliceOrInvalidHEVCParam = false
         for range in ranges {
-            switch LiveVideo.codec(ofNAL: annexB[range.lowerBound]) {
-            case .hevc: sawHEVC = true
-            case .avc: sawAVC = true
-            case nil: break
+            let b0 = annexB[range.lowerBound]
+            switch LiveVideo.codec(ofNAL: b0) {
+            case .hevc:
+                if isValidHEVCParameterSetNAL(annexB[range]) {
+                    sawHEVC = true
+                } else {
+                    sawSuspiciousAVCSliceOrInvalidHEVCParam = true
+                }
+            case .avc:
+                sawAVC = true
+            case nil:
+                // `0x41` is an AVC P-slice whose `(b0 >> 1) & 0x3F == 32` collides with HEVC VPS.
+                if b0 == 0x41 || b0 == 0x43 || b0 == 0x45 {
+                    sawSuspiciousAVCSliceOrInvalidHEVCParam = true
+                }
             }
         }
-        if sawHEVC && sawAVC { return .mixed }
+        if sawHEVC && (sawAVC || sawSuspiciousAVCSliceOrInvalidHEVCParam) { return .mixed }
         if sawHEVC { return .detected(.hevc) }
         if sawAVC { return .detected(.avc) }
         return .none
@@ -157,14 +186,25 @@ public struct LiveVideoFrameParser: Sendable {
     private static func detectCodec(in nals: [[UInt8]]) -> CodecDetection {
         var sawHEVC = false
         var sawAVC = false
+        var sawSuspiciousAVCSliceOrInvalidHEVCParam = false
         for nal in nals where !nal.isEmpty {
-            switch LiveVideo.codec(ofNAL: nal[0]) {
-            case .hevc: sawHEVC = true
-            case .avc: sawAVC = true
-            case nil: break
+            let b0 = nal[0]
+            switch LiveVideo.codec(ofNAL: b0) {
+            case .hevc:
+                if isValidHEVCParameterSetNAL(nal) {
+                    sawHEVC = true
+                } else {
+                    sawSuspiciousAVCSliceOrInvalidHEVCParam = true
+                }
+            case .avc:
+                sawAVC = true
+            case nil:
+                if b0 == 0x41 || b0 == 0x43 || b0 == 0x45 {
+                    sawSuspiciousAVCSliceOrInvalidHEVCParam = true
+                }
             }
         }
-        if sawHEVC && sawAVC { return .mixed }
+        if sawHEVC && (sawAVC || sawSuspiciousAVCSliceOrInvalidHEVCParam) { return .mixed }
         if sawHEVC { return .detected(.hevc) }
         if sawAVC { return .detected(.avc) }
         return .none
@@ -198,15 +238,16 @@ public struct LiveVideoFrameParser: Sendable {
         switch activeCodec {
         case .hevc:
             for range in ranges {
+                let slice = annexB[range]
                 switch Hevc.nalType(annexB[range.lowerBound]) {
-                case Hevc.vps:
-                    let nal = Array(annexB[range])
+                case Hevc.vps where Self.isValidHEVCParameterSetNAL(slice):
+                    let nal = Array(slice)
                     if vps != nal { vps = nal; changed = true }
-                case Hevc.sps:
-                    let nal = Array(annexB[range])
+                case Hevc.sps where Self.isValidHEVCParameterSetNAL(slice):
+                    let nal = Array(slice)
                     if sps != nal { sps = nal; changed = true }
-                case Hevc.pps:
-                    let nal = Array(annexB[range])
+                case Hevc.pps where Self.isValidHEVCParameterSetNAL(slice):
+                    let nal = Array(slice)
                     if pps != nal { pps = nal; changed = true }
                 default:
                     break
@@ -270,12 +311,16 @@ public struct LiveVideoFrameParser: Sendable {
             for nal in nals where !nal.isEmpty {
                 let type = Hevc.nalType(nal[0])
                 switch type {
-                case Hevc.vps:
+                case Hevc.vps where Self.isValidHEVCParameterSetNAL(nal):
                     if vps != nal { vps = nal; formatChanged = true }
-                case Hevc.sps:
+                case Hevc.sps where Self.isValidHEVCParameterSetNAL(nal):
                     if sps != nal { sps = nal; formatChanged = true }
-                case Hevc.pps:
+                case Hevc.pps where Self.isValidHEVCParameterSetNAL(nal):
                     if pps != nal { pps = nal; formatChanged = true }
+                case Hevc.vps, Hevc.sps, Hevc.pps:
+                    // Ignore malformed/non-base-layer headers (e.g. AVC P-slice `0x41`) so they
+                    // never overwrite valid HEVC parameter sets.
+                    break
                 default:
                     if Hevc.isVCL(type) {
                         if Hevc.isIRAP(type) { isKeyframe = true }
