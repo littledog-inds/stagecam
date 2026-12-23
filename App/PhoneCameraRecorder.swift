@@ -94,6 +94,15 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
     @ObservationIgnored private let previewOutput = AVCaptureVideoDataOutput()
     @ObservationIgnored private let previewBridge = PreviewEncoderBridge()
     @ObservationIgnored private let secretStore: any SecretStore
+    @ObservationIgnored private let finalizationBackgroundGuard = RecordingFinalizationBackgroundGuard(
+        onExpired: {
+            SessionLogStore.shared.append(
+                "phonecamera",
+                "recording finalization background task expired; ended assertion cleanly without stopping capture",
+                severity: .warning
+            )
+        }
+    )
     @ObservationIgnored private var currentVideoInput: AVCaptureDeviceInput?
     @ObservationIgnored private var currentAudioInput: AVCaptureDeviceInput?
     @ObservationIgnored private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
@@ -472,6 +481,7 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
 
         isRecordingTransitionInFlight = true
         didRequestStopForActiveTake = true
+        finalizationBackgroundGuard.beginProtectionIfNeeded(reason: "StopRecording")
         let output = movieOutput
         let stopResult: Result<Void, PhoneCameraBackendError> = await withCheckedContinuation { continuation in
             self.stopRecordingWaiter = continuation
@@ -481,7 +491,8 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
                 guard let self, !Task.isCancelled else { return }
                 if let waiter = self.stopRecordingWaiter {
                     self.stopRecordingWaiter = nil
-                    // Keep transition fenced until AVFoundation completes movie finalization.
+                    // Keep transition fenced and background assertion held until AVFoundation
+                    // completes movie finalization (or iOS expires the background task cleanly).
                     waiter.resume(returning: .failure(PhoneCameraBackendError(
                         code: "timeout",
                         message: "Timed out waiting for iPhone movie file to finalize."
@@ -498,6 +509,7 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
         switch stopResult {
         case .success:
             isRecordingTransitionInFlight = false
+            finalizationBackgroundGuard.endProtection()
             refreshRecentClips()
             lastError = nil
             let status = currentStatus(serverPort: PhoneCameraProtocol.defaultPort)
@@ -506,6 +518,7 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
         case .failure(let error):
             if error.code != "timeout" {
                 isRecordingTransitionInFlight = false
+                finalizationBackgroundGuard.endProtection()
             }
             lastError = error.message
             return .failure(error)
@@ -1080,7 +1093,33 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
                 }
             }
         }
-        notificationTokens = [thermalToken, interruptToken, resumeToken, runtimeErrorToken]
+        let backgroundToken = center.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                // Protect active recording/finalization against immediate iOS suspension without
+                // ever stopping capture.
+                if self.isRecordingOrTransitioning {
+                    self.finalizationBackgroundGuard.beginProtectionIfNeeded(reason: "BackgroundEntry")
+                }
+            }
+        }
+        let foregroundToken = center.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if !self.didRequestStopForActiveTake && self.stopRecordingWaiter == nil {
+                    self.finalizationBackgroundGuard.endProtection()
+                }
+            }
+        }
+        notificationTokens = [thermalToken, interruptToken, resumeToken, runtimeErrorToken, backgroundToken, foregroundToken]
     }
 
     // MARK: - Recordings Directory
@@ -1093,7 +1132,10 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
 
     private static func makeRecordingFileURL(takeID: UUID) throws -> URL {
         let dir = recordingsDirectory()
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        // Exclude multi-GB recordings from iCloud Backup (Guideline 2.23) and use
+        // `.completeFileProtectionUntilFirstUserAuthentication` so fragmented writing and
+        // finalization continue cleanly even if the device screen locks mid-show.
+        try StorageProtection.ensureDirectory(at: dir, excludeFromBackup: true, protect: true)
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyyMMdd_HHmmss"
         formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -1105,6 +1147,10 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
 
     func refreshRecentClips() {
         let dir = Self.recordingsDirectory()
+        if FileManager.default.fileExists(atPath: dir.path) {
+            try? StorageProtection.applyFileProtection(at: dir)
+            try? StorageProtection.setExcludedFromBackup(true, at: dir)
+        }
         guard let files = try? FileManager.default.contentsOfDirectory(
             at: dir,
             includingPropertiesForKeys: [.creationDateKey, .fileSizeKey],
@@ -1187,6 +1233,10 @@ extension PhoneCameraRecorder: AVCaptureFileOutputRecordingDelegate {
         didStartRecordingTo fileURL: URL,
         from connections: [AVCaptureConnection]
     ) {
+        if FileManager.default.fileExists(atPath: fileURL.path) {
+            try? StorageProtection.applyFileProtection(at: fileURL)
+            try? StorageProtection.setExcludedFromBackup(true, at: fileURL)
+        }
         Task { @MainActor [weak self] in
             guard let self else { return }
             let matchesPending = (self.pendingStartOutputURL == nil || self.pendingStartOutputURL == fileURL)
@@ -1218,9 +1268,14 @@ extension PhoneCameraRecorder: AVCaptureFileOutputRecordingDelegate {
     ) {
         let errorMessage = error?.localizedDescription
         let recordedSuccessfully = (error as NSError?)?.userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool ?? (error == nil)
+        if FileManager.default.fileExists(atPath: outputFileURL.path) {
+            try? StorageProtection.applyFileProtection(at: outputFileURL)
+            try? StorageProtection.setExcludedFromBackup(true, at: outputFileURL)
+        }
 
         Task { @MainActor [weak self] in
             guard let self else { return }
+            defer { self.finalizationBackgroundGuard.endProtection() }
             let wasEstablishedTake = self.isRecording || (self.activeRecordingOutputURL == outputFileURL)
             let wasOperatorRequestedStop = self.didRequestStopForActiveTake
             self.isRecording = false

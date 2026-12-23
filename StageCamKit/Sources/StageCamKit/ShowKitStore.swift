@@ -54,13 +54,11 @@ public struct JSONFileShowKitStore: ShowKitPersistence {
     }
 
     public func save(_ kit: ShowKit) throws {
-        let parent = fileURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
         let data = try encoder.encode(kit)
-        try data.write(to: fileURL, options: .atomic)
+        try StorageProtection.writeProtectedAtomically(data, to: fileURL)
     }
 
     public var requiresCorruptBackupBeforeReset: Bool {
@@ -90,7 +88,7 @@ public struct JSONFileShowKitStore: ShowKitPersistence {
                 .deletingLastPathComponent()
                 .appendingPathComponent("\(fileURL.lastPathComponent).\(stamp)-\(shortID).corrupt")
             do {
-                try rawData.write(to: uniqueBackupURL, options: .atomic)
+                try StorageProtection.writeProtectedAtomically(rawData, to: uniqueBackupURL)
                 guard let verified = try? Data(contentsOf: uniqueBackupURL), verified == rawData else {
                     return nil
                 }
@@ -102,7 +100,7 @@ public struct JSONFileShowKitStore: ShowKitPersistence {
         }
 
         do {
-            try rawData.write(to: primaryBackupURL, options: .atomic)
+            try StorageProtection.writeProtectedAtomically(rawData, to: primaryBackupURL)
             guard let verified = try? Data(contentsOf: primaryBackupURL), verified == rawData else {
                 return nil
             }
@@ -135,11 +133,9 @@ public struct JSONFileShowKitStore: ShowKitPersistence {
             }
             return
         }
-        let parent = gpsCleanupBlockedFileURL.deletingLastPathComponent()
-        try fm.createDirectory(at: parent, withIntermediateDirectories: true)
         let sorted = ids.sorted { $0.uuidString < $1.uuidString }
         let data = try JSONEncoder().encode(sorted)
-        try data.write(to: gpsCleanupBlockedFileURL, options: .atomic)
+        try StorageProtection.writeProtectedAtomically(data, to: gpsCleanupBlockedFileURL)
     }
 }
 

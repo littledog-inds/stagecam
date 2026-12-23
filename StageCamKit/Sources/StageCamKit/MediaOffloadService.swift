@@ -265,6 +265,31 @@ public struct MediaTransferCancelledError: Error, Sendable {
     }
 }
 
+/// Thrown when a recoverable network error interrupts a download while `URLSession` captured
+/// `NSURLSessionDownloadTaskResumeData`, preserving partial progress for resume.
+public struct MediaTransferInterruptedError: Error, LocalizedError, Sendable {
+    public let underlyingDescription: String
+    public let resumeData: Data
+    public let bytesWritten: UInt64
+    public let resolvedStorageSlot: Int?
+
+    public init(
+        underlyingDescription: String,
+        resumeData: Data,
+        bytesWritten: UInt64 = 0,
+        resolvedStorageSlot: Int? = nil
+    ) {
+        self.underlyingDescription = underlyingDescription
+        self.resumeData = resumeData
+        self.bytesWritten = bytesWritten
+        self.resolvedStorageSlot = resolvedStorageSlot
+    }
+
+    public var errorDescription: String? {
+        "Clip download interrupted (\(underlyingDescription)). Partial progress saved for resume."
+    }
+}
+
 /// Errors raised by wireless clip browsing and offload.
 public enum MediaOffloadError: Error, Equatable, LocalizedError, Sendable {
     case recordingInProgress(cameraNames: [String])
@@ -488,40 +513,300 @@ public enum DeviceStoragePreflight {
     }
 }
 
+/// A candidate `ShowTakeSidecar` matched against a camera's recording interval for a clip.
+public struct TakeSidecarMatchCandidate: Equatable, Identifiable, Sendable {
+    public var id: UUID { take.id }
+    public let take: ShowTakeSidecar
+    public let camera: TakeCameraRecord
+    public let intervalStart: Date
+    public let intervalEnd: Date
+    public let overlapSeconds: TimeInterval
+    public let boundaryGapSeconds: TimeInterval
+
+    public var isDirectIntervalMatch: Bool {
+        boundaryGapSeconds == 0
+    }
+
+    public init(
+        take: ShowTakeSidecar,
+        camera: TakeCameraRecord,
+        intervalStart: Date,
+        intervalEnd: Date,
+        overlapSeconds: TimeInterval,
+        boundaryGapSeconds: TimeInterval
+    ) {
+        self.take = take
+        self.camera = camera
+        self.intervalStart = intervalStart
+        self.intervalEnd = intervalEnd
+        self.overlapSeconds = overlapSeconds
+        self.boundaryGapSeconds = boundaryGapSeconds
+    }
+}
+
+/// Resolution produced by `TakeSidecarMatcher.resolve(clip:in:toleranceSeconds:)`.
+/// Ambiguous multi-take matches require explicit operator confirmation before metadata/GPS injection.
+public enum TakeSidecarMatchResolution: Equatable, Sendable {
+    case none
+    case unambiguous(TakeSidecarMatchCandidate)
+    case ambiguous(candidates: [TakeSidecarMatchCandidate])
+
+    public var unambiguousCandidate: TakeSidecarMatchCandidate? {
+        if case .unambiguous(let candidate) = self { return candidate }
+        return nil
+    }
+
+    public var candidates: [TakeSidecarMatchCandidate] {
+        switch self {
+        case .none: []
+        case .unambiguous(let candidate): [candidate]
+        case .ambiguous(let candidates): candidates
+        }
+    }
+
+    public var isAmbiguous: Bool {
+        if case .ambiguous = self { return true }
+        return false
+    }
+}
+
 /// Matches an offloaded camera clip to its corresponding `ShowTakeSidecar` ONLY when both the
-/// exact camera UUID AND capture timestamp window match. Never falls back to nickname or timestamp
-/// alone so two bodies with the same model-name nickname or independent recordings can never
-/// cross-contaminate take metadata or opt-in GPS coordinates.
+/// exact camera UUID AND per-camera recording interval (`startedAtUTC..stoppedAtUTC`) match.
+/// Prefers direct interval overlap (accurately matching split clips inside long takes) over
+/// tolerance-margin hits, and flags ambiguous multi-take matches so automatic GPS injection is
+/// skipped until the operator explicitly confirms the take.
 public enum TakeSidecarMatcher {
+    public static func resolve(
+        clip: CameraMediaClip,
+        in takes: [ShowTakeSidecar],
+        toleranceSeconds: TimeInterval = 120
+    ) -> TakeSidecarMatchResolution {
+        guard let clipDate = clip.createdAt, !takes.isEmpty else { return .none }
+        let safeTolerance = max(0, toleranceSeconds.isFinite ? toleranceSeconds : 0)
+        let clipDuration: TimeInterval
+        if let rawDur = clip.durationSeconds, rawDur.isFinite, rawDur > 0 {
+            clipDuration = rawDur
+        } else {
+            clipDuration = 0
+        }
+        let clipStart = clipDate
+        let clipEnd = clipDate.addingTimeInterval(clipDuration)
+
+        var directMatches: [TakeSidecarMatchCandidate] = []
+        var marginMatches: [TakeSidecarMatchCandidate] = []
+
+        for take in takes {
+            guard let camRecord = take.cameras.first(where: { $0.cameraID == clip.cameraID }) else {
+                continue
+            }
+            let intervalStart = camRecord.startedAtUTC ?? take.startedAtUTC
+            let fallbackEnd = intervalStart.addingTimeInterval(max(clipDuration, 60))
+            let rawIntervalEnd = camRecord.stoppedAtUTC ?? take.stoppedAtUTC ?? fallbackEnd
+            let intervalEnd = max(intervalStart, rawIntervalEnd)
+
+            let overlaps: Bool
+            let overlapSeconds: TimeInterval
+            let boundaryGapSeconds: TimeInterval
+            if clipDuration > 0 && intervalEnd > intervalStart {
+                let overlapStart = max(clipStart, intervalStart)
+                let overlapEnd = min(clipEnd, intervalEnd)
+                let duration = overlapEnd.timeIntervalSince(overlapStart)
+                overlaps = duration > 0
+                overlapSeconds = max(0, duration)
+            } else {
+                overlaps = (clipStart >= intervalStart && clipStart <= intervalEnd)
+                overlapSeconds = 0
+            }
+            if overlaps {
+                boundaryGapSeconds = 0
+            } else if clipStart < intervalStart {
+                // Non-overlapping pre-take clip: measure from clipStart so a long independent
+                // earlier recording whose tail merely touches or ends near take start never attaches.
+                boundaryGapSeconds = intervalStart.timeIntervalSince(clipStart)
+            } else {
+                boundaryGapSeconds = clipStart.timeIntervalSince(intervalEnd)
+            }
+
+            guard boundaryGapSeconds <= safeTolerance else { continue }
+
+            let candidate = TakeSidecarMatchCandidate(
+                take: take,
+                camera: camRecord,
+                intervalStart: intervalStart,
+                intervalEnd: intervalEnd,
+                overlapSeconds: overlapSeconds,
+                boundaryGapSeconds: boundaryGapSeconds
+            )
+            if overlaps {
+                directMatches.append(candidate)
+            } else {
+                marginMatches.append(candidate)
+            }
+        }
+
+        if directMatches.count == 1 {
+            return .unambiguous(directMatches[0])
+        }
+        if directMatches.count > 1 {
+            let sorted = directMatches.sorted { lhs, rhs in
+                if lhs.overlapSeconds != rhs.overlapSeconds {
+                    return lhs.overlapSeconds > rhs.overlapSeconds
+                }
+                let lStartDist = abs(clipStart.timeIntervalSince(lhs.intervalStart))
+                let rStartDist = abs(clipStart.timeIntervalSince(rhs.intervalStart))
+                if lStartDist != rStartDist {
+                    return lStartDist < rStartDist
+                }
+                if lhs.take.startedAtUTC != rhs.take.startedAtUTC {
+                    return lhs.take.startedAtUTC < rhs.take.startedAtUTC
+                }
+                return lhs.take.id.uuidString < rhs.take.id.uuidString
+            }
+            return .ambiguous(candidates: sorted)
+        }
+
+        if marginMatches.count == 1 {
+            return .unambiguous(marginMatches[0])
+        }
+        if marginMatches.count > 1 {
+            let sorted = marginMatches.sorted { lhs, rhs in
+                if lhs.boundaryGapSeconds != rhs.boundaryGapSeconds {
+                    return lhs.boundaryGapSeconds < rhs.boundaryGapSeconds
+                }
+                let lStartDist = abs(clipStart.timeIntervalSince(lhs.intervalStart))
+                let rStartDist = abs(clipStart.timeIntervalSince(rhs.intervalStart))
+                if lStartDist != rStartDist {
+                    return lStartDist < rStartDist
+                }
+                if lhs.take.startedAtUTC != rhs.take.startedAtUTC {
+                    return lhs.take.startedAtUTC < rhs.take.startedAtUTC
+                }
+                return lhs.take.id.uuidString < rhs.take.id.uuidString
+            }
+            return .ambiguous(candidates: sorted)
+        }
+
+        return .none
+    }
+
+    /// Returns a matched `(take, camera)` pair ONLY when the match is unambiguous.
+    /// Returns `nil` for `.none` or `.ambiguous` matches so automatic tagging/GPS never guesses.
     public static func match(
         clip: CameraMediaClip,
         in takes: [ShowTakeSidecar],
         toleranceSeconds: TimeInterval = 120
     ) -> (take: ShowTakeSidecar, camera: TakeCameraRecord?)? {
-        guard let clipDate = clip.createdAt, !takes.isEmpty else { return nil }
-        let safeTolerance = max(0, toleranceSeconds)
-
-        var bestCameraMatched: (distance: TimeInterval, take: ShowTakeSidecar, camera: TakeCameraRecord)?
-
-        for take in takes {
-            let start = take.startedAtUTC
-            let end = take.stoppedAtUTC ?? start.addingTimeInterval(max(clip.durationSeconds ?? 0, 60))
-            let windowStart = start.addingTimeInterval(-safeTolerance)
-            let windowEnd = end.addingTimeInterval(safeTolerance)
-            guard clipDate >= windowStart && clipDate <= windowEnd else { continue }
-
-            let distance = abs(clipDate.timeIntervalSince(start))
-            if let camRecord = take.cameras.first(where: { $0.cameraID == clip.cameraID }) {
-                if bestCameraMatched == nil || distance < bestCameraMatched!.distance {
-                    bestCameraMatched = (distance, take, camRecord)
-                }
-            }
+        switch resolve(clip: clip, in: takes, toleranceSeconds: toleranceSeconds) {
+        case .unambiguous(let candidate):
+            return (candidate.take, candidate.camera)
+        case .none, .ambiguous:
+            return nil
         }
+    }
+}
 
-        if let hit = bestCameraMatched {
-            return (hit.take, hit.camera)
-        }
-        return nil
+/// Metadata actually embedded inside a completed, ready-to-export local clip on disk.
+/// Stored alongside the persisted ready index so UI badges always reflect the exported file
+/// rather than transient next-download selection state.
+public struct CompletedClipMetadata: Codable, Equatable, Sendable {
+    public var metadataTagged: Bool
+    public var takeTitle: String?
+    public var embeddedGPS: Bool
+
+    public init(
+        metadataTagged: Bool,
+        takeTitle: String? = nil,
+        embeddedGPS: Bool = false
+    ) {
+        self.metadataTagged = metadataTagged
+        self.takeTitle = takeTitle
+        self.embeddedGPS = embeddedGPS
+    }
+}
+
+/// Durable persisted entry for a completed "Ready on iPad" offloaded clip stored under
+/// `Library/Application Support/StageCam/OffloadStaging/` (excluded from iCloud Backup).
+public struct PersistedReadyClipEntry: Codable, Equatable, Sendable {
+    public var transferID: String
+    public var clip: CameraMediaClip
+    public var quality: OffloadQuality
+    /// Path relative to the staging directory so container UUID shifts across app updates never break recovery.
+    public var relativePath: String
+    public var metadataTagged: Bool
+    public var embeddedTakeTitle: String?
+    public var embeddedGPSLocation: Bool
+    public var completedAtUTC: Date
+    public var fileSizeBytes: UInt64
+
+    public init(
+        transferID: String,
+        clip: CameraMediaClip,
+        quality: OffloadQuality,
+        relativePath: String,
+        metadataTagged: Bool,
+        embeddedTakeTitle: String? = nil,
+        embeddedGPSLocation: Bool = false,
+        completedAtUTC: Date = Date(),
+        fileSizeBytes: UInt64
+    ) {
+        self.transferID = transferID
+        self.clip = clip
+        self.quality = quality
+        self.relativePath = relativePath
+        self.metadataTagged = metadataTagged
+        self.embeddedTakeTitle = embeddedTakeTitle
+        self.embeddedGPSLocation = embeddedGPSLocation
+        self.completedAtUTC = completedAtUTC
+        self.fileSizeBytes = fileSizeBytes
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case transferID
+        case clip
+        case quality
+        case relativePath
+        case metadataTagged
+        case embeddedTakeTitle
+        case embeddedGPSLocation
+        case completedAtUTC
+        case fileSizeBytes
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.transferID = try c.decode(String.self, forKey: .transferID)
+        self.clip = try c.decode(CameraMediaClip.self, forKey: .clip)
+        self.quality = try c.decode(OffloadQuality.self, forKey: .quality)
+        self.relativePath = try c.decode(String.self, forKey: .relativePath)
+        self.metadataTagged = try c.decode(Bool.self, forKey: .metadataTagged)
+        self.embeddedTakeTitle = try c.decodeIfPresent(String.self, forKey: .embeddedTakeTitle)
+        self.embeddedGPSLocation = try c.decodeIfPresent(Bool.self, forKey: .embeddedGPSLocation) ?? false
+        self.completedAtUTC = try c.decode(Date.self, forKey: .completedAtUTC)
+        self.fileSizeBytes = try c.decode(UInt64.self, forKey: .fileSizeBytes)
+    }
+
+    public var completedMetadata: CompletedClipMetadata {
+        CompletedClipMetadata(
+            metadataTagged: metadataTagged,
+            takeTitle: embeddedTakeTitle,
+            embeddedGPS: embeddedGPSLocation
+        )
+    }
+}
+
+/// Atomic on-disk index of completed offloaded clips reconciled on app launch.
+public struct PersistedOffloadStagingIndex: Codable, Equatable, Sendable {
+    public static let currentSchemaVersion = 1
+
+    public var schemaVersion: Int
+    public var entries: [PersistedReadyClipEntry]
+
+    public init(
+        schemaVersion: Int = PersistedOffloadStagingIndex.currentSchemaVersion,
+        entries: [PersistedReadyClipEntry] = []
+    ) {
+        self.schemaVersion = schemaVersion
+        self.entries = entries
     }
 }
 
@@ -614,18 +899,24 @@ public final class MediaOffloadCoordinator {
     public var selectedQuality: OffloadQuality = .proxyLRF
     public var embedTakeMetadata: Bool = true
     public private(set) var clipsByCameraID: [UUID: [CameraMediaClip]] = [:]
+    public private(set) var browseGenerationByCameraID: [UUID: UInt64] = [:]
     public private(set) var browsingCameraID: UUID?
     public private(set) var transfers: [String: MediaOffloadTransferRecord] = [:]
+    public private(set) var completedMetadataByKey: [String: CompletedClipMetadata] = [:]
+    public private(set) var confirmedTakeIDByClipID: [String: UUID] = [:]
     public private(set) var availableStorageBytes: UInt64?
+    public private(set) var lastTransferPausedByBackgroundExpiration: Bool = false
     public private(set) var lastNotice: String?
     public private(set) var lastError: String?
 
+    @ObservationIgnored public let stagingDirectory: URL
     @ObservationIgnored private let transport: any MediaOffloadTransport
     @ObservationIgnored private let sessionsProvider: @MainActor () -> [DJIStationSession]
     @ObservationIgnored private let recordingSafetySnapshotsProvider: (@MainActor () -> [DirectSoftAPCameraSnapshot])?
     @ObservationIgnored private let takesProvider: @MainActor () -> [ShowTakeSidecar]
     @ObservationIgnored private let availableStorageProvider: @Sendable () -> UInt64?
     @ObservationIgnored private let metadataInjector: MediaMetadataInjector
+    @ObservationIgnored private let backgroundTaskDriver: any BackgroundTaskDriver
     @ObservationIgnored private let logStore: SessionLogStore?
 
     @ObservationIgnored private var browsingTask: Task<[CameraMediaClip], Error>?
@@ -634,16 +925,22 @@ public final class MediaOffloadCoordinator {
     @ObservationIgnored private var recordingDrainDepth: Int = 0
     @ObservationIgnored private var activeDownloadTasks: [String: Task<URL?, Never>] = [:]
     @ObservationIgnored private var activeDownloadOperationIDs: [String: UUID] = [:]
+    @ObservationIgnored private var localRemuxingKeys: Set<String> = []
     @ObservationIgnored private var cancelReasons: [String: CancelDisposition] = [:]
     @ObservationIgnored private var resumeStateByKey: [String: SavedResumeState] = [:]
     @ObservationIgnored private var activeWrittenBytesByKey: [String: UInt64] = [:]
     @ObservationIgnored private var activeReservationsByKey: [String: ActiveStorageReservation] = [:]
     @ObservationIgnored private var previousCompletedByKey: [String: CompletedTransferSnapshot] = [:]
+    @ObservationIgnored private var persistedEntriesByKey: [String: PersistedReadyClipEntry] = [:]
+    @ObservationIgnored private var unresolvedPersistedEntries: [PersistedReadyClipEntry] = []
+    @ObservationIgnored private var indexLoadFailed: Bool = false
     @ObservationIgnored private var ownedTempFiles: Set<URL> = []
 
     private struct CompletedTransferSnapshot {
         let localFileURL: URL
         let metadataTagged: Bool
+        let metadata: CompletedClipMetadata
+        let persistedEntry: PersistedReadyClipEntry?
     }
 
     private struct SavedResumeState {
@@ -660,11 +957,21 @@ public final class MediaOffloadCoordinator {
         let willRemux: Bool
     }
 
-    private enum CancelDisposition {
+    private enum CancelDisposition: Equatable {
         case userCancel
         case userPause
         case recordingStarted
+        case backgroundExpired
         case insufficientStorage(requiredBytes: UInt64, availableBytes: UInt64)
+    }
+
+    /// Durable backup-excluded staging directory under `Library/Application Support/StageCam/OffloadStaging/`.
+    public static func defaultStagingDirectory() -> URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return base
+            .appendingPathComponent("StageCam", isDirectory: true)
+            .appendingPathComponent("OffloadStaging", isDirectory: true)
     }
 
     public init(
@@ -674,6 +981,8 @@ public final class MediaOffloadCoordinator {
         takesProvider: @escaping @MainActor () -> [ShowTakeSidecar] = { [] },
         availableStorageProvider: (@Sendable () -> UInt64?)? = nil,
         metadataInjector: MediaMetadataInjector? = nil,
+        stagingDirectory: URL? = nil,
+        backgroundTaskDriver: (any BackgroundTaskDriver)? = nil,
         logStore: SessionLogStore? = SessionLogStore.shared
     ) {
         self.transport = transport
@@ -682,8 +991,20 @@ public final class MediaOffloadCoordinator {
         self.takesProvider = takesProvider
         self.availableStorageProvider = availableStorageProvider ?? DeviceStoragePreflight.systemAvailableCapacityBytes
         self.metadataInjector = metadataInjector ?? defaultLosslessMediaMetadataInject
+        self.backgroundTaskDriver = backgroundTaskDriver ?? SystemBackgroundTaskDriver.shared
         self.logStore = logStore
+        if let stagingDirectory {
+            self.stagingDirectory = stagingDirectory
+        } else if transport is DJIMediaOffloadTransport {
+            self.stagingDirectory = Self.defaultStagingDirectory()
+        } else {
+            // Isolate mock-transport coordinators unless a stagingDirectory is explicitly supplied
+            // so concurrent test suites never collide on the shared Application Support index.
+            self.stagingDirectory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("StageCamOffloadStaging-\(UUID().uuidString)", isDirectory: true)
+        }
         self.availableStorageBytes = self.availableStorageProvider()
+        self.loadAndReconcilePersistedIndex()
     }
 
     /// Evaluates hard recording safety across ALL cameras (saved DJI, iPhone Camera Nodes, and
@@ -742,8 +1063,68 @@ public final class MediaOffloadCoordinator {
         transfers[transferKey(for: clip, quality: quality ?? selectedQuality)]
     }
 
+    /// Returns the actual metadata & GPS state embedded inside an already-completed clip on disk.
+    public func completedMetadata(for clip: CameraMediaClip, quality: OffloadQuality? = nil) -> CompletedClipMetadata? {
+        completedMetadataByKey[transferKey(for: clip, quality: quality ?? selectedQuality)]
+    }
+
+    /// Returns the actual metadata & GPS state embedded inside an already-completed transfer record.
+    public func completedMetadata(for record: MediaOffloadTransferRecord) -> CompletedClipMetadata? {
+        completedMetadataByKey[record.id]
+    }
+
+    public func sidecarMatchResolution(for clip: CameraMediaClip) -> TakeSidecarMatchResolution {
+        TakeSidecarMatcher.resolve(clip: clip, in: takesProvider())
+    }
+
+    /// Records the operator's explicit take selection for an ambiguous multi-take match so
+    /// lossless metadata and opt-in GPS tagging can proceed safely for `clip`.
+    public func confirmTakeMatch(_ takeID: UUID, for clip: CameraMediaClip) {
+        confirmedTakeIDByClipID[clip.id] = takeID
+    }
+
+    /// Clears any operator-confirmed take selection for `clip`.
+    public func clearConfirmedTakeMatch(for clip: CameraMediaClip) {
+        confirmedTakeIDByClipID.removeValue(forKey: clip.id)
+    }
+
+    /// True when the operator previously confirmed a take for `clip` that is no longer among
+    /// the current matching take candidates (e.g. its sidecar was deleted).
+    public func hasStaleConfirmedTake(for clip: CameraMediaClip) -> Bool {
+        guard let confirmedID = confirmedTakeIDByClipID[clip.id] else { return false }
+        let candidates = sidecarMatchResolution(for: clip).candidates
+        return !candidates.contains(where: { $0.take.id == confirmedID })
+    }
+
+    /// True ONLY when `clip` was listed by a fresh `browseClips` on `session`'s CURRENT
+    /// `connectionGeneration` while connected, preventing stale post-reconnect pulls from
+    /// hitting a swapped SD card at a reused path.
+    public func isClipInCurrentManifest(_ clip: CameraMediaClip, session: DJIStationSession?) -> Bool {
+        guard let session,
+              session.cameraID == clip.cameraID,
+              session.linkStatus.isConnected,
+              browseGenerationByCameraID[session.cameraID] == session.connectionGeneration,
+              let listed = clipsByCameraID[session.cameraID]
+        else { return false }
+        return listed.contains(where: { $0.id == clip.id })
+    }
+
     public func matchingTake(for clip: CameraMediaClip) -> (take: ShowTakeSidecar, camera: TakeCameraRecord?)? {
-        TakeSidecarMatcher.match(clip: clip, in: takesProvider())
+        let resolution = sidecarMatchResolution(for: clip)
+        if let confirmedID = confirmedTakeIDByClipID[clip.id] {
+            // Honor explicit operator selection: if that confirmed take disappeared or no longer
+            // matches, return nil rather than silently switching to another take's GPS coordinates.
+            if let confirmed = resolution.candidates.first(where: { $0.take.id == confirmedID }) {
+                return (confirmed.take, confirmed.camera)
+            }
+            return nil
+        }
+        switch resolution {
+        case .none, .ambiguous:
+            return nil
+        case .unambiguous(let candidate):
+            return (candidate.take, candidate.camera)
+        }
     }
 
     /// Computes remaining bytes already reserved by OTHER active transfers (including temporary
@@ -849,6 +1230,10 @@ public final class MediaOffloadCoordinator {
         browsingCameraID = cameraID
         priorBrowse?.cancel()
 
+        let initialBrowseGeneration = sessionsProvider()
+            .first(where: { $0.cameraID == cameraID })?
+            .connectionGeneration
+
         let task = Task<[CameraMediaClip], Error> { @MainActor [weak self, transport] in
             defer {
                 if let self, self.browsingTaskOwnerID == opID {
@@ -911,6 +1296,12 @@ public final class MediaOffloadCoordinator {
                 }
             }
             clipsByCameraID[cameraID] = sorted
+            if let currentSession = sessionsProvider().first(where: { $0.cameraID == cameraID }),
+               currentSession.linkStatus.isConnected,
+               initialBrowseGeneration == nil || currentSession.connectionGeneration == initialBrowseGeneration
+            {
+                browseGenerationByCameraID[cameraID] = currentSession.connectionGeneration
+            }
             let nickname = sessionsProvider().first(where: { $0.cameraID == cameraID })?.camera.nickname ?? "Camera"
             logStore?.append("offload", "listed \(sorted.count) clip(s) from \(nickname)", severity: .info)
             return sorted
@@ -934,6 +1325,7 @@ public final class MediaOffloadCoordinator {
         let key = transferKey(for: clip, quality: resolvedQuality)
         lastError = nil
         lastNotice = nil
+        lastTransferPausedByBackgroundExpiration = false
 
         if let existingTask = activeDownloadTasks[key] {
             return await existingTask.value
@@ -946,6 +1338,23 @@ public final class MediaOffloadCoordinator {
             )
             logStore?.append("offload", "download blocked: \(block.message)")
             return nil
+        }
+
+        // Check staging index health BEFORE downloading bytes over Wi-Fi so a corrupt/unreadable
+        // index fails fast without wasting bandwidth or disk space.
+        if indexLoadFailed {
+            loadAndReconcilePersistedIndex()
+            if indexLoadFailed {
+                let err = MediaOffloadError.transferFailed(
+                    "Existing offload staging index could not be recovered; refusing to overwrite staged clips."
+                )
+                lastError = err.localizedDescription
+                transfers[key] = MediaOffloadTransferRecord(
+                    id: key, clip: clip, quality: resolvedQuality, status: .failed(err.localizedDescription)
+                )
+                logStore?.append("offload", "download blocked before transfer: \(err.localizedDescription)")
+                return nil
+            }
         }
 
         if resolvedQuality == .proxyLRF && !clip.hasProxy {
@@ -970,8 +1379,13 @@ public final class MediaOffloadCoordinator {
 
         // Capture tagging decision and matched take up front so preflight storage reservation and
         // post-download remuxing always agree even if the operator toggles settings mid-transfer.
+        let matchResolution = sidecarMatchResolution(for: clip)
         let plannedMetadataMatch: (take: ShowTakeSidecar, camera: TakeCameraRecord?)? =
             (embedTakeMetadata && clip.isVideo) ? matchingTake(for: clip) : nil
+        let ambiguousMatchSkippedTagging = embedTakeMetadata
+            && clip.isVideo
+            && plannedMetadataMatch == nil
+            && matchResolution.isAmbiguous
         let willRemux = (plannedMetadataMatch != nil)
 
         let effectiveAvail = effectiveAvailableBytes(excluding: key, refresh: true)
@@ -1038,11 +1452,15 @@ public final class MediaOffloadCoordinator {
 
         // Capture any previously completed snapshot BEFORE overwriting `transfers[key]` so:
         // - cancelling an in-flight replacement restores the previous completed file, and
-        // - completing a replacement deletes the superseded temp file cleanly.
+        // - completing a replacement deletes the superseded staged file ONLY after index commit.
         if case .completed(let existingURL, let existingTagged) = transfers[key]?.status {
+            let existingMeta = completedMetadataByKey[key]
+                ?? CompletedClipMetadata(metadataTagged: existingTagged)
             previousCompletedByKey[key] = CompletedTransferSnapshot(
                 localFileURL: existingURL,
-                metadataTagged: existingTagged
+                metadataTagged: existingTagged,
+                metadata: existingMeta,
+                persistedEntry: persistedEntriesByKey[key]
             )
         }
         let priorCompleted = previousCompletedByKey[key]
@@ -1062,10 +1480,25 @@ public final class MediaOffloadCoordinator {
             )
         )
 
+        let bgAssertion = BackgroundTaskAssertion.begin(
+            name: "StageCam.Offload.\(clip.fileName)",
+            driver: backgroundTaskDriver
+        ) { [weak self] in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.handleBackgroundExpiration(forKey: key, operationID: downloadOpID)
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    self?.handleBackgroundExpiration(forKey: key, operationID: downloadOpID)
+                }
+            }
+        }
+
         let task = Task<URL?, Never> { @MainActor [weak self] in
-            guard let self else { return nil }
             defer {
-                if self.activeDownloadOperationIDs[key] == downloadOpID {
+                bgAssertion.end()
+                if let self, self.activeDownloadOperationIDs[key] == downloadOpID {
                     self.activeDownloadTasks.removeValue(forKey: key)
                     self.activeDownloadOperationIDs.removeValue(forKey: key)
                     self.activeReservationsByKey.removeValue(forKey: key)
@@ -1074,6 +1507,7 @@ public final class MediaOffloadCoordinator {
                     self.refreshAvailableStorage()
                 }
             }
+            guard let self else { return nil }
 
             do {
                 let outcome = try await self.transport.downloadClip(
@@ -1193,143 +1627,315 @@ public final class MediaOffloadCoordinator {
                     )
                 }
 
-                // Re-check hard recording safety before optional remuxing or completing.
-                if let block = self.recordingBlockReason() {
-                    try? FileManager.default.removeItem(at: outcome.localFileURL)
-                    self.transfers[key] = MediaOffloadTransferRecord(
-                        id: key,
-                        clip: clip,
-                        quality: resolvedQuality,
-                        status: .paused(resumeBytes: 0, reason: block.message)
-                    )
-                    self.lastError = block.message
-                    return nil
+                // If startup index recovery previously failed, retry recovery BEFORE promoting any
+                // new file into `Ready/` so reconciliation never deletes the newly staged folder.
+                if self.indexLoadFailed {
+                    self.loadAndReconcilePersistedIndex()
+                    if self.indexLoadFailed {
+                        try? FileManager.default.removeItem(at: outcome.localFileURL)
+                        throw MediaOffloadError.transferFailed(
+                            "Existing offload staging index could not be recovered; refusing to overwrite staged clips."
+                        )
+                    }
                 }
 
-                var finalURL = outcome.localFileURL
-                var metadataTagged = false
+                // Record the actual resolved storage slot (e.g. after dual-mount SD -> Internal fallback)
+                // so persisted ready clips display and reconcile the true source mount after relaunch.
+                var persistedClip = clip
+                if !singleSD && !clip.storageKnown && outcome.resolvedStorageSlot != clip.storageSlot {
+                    persistedClip.storageSlot = outcome.resolvedStorageSlot
+                }
 
-                if let match = plannedMetadataMatch {
-                    // Re-verify sufficient free disk space exists for the temporary remux copy.
-                    let availBeforeRemux = self.effectiveAvailableBytes(excluding: key, refresh: true)
-                    let remuxCheck = DeviceStoragePreflight.evaluate(
-                        availableBytes: availBeforeRemux,
-                        requiredBytes: outcome.bytesWritten,
-                        quality: resolvedQuality,
-                        willRemuxMetadata: false
-                    )
-                    if remuxCheck.severity == .blocked {
-                        self.lastNotice = "Downloaded \(clip.fileName), but skipped lossless metadata tagging because iPad storage is too tight for a temporary copy."
+                // At this point the clip is completely downloaded and size-validated on disk.
+                // Immediately promote and durably index the validated untagged clip BEFORE any
+                // asynchronous local metadata remuxing so even a hard iOS termination during
+                // background expiration or remuxing leaves the clip recoverable on next launch.
+                let rawPromoted = try self.promoteCompletedClipToStaging(
+                    from: outcome.localFileURL,
+                    clip: persistedClip,
+                    quality: resolvedQuality,
+                    metadataTagged: false
+                )
+                let rawMetadata = CompletedClipMetadata(
+                    metadataTagged: false,
+                    takeTitle: nil,
+                    embeddedGPS: false
+                )
+                let rawEntry = PersistedReadyClipEntry(
+                    transferID: key,
+                    clip: persistedClip,
+                    quality: resolvedQuality,
+                    relativePath: rawPromoted.relativePath,
+                    metadataTagged: false,
+                    embeddedTakeTitle: nil,
+                    embeddedGPSLocation: false,
+                    completedAtUTC: Date(),
+                    fileSizeBytes: rawPromoted.fileSizeBytes
+                )
+
+                // Commit the durable index for the raw validated clip BEFORE removing any prior copy.
+                let priorEntry = priorCompleted?.persistedEntry ?? self.persistedEntriesByKey[key]
+                let priorURL = self.previousCompletedByKey[key]?.localFileURL ?? priorCompleted?.localFileURL
+                do {
+                    self.persistedEntriesByKey[key] = rawEntry
+                    try self.persistReadyIndex()
+                } catch {
+                    if let priorEntry {
+                        self.persistedEntriesByKey[key] = priorEntry
                     } else {
+                        self.persistedEntriesByKey.removeValue(forKey: key)
+                    }
+                    self.removeStagedFile(at: rawPromoted.url)
+                    let msg = "Could not persist offload staging index: \(error.localizedDescription)"
+                    self.lastError = msg
+                    if let prior = priorCompleted, FileManager.default.fileExists(atPath: prior.localFileURL.path) {
+                        self.completedMetadataByKey[key] = prior.metadata
                         self.transfers[key] = MediaOffloadTransferRecord(
                             id: key,
                             clip: clip,
                             quality: resolvedQuality,
-                            status: .taggingMetadata
+                            status: .completed(
+                                localFileURL: prior.localFileURL,
+                                metadataTagged: prior.metadataTagged
+                            )
                         )
-                        let taggedName = clip.exportFileName(for: resolvedQuality, taggedAsQuickTime: true)
-                        let taggedURL = finalURL
-                            .deletingLastPathComponent()
-                            .appendingPathComponent("tagged-\(UUID().uuidString)-\(taggedName)")
-                        do {
-                            try await self.metadataInjector(finalURL, taggedURL, match.take, match.camera)
-                            if FileManager.default.fileExists(atPath: taggedURL.path) {
-                                try? FileManager.default.removeItem(at: finalURL)
-                                finalURL = taggedURL
-                                metadataTagged = true
-                            }
-                        } catch is CancellationError {
-                            try? FileManager.default.removeItem(at: taggedURL)
-                            try? FileManager.default.removeItem(at: finalURL)
-                            if self.activeDownloadOperationIDs[key] == downloadOpID {
-                                self.applyCancellationState(
-                                    key: key, clip: clip, quality: resolvedQuality,
-                                    host: host, connectionGeneration: currentGen,
-                                    resumeData: nil, bytesWritten: 0,
-                                    resolvedStorageSlot: outcome.resolvedStorageSlot
-                                )
-                            }
-                            return nil
-                        } catch {
-                            // Never lose a downloaded clip if passthrough remuxing rejects a codec/container.
-                            try? FileManager.default.removeItem(at: taggedURL)
-                            if self.activeDownloadOperationIDs[key] == downloadOpID {
-                                self.lastNotice = "Downloaded \(clip.fileName), but lossless metadata tagging was skipped: \(error.localizedDescription)"
-                                self.logStore?.append("offload", "metadata injection skipped for \(clip.fileName): \(error.localizedDescription)")
+                        self.logStore?.append("offload", "index persist failed for \(clip.fileName); kept prior completed copy: \(error.localizedDescription)")
+                        return nil
+                    }
+                    throw MediaOffloadError.transferFailed(msg)
+                }
+
+                var activeURL = rawPromoted.url
+                var activeEntry = rawEntry
+                var activeMetadata = rawMetadata
+                var metadataTagged = false
+
+                if ambiguousMatchSkippedTagging {
+                    self.lastNotice = "Downloaded \(clip.fileName) without automatic metadata/GPS because multiple takes matched. Confirm the take before re-tagging."
+                    self.logStore?.append("offload", "skipped automatic metadata/GPS tagging for \(clip.fileName): ambiguous multi-take match")
+                } else if let match = plannedMetadataMatch {
+                    if self.recordingBlockReason() != nil {
+                        self.lastNotice = "Downloaded \(clip.fileName), but skipped lossless metadata tagging because recording started."
+                        self.logStore?.append("offload", "metadata injection skipped for \(clip.fileName): recording started")
+                    } else {
+                        // Re-verify sufficient free disk space exists for the temporary remux copy.
+                        let availBeforeRemux = self.effectiveAvailableBytes(excluding: key, refresh: true)
+                        let remuxCheck = DeviceStoragePreflight.evaluate(
+                            availableBytes: availBeforeRemux,
+                            requiredBytes: outcome.bytesWritten,
+                            quality: resolvedQuality,
+                            willRemuxMetadata: false
+                        )
+                        if remuxCheck.severity == .blocked {
+                            self.lastNotice = "Downloaded \(clip.fileName), but skipped lossless metadata tagging because iPad storage is too tight for a temporary copy."
+                        } else {
+                            self.transfers[key] = MediaOffloadTransferRecord(
+                                id: key,
+                                clip: clip,
+                                quality: resolvedQuality,
+                                status: .taggingMetadata
+                            )
+                            let taggedName = clip.exportFileName(for: resolvedQuality, taggedAsQuickTime: true)
+                            let taggedTempURL = FileManager.default.temporaryDirectory
+                                .appendingPathComponent("stagecam-tagged-\(UUID().uuidString)-\(taggedName)")
+                            self.localRemuxingKeys.insert(key)
+                            defer { self.localRemuxingKeys.remove(key) }
+                            do {
+                                try await self.metadataInjector(activeURL, taggedTempURL, match.take, match.camera)
+                                if FileManager.default.fileExists(atPath: taggedTempURL.path) {
+                                    // Respect explicit user cancellation before replacing the raw staged clip.
+                                    if self.cancelReasons[key] == .userCancel {
+                                        try? FileManager.default.removeItem(at: taggedTempURL)
+                                    } else {
+                                        do {
+                                            let taggedPromoted = try self.promoteCompletedClipToStaging(
+                                                from: taggedTempURL,
+                                                clip: persistedClip,
+                                                quality: resolvedQuality,
+                                                metadataTagged: true
+                                            )
+                                            let hasGPS = match.take.locationTaggingEnabled
+                                                && (match.take.startLocation != nil || !match.take.locationTrack.isEmpty)
+                                            let taggedMeta = CompletedClipMetadata(
+                                                metadataTagged: true,
+                                                takeTitle: match.take.displayTitle,
+                                                embeddedGPS: hasGPS
+                                            )
+                                            let taggedEntry = PersistedReadyClipEntry(
+                                                transferID: key,
+                                                clip: persistedClip,
+                                                quality: resolvedQuality,
+                                                relativePath: taggedPromoted.relativePath,
+                                                metadataTagged: true,
+                                                embeddedTakeTitle: match.take.displayTitle,
+                                                embeddedGPSLocation: hasGPS,
+                                                completedAtUTC: Date(),
+                                                fileSizeBytes: taggedPromoted.fileSizeBytes
+                                            )
+                                            // Commit the index with the tagged copy BEFORE deleting the raw copy.
+                                            do {
+                                                self.persistedEntriesByKey[key] = taggedEntry
+                                                try self.persistReadyIndex()
+                                                let oldRawURL = activeURL
+                                                activeURL = taggedPromoted.url
+                                                activeEntry = taggedEntry
+                                                activeMetadata = taggedMeta
+                                                metadataTagged = true
+                                                if oldRawURL != activeURL {
+                                                    self.removeStagedFile(at: oldRawURL)
+                                                }
+                                            } catch {
+                                                // Roll back to the already-committed raw staged clip.
+                                                self.persistedEntriesByKey[key] = activeEntry
+                                                self.removeStagedFile(at: taggedPromoted.url)
+                                                self.lastNotice = "Downloaded \(clip.fileName), but could not commit tagged metadata index: \(error.localizedDescription)"
+                                                self.logStore?.append("offload", "tagged index commit failed for \(clip.fileName); retained validated raw clip")
+                                            }
+                                        } catch {
+                                            // Empty/unreadable tagged output: discard it and preserve the validated raw clip!
+                                            try? FileManager.default.removeItem(at: taggedTempURL)
+                                            self.lastNotice = "Downloaded \(clip.fileName), but lossless metadata tagging produced an unreadable file and was skipped."
+                                            self.logStore?.append("offload", "tagged clip promotion failed for \(clip.fileName); retained validated raw clip: \(error.localizedDescription)")
+                                        }
+                                    }
+                                }
+                            } catch is CancellationError {
+                                try? FileManager.default.removeItem(at: taggedTempURL)
+                                guard self.activeDownloadOperationIDs[key] == downloadOpID else {
+                                    _ = self.rollbackCommittedEntry(
+                                        key: key,
+                                        activeURL: activeURL,
+                                        activeEntry: activeEntry,
+                                        priorEntry: priorEntry
+                                    )
+                                    return nil
+                                }
+                                if self.cancelReasons[key] == .userCancel {
+                                    let rolledBack = self.rollbackCommittedEntry(
+                                        key: key,
+                                        activeURL: activeURL,
+                                        activeEntry: activeEntry,
+                                        priorEntry: priorEntry
+                                    )
+                                    if rolledBack {
+                                        self.applyCancellationState(
+                                            key: key, clip: clip, quality: resolvedQuality,
+                                            host: host, connectionGeneration: currentGen,
+                                            resumeData: nil, bytesWritten: 0,
+                                            resolvedStorageSlot: outcome.resolvedStorageSlot
+                                        )
+                                    } else {
+                                        // On-disk index still references `activeURL`; keep memory and UI
+                                        // consistent with the durable copy rather than stranding it.
+                                        self.previousCompletedByKey[key] = CompletedTransferSnapshot(
+                                            localFileURL: activeURL,
+                                            metadataTagged: metadataTagged,
+                                            metadata: activeMetadata,
+                                            persistedEntry: activeEntry
+                                        )
+                                        self.ownedTempFiles.insert(activeURL)
+                                        self.completedMetadataByKey[key] = activeMetadata
+                                        self.transfers[key] = MediaOffloadTransferRecord(
+                                            id: key,
+                                            clip: clip,
+                                            quality: resolvedQuality,
+                                            status: .completed(localFileURL: activeURL, metadataTagged: metadataTagged)
+                                        )
+                                        self.lastError = "Could not roll back offload index after cancellation; kept downloaded clip on disk."
+                                    }
+                                    return nil
+                                }
+                                // Background expiration or recording start during local remux: keep
+                                // the already-staged, already-indexed validated untagged clip safely!
+                                let reasonLabel: String = (self.cancelReasons[key] == .backgroundExpired)
+                                    ? "iOS background time expired"
+                                    : "recording started"
+                                self.lastNotice = "Downloaded \(clip.fileName), but skipped lossless metadata tagging because \(reasonLabel)."
+                                self.logStore?.append("offload", "metadata injection cancelled for \(clip.fileName) (\(reasonLabel)); kept validated raw clip")
+                            } catch {
+                                // Never lose a downloaded clip if passthrough remuxing rejects a codec/container.
+                                try? FileManager.default.removeItem(at: taggedTempURL)
+                                if self.activeDownloadOperationIDs[key] == downloadOpID {
+                                    self.lastNotice = "Downloaded \(clip.fileName), but lossless metadata tagging was skipped: \(error.localizedDescription)"
+                                    self.logStore?.append("offload", "metadata injection skipped for \(clip.fileName): \(error.localizedDescription)")
+                                }
                             }
                         }
                     }
                 }
 
-                // Final ownership, cancellation, session, and recording check before publishing `.completed`.
+                // Final ownership and explicit user-cancel check before publishing `.completed`.
+                // Intentionally does NOT fail or delete if the camera disconnected during local tagging.
                 guard self.activeDownloadOperationIDs[key] == downloadOpID else {
-                    try? FileManager.default.removeItem(at: finalURL)
-                    return nil
-                }
-                if Task.isCancelled || self.cancelReasons[key] != nil {
-                    try? FileManager.default.removeItem(at: finalURL)
-                    self.applyCancellationState(
+                    _ = self.rollbackCommittedEntry(
                         key: key,
-                        clip: clip,
-                        quality: resolvedQuality,
-                        host: host,
-                        connectionGeneration: currentGen,
-                        resumeData: nil,
-                        bytesWritten: 0,
-                        resolvedStorageSlot: outcome.resolvedStorageSlot
+                        activeURL: activeURL,
+                        activeEntry: activeEntry,
+                        priorEntry: priorEntry
                     )
                     return nil
                 }
-                guard self.isSessionCurrent(
-                    cameraID: clip.cameraID,
-                    expectedHost: host,
-                    expectedGeneration: currentGen
-                ) else {
-                    try? FileManager.default.removeItem(at: finalURL)
-                    let err = MediaOffloadError.cameraDisconnected(nickname: clip.cameraNickname)
-                    self.lastError = err.localizedDescription
-                    self.transfers[key] = MediaOffloadTransferRecord(
-                        id: key,
-                        clip: clip,
-                        quality: resolvedQuality,
-                        status: .failed(err.localizedDescription)
+                if self.cancelReasons[key] == .userCancel {
+                    let rolledBack = self.rollbackCommittedEntry(
+                        key: key,
+                        activeURL: activeURL,
+                        activeEntry: activeEntry,
+                        priorEntry: priorEntry
                     )
-                    return nil
-                }
-                if let block = self.recordingBlockReason() {
-                    try? FileManager.default.removeItem(at: finalURL)
-                    self.transfers[key] = MediaOffloadTransferRecord(
-                        id: key,
-                        clip: clip,
-                        quality: resolvedQuality,
-                        status: .paused(resumeBytes: 0, reason: block.message)
-                    )
-                    self.lastError = block.message
+                    if rolledBack {
+                        self.applyCancellationState(
+                            key: key,
+                            clip: clip,
+                            quality: resolvedQuality,
+                            host: host,
+                            connectionGeneration: currentGen,
+                            resumeData: nil,
+                            bytesWritten: 0,
+                            resolvedStorageSlot: outcome.resolvedStorageSlot
+                        )
+                    } else {
+                        self.previousCompletedByKey[key] = CompletedTransferSnapshot(
+                            localFileURL: activeURL,
+                            metadataTagged: metadataTagged,
+                            metadata: activeMetadata,
+                            persistedEntry: activeEntry
+                        )
+                        self.ownedTempFiles.insert(activeURL)
+                        self.completedMetadataByKey[key] = activeMetadata
+                        self.transfers[key] = MediaOffloadTransferRecord(
+                            id: key,
+                            clip: clip,
+                            quality: resolvedQuality,
+                            status: .completed(localFileURL: activeURL, metadataTagged: metadataTagged)
+                        )
+                        self.lastError = "Could not roll back offload index after cancellation; kept downloaded clip on disk."
+                    }
                     return nil
                 }
 
-                // Replace any previously completed temp file captured prior to this transfer.
-                let supersededURL = self.previousCompletedByKey[key]?.localFileURL ?? priorCompleted?.localFileURL
-                if let supersededURL, supersededURL != finalURL {
-                    try? FileManager.default.removeItem(at: supersededURL)
-                    self.ownedTempFiles.remove(supersededURL)
+                // Index is already durably committed; now it is safe to delete any superseded prior copy.
+                if let priorURL, priorURL != activeURL {
+                    self.removeStagedFile(at: priorURL)
                 }
                 self.previousCompletedByKey[key] = CompletedTransferSnapshot(
-                    localFileURL: finalURL,
-                    metadataTagged: metadataTagged
+                    localFileURL: activeURL,
+                    metadataTagged: metadataTagged,
+                    metadata: activeMetadata,
+                    persistedEntry: activeEntry
                 )
-                self.ownedTempFiles.insert(finalURL)
+                self.ownedTempFiles.insert(activeURL)
+                self.completedMetadataByKey[key] = activeMetadata
                 self.transfers[key] = MediaOffloadTransferRecord(
                     id: key,
-                    clip: clip,
+                    clip: persistedClip,
                     quality: resolvedQuality,
-                    status: .completed(localFileURL: finalURL, metadataTagged: metadataTagged)
+                    status: .completed(localFileURL: activeURL, metadataTagged: metadataTagged)
                 )
                 self.logStore?.append(
                     "offload",
-                    "completed \(clip.fileName) quality=\(resolvedQuality.rawValue) bytes=\(outcome.bytesWritten) slot=\(outcome.resolvedStorageSlot) tagged=\(metadataTagged)"
+                    "completed \(clip.fileName) quality=\(resolvedQuality.rawValue) bytes=\(outcome.bytesWritten) slot=\(outcome.resolvedStorageSlot) tagged=\(metadataTagged) gps=\(activeMetadata.embeddedGPS)"
                 )
-                return finalURL
+                return activeURL
             } catch let cancelled as MediaTransferCancelledError {
                 guard self.activeDownloadOperationIDs[key] == downloadOpID else { return nil }
                 self.applyCancellationState(
@@ -1341,6 +1947,45 @@ public final class MediaOffloadCoordinator {
                     resumeData: cancelled.resumeData,
                     bytesWritten: max(cancelled.bytesWritten, self.activeWrittenBytesByKey[key] ?? 0),
                     resolvedStorageSlot: cancelled.resolvedStorageSlot ?? effectiveClip.storageSlot
+                )
+                return nil
+            } catch let interrupted as MediaTransferInterruptedError {
+                guard self.activeDownloadOperationIDs[key] == downloadOpID else { return nil }
+                let savedBytes = max(interrupted.bytesWritten, self.activeWrittenBytesByKey[key] ?? 0)
+                let resolvedSlot = interrupted.resolvedStorageSlot ?? effectiveClip.storageSlot
+                if self.cancelReasons[key] != nil {
+                    self.applyCancellationState(
+                        key: key,
+                        clip: clip,
+                        quality: resolvedQuality,
+                        host: host,
+                        connectionGeneration: currentGen,
+                        resumeData: interrupted.resumeData,
+                        bytesWritten: savedBytes,
+                        resolvedStorageSlot: resolvedSlot
+                    )
+                    return nil
+                }
+                self.resumeStateByKey[key] = SavedResumeState(
+                    data: interrupted.resumeData,
+                    host: host,
+                    connectionGeneration: currentGen,
+                    bytesWritten: savedBytes,
+                    resolvedStorageSlot: resolvedSlot
+                )
+                self.lastError = interrupted.localizedDescription
+                self.transfers[key] = MediaOffloadTransferRecord(
+                    id: key,
+                    clip: clip,
+                    quality: resolvedQuality,
+                    status: .paused(
+                        resumeBytes: savedBytes,
+                        reason: "Network interrupted — \(interrupted.underlyingDescription)"
+                    )
+                )
+                self.logStore?.append(
+                    "offload",
+                    "download interrupted \(clip.fileName) (resumeData=\(interrupted.resumeData.count)B bytes=\(savedBytes)): \(interrupted.underlyingDescription)"
                 )
                 return nil
             } catch is CancellationError {
@@ -1359,12 +2004,29 @@ public final class MediaOffloadCoordinator {
             } catch {
                 guard self.activeDownloadOperationIDs[key] == downloadOpID else { return nil }
                 self.lastError = error.localizedDescription
-                self.transfers[key] = MediaOffloadTransferRecord(
-                    id: key,
-                    clip: clip,
-                    quality: resolvedQuality,
-                    status: .failed(error.localizedDescription)
-                )
+                // If a replacement re-pull fails while a previous completed copy still exists on
+                // disk, keep the prior copy exportable while surfacing the error banner!
+                if let prev = self.previousCompletedByKey[key],
+                   FileManager.default.fileExists(atPath: prev.localFileURL.path)
+                {
+                    self.completedMetadataByKey[key] = prev.metadata
+                    self.transfers[key] = MediaOffloadTransferRecord(
+                        id: key,
+                        clip: clip,
+                        quality: resolvedQuality,
+                        status: .completed(
+                            localFileURL: prev.localFileURL,
+                            metadataTagged: prev.metadataTagged
+                        )
+                    )
+                } else {
+                    self.transfers[key] = MediaOffloadTransferRecord(
+                        id: key,
+                        clip: clip,
+                        quality: resolvedQuality,
+                        status: .failed(error.localizedDescription)
+                    )
+                }
                 self.logStore?.append("offload", "download failed \(clip.fileName): \(error.localizedDescription)")
                 return nil
             }
@@ -1395,15 +2057,41 @@ public final class MediaOffloadCoordinator {
             cancelReasons[key] = .userCancel
             task.cancel()
         } else {
-            if let existingURL = previousCompletedByKey.removeValue(forKey: key)?.localFileURL
-                ?? transfers[key]?.status.completedFileURL
+            let currentStatus = transfers[key]?.status
+            let isDeletingCompletedRow: Bool = {
+                if case .completed = currentStatus { return true }
+                return false
+            }()
+            // If discarding a paused/failed replacement while a previous completed copy still
+            // exists on disk, restore the prior completed copy instead of deleting it!
+            if !isDeletingCompletedRow,
+               let prev = previousCompletedByKey[key],
+               FileManager.default.fileExists(atPath: prev.localFileURL.path)
             {
-                try? FileManager.default.removeItem(at: existingURL)
-                ownedTempFiles.remove(existingURL)
+                completedMetadataByKey[key] = prev.metadata
+                transfers[key] = MediaOffloadTransferRecord(
+                    id: key,
+                    clip: clip,
+                    quality: resolvedQuality,
+                    status: .completed(
+                        localFileURL: prev.localFileURL,
+                        metadataTagged: prev.metadataTagged
+                    )
+                )
+            } else {
+                if let existingURL = previousCompletedByKey.removeValue(forKey: key)?.localFileURL
+                    ?? transfers[key]?.status.completedFileURL
+                {
+                    removeStagedFile(at: existingURL)
+                }
+                completedMetadataByKey.removeValue(forKey: key)
+                if persistedEntriesByKey.removeValue(forKey: key) != nil {
+                    try? persistReadyIndex()
+                }
+                transfers[key] = MediaOffloadTransferRecord(
+                    id: key, clip: clip, quality: resolvedQuality, status: .idle
+                )
             }
-            transfers[key] = MediaOffloadTransferRecord(
-                id: key, clip: clip, quality: resolvedQuality, status: .idle
-            )
             refreshAvailableStorage()
         }
     }
@@ -1419,15 +2107,19 @@ public final class MediaOffloadCoordinator {
         browsingTask?.cancel()
 
         for (key, task) in activeDownloadTasks {
-            cancelReasons[key] = .recordingStarted
-            task.cancel()
-            if var record = transfers[key] {
-                record.status = .paused(
-                    resumeBytes: 0,
-                    reason: "Paused automatically — recording started."
-                )
-                transfers[key] = record
+            if cancelReasons[key] != .userCancel {
+                cancelReasons[key] = .recordingStarted
+                // Preserve `.taggingMetadata` visually while local remux unwinds into the
+                // already-staged raw clip, rather than falsely showing `.paused`.
+                if !localRemuxingKeys.contains(key), var record = transfers[key] {
+                    record.status = .paused(
+                        resumeBytes: 0,
+                        reason: "Paused automatically — recording started."
+                    )
+                    transfers[key] = record
+                }
             }
+            task.cancel()
         }
 
         if hadWork {
@@ -1459,16 +2151,20 @@ public final class MediaOffloadCoordinator {
         }
     }
 
-    /// Cancels any in-flight browse or active downloads belonging to `cameraID` (for example when
-    /// disconnecting an ephemeral Direct Camera Wi-Fi session) without deleting already-completed
-    /// local copies waiting for Photos / Files / SSD export.
+    /// Cancels any in-flight browse or active network downloads belonging to `cameraID` (for
+    /// example when disconnecting an ephemeral Direct Camera Wi-Fi session) without deleting
+    /// already-completed local copies or aborting local metadata tagging of validated clips.
     public func cancelActiveTransfers(for cameraID: UUID) {
         if browsingCameraID == cameraID {
             browsingOperationID = nil
             browsingTask?.cancel()
         }
         for (key, task) in activeDownloadTasks {
-            guard transfers[key]?.clip.cameraID == cameraID else { continue }
+            guard let record = transfers[key], record.clip.cameraID == cameraID else { continue }
+            // Never abort purely local post-download metadata tagging on camera disconnect,
+            // even if recording start is concurrently unwinding the remux.
+            if localRemuxingKeys.contains(key) { continue }
+            if case .taggingMetadata = record.status { continue }
             cancelReasons[key] = .userCancel
             resumeStateByKey.removeValue(forKey: key)
             task.cancel()
@@ -1476,12 +2172,15 @@ public final class MediaOffloadCoordinator {
     }
 
     /// Cancels and awaits any in-flight browse cleanup (such as sending `0x02/0x0C` exit-playback)
-    /// and active downloads for `cameraID` BEFORE closing its datalink.
+    /// and active network downloads for `cameraID` BEFORE closing its datalink.
     public func cancelAndDrain(for cameraID: UUID) async {
         while true {
             let browseToDrain = (browsingCameraID == cameraID) ? browsingTask : nil
-            let downloadsToDrain = activeDownloadTasks.compactMap { key, task in
-                transfers[key]?.clip.cameraID == cameraID ? task : nil
+            let downloadsToDrain = activeDownloadTasks.compactMap { key, task -> Task<URL?, Never>? in
+                guard let record = transfers[key], record.clip.cameraID == cameraID else { return nil }
+                if localRemuxingKeys.contains(key) { return nil }
+                if case .taggingMetadata = record.status { return nil }
+                return task
             }
             cancelActiveTransfers(for: cameraID)
             if browseToDrain == nil && downloadsToDrain.isEmpty {
@@ -1500,6 +2199,7 @@ public final class MediaOffloadCoordinator {
     /// ephemeral camera session while preserving completed local downloads for Photos/Files/SSD export.
     public func cleanupDisconnectedSession(for cameraID: UUID) {
         clipsByCameraID.removeValue(forKey: cameraID)
+        browseGenerationByCameraID.removeValue(forKey: cameraID)
         for (key, record) in transfers where record.clip.cameraID == cameraID {
             guard record.status.completedFileURL == nil, !record.status.isInFlight else { continue }
             transfers.removeValue(forKey: key)
@@ -1520,21 +2220,483 @@ public final class MediaOffloadCoordinator {
             }
     }
 
-    /// Deletes all completed temporary staging files owned by StageCam and frees local iPad storage.
+    /// Deletes all completed staged files owned by StageCam and frees local iPad storage.
     public func clearDownloadedCache() {
-        for url in ownedTempFiles {
-            try? FileManager.default.removeItem(at: url)
+        for url in Array(ownedTempFiles) {
+            removeStagedFile(at: url)
         }
         ownedTempFiles.removeAll()
         previousCompletedByKey.removeAll()
+        completedMetadataByKey.removeAll()
+        persistedEntriesByKey.removeAll()
         resumeStateByKey.removeAll()
         activeWrittenBytesByKey.removeAll()
+        try? persistReadyIndex()
         for (key, record) in transfers where !record.status.isInFlight {
             transfers[key] = MediaOffloadTransferRecord(
                 id: key, clip: record.clip, quality: record.quality, status: .idle
             )
         }
         refreshAvailableStorage()
+    }
+
+    /// Cancels and awaits ALL active offload work (including in-flight browse cleanup, downloads,
+    /// and local metadata remuxing) BEFORE erasing local disk data so no in-flight cancellation
+    /// handler can recreate `ready-index.json` after `StageCamDataEraser` wipes `OffloadStaging/`.
+    public func cancelAndDrainAllForDataErasure() async {
+        while true {
+            let browseToDrain = browsingTask
+            let downloadsToDrain = Array(activeDownloadTasks.values)
+            browsingOperationID = nil
+            browsingTask?.cancel()
+            for (key, task) in activeDownloadTasks {
+                cancelReasons[key] = .userCancel
+                task.cancel()
+            }
+            if browseToDrain == nil && downloadsToDrain.isEmpty {
+                break
+            }
+            if let browseToDrain {
+                _ = try? await browseToDrain.value
+            }
+            for downloadTask in downloadsToDrain {
+                _ = await downloadTask.value
+            }
+        }
+    }
+
+    /// Resets all in-memory offload state after an explicit full local data erasure
+    /// (`StageCamDataEraser.eraseAllLocalData`) without recreating `OffloadStaging/ready-index.json`.
+    public func resetAfterDataErasure() {
+        browsingOperationID = nil
+        browsingTask?.cancel()
+        for (key, task) in activeDownloadTasks {
+            cancelReasons[key] = .userCancel
+            task.cancel()
+        }
+        clipsByCameraID.removeAll()
+        browseGenerationByCameraID.removeAll()
+        transfers.removeAll()
+        completedMetadataByKey.removeAll()
+        confirmedTakeIDByClipID.removeAll()
+        previousCompletedByKey.removeAll()
+        persistedEntriesByKey.removeAll()
+        unresolvedPersistedEntries.removeAll()
+        ownedTempFiles.removeAll()
+        resumeStateByKey.removeAll()
+        activeWrittenBytesByKey.removeAll()
+        indexLoadFailed = false
+        lastTransferPausedByBackgroundExpiration = false
+        lastNotice = nil
+        lastError = nil
+        refreshAvailableStorage()
+    }
+
+    // MARK: - Durable Offload Staging & Index Persistence
+
+    private var indexFileURL: URL {
+        stagingDirectory.appendingPathComponent("ready-index.json")
+    }
+
+    private var readyClipsDirectoryURL: URL {
+        stagingDirectory.appendingPathComponent("Ready", isDirectory: true)
+    }
+
+    private func handleBackgroundExpiration(forKey key: String, operationID: UUID) {
+        guard activeDownloadOperationIDs[key] == operationID else { return }
+        guard let task = activeDownloadTasks[key] else { return }
+        lastTransferPausedByBackgroundExpiration = true
+        // Preserve any pre-existing explicit user cancel, recording start, or storage failure disposition.
+        if cancelReasons[key] == nil {
+            cancelReasons[key] = .backgroundExpired
+        }
+        task.cancel()
+        logStore?.append("offload", "background task expired for transfer \(key); pausing/checkpointing safely")
+    }
+
+    private func promoteCompletedClipToStaging(
+        from sourceURL: URL,
+        clip: CameraMediaClip,
+        quality: OffloadQuality,
+        metadataTagged: Bool
+    ) throws -> (url: URL, relativePath: String, fileSizeBytes: UInt64) {
+        let fm = FileManager.default
+        let sourceParent = sourceURL.deletingLastPathComponent()
+        func cleanupSourceOnFailure() {
+            if fm.fileExists(atPath: sourceURL.path) {
+                try? fm.removeItem(at: sourceURL)
+            }
+            if sourceParent.path.contains("StageCamOffload"),
+               let remaining = try? fm.contentsOfDirectory(atPath: sourceParent.path),
+               remaining.isEmpty
+            {
+                try? fm.removeItem(at: sourceParent)
+            }
+        }
+
+        var createdDestFolder: URL?
+        do {
+            try StorageProtection.ensureDirectory(at: stagingDirectory, excludeFromBackup: true, protect: true)
+            try StorageProtection.ensureDirectory(at: readyClipsDirectoryURL, excludeFromBackup: true, protect: true)
+
+            let folderName = UUID().uuidString
+            let destFolder = readyClipsDirectoryURL.appendingPathComponent(folderName, isDirectory: true)
+            try StorageProtection.ensureDirectory(at: destFolder, excludeFromBackup: true, protect: true)
+            createdDestFolder = destFolder
+
+            let exportName = clip.exportFileName(for: quality, taggedAsQuickTime: metadataTagged)
+            let destURL = destFolder.appendingPathComponent(exportName)
+            if fm.fileExists(atPath: destURL.path) {
+                try fm.removeItem(at: destURL)
+            }
+            do {
+                try fm.moveItem(at: sourceURL, to: destURL)
+            } catch {
+                // Cross-volume fallback: copy then remove source.
+                try fm.copyItem(at: sourceURL, to: destURL)
+                try? fm.removeItem(at: sourceURL)
+            }
+
+            try? StorageProtection.applyFileProtection(at: destURL)
+            try? StorageProtection.setExcludedFromBackup(true, at: destURL)
+
+            // Clean up empty per-transfer temp directory if source came from tmp/StageCamOffload.
+            if sourceParent.path.contains("StageCamOffload"),
+               let remaining = try? fm.contentsOfDirectory(atPath: sourceParent.path),
+               remaining.isEmpty
+            {
+                try? fm.removeItem(at: sourceParent)
+            }
+
+            let attrs = try fm.attributesOfItem(atPath: destURL.path)
+            guard (attrs[.type] as? FileAttributeType) == .typeRegular,
+                  let size = (attrs[.size] as? NSNumber)?.uint64Value,
+                  size > 0
+            else {
+                throw MediaOffloadError.transferFailed("Staged clip is empty (0 bytes) or unreadable.")
+            }
+            return (
+                url: destURL,
+                relativePath: "Ready/\(folderName)/\(exportName)",
+                fileSizeBytes: size
+            )
+        } catch {
+            if let createdDestFolder {
+                try? fm.removeItem(at: createdDestFolder)
+            }
+            cleanupSourceOnFailure()
+            throw error
+        }
+    }
+
+    private func removeStagedFile(at url: URL) {
+        let fm = FileManager.default
+        try? fm.removeItem(at: url)
+        ownedTempFiles.remove(url)
+        let parent = url.deletingLastPathComponent().standardizedFileURL
+        let readyRoot = readyClipsDirectoryURL.standardizedFileURL
+        if parent.deletingLastPathComponent() == readyRoot,
+           let remaining = try? fm.contentsOfDirectory(atPath: parent.path),
+           remaining.isEmpty
+        {
+            try? fm.removeItem(at: parent)
+        }
+    }
+
+    private func resolvedStagedURL(for relativePath: String) -> URL? {
+        let trimmed = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("/") else { return nil }
+        // Require the exact `Ready/<UUID>/<filename>` layout so damaged index entries pointing at
+        // `Ready` or another directory can never trigger recursive folder deletion.
+        let components = trimmed.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard components.count == 3,
+              components[0] == "Ready",
+              UUID(uuidString: components[1]) != nil,
+              !components[2].isEmpty,
+              components[2] != ".",
+              components[2] != ".."
+        else { return nil }
+        let root = stagingDirectory.standardizedFileURL.resolvingSymlinksInPath()
+        let candidate = root
+            .appendingPathComponent(components[0], isDirectory: true)
+            .appendingPathComponent(components[1], isDirectory: true)
+            .appendingPathComponent(components[2], isDirectory: false)
+            .standardizedFileURL
+            .resolvingSymlinksInPath()
+        let readyPrefix = root.appendingPathComponent("Ready", isDirectory: true).path
+        let normalizedPrefix = readyPrefix.hasSuffix("/") ? readyPrefix : readyPrefix + "/"
+        guard candidate.path.hasPrefix(normalizedPrefix) else { return nil }
+        return candidate
+    }
+
+    private func rollbackCommittedEntry(
+        key: String,
+        activeURL: URL,
+        activeEntry: PersistedReadyClipEntry,
+        priorEntry: PersistedReadyClipEntry?
+    ) -> Bool {
+        if let priorEntry {
+            persistedEntriesByKey[key] = priorEntry
+        } else {
+            persistedEntriesByKey.removeValue(forKey: key)
+        }
+        do {
+            try persistReadyIndex()
+            removeStagedFile(at: activeURL)
+            return true
+        } catch {
+            // Keep `activeEntry` and `activeURL` intact when the index cannot be rewritten so the
+            // on-disk index never points to a deleted file.
+            persistedEntriesByKey[key] = activeEntry
+            logStore?.append(
+                "offload",
+                "rollback index write failed for \(key); kept staged file on disk: \(error.localizedDescription)",
+                severity: .warning
+            )
+            return false
+        }
+    }
+
+    private func loadAndReconcilePersistedIndex() {
+        let fm = FileManager.default
+        let data: Data
+        do {
+            data = try Data(contentsOf: indexFileURL)
+        } catch {
+            if Self.isConfirmedNotFoundError(error) {
+                indexLoadFailed = false
+            } else {
+                // Existing index could not be read: block automatic overwrites so previously
+                // staged clips are never silently orphaned or wiped on a subsequent launch.
+                indexLoadFailed = true
+                logStore?.append(
+                    "offload",
+                    "could not read offload staging index (\(error.localizedDescription)); preserving existing staging directory",
+                    severity: .warning
+                )
+            }
+            return
+        }
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let index: PersistedOffloadStagingIndex
+        do {
+            index = try decoder.decode(PersistedOffloadStagingIndex.self, from: data)
+        } catch {
+            indexLoadFailed = true
+            logStore?.append(
+                "offload",
+                "could not decode offload staging index (\(error.localizedDescription)); preserving existing staging directory",
+                severity: .warning
+            )
+            return
+        }
+        guard index.schemaVersion >= 1,
+              index.schemaVersion <= PersistedOffloadStagingIndex.currentSchemaVersion
+        else {
+            indexLoadFailed = true
+            logStore?.append(
+                "offload",
+                "unsupported offload staging index schemaVersion=\(index.schemaVersion); preserving existing staging directory",
+                severity: .warning
+            )
+            return
+        }
+        indexLoadFailed = false
+
+        var needsRewrite = false
+        var sawUnreadableOrDamagedEntry = false
+        var preservedUnresolved: [PersistedReadyClipEntry] = []
+        var truncatedNames: [String] = []
+        var referencedReadyItems: Set<String> = []
+        for entry in index.entries {
+            guard let url = resolvedStagedURL(for: entry.relativePath) else {
+                // Preserve damaged/uninterpretable entry across restarts so subsequent launches
+                // never mistake the index as clean and run destructive orphan cleanup.
+                sawUnreadableOrDamagedEntry = true
+                preservedUnresolved.append(entry)
+                continue
+            }
+
+            // Always protect any folder referenced by the index BEFORE attempting metadata reads
+            // so a transient read/access error can never cause orphan cleanup to delete a valid file.
+            let parentCanonical = url.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath().path
+            let fileCanonical = url.standardizedFileURL.resolvingSymlinksInPath().path
+
+            let attrs: [FileAttributeKey: Any]
+            do {
+                attrs = try fm.attributesOfItem(atPath: url.path)
+            } catch {
+                if Self.isConfirmedNotFoundError(error) {
+                    // If the parent `Ready/<UUID>` folder still exists and is non-empty, the index
+                    // entry may have a damaged filename while a valid recording still lives inside
+                    // that folder — preserve it unresolved instead of letting orphan cleanup delete it!
+                    let parentDir = url.deletingLastPathComponent()
+                    if let siblings = try? fm.contentsOfDirectory(atPath: parentDir.path), !siblings.isEmpty {
+                        sawUnreadableOrDamagedEntry = true
+                        preservedUnresolved.append(entry)
+                        referencedReadyItems.insert(parentCanonical)
+                    } else {
+                        // Confirmed missing on disk with no surviving files in its folder: prune from index.
+                        needsRewrite = true
+                    }
+                } else {
+                    // Transient access/permission/I/O error: preserve both the index entry and its
+                    // folder on disk instead of deleting or pruning them!
+                    sawUnreadableOrDamagedEntry = true
+                    referencedReadyItems.insert(parentCanonical)
+                    referencedReadyItems.insert(fileCanonical)
+                    persistedEntriesByKey[entry.transferID] = entry
+                    logStore?.append(
+                        "offload",
+                        "could not verify staged clip \(entry.clip.fileName) on launch (\(error.localizedDescription)); preserved on disk",
+                        severity: .warning
+                    )
+                }
+                continue
+            }
+
+            guard let fileType = attrs[.type] as? FileAttributeType else {
+                sawUnreadableOrDamagedEntry = true
+                referencedReadyItems.insert(parentCanonical)
+                referencedReadyItems.insert(fileCanonical)
+                persistedEntriesByKey[entry.transferID] = entry
+                continue
+            }
+            guard fileType == .typeRegular else {
+                // Non-regular item (e.g. unexpected directory): preserve entry unresolved and never recursively delete it.
+                sawUnreadableOrDamagedEntry = true
+                preservedUnresolved.append(entry)
+                referencedReadyItems.insert(parentCanonical)
+                continue
+            }
+            guard let fileSize = (attrs[.size] as? NSNumber)?.uint64Value else {
+                sawUnreadableOrDamagedEntry = true
+                referencedReadyItems.insert(parentCanonical)
+                referencedReadyItems.insert(fileCanonical)
+                persistedEntriesByKey[entry.transferID] = entry
+                continue
+            }
+
+            // Reject truncated or size-mismatched staged clips rather than silently accepting
+            // an incomplete file for export.
+            if entry.fileSizeBytes == 0 || fileSize == 0 || fileSize != entry.fileSizeBytes {
+                removeStagedFile(at: url)
+                truncatedNames.append(entry.clip.fileName)
+                needsRewrite = true
+                logStore?.append(
+                    "offload",
+                    "pruned incomplete staged clip \(entry.clip.fileName) (expected \(entry.fileSizeBytes) B, found \(fileSize) B); download again",
+                    severity: .warning
+                )
+                continue
+            }
+
+            try? StorageProtection.applyFileProtection(at: url)
+            try? StorageProtection.setExcludedFromBackup(true, at: url)
+
+            let meta = entry.completedMetadata
+            persistedEntriesByKey[entry.transferID] = entry
+            ownedTempFiles.insert(url)
+            referencedReadyItems.insert(parentCanonical)
+            referencedReadyItems.insert(fileCanonical)
+            completedMetadataByKey[entry.transferID] = meta
+            previousCompletedByKey[entry.transferID] = CompletedTransferSnapshot(
+                localFileURL: url,
+                metadataTagged: entry.metadataTagged,
+                metadata: meta,
+                persistedEntry: entry
+            )
+            transfers[entry.transferID] = MediaOffloadTransferRecord(
+                id: entry.transferID,
+                clip: entry.clip,
+                quality: entry.quality,
+                status: .completed(localFileURL: url, metadataTagged: entry.metadataTagged)
+            )
+        }
+
+        // Also protect any files already tracked in `persistedEntriesByKey` (e.g. pending in-flight
+        // entries) before removing unreferenced folders under `Ready/`.
+        for existing in persistedEntriesByKey.values {
+            if let existingURL = resolvedStagedURL(for: existing.relativePath) {
+                referencedReadyItems.insert(existingURL.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath().path)
+                referencedReadyItems.insert(existingURL.standardizedFileURL.resolvingSymlinksInPath().path)
+            }
+        }
+
+        // Remove any abandoned folders/files under `Ready/` that are no longer referenced by the
+        // decoded index — ONLY when every entry in the index was cleanly interpreted so a damaged
+        // entry can never cause orphan cleanup to delete a valid recording.
+        if !sawUnreadableOrDamagedEntry,
+           fm.fileExists(atPath: readyClipsDirectoryURL.path),
+           let children = try? fm.contentsOfDirectory(
+               at: readyClipsDirectoryURL,
+               includingPropertiesForKeys: nil,
+               options: []
+           )
+        {
+            for child in children {
+                let canonical = child.standardizedFileURL.resolvingSymlinksInPath().path
+                if !referencedReadyItems.contains(canonical) {
+                    try? fm.removeItem(at: child)
+                }
+            }
+        }
+
+        unresolvedPersistedEntries = preservedUnresolved
+
+        if !truncatedNames.isEmpty {
+            let list = truncatedNames.joined(separator: ", ")
+            lastNotice = "Removed incomplete staged clip\(truncatedNames.count == 1 ? "" : "s") (\(list)). Download again to export."
+        }
+
+        if needsRewrite && !sawUnreadableOrDamagedEntry {
+            try? persistReadyIndex()
+        }
+    }
+
+    private static func isConfirmedNotFoundError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain,
+           nsError.code == NSFileReadNoSuchFileError || nsError.code == NSFileNoSuchFileError
+        {
+            return true
+        }
+        if nsError.domain == NSPOSIXErrorDomain,
+           nsError.code == Int(ENOENT) || nsError.code == Int(ENOTDIR)
+        {
+            return true
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError {
+            return isConfirmedNotFoundError(underlying)
+        }
+        return false
+    }
+
+    private func persistReadyIndex() throws {
+        if indexLoadFailed {
+            // Re-attempt recovery before refusing to overwrite an unreadable/corrupt index file.
+            loadAndReconcilePersistedIndex()
+            if indexLoadFailed {
+                throw MediaOffloadError.transferFailed(
+                    "Existing offload staging index could not be recovered; refusing to overwrite staged clips."
+                )
+            }
+        }
+        let sortedEntries = (Array(persistedEntriesByKey.values) + unresolvedPersistedEntries).sorted { lhs, rhs in
+            if lhs.completedAtUTC != rhs.completedAtUTC {
+                return lhs.completedAtUTC > rhs.completedAtUTC
+            }
+            return lhs.transferID < rhs.transferID
+        }
+        let index = PersistedOffloadStagingIndex(entries: sortedEntries)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(index)
+        try StorageProtection.ensureDirectory(at: stagingDirectory, excludeFromBackup: true, protect: true)
+        try StorageProtection.writeProtectedAtomically(data, to: indexFileURL, excludeFromBackup: true)
     }
 
     private func isSessionCurrent(
@@ -1567,6 +2729,7 @@ public final class MediaOffloadCoordinator {
             if let prev = previousCompletedByKey[key],
                FileManager.default.fileExists(atPath: prev.localFileURL.path)
             {
+                completedMetadataByKey[key] = prev.metadata
                 transfers[key] = MediaOffloadTransferRecord(
                     id: key,
                     clip: clip,
@@ -1578,6 +2741,7 @@ public final class MediaOffloadCoordinator {
                 )
             } else {
                 previousCompletedByKey.removeValue(forKey: key)
+                completedMetadataByKey.removeValue(forKey: key)
                 transfers[key] = MediaOffloadTransferRecord(
                     id: key, clip: clip, quality: quality, status: .idle
                 )
@@ -1623,6 +2787,36 @@ public final class MediaOffloadCoordinator {
                 status: .failed(err.localizedDescription)
             )
             logStore?.append("offload", "aborted \(clip.fileName) mid-transfer due to insufficient headroom")
+        case .backgroundExpired:
+            if let resumeData, !resumeData.isEmpty {
+                resumeStateByKey[key] = SavedResumeState(
+                    data: resumeData,
+                    host: host,
+                    connectionGeneration: connectionGeneration,
+                    bytesWritten: bytesWritten,
+                    resolvedStorageSlot: resolvedStorageSlot
+                )
+                transfers[key] = MediaOffloadTransferRecord(
+                    id: key,
+                    clip: clip,
+                    quality: quality,
+                    status: .paused(
+                        resumeBytes: bytesWritten,
+                        reason: "Paused — iOS background time expired. Resume when back in foreground."
+                    )
+                )
+            } else {
+                resumeStateByKey.removeValue(forKey: key)
+                transfers[key] = MediaOffloadTransferRecord(
+                    id: key,
+                    clip: clip,
+                    quality: quality,
+                    status: .paused(
+                        resumeBytes: 0,
+                        reason: "Paused — iOS background time expired (will restart from beginning)."
+                    )
+                )
+            }
         case .recordingStarted:
             if let resumeData, !resumeData.isEmpty {
                 resumeStateByKey[key] = SavedResumeState(
@@ -2121,6 +3315,33 @@ public final class DJIMediaOffloadTransport: MediaOffloadTransport, @unchecked S
         urlSession.invalidateAndCancel()
     }
 
+    /// Maps a `URLSessionTask` completion error into the appropriate offload error while preserving
+    /// `NSURLSessionDownloadTaskResumeData` across BOTH explicit cancellations AND recoverable
+    /// network drops (e.g. `.networkConnectionLost`, `.timedOut`, `.notConnectedToInternet`).
+    internal static func mapDownloadCompletionError(
+        _ error: Error,
+        bytesWritten: UInt64,
+        storageSlot: Int
+    ) -> Error {
+        let resumeData = StreamingDownloadRouter.extractResumeData(from: error)
+        if let urlError = error as? URLError, urlError.code == .cancelled {
+            return MediaTransferCancelledError(
+                resumeData: resumeData,
+                bytesWritten: bytesWritten,
+                resolvedStorageSlot: storageSlot
+            )
+        }
+        if let resumeData {
+            return MediaTransferInterruptedError(
+                underlyingDescription: error.localizedDescription,
+                resumeData: resumeData,
+                bytesWritten: bytesWritten,
+                resolvedStorageSlot: storageSlot
+            )
+        }
+        return MediaOffloadError.transferFailed(error.localizedDescription)
+    }
+
     /// Extracts the resolved storage slot (`0` or `1`) from `URLSessionDownloadTask` resumeData
     /// so a download resumed after cross-mount fallback preserves its actual mount.
     internal static func storageSlot(fromResumeData resumeData: Data) -> Int? {
@@ -2261,6 +3482,8 @@ public final class DJIMediaOffloadTransport: MediaOffloadTransport, @unchecked S
                     )
                 } catch let cancelled as MediaTransferCancelledError {
                     throw cancelled
+                } catch let interrupted as MediaTransferInterruptedError {
+                    throw interrupted
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
@@ -2284,6 +3507,8 @@ public final class DJIMediaOffloadTransport: MediaOffloadTransport, @unchecked S
                 )
             } catch let cancelled as MediaTransferCancelledError {
                 throw cancelled
+            } catch let interrupted as MediaTransferInterruptedError {
+                throw interrupted
             } catch is CancellationError {
                 throw CancellationError()
             } catch let offloadErr as MediaOffloadError {
@@ -2334,7 +3559,7 @@ public final class DJIMediaOffloadTransport: MediaOffloadTransport, @unchecked S
 
         let stagingDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("StageCamOffload/\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        try StorageProtection.ensureDirectory(at: stagingDir, excludeFromBackup: true, protect: true)
         let destinationURL = stagingDir.appendingPathComponent(fileName)
 
         return try await withTaskCancellationHandler {
@@ -2875,6 +4100,16 @@ private final class StreamingDownloadRouter: NSObject, URLSessionDownloadDelegat
         }
     }
 
+    /// Extracts `NSURLSessionDownloadTaskResumeData` from any `URLSession` error (both cancellation
+    /// and recoverable network drops such as connection resets or timeouts).
+    static func extractResumeData(from error: Error) -> Data? {
+        let nsError = error as NSError
+        if let data = nsError.userInfo[NSURLSessionDownloadTaskResumeData] as? Data, !data.isEmpty {
+            return data
+        }
+        return nil
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard let error else { return }
         let taskID = task.taskIdentifier
@@ -2890,17 +4125,11 @@ private final class StreamingDownloadRouter: NSObject, URLSessionDownloadDelegat
         guard let entry = resolved, let continuation = entry.continuation else { return }
         try? FileManager.default.removeItem(at: entry.destinationURL.deletingLastPathComponent())
 
-        if let urlError = error as? URLError, urlError.code == .cancelled {
-            let resumeData = urlError.userInfo[NSURLSessionDownloadTaskResumeData] as? Data
-            continuation.resume(
-                throwing: MediaTransferCancelledError(
-                    resumeData: resumeData,
-                    bytesWritten: entry.bytesWritten,
-                    resolvedStorageSlot: entry.storageSlot
-                )
-            )
-            return
-        }
-        continuation.resume(throwing: MediaOffloadError.transferFailed(error.localizedDescription))
+        let mapped = DJIMediaOffloadTransport.mapDownloadCompletionError(
+            error,
+            bytesWritten: entry.bytesWritten,
+            storageSlot: entry.storageSlot
+        )
+        continuation.resume(throwing: mapped)
     }
 }

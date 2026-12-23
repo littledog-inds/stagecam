@@ -7,13 +7,14 @@ import UIKit
 
 /// Dark-auditorium wireless clip and proxy offload sheet.
 /// Enforces hard recording-safety guardrails, displays local iPad free-space warnings,
-/// streams `.LRF` proxies or full `.MP4` clips directly to disk, and exports to Apple Photos
-/// (iCloud Photos), Files / iCloud Drive, or an external USB-C SSD.
+/// streams `.LRF` proxies or full `.MP4` clips directly to disk, and exports to the local Apple
+/// Photos library, Files / iCloud Drive, or an external USB-C SSD.
 struct MediaOffloadView: View {
     let store: StageControllerStore
     var initialCameraID: UUID? = nil
     @Environment(\.dismiss) private var dismiss
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var selectedCameraID: UUID?
     @State private var showingDirectSoftAPSheet = false
@@ -23,6 +24,7 @@ struct MediaOffloadView: View {
     @State private var isSavingToPhotos = false
     @State private var confirmClearCache = false
     @State private var isBatchPullingProxies = false
+    @State private var batchPullStoppedByBackground = false
 
     private var offload: MediaOffloadCoordinator { store.mediaOffload }
     private var availableSessions: [DJIStationSession] { store.mediaOffloadSessions }
@@ -41,10 +43,21 @@ struct MediaOffloadView: View {
     private var currentClips: [CameraMediaClip] {
         guard let id = selectedSession?.cameraID else { return [] }
         let listed = offload.clipsByCameraID[id] ?? []
-        let listedIDs = Set(listed.map(\.id))
-        let completedOffline = offload.transfers.values
-            .filter { $0.clip.cameraID == id && $0.status.completedFileURL != nil && !listedIDs.contains($0.clip.id) }
-            .map(\.clip)
+        var seenIDs = Set(listed.map(\.id))
+        var completedOffline: [CameraMediaClip] = []
+        let sortedRecords = offload.transfers.values.sorted { lhs, rhs in
+            if lhs.clip.createdAt != rhs.clip.createdAt {
+                return (lhs.clip.createdAt ?? .distantPast) > (rhs.clip.createdAt ?? .distantPast)
+            }
+            return lhs.id < rhs.id
+        }
+        for record in sortedRecords {
+            guard record.clip.cameraID == id,
+                  record.status.completedFileURL != nil,
+                  seenIDs.insert(record.clip.id).inserted
+            else { continue }
+            completedOffline.append(record.clip)
+        }
         return listed + completedOffline
     }
 
@@ -168,6 +181,14 @@ struct MediaOffloadView: View {
                     selectedCameraID = initialCameraID ?? selectedSession?.cameraID
                 }
                 offload.refreshAvailableStorage()
+            }
+            .onChange(of: scenePhase) { _, nextPhase in
+                if nextPhase != .active {
+                    batchPullStoppedByBackground = true
+                }
+            }
+            .onDisappear {
+                batchPullStoppedByBackground = true
             }
             .onChange(of: availableSessions.map(\.cameraID)) { _, ids in
                 if let directID = store.activeDirectDJISession?.cameraID, ids.contains(directID) {
@@ -434,7 +455,11 @@ struct MediaOffloadView: View {
                             orphanedCompletedSection
                         }
                         ForEach(currentClips) { clip in
-                            clipRow(clip, cameraOnline: selectedSession?.linkStatus.isConnected == true)
+                            clipRow(
+                                clip,
+                                cameraOnline: selectedSession?.linkStatus.isConnected == true,
+                                inCurrentManifest: offload.isClipInCurrentManifest(clip, session: selectedSession)
+                            )
                         }
                     }
                     .padding(.bottom, 12)
@@ -489,7 +514,8 @@ struct MediaOffloadView: View {
                     localURL: localURL,
                     isVideo: record.clip.isVideo,
                     fileName: record.clip.fileName,
-                    tagged: tagged
+                    tagged: tagged,
+                    completedMetadata: offload.completedMetadata(for: record)
                 )
             }
             .padding(12)
@@ -501,14 +527,17 @@ struct MediaOffloadView: View {
         }
     }
 
-    private func clipRow(_ clip: CameraMediaClip, cameraOnline: Bool) -> some View {
+    private func clipRow(_ clip: CameraMediaClip, cameraOnline: Bool, inCurrentManifest: Bool) -> some View {
         let quality = offload.selectedQuality
         let record = offload.transferRecord(for: clip, quality: quality)
         let status = record?.status ?? .idle
+        let matchResolution = offload.sidecarMatchResolution(for: clip)
         let matched = offload.matchingTake(for: clip)
         // Use side-effect-free cached storage snapshot during SwiftUI body evaluation.
         let preflight = offload.cachedPreflightStorage(for: clip, quality: quality)
         let proxyMissing = (quality == .proxyLRF && !clip.hasProxy)
+        let canPullFromCamera = cameraOnline && inCurrentManifest && blockReason == nil && !proxyMissing && preflight.severity != .blocked
+        let canRePullTagged = canPullFromCamera && offload.embedTakeMetadata && clip.isVideo
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 8) {
@@ -549,14 +578,16 @@ struct MediaOffloadView: View {
                         }
                     }
 
-                    if let matched {
-                        Label(
-                            "Matches take: \(matched.take.displayTitle)\(matched.take.locationTaggingEnabled ? " (GPS opt-in)" : "")",
-                            systemImage: "tag.fill"
-                        )
-                        .font(.caption2)
-                        .foregroundStyle(.blue)
-                    }
+                    sidecarMatchBadge(
+                        clip: clip,
+                        quality: quality,
+                        status: status,
+                        completedMetadata: offload.completedMetadata(for: clip, quality: quality),
+                        resolution: matchResolution,
+                        resolvedMatch: matched,
+                        hasStaleConfirmedTake: offload.hasStaleConfirmedTake(for: clip),
+                        canRePullTagged: canRePullTagged
+                    )
                 }
 
                 Spacer(minLength: 4)
@@ -566,9 +597,16 @@ struct MediaOffloadView: View {
                     quality: quality,
                     status: status,
                     cameraOnline: cameraOnline,
+                    inCurrentManifest: inCurrentManifest,
                     proxyMissing: proxyMissing,
                     storageBlocked: preflight.severity == .blocked
                 )
+            }
+
+            if !inCurrentManifest && status.completedFileURL == nil && !status.isInFlight {
+                Text("Saved copy is for another quality. Tap Browse to verify this clip is still on the camera before pulling \(quality.label).")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
 
             if preflight.severity != .ok, !status.isInFlight, status.completedFileURL == nil,
@@ -660,7 +698,8 @@ struct MediaOffloadView: View {
                     localURL: localURL,
                     isVideo: clip.isVideo,
                     fileName: clip.fileName,
-                    tagged: tagged
+                    tagged: tagged,
+                    completedMetadata: offload.completedMetadata(for: clip, quality: quality)
                 )
 
             case .failed(let message):
@@ -686,6 +725,7 @@ struct MediaOffloadView: View {
         quality: OffloadQuality,
         status: MediaOffloadTransferStatus,
         cameraOnline: Bool,
+        inCurrentManifest: Bool,
         proxyMissing: Bool,
         storageBlocked: Bool
     ) -> some View {
@@ -710,7 +750,7 @@ struct MediaOffloadView: View {
             }
             .buttonStyle(.borderedProminent)
             .tint(ConsolePalette.steelInteractive)
-            .disabled(!cameraOnline || blockReason != nil || storageBlocked)
+            .disabled(!cameraOnline || !inCurrentManifest || blockReason != nil || storageBlocked)
 
         case .completed:
             Button {
@@ -734,8 +774,8 @@ struct MediaOffloadView: View {
                 .frame(minHeight: 44)
             }
             .buttonStyle(.borderedProminent)
-            .tint(proxyMissing ? .gray : ConsolePalette.steelInteractive)
-            .disabled(!cameraOnline || blockReason != nil || proxyMissing || storageBlocked)
+            .tint((proxyMissing || !inCurrentManifest) ? .gray : ConsolePalette.steelInteractive)
+            .disabled(!cameraOnline || !inCurrentManifest || blockReason != nil || proxyMissing || storageBlocked)
         }
     }
 
@@ -744,10 +784,12 @@ struct MediaOffloadView: View {
     }
 
     private var pendingProxyClips: [CameraMediaClip] {
-        guard let id = selectedSession?.cameraID else { return [] }
-        let listed = offload.clipsByCameraID[id] ?? []
+        guard let session = selectedSession else { return [] }
+        let listed = offload.clipsByCameraID[session.cameraID] ?? []
         return listed.filter { clip in
-            guard clip.hasProxy else { return false }
+            guard clip.hasProxy,
+                  offload.isClipInCurrentManifest(clip, session: session)
+            else { return false }
             let status = offload.transferRecord(for: clip, quality: .proxyLRF)?.status ?? .idle
             if case .completed = status { return false }
             if case .downloading = status { return false }
@@ -759,11 +801,20 @@ struct MediaOffloadView: View {
     private func pullAllPendingProxies() async {
         guard !isBatchPullingProxies else { return }
         isBatchPullingProxies = true
+        batchPullStoppedByBackground = (scenePhase != .active)
         defer { isBatchPullingProxies = false }
         let clipsToPull = pendingProxyClips
         for clip in clipsToPull {
-            guard selectedSession?.linkStatus.isConnected == true, blockReason == nil else { break }
+            guard let session = selectedSession,
+                  session.linkStatus.isConnected,
+                  offload.isClipInCurrentManifest(clip, session: session),
+                  blockReason == nil,
+                  !batchPullStoppedByBackground
+            else { break }
             _ = await offload.downloadClip(clip, quality: .proxyLRF)
+            if offload.lastTransferPausedByBackgroundExpiration || batchPullStoppedByBackground {
+                break
+            }
         }
     }
 
@@ -772,13 +823,22 @@ struct MediaOffloadView: View {
         localURL: URL,
         isVideo: Bool,
         fileName: String,
-        tagged: Bool
+        tagged: Bool,
+        completedMetadata: CompletedClipMetadata?
     ) -> some View {
+        let readyLabel: String = {
+            if tagged {
+                return completedMetadata?.embeddedGPS == true
+                    ? "Ready (tagged · GPS)"
+                    : "Ready (tagged · no StageCam GPS)"
+            }
+            return "Ready on iPad (raw)"
+        }()
         let isCompact = horizontalSizeClass != .regular
         if isCompact {
             VStack(alignment: .leading, spacing: 8) {
                 Label(
-                    tagged ? "Ready (tagged)" : "Ready on iPad",
+                    readyLabel,
                     systemImage: "checkmark.circle.fill"
                 )
                 .font(.caption2.weight(.semibold))
@@ -818,7 +878,7 @@ struct MediaOffloadView: View {
         } else {
             HStack(spacing: 8) {
                 Label(
-                    tagged ? "Ready (tagged)" : "Ready on iPad",
+                    readyLabel,
                     systemImage: "checkmark.circle.fill"
                 )
                 .font(.caption2.weight(.semibold))
@@ -858,6 +918,154 @@ struct MediaOffloadView: View {
         }
     }
 
+    @ViewBuilder
+    private func sidecarMatchBadge(
+        clip: CameraMediaClip,
+        quality: OffloadQuality,
+        status: MediaOffloadTransferStatus,
+        completedMetadata: CompletedClipMetadata?,
+        resolution: TakeSidecarMatchResolution,
+        resolvedMatch: (take: ShowTakeSidecar, camera: TakeCameraRecord?)?,
+        hasStaleConfirmedTake: Bool,
+        canRePullTagged: Bool
+    ) -> some View {
+        let candidates = resolution.candidates
+        let needsTakeConfirmation = (resolution.isAmbiguous || hasStaleConfirmedTake) && !candidates.isEmpty
+
+        if case .completed(_, let tagged) = status {
+            if tagged {
+                let title = completedMetadata?.takeTitle ?? "Take metadata"
+                let gpsLabel = completedMetadata?.embeddedGPS == true ? "GPS embedded" : "no StageCam GPS"
+                Label(
+                    "Export file tagged: \(title) (\(gpsLabel))",
+                    systemImage: "tag.fill"
+                )
+                .font(.caption2)
+                .foregroundStyle(.blue)
+            } else {
+                VStack(alignment: .leading, spacing: 4) {
+                    Label(
+                        "Export file raw (no StageCam tags added)",
+                        systemImage: "doc.fill"
+                    )
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+
+                    if needsTakeConfirmation || (resolvedMatch != nil && canRePullTagged) {
+                        HStack(spacing: 6) {
+                            if needsTakeConfirmation {
+                                Menu(resolvedMatch == nil ? "Confirm Take" : "Take: \(resolvedMatch!.take.displayTitle)") {
+                                    ForEach(candidates) { candidate in
+                                        Button {
+                                            offload.confirmTakeMatch(candidate.take.id, for: clip)
+                                        } label: {
+                                            Text(takeCandidateLabel(candidate))
+                                        }
+                                    }
+                                    if resolvedMatch != nil || hasStaleConfirmedTake {
+                                        Divider()
+                                        Button("Clear Take Selection", role: .destructive) {
+                                            offload.clearConfirmedTakeMatch(for: clip)
+                                        }
+                                    }
+                                }
+                                .font(.caption2.weight(.semibold))
+                            }
+
+                            if resolvedMatch != nil, canRePullTagged {
+                                Button("Re-pull Tagged") {
+                                    Task { _ = await offload.downloadClip(clip, quality: quality) }
+                                }
+                                .font(.caption2.weight(.semibold))
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
+                        }
+                    }
+                }
+            }
+        } else if let resolvedMatch {
+            HStack(spacing: 6) {
+                Label(
+                    "Matches take: \(resolvedMatch.take.displayTitle)\(resolvedMatch.take.locationTaggingEnabled ? " (GPS opt-in)" : "")",
+                    systemImage: "tag.fill"
+                )
+                .font(.caption2)
+                .foregroundStyle(.blue)
+
+                if resolution.isAmbiguous {
+                    Menu("Change") {
+                        ForEach(candidates) { candidate in
+                            Button {
+                                offload.confirmTakeMatch(candidate.take.id, for: clip)
+                            } label: {
+                                Text(takeCandidateLabel(candidate))
+                            }
+                        }
+                        Divider()
+                        Button("Skip Take Tagging", role: .destructive) {
+                            offload.clearConfirmedTakeMatch(for: clip)
+                        }
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .disabled(status.isInFlight)
+                }
+            }
+        } else if needsTakeConfirmation {
+            HStack(spacing: 6) {
+                Label(
+                    hasStaleConfirmedTake
+                        ? "Previously confirmed take removed — confirm take to tag"
+                        : "Ambiguous take (\(candidates.count) matches) — GPS skipped for next pull",
+                    systemImage: "exclamationmark.triangle.fill"
+                )
+                .font(.caption2)
+                .foregroundStyle(.orange)
+
+                Menu("Confirm Take") {
+                    ForEach(candidates) { candidate in
+                        Button {
+                            offload.confirmTakeMatch(candidate.take.id, for: clip)
+                        } label: {
+                            Text(takeCandidateLabel(candidate))
+                        }
+                    }
+                    if hasStaleConfirmedTake {
+                        Divider()
+                        Button("Clear Take Selection", role: .destructive) {
+                            offload.clearConfirmedTakeMatch(for: clip)
+                        }
+                    }
+                }
+                .font(.caption2.weight(.semibold))
+                .disabled(status.isInFlight)
+                .accessibilityLabel("Confirm matching take for \(clip.fileName)")
+            }
+        }
+    }
+
+    private func takeCandidateLabel(_ candidate: TakeSidecarMatchCandidate) -> String {
+        let start = candidate.intervalStart.formatted(date: .omitted, time: .standard)
+        let end = candidate.intervalEnd.formatted(date: .omitted, time: .standard)
+        let shortID = String(candidate.take.id.uuidString.prefix(4))
+        let gpsSuffix = candidate.take.locationTaggingEnabled ? " · GPS" : ""
+        return "\(candidate.take.displayTitle) #\(shortID) (\(start)–\(end))\(gpsSuffix)"
+    }
+
+    private enum PhotosExportError: LocalizedError {
+        case fileMissing(fileName: String)
+        case assetCreationFailed(fileName: String)
+
+        var errorDescription: String? {
+            switch self {
+            case .fileMissing(let fileName):
+                "\(fileName) is no longer present on this iPad."
+            case .assetCreationFailed(let fileName):
+                "Photos rejected \(fileName). The file may be unreadable or in an unsupported format."
+            }
+        }
+    }
+
     private func saveToPhotos(url: URL, isVideo: Bool, fileName: String) async {
         isSavingToPhotos = true
         defer { isSavingToPhotos = false }
@@ -868,15 +1076,24 @@ struct MediaOffloadView: View {
             return
         }
         do {
+            guard FileManager.default.fileExists(atPath: url.path) else {
+                throw PhotosExportError.fileMissing(fileName: fileName)
+            }
+            let createdFlag = LockedBoolBox()
             try await PHPhotoLibrary.shared().performChanges {
+                let request: PHAssetChangeRequest?
                 if isVideo {
-                    PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
+                    request = PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
                 } else {
-                    PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: url)
+                    request = PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: url)
                 }
+                createdFlag.set(request != nil)
+            }
+            guard createdFlag.get() else {
+                throw PhotosExportError.assetCreationFailed(fileName: fileName)
             }
             photosFeedbackIsError = false
-            photosFeedback = "Saved \(fileName) to Photos (queues iCloud Photos sync when online)."
+            photosFeedback = "Saved \(fileName) locally to the Photos library on this iPad."
         } catch {
             photosFeedbackIsError = true
             photosFeedback = "Could not save \(fileName) to Photos: \(error.localizedDescription)"
@@ -954,3 +1171,16 @@ private struct DocumentExportSheet: UIViewControllerRepresentable {
     }
 }
 #endif
+
+private final class LockedBoolBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+
+    func set(_ next: Bool) {
+        lock.withLock { value = next }
+    }
+
+    func get() -> Bool {
+        lock.withLock { value }
+    }
+}
