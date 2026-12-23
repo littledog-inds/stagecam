@@ -41,8 +41,28 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
     }
 
     public private(set) var camera: KitCamera
-    public private(set) var linkStatus: CameraLinkStatus = .disconnected
-    public private(set) var telemetry: CameraTelemetry = CameraTelemetry()
+    public private(set) var linkStatus: CameraLinkStatus = .disconnected {
+        didSet {
+            // Reset alert latches immediately on disconnect; on connect, wait until `applyStatus`
+            // installs fresh telemetry so stale readings from a prior connection never false-alert.
+            if oldValue.isConnected && !linkStatus.isConnected {
+                onAlertTelemetryChanged?()
+            }
+        }
+    }
+    public private(set) var telemetry: CameraTelemetry = CameraTelemetry() {
+        didSet {
+            if telemetry.batteryPercent != oldValue.batteryPercent
+                || telemetry.isCharging != oldValue.isCharging
+                || telemetry.storageFreeMB != oldValue.storageFreeMB
+                || telemetry.recordRemainingSeconds != oldValue.recordRemainingSeconds
+            {
+                onAlertTelemetryChanged?()
+            }
+        }
+    }
+    /// iPhone and Android Camera Nodes record to on-device internal storage.
+    public var activeStorageMedium: CameraStorageMedium { .internalStorage }
     public private(set) var linkMetrics: CameraLinkMetrics = .offline
     public private(set) var timecode: String?
     public private(set) var audioLevels: AudioChannelLevel?
@@ -87,6 +107,7 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
     @ObservationIgnored public var onLinkConnected: (@MainActor () -> Void)?
     @ObservationIgnored public var onRecordingWillStart: (@MainActor () async -> Void)?
     @ObservationIgnored public var onRecordingStateChanged: (@MainActor (RecordingState) -> Void)?
+    @ObservationIgnored public var onAlertTelemetryChanged: (@MainActor () -> Void)?
     @ObservationIgnored private let transport: any PhoneCameraTransport
     @ObservationIgnored private let controllerID: UUID
     @ObservationIgnored private let controllerName: String
@@ -974,6 +995,7 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
         }
 
         applyStatus(status)
+        onAlertTelemetryChanged?()
         admissionRevision &+= 1
         log("connected host=\(opened.resolvedHost):\(reportedPort) recording=\(status.isRecording) lens=\(status.activeLens.rawValue)")
 

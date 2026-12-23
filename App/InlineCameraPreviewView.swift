@@ -332,6 +332,8 @@ struct InlineDJICameraPreviewSection: View {
                 }
             }
             .foregroundStyle(.white)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, 6)
             .padding(.vertical, 3)
             .background(Color.black.opacity(0.65), in: Capsule())
@@ -520,6 +522,8 @@ struct InlinePhoneCameraPreviewSection: View {
                 }
             }
             .foregroundStyle(.white)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, 6)
             .padding(.vertical, 3)
             .background(Color.black.opacity(0.65), in: Capsule())
@@ -639,7 +643,11 @@ struct ExpandedCameraPreviewView: View {
                     Text(sec.map { String(format: "REC %02d:%02d", $0 / 60, $0 % 60) } ?? "REC")
                         .font(.caption.weight(.heavy).monospacedDigit())
                         .foregroundStyle(.red)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
                 .background(Color.red.opacity(0.16), in: Capsule())
@@ -647,6 +655,9 @@ struct ExpandedCameraPreviewView: View {
                 Text("STOPPED")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
                     .background(Color.white.opacity(0.08), in: Capsule())
@@ -654,6 +665,9 @@ struct ExpandedCameraPreviewView: View {
                 Label("UNKNOWN", systemImage: "exclamationmark.triangle.fill")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.orange)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
                     .background(Color.orange.opacity(0.16), in: Capsule())

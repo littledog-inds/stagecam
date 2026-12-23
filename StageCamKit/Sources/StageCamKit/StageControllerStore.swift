@@ -43,6 +43,13 @@ public enum ManagedCameraSession: Identifiable {
         }
     }
 
+    public var activeStorageMedium: CameraStorageMedium {
+        switch self {
+        case .dji(let s): s.activeStorageMedium
+        case .phone(let s): s.activeStorageMedium
+        }
+    }
+
     public var linkMetrics: CameraLinkMetrics {
         switch self {
         case .dji(let s): s.linkMetrics
@@ -257,11 +264,24 @@ public final class StageControllerStore {
     public private(set) var timecodeJam: TimecodeJamService!
     public private(set) var liveDirector: LiveDirectorService!
     public private(set) var virtualSwitcher: VirtualLiveSwitcherService!
+    public struct CameraAlertHapticEvent: Equatable, Sendable {
+        public let sequence: UInt64
+        public let isCritical: Bool
+
+        public init(sequence: UInt64, isCritical: Bool) {
+            self.sequence = sequence
+            self.isCritical = isCritical
+        }
+    }
+
     public let activityLog: SessionLogStore
     public let notifications: ActivityNotificationController
+    public private(set) var latestCameraAlertHapticEvent: CameraAlertHapticEvent?
 
     @ObservationIgnored private var lastDirectorCuePersisted: Bool = true
     @ObservationIgnored private var activeRecordingPreparationCount: Int = 0
+    @ObservationIgnored private var cameraAlertTransitionTracker = CameraAlertTransitionTracker()
+    @ObservationIgnored private var cameraAlertHapticSequence: UInt64 = 0
 
     @ObservationIgnored private let transport: any DJIStationTransport
     @ObservationIgnored private let phoneTransport: (any PhoneCameraTransport)?
@@ -1010,6 +1030,12 @@ public final class StageControllerStore {
         }
         if previous.notificationLifespan != next.notificationLifespan {
             notifications.updateLifespan(next.notificationLifespan)
+        }
+        if previous.lowBatteryWarningPercent != next.lowBatteryWarningPercent
+            || previous.lowBatteryCriticalPercent != next.lowBatteryCriticalPercent
+        {
+            cameraAlertTransitionTracker.rebaseBatteryLevels(snapshots: cameraAlertSnapshots)
+            handleAlertTelemetryChanged()
         }
         if previous.locationTaggingEnabled != next.locationTaggingEnabled {
             locationEnabledAt = next.locationTaggingEnabled ? dateNow() : nil
@@ -3539,6 +3565,7 @@ public final class StageControllerStore {
         timecodeJam.invalidatePreRollJam()
         liveDirector.handleCameraRemoved(id)
         virtualSwitcher.handleCameraRemoved(id)
+        handleAlertTelemetryChanged()
         lastError = nil
         return true
     }
@@ -5074,6 +5101,10 @@ public final class StageControllerStore {
             guard let self, let session, self.phoneSessions[saved.id] === session else { return }
             self.handleSessionLinkConnected(for: saved.id)
         }
+        session.onAlertTelemetryChanged = { [weak self, weak session] in
+            guard let self, let session, self.phoneSessions[saved.id] === session else { return }
+            self.handleAlertTelemetryChanged()
+        }
         let paneIndex = kit.cameras.firstIndex(where: { $0.id == saved.id }) ?? phoneSessions.count
         session.applyPreviewPolicy(
             PreviewThermalPolicy.policy(
@@ -5160,6 +5191,10 @@ public final class StageControllerStore {
             guard let self, let session, self.sessions[saved.id] === session else { return }
             self.handleSessionLinkConnected(for: saved.id)
         }
+        session.onAlertTelemetryChanged = { [weak self, weak session] in
+            guard let self, let session, self.sessions[saved.id] === session else { return }
+            self.handleAlertTelemetryChanged()
+        }
         let paneIndex = kit.cameras.firstIndex(where: { $0.id == saved.id }) ?? sessions.count
         session.applyPreviewPolicy(
             PreviewThermalPolicy.policy(
@@ -5184,6 +5219,85 @@ public final class StageControllerStore {
             lastError = "Failed to save gear inventory: \(error.localizedDescription)"
             return false
         }
+    }
+
+    /// Current per-camera battery and storage alert snapshots in show-kit display order.
+    public var cameraAlertSnapshots: [CameraAlertSnapshot] {
+        let prefs = kit.preferences
+        return allOrderedSessions.map { session in
+            CameraAlertSnapshot(
+                cameraID: session.cameraID,
+                nickname: session.camera.nickname,
+                role: session.camera.role,
+                isConnected: session.linkStatus.isConnected,
+                telemetry: session.telemetry,
+                preferences: prefs,
+                storageMedium: session.activeStorageMedium
+            )
+        }
+    }
+
+    /// Consumes and clears the latest pending haptic event so subsequent alerts start fresh
+    /// without downgrading an unconsumed critical haptic.
+    @discardableResult
+    public func consumePendingCameraAlertHapticEvent() -> CameraAlertHapticEvent? {
+        guard let event = latestCameraAlertHapticEvent else { return nil }
+        latestCameraAlertHapticEvent = nil
+        return event
+    }
+
+    private func handleAlertTelemetryChanged() {
+        let result = evaluateCameraAlertTransitions()
+        if result.worstNewBatteryAlert > .normal || result.worstNewStorageAlert >= .critical {
+            cameraAlertHapticSequence &+= 1
+            let incomingCritical = result.worstNewBatteryAlert == .critical
+                || result.worstNewStorageAlert >= .critical
+            let preservedCritical = (latestCameraAlertHapticEvent?.isCritical ?? false) || incomingCritical
+            latestCameraAlertHapticEvent = CameraAlertHapticEvent(
+                sequence: cameraAlertHapticSequence,
+                isCritical: preservedCritical
+            )
+        }
+    }
+
+    /// Lightweight transition keys so SwiftUI views only re-evaluate Activity Log transitions
+    /// when connectivity, battery/storage alert thresholds, or recovery hysteresis boundaries change.
+    public var cameraAlertTransitionKeys: [CameraAlertTransitionKey] {
+        cameraAlertSnapshots.map { snapshot in
+            CameraAlertTransitionKey(
+                cameraID: snapshot.cameraID,
+                isConnected: snapshot.isConnected,
+                batteryAlertLevel: snapshot.batteryAlertLevel,
+                storageAlertLevel: snapshot.storageAlertLevel,
+                isBatteryClearOfHysteresis: CameraAlertTransitionTracker.hasBatteryRecoveredClearly(snapshot: snapshot),
+                isStorageClearOfHysteresis: CameraAlertTransitionTracker.hasStorageRecoveredClearly(snapshot: snapshot)
+            )
+        }
+    }
+
+    /// Evaluates battery and storage threshold transitions across all configured cameras, emitting
+    /// deduplicated named `.warning`/`.critical` entries to `activityLog` (and updating
+    /// `notifications.unreadAlertCount`) only when a camera newly escalates.
+    @discardableResult
+    public func evaluateCameraAlertTransitions() -> CameraAlertTransitionTracker.TransitionResult {
+        let result = cameraAlertTransitionTracker.update(snapshots: cameraAlertSnapshots)
+        for event in result.events {
+            let entryID = UUID()
+            if event.severity == .critical {
+                // Dedicated critical battery/storage banners in ControllerView & WoodstockMosaicView
+                // present live aggregate state, so suppress a duplicate pinned banner while still
+                // logging the named event and incrementing `notifications.unreadAlertCount`.
+                notifications.markEntryHandledByDedicatedBanner(entryID)
+                notifications.dismissInfoToast()
+            }
+            activityLog.append(
+                event.rawCategory,
+                event.message,
+                severity: event.severity,
+                id: entryID
+            )
+        }
+        return result
     }
 
     private func claimedHosts(excludingCameraID excludedID: UUID? = nil) -> Set<String> {

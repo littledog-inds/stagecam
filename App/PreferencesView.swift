@@ -420,7 +420,7 @@ struct PreferencesView: View {
                         in: 5...max(5, store.kit.preferences.lowBatteryWarningPercent - 5),
                         step: 5
                     )
-                    Toggle("Haptic Alert on Low Battery", isOn: hapticBinding)
+                    Toggle("Haptic Alert on Low Battery & Critical Storage", isOn: hapticBinding)
                 } header: {
                     Text("Battery Alerts & Runtime")
                 } footer: {
