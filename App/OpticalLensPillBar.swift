@@ -14,7 +14,10 @@ struct OpticalLensPillBar: View {
     let currentZoomFactor: Double
     let isInteractive: Bool
     var showCameraLabel: Bool = false
+    var isDimmed: Bool = false
     let onSelect: (OpticalLens) -> Void
+
+    @State private var selectionFeedbackTrigger = 0
 
     private var hasDigitalZoomOffset: Bool {
         guard isInteractive, let activeLens else { return false }
@@ -58,14 +61,13 @@ struct OpticalLensPillBar: View {
             }
             .padding(.horizontal, showCameraLabel ? 10 : 8)
             .padding(.vertical, showCameraLabel ? 6 : 5)
-            .background(
-                showCameraLabel ? Color.black.opacity(0.76) : Color.black.opacity(0.55),
-                in: Capsule()
+            .modifier(
+                OpticalLensBarBackdropModifier(
+                    isFloatingHUD: showCameraLabel,
+                    isDimmed: isDimmed
+                )
             )
-            .overlay(
-                Capsule()
-                    .strokeBorder(Color.white.opacity(showCameraLabel ? 0.16 : 0.08), lineWidth: 1)
-            )
+            .sensoryFeedback(.selection, trigger: selectionFeedbackTrigger)
         }
     }
 
@@ -80,6 +82,7 @@ struct OpticalLensPillBar: View {
             && !isZoomBusy
 
         Button {
+            selectionFeedbackTrigger &+= 1
             onSelect(option.lens)
         } label: {
             HStack(spacing: 3) {
@@ -100,6 +103,8 @@ struct OpticalLensPillBar: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .contentShape(.hoverEffect, Capsule())
+        .hoverEffect(.highlight)
         .disabled(!isEnabled)
         .accessibilityLabel(accessibilityLabel(for: option, isSelected: isSelected))
         .accessibilityHint(
@@ -158,5 +163,29 @@ struct OpticalLensPillBar: View {
             parts.append("active")
         }
         return parts.joined(separator: ", ")
+    }
+}
+
+private struct OpticalLensBarBackdropModifier: ViewModifier {
+    let isFloatingHUD: Bool
+    let isDimmed: Bool
+
+    func body(content: Content) -> some View {
+        if isFloatingHUD {
+            content
+                .consoleHUDGlass(
+                    in: Capsule(),
+                    dimmed: isDimmed,
+                    strokeColor: Color.white.opacity(0.16),
+                    strokeWidth: 1
+                )
+        } else {
+            content
+                .background(Color.black.opacity(0.55), in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
+                )
+        }
     }
 }

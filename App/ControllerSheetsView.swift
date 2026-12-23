@@ -10,9 +10,16 @@ struct WireLogTarget: Identifiable {
 }
 
 struct ShowNetworkSheet: View {
+    private enum Field: Hashable {
+        case ssid
+        case passwordPlain
+        case passwordSecure
+    }
+
     let store: StageControllerStore
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
+    @FocusState private var focusedField: Field?
     @State private var ssid = ""
     @State private var password = ""
     @State private var showPassword = false
@@ -26,20 +33,35 @@ struct ShowNetworkSheet: View {
                     TextField("Wi-Fi Network Name (SSID)", text: $ssid)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                        .focused($focusedField, equals: .ssid)
+                        .submitLabel(.next)
+                        .onSubmit {
+                            focusedField = showPassword ? .passwordPlain : .passwordSecure
+                        }
                     HStack {
                         Group {
                             if showPassword {
                                 TextField("Password (stored in Keychain)", text: $password)
                                     .textInputAutocapitalization(.never)
                                     .autocorrectionDisabled()
+                                    .focused($focusedField, equals: .passwordPlain)
+                                    .submitLabel(.done)
+                                    .onSubmit { focusedField = nil }
                             } else {
                                 SecureField("Password (stored in Keychain)", text: $password)
+                                    .focused($focusedField, equals: .passwordSecure)
+                                    .submitLabel(.done)
+                                    .onSubmit { focusedField = nil }
                             }
                         }
                         .onChange(of: password) { _, _ in passwordEdited = true }
 
                         Button {
+                            let wasFocusedOnPassword = focusedField == .passwordPlain || focusedField == .passwordSecure
                             showPassword.toggle()
+                            if wasFocusedOnPassword {
+                                focusedField = showPassword ? .passwordPlain : .passwordSecure
+                            }
                         } label: {
                             Image(systemName: showPassword ? "eye.slash" : "eye")
                                 .foregroundStyle(.secondary)
@@ -47,6 +69,9 @@ struct ShowNetworkSheet: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .contentShape(.hoverEffect, RoundedRectangle(cornerRadius: 8))
+                        .hoverEffect(.highlight)
+                        .sensoryFeedback(.selection, trigger: showPassword)
                         .accessibilityLabel(showPassword ? "Hide password" : "Show password")
                     }
                 } header: {
@@ -257,6 +282,7 @@ struct AddCameraSheet: View {
                 Button("Scan Nearby DJI Cameras") {
                     store.startBLEScan()
                 }
+                .hoverEffect(.highlight)
                 .disabled(store.isCommissioning)
             }
 
@@ -279,6 +305,7 @@ struct AddCameraSheet: View {
                             .foregroundStyle(.secondary)
                     }
                 }
+                .hoverEffect(.highlight)
                 .disabled(store.isCommissioning)
             }
         } header: {
@@ -305,6 +332,7 @@ struct AddCameraSheet: View {
                     }
                 }
             }
+            .hoverEffect(.highlight)
             .disabled(
                 store.isCommissioning
                     || manualIP.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -339,6 +367,7 @@ struct AddCameraSheet: View {
                 Button("Discover iPhone Camera Nodes") {
                     store.startPhoneBonjourBrowse()
                 }
+                .hoverEffect(.highlight)
                 .disabled(store.isCommissioning)
             }
 
@@ -363,6 +392,7 @@ struct AddCameraSheet: View {
                             .foregroundStyle(.secondary)
                     }
                 }
+                .hoverEffect(.highlight)
                 .disabled(store.isCommissioning)
             }
         } header: {
@@ -390,6 +420,7 @@ struct AddCameraSheet: View {
                     }
                 }
             }
+            .hoverEffect(.highlight)
             .disabled(
                 store.isCommissioning
                     || manualIP.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

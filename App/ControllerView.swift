@@ -1,8 +1,5 @@
 import StageCamKit
 import SwiftUI
-#if canImport(UIKit)
-import UIKit
-#endif
 
 /// Dark-auditorium broadcast palette tuned for low-glare night vision (backed by Display P3 `ConsolePalette`).
 private enum AuditoriumPalette {
@@ -25,6 +22,7 @@ private enum AuditoriumPalette {
 /// Shows all camera angles simultaneously in framed boxes without scrolling.
 struct ControllerView: View {
     let store: StageControllerStore
+    var commandRouter: StageCamCommandRouter = StageCamCommandRouter()
     var roleOverride: DeviceRoleOverride = .auto
     var onRoleOverrideChanged: (DeviceRoleOverride) -> Void = { _ in }
     @Environment(\.scenePhase) private var scenePhase
@@ -36,9 +34,20 @@ struct ControllerView: View {
         case bringToCurrentWiFi
     }
 
+    private enum PendingPostWoodstockDestination {
+        case activityLog
+        case preferences
+    }
+
+    private struct BatteryHapticEvent: Equatable {
+        let id: Int
+        let isCritical: Bool
+    }
+
     @State private var showingNetworkSheet = false
     @State private var showingBringToCurrentWiFiSheet = false
     @State private var pendingPreferencesSheet: PendingPreferencesSheet?
+    @State private var pendingPostWoodstockDestination: PendingPostWoodstockDestination?
     @State private var showingPreferencesSheet: Bool
     @State private var showingWoodstockMosaic: Bool
     @State private var showingAddCameraSheet = false
@@ -54,11 +63,14 @@ struct ControllerView: View {
     @State private var wireLogTarget: WireLogTarget?
     @State private var expandedPreviewTarget: ExpandedCameraPreviewTarget?
     @State private var lastAlertedBatteryLevels: [UUID: BatteryAlertLevel] = [:]
+    @State private var batteryHapticEvent: BatteryHapticEvent?
+    @State private var batteryHapticCounter = 0
     @State private var mosaicViewportSize: CGSize = .zero
     private let demoMode: Bool
 
     init(
         store: StageControllerStore,
+        commandRouter: StageCamCommandRouter = StageCamCommandRouter(),
         roleOverride: DeviceRoleOverride = .auto,
         onRoleOverrideChanged: @escaping (DeviceRoleOverride) -> Void = { _ in },
         initiallyPresentPreferences: Bool = false,
@@ -66,6 +78,7 @@ struct ControllerView: View {
         demoMode: Bool = false
     ) {
         self.store = store
+        self.commandRouter = commandRouter
         self.roleOverride = roleOverride
         self.onRoleOverrideChanged = onRoleOverrideChanged
         self._showingPreferencesSheet = State(initialValue: initiallyPresentPreferences)
@@ -149,6 +162,56 @@ struct ControllerView: View {
     private var displayNetworkName: String {
         let trimmed = store.kit.showNetworkSSID.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? "Set Show Wi-Fi" : trimmed
+    }
+
+    private var hasBlockingModalSheet: Bool {
+        showingNetworkSheet
+            || showingBringToCurrentWiFiSheet
+            || showingPreferencesSheet
+            || showingAddCameraSheet
+            || showingMediaOffloadSheet
+            || showingDirectSoftAPSheet
+            || showingLiveDirectorSheet
+            || showingPreShowChecklistSheet
+            || showingAboutSheet
+            || editingCamera != nil
+            || inspectorSession != nil
+            || wireLogTarget != nil
+            || expandedPreviewTarget != nil
+    }
+
+    private func syncCommandRouterState() {
+        commandRouter.activeWorkspace = showingWoodstockMosaic ? .woodstock : .controls
+        commandRouter.isModalSheetPresented = hasBlockingModalSheet
+        commandRouter.isActivityLogPresented = showingActivityLogPage
+    }
+
+    private func handleCommandNavigation(_ request: StageCamNavigationRequest) {
+        commandRouter.consumeNavigationRequest(id: request.id)
+        switch request.command {
+        case .switchToControls:
+            pendingPostWoodstockDestination = nil
+            showingWoodstockMosaic = false
+            showingActivityLogPage = false
+        case .switchToWoodstock:
+            guard !store.allOrderedSessions.isEmpty else { return }
+            showingActivityLogPage = false
+            showingWoodstockMosaic = true
+        case .openActivityLog:
+            if showingWoodstockMosaic {
+                pendingPostWoodstockDestination = .activityLog
+                showingWoodstockMosaic = false
+            } else {
+                showingActivityLogPage = true
+            }
+        case .openPreferences:
+            if showingWoodstockMosaic {
+                pendingPostWoodstockDestination = .preferences
+                showingWoodstockMosaic = false
+            } else {
+                showingPreferencesSheet = true
+            }
+        }
     }
 
     private var isStopAllDialogPresented: Binding<Bool> {
@@ -241,8 +304,18 @@ struct ControllerView: View {
             .toolbar {
                 controllerToolbar
             }
-            .fullScreenCover(isPresented: $showingWoodstockMosaic) {
+            .fullScreenCover(isPresented: $showingWoodstockMosaic, onDismiss: {
+                guard let destination = pendingPostWoodstockDestination else { return }
+                pendingPostWoodstockDestination = nil
+                switch destination {
+                case .activityLog:
+                    showingActivityLogPage = true
+                case .preferences:
+                    showingPreferencesSheet = true
+                }
+            }) {
                 WoodstockMosaicView(store: store, demoMode: demoMode)
+                    .environment(\.consoleAuditoriumDimActive, isDimmed)
             }
             .onChange(of: showingWoodstockMosaic) { _, presented in
                 if presented {
@@ -250,6 +323,7 @@ struct ControllerView: View {
                 } else {
                     store.cancelStopAll(for: .woodstock)
                 }
+                syncCommandRouterState()
             }
             .fullScreenCover(item: $expandedPreviewTarget) { target in
                 ExpandedCameraPreviewView(store: store, cameraID: target.id)
@@ -340,7 +414,7 @@ struct ControllerView: View {
                 isPresented: isStopAllDialogPresented,
                 titleVisibility: .visible
             ) {
-                Button("Stop \(store.pendingStopAllPlan?.targetCameraIDs.count ?? 0) Cameras", role: .destructive) {
+                Button(stopAllConfirmButtonTitle, role: .destructive) {
                     // Capture synchronously before SwiftUI dismisses the dialog and clears `pendingStopAllPlan`.
                     let approvedPlan = store.pendingStopAllPlan
                     Task { await store.confirmStopAll(approvedPlan) }
@@ -366,6 +440,18 @@ struct ControllerView: View {
             .onAppear {
                 store.refreshLocalStationIP()
                 store.applyThermalLevel(.current)
+                syncCommandRouterState()
+            }
+            .onChange(of: hasBlockingModalSheet) { _, _ in
+                syncCommandRouterState()
+            }
+            .onChange(of: showingActivityLogPage) { _, _ in
+                syncCommandRouterState()
+            }
+            .onChange(of: commandRouter.pendingNavigationRequest) { _, request in
+                if let request {
+                    handleCommandNavigation(request)
+                }
             }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active {
@@ -386,20 +472,31 @@ struct ControllerView: View {
                 }
                 lastAlertedBatteryLevels = nextLevels
                 if worstNewAlert > .normal && store.kit.preferences.lowBatteryHapticEnabled {
-                    #if canImport(UIKit)
-                    let generator = UINotificationFeedbackGenerator()
-                    generator.notificationOccurred(worstNewAlert == .critical ? .error : .warning)
-                    #endif
+                    batteryHapticCounter &+= 1
+                    batteryHapticEvent = BatteryHapticEvent(
+                        id: batteryHapticCounter,
+                        isCritical: worstNewAlert == .critical
+                    )
                 }
+            }
+            .sensoryFeedback(trigger: batteryHapticEvent) { _, next in
+                guard let next else { return nil }
+                return next.isCritical ? .error : .warning
             }
         }
         .tint(ConsolePalette.interactiveTint(dimmed: isDimmed))
+        .environment(\.consoleAuditoriumDimActive, isDimmed)
         .preferredColorScheme(.dark)
     }
 
     private var stopAllDialogTitle: String {
         let count = store.pendingStopAllPlan?.targetCameraIDs.count ?? 0
-        return "Stop recording on \(count) camera\(count == 1 ? "" : "s")?"
+        return String(AttributedString(localized: "Stop recording on ^[\(count) camera](inflect: true)?").characters)
+    }
+
+    private var stopAllConfirmButtonTitle: String {
+        let count = store.pendingStopAllPlan?.targetCameraIDs.count ?? 0
+        return String(AttributedString(localized: "Stop ^[\(count) Camera](inflect: true)").characters)
     }
 
     private var stopAllDialogMessage: String {
@@ -655,6 +752,7 @@ struct ControllerView: View {
             ForEach(sessions, id: \.cameraID) { managed in
                 WoodstockManagedCameraTile(
                     store: store,
+                    commandRouter: commandRouter,
                     managed: managed,
                     compactVertical: compactVertical,
                     onInspectDJI: { inspectorSession = $0 },
@@ -713,6 +811,8 @@ struct ControllerView: View {
                 .contentShape(Capsule())
             }
             .buttonStyle(.plain)
+            .contentShape(.hoverEffect, Capsule())
+            .hoverEffect(.highlight)
             .disabled(store.allOrderedSessions.isEmpty)
             .accessibilityLabel("Open pure-video Woodstock mosaic")
         }
@@ -747,6 +847,8 @@ struct ControllerView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .contentShape(.hoverEffect, Capsule())
+        .hoverEffect(.highlight)
         .disabled(store.allOrderedSessions.isEmpty)
         .fixedSize(horizontal: true, vertical: false)
         .accessibilityLabel("Open pure-video Woodstock mosaic")
@@ -832,9 +934,9 @@ struct ControllerView: View {
     private var activityLogAccessibilityLabel: String {
         let unread = store.notifications.unreadAlertCount
         if unread > 0 {
-            return "Activity Log, \(unread) unread warning\(unread == 1 ? "" : "s")"
+            return String(AttributedString(localized: "Activity Log, ^[\(unread) unread warning](inflect: true)").characters)
         }
-        return "Activity Log"
+        return String(localized: "Activity Log")
     }
 
     private var compactActivityLogChip: some View {
@@ -863,6 +965,8 @@ struct ControllerView: View {
                 .strokeBorder(unread > 0 ? Color.orange.opacity(0.55) : Color.white.opacity(0.10), lineWidth: 0.75)
         )
         .contentShape(Rectangle())
+        .contentShape(.hoverEffect, RoundedRectangle(cornerRadius: 10))
+        .hoverEffect(.highlight)
     }
 
     private func compactUtilityChip(title: String, systemImage: String) -> some View {
@@ -882,6 +986,8 @@ struct ControllerView: View {
                 .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.75)
         )
         .contentShape(Rectangle())
+        .contentShape(.hoverEffect, RoundedRectangle(cornerRadius: 10))
+        .hoverEffect(.highlight)
     }
 
     /// Balanced 55/45 split-screen rows for Controls mode (vs 62/38 in pure-video Woodstock),
@@ -931,6 +1037,7 @@ struct ControllerView: View {
                     ) {
                         WoodstockManagedCameraTile(
                             store: store,
+                            commandRouter: commandRouter,
                             managed: row[0],
                             compactVertical: compactVertical,
                             onInspectDJI: { inspectorSession = $0 },
@@ -950,6 +1057,7 @@ struct ControllerView: View {
                         )
                         WoodstockManagedCameraTile(
                             store: store,
+                            commandRouter: commandRouter,
                             managed: row[1],
                             compactVertical: compactVertical,
                             onInspectDJI: { inspectorSession = $0 },
@@ -971,6 +1079,7 @@ struct ControllerView: View {
                 } else if let solo = row.first {
                     WoodstockManagedCameraTile(
                         store: store,
+                        commandRouter: commandRouter,
                         managed: solo,
                         compactVertical: compactVertical,
                         onInspectDJI: { inspectorSession = $0 },
@@ -998,12 +1107,16 @@ struct ControllerView: View {
         let eligibility = store.groupEligibility
         let startCount = eligibility.startCount
         let stopCount = eligibility.stopCount
+        let transportBorder = recordingCount > 0
+            ? (isDimmed ? AuditoriumPalette.crimsonBorder.opacity(0.45) : AuditoriumPalette.crimsonBorder.opacity(0.75))
+            : Color.white.opacity(0.10)
         return VStack(spacing: 8) {
             if recordingCount > 0 || (store.activeTake != nil && store.activeTake?.stoppedAtUTC == nil) {
                 TypedCuePadView(
                     style: .controlsBar,
                     markerCount: store.activeTake?.markers.count ?? 0,
                     sloMoCameraSummary: store.sloMoCandidateCameraSummary,
+                    isDimmed: isDimmed,
                     notificationLifespan: store.kit.preferences.notificationLifespan,
                     onTapCue: { cueType in
                         store.addCueMarkerWithOutcome(type: cueType)
@@ -1025,8 +1138,11 @@ struct ControllerView: View {
                 .buttonStyle(.borderedProminent)
                 .buttonBorderShape(.roundedRectangle(radius: 10))
                 .tint(isDimmed ? Color(red: 0.36, green: 0.10, blue: 0.10) : AuditoriumPalette.crimsonTransportTint)
+                .hoverEffect(.highlight)
                 .disabled(store.isGroupCommandInFlight || startCount == 0)
-                .accessibilityLabel("Start recording on \(startCount) eligible cameras")
+                .accessibilityLabel(
+                    String(AttributedString(localized: "Start recording on ^[\(startCount) eligible camera](inflect: true)").characters)
+                )
 
                 Button {
                     _ = store.prepareStopAll(presenter: .controller)
@@ -1038,21 +1154,20 @@ struct ControllerView: View {
                 .buttonStyle(.borderedProminent)
                 .buttonBorderShape(.roundedRectangle(radius: 10))
                 .tint(Color(white: isDimmed ? 0.20 : 0.24))
+                .hoverEffect(.highlight)
                 .disabled(store.isGroupCommandInFlight || stopCount == 0)
-                .accessibilityLabel("Stop recording on \(stopCount) rolling cameras")
+                .accessibilityLabel(
+                    String(AttributedString(localized: "Stop recording on ^[\(stopCount) rolling camera](inflect: true)").characters)
+                )
             }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(Color(white: isDimmed ? 0.05 : 0.08), in: RoundedRectangle(cornerRadius: 12))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .strokeBorder(
-                    recordingCount > 0
-                        ? (isDimmed ? AuditoriumPalette.crimsonBorder.opacity(0.45) : AuditoriumPalette.crimsonBorder.opacity(0.75))
-                        : Color.white.opacity(0.10),
-                    lineWidth: 1
-                )
+        .consoleHUDGlass(
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous),
+            dimmed: isDimmed,
+            strokeColor: transportBorder,
+            strokeWidth: 1
         )
     }
 
@@ -1250,6 +1365,7 @@ struct ControllerView: View {
                     .buttonStyle(.borderedProminent)
                     .tint(isDimmed ? Color(red: 0.22, green: 0.38, blue: 0.56) : .blue)
                     .controlSize(.mini)
+                    .hoverEffect(.highlight)
                     .disabled(store.isConnectingAll || store.commissioningStatus != nil)
                     .accessibilityLabel("Connect all \(store.disconnectedCount) offline cameras")
                 }
@@ -1461,6 +1577,7 @@ private struct AsymmetricWoodstockRowLayout: Layout {
 
 private struct WoodstockManagedCameraTile: View {
     let store: StageControllerStore
+    let commandRouter: StageCamCommandRouter
     let managed: ManagedCameraSession
     var compactVertical: Bool = false
     let onInspectDJI: (DJIStationSession) -> Void
@@ -1487,6 +1604,7 @@ private struct WoodstockManagedCameraTile: View {
         case .phone(let session):
             WoodstockPhoneCameraTile(
                 store: store,
+                commandRouter: commandRouter,
                 session: session,
                 compactVertical: compactVertical,
                 isDimmed: isDimmed,
@@ -1503,6 +1621,7 @@ private struct WoodstockManagedCameraTile: View {
 /// and separate Start / confirmed Stop controls.
 private struct WoodstockPhoneCameraTile: View {
     let store: StageControllerStore
+    let commandRouter: StageCamCommandRouter
     let session: PhoneCameraSession
     var compactVertical: Bool = false
     let isDimmed: Bool
@@ -1705,6 +1824,18 @@ private struct WoodstockPhoneCameraTile: View {
         .sheet(isPresented: $showingPhoneShotRecallSheet) {
             PhoneShotRecallSheet(store: store, session: session)
         }
+        .onChange(of: showingPhoneShotRecallSheet) { _, presented in
+            commandRouter.setModalPresentation(
+                id: "phone-shot-recall-\(session.cameraID.uuidString)",
+                isPresented: presented
+            )
+        }
+        .onDisappear {
+            commandRouter.setModalPresentation(
+                id: "phone-shot-recall-\(session.cameraID.uuidString)",
+                isPresented: false
+            )
+        }
     }
 
     private var phoneTileHeader: some View {
@@ -1783,6 +1914,8 @@ private struct WoodstockPhoneCameraTile: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .contentShape(.hoverEffect, Circle())
+                .hoverEffect(.highlight)
                 .accessibilityLabel(
                     isInfoOverlayExpanded
                         ? "Hide camera info overlay for \(session.camera.nickname)"
@@ -1856,6 +1989,7 @@ private struct WoodstockPhoneCameraTile: View {
             .buttonBorderShape(.capsule)
             .tint(isDimmed ? Color(red: 0.22, green: 0.38, blue: 0.56) : ConsolePalette.steelInteractive)
             .frame(minHeight: 44)
+            .hoverEffect(.highlight)
             .accessibilityLabel("Connect \(session.camera.nickname)")
         }
     }
@@ -2064,6 +2198,8 @@ private struct WoodstockPhoneCameraTile: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .contentShape(.hoverEffect, Capsule())
+                .hoverEffect(.highlight)
                 .disabled(isBusy)
             }
             Spacer(minLength: 0)
@@ -2487,6 +2623,8 @@ private struct WoodstockCameraTile: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .contentShape(.hoverEffect, Circle())
+                .hoverEffect(.highlight)
                 .accessibilityLabel(
                     isInfoOverlayExpanded
                         ? "Hide camera info overlay for \(session.camera.nickname)"
@@ -2504,6 +2642,8 @@ private struct WoodstockCameraTile: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .contentShape(.hoverEffect, Circle())
+                .hoverEffect(.highlight)
                 .accessibilityLabel("Open camera controls for \(session.camera.nickname)")
             }
             tileOverflowMenu
@@ -2576,6 +2716,7 @@ private struct WoodstockCameraTile: View {
             .tint(isDimmed ? Color(red: 0.22, green: 0.38, blue: 0.56) : ConsolePalette.steelInteractive)
             .disabled(isRestoring)
             .frame(minHeight: 44)
+            .hoverEffect(.highlight)
             .accessibilityLabel("Connect \(session.camera.nickname)")
         }
     }
@@ -2803,6 +2944,7 @@ private struct WoodstockCameraTile: View {
                     && !session.isInPlaybackMode
                     && !session.isPlaybackExitUncertain,
                 showCameraLabel: false,
+                isDimmed: isDimmed,
                 onSelect: { lens in
                     Task { _ = await session.selectOpticalLens(lens) }
                 }
@@ -2993,6 +3135,8 @@ private struct WoodstockCameraTile: View {
         )
         .lineLimit(1)
         .contentShape(Capsule())
+        .contentShape(.hoverEffect, Capsule())
+        .hoverEffect(.highlight)
     }
 
     private var wifiHealthRow: some View {

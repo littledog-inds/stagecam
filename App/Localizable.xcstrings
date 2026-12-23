@@ -1,0 +1,678 @@
+{
+  "sourceLanguage" : "en",
+  "strings" : {
+    "Active optical lens" : {
+      "comment" : "VoiceOver hint on the currently selected optical lens pill.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Active optical lens"
+          }
+        }
+      }
+    },
+    "Active recording is never stopped." : {
+      "comment" : "Hard safety notice in destructive camera actions.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Active recording is never stopped."
+          }
+        }
+      }
+    },
+    "Activity Log" : {
+      "comment" : "Toolbar button, navigation title, and menu bar command for Activity Log.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Activity Log"
+          }
+        }
+      }
+    },
+    "Activity Log, ^[%lld unread warning](inflect: true)" : {
+      "comment" : "VoiceOver accessibility label for the Activity Log toolbar button when unread warnings exist.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Activity Log, ^[%lld unread warning](inflect: true)"
+          }
+        }
+      }
+    },
+    "Add Camera" : {
+      "comment" : "Toolbar button and sheet title to commission or connect a camera.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Add Camera"
+          }
+        }
+      }
+    },
+    "Auditorium Dim Mode" : {
+      "comment" : "Low-glare dark-auditorium display mode toggle.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Auditorium Dim Mode"
+          }
+        }
+      }
+    },
+    "Auditorium Stealth Mode" : {
+      "comment" : "Menu action to silence camera tally LEDs and beeps before a live show.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Auditorium Stealth Mode"
+          }
+        }
+      }
+    },
+    "Bring All Cameras to Current Wi-Fi" : {
+      "comment" : "Toolbar Wi-Fi menu action to migrate cameras onto the controller's active Wi-Fi network.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bring All Cameras to Current Wi-Fi"
+          }
+        }
+      }
+    },
+    "Cancel" : {
+      "comment" : "Standard cancellation button label.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cancel"
+          }
+        }
+      }
+    },
+    "Close" : {
+      "comment" : "Sheet dismissal button label.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Close"
+          }
+        }
+      }
+    },
+    "Connect" : {
+      "comment" : "Camera tile primary action to reconnect an offline camera.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect"
+          }
+        }
+      }
+    },
+    "Console" : {
+      "comment" : "iPadOS Menu Bar menu title for console workspace and display commands.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Console"
+          }
+        }
+      }
+    },
+    "Controls" : {
+      "comment" : "Controls workspace label in segmented mode switcher and iPadOS Menu Bar.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Controls"
+          }
+        }
+      }
+    },
+    "Controls view, active" : {
+      "comment" : "VoiceOver accessibility label when the Controls workspace is active.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Controls view, active"
+          }
+        }
+      }
+    },
+    "Disable Auditorium Dim Mode" : {
+      "comment" : "iPadOS Menu Bar command title when Auditorium Dim Mode is active.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Disable Auditorium Dim Mode"
+          }
+        }
+      }
+    },
+    "Done" : {
+      "comment" : "Standard sheet confirmation dismissal button.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Done"
+          }
+        }
+      }
+    },
+    "Double-tap to confirm stopping recording" : {
+      "comment" : "VoiceOver hint on the record shutter button while recording.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Double-tap to confirm stopping recording"
+          }
+        }
+      }
+    },
+    "Double-tap to start recording" : {
+      "comment" : "VoiceOver hint on the record shutter button while stopped.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Double-tap to start recording"
+          }
+        }
+      }
+    },
+    "Drop Quick Cue Mark" : {
+      "comment" : "iPadOS Menu Bar command to drop a quick cue marker during active recording.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Drop Quick Cue Mark"
+          }
+        }
+      }
+    },
+    "Enable Auditorium Dim Mode" : {
+      "comment" : "iPadOS Menu Bar command title when Auditorium Dim Mode is inactive.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enable Auditorium Dim Mode"
+          }
+        }
+      }
+    },
+    "Frame rate mismatch across connected cameras" : {
+      "comment" : "Pre-roll warning banner headline when connected cameras disagree on frame rate.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Frame rate mismatch across connected cameras"
+          }
+        }
+      }
+    },
+    "Hide password" : {
+      "comment" : "VoiceOver label for password visibility toggle when password is visible.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hide password"
+          }
+        }
+      }
+    },
+    "Keep Recording" : {
+      "comment" : "Safe cancellation button in Stop Recording and Stop All confirmation dialogs.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keep Recording"
+          }
+        }
+      }
+    },
+    "No cameras in show kit" : {
+      "comment" : "Empty state headline on the main controller screen.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No cameras in show kit"
+          }
+        }
+      }
+    },
+    "Open pure-video Woodstock mosaic" : {
+      "comment" : "VoiceOver label for entering full-screen Woodstock multi-camera mosaic mode.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open pure-video Woodstock mosaic"
+          }
+        }
+      }
+    },
+    "Overwrite Show Kit" : {
+      "comment" : "Destructive confirmation action to reset a corrupted show-kit.json.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Overwrite Show Kit"
+          }
+        }
+      }
+    },
+    "Pre-Roll Presets" : {
+      "comment" : "Show Tools menu submenu for applying pre-roll camera presets.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pre-Roll Presets"
+          }
+        }
+      }
+    },
+    "Pre-Show Checklist & LTC" : {
+      "comment" : "Show Tools menu action for Pre-Show Checklist and LTC sync.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pre-Show Checklist & LTC"
+          }
+        }
+      }
+    },
+    "Preferences" : {
+      "comment" : "Toolbar button and VoiceOver label for Preferences.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Preferences"
+          }
+        }
+      }
+    },
+    "Preferences…" : {
+      "comment" : "iPadOS Menu Bar command to open Preferences.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Preferences…"
+          }
+        }
+      }
+    },
+    "REC" : {
+      "comment" : "Broadcast tally indicator when a camera is confirmed recording.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "REC"
+          }
+        }
+      }
+    },
+    "Recording" : {
+      "comment" : "iPadOS Menu Bar menu title and shutter accessibility value while recording.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Recording"
+          }
+        }
+      }
+    },
+    "Reset Show Kit?" : {
+      "comment" : "Confirmation dialog title when resetting an unreadable show-kit.json file.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reset Show Kit?"
+          }
+        }
+      }
+    },
+    "Save" : {
+      "comment" : "Standard sheet save confirmation button.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Save"
+          }
+        }
+      }
+    },
+    "Saved Show Kit Locked" : {
+      "comment" : "Critical warning headline when show-kit.json failed to decode.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Saved Show Kit Locked"
+          }
+        }
+      }
+    },
+    "Show Network" : {
+      "comment" : "Sheet title for configuring the show Wi-Fi network credentials.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Show Network"
+          }
+        }
+      }
+    },
+    "Show password" : {
+      "comment" : "VoiceOver label for password visibility toggle when password is hidden.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Show password"
+          }
+        }
+      }
+    },
+    "Show Tools" : {
+      "comment" : "Toolbar menu label grouping pre-show tools, presets, stealth, director, and offload.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Show Tools"
+          }
+        }
+      }
+    },
+    "StageCam" : {
+      "comment" : "Application name.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "StageCam"
+          }
+        }
+      }
+    },
+    "Start All Eligible" : {
+      "comment" : "iPadOS Menu Bar command for non-toggling group Start All.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Start All Eligible"
+          }
+        }
+      }
+    },
+    "Start recording on ^[%lld eligible camera](inflect: true)" : {
+      "comment" : "VoiceOver accessibility label for the Start All global transport button.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Start recording on ^[%lld eligible camera](inflect: true)"
+          }
+        }
+      }
+    },
+    "Stop ^[%lld Camera](inflect: true)" : {
+      "comment" : "Destructive confirmation button inside the Stop All confirmation dialog.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stop ^[%lld Camera](inflect: true)"
+          }
+        }
+      }
+    },
+    "Stop All…" : {
+      "comment" : "iPadOS Menu Bar command that opens the epoch-bound Stop All confirmation dialog.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stop All…"
+          }
+        }
+      }
+    },
+    "Stop Recording" : {
+      "comment" : "Destructive confirmation button for stopping a single camera's active recording.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stop Recording"
+          }
+        }
+      }
+    },
+    "Stop recording on ^[%lld camera](inflect: true)?" : {
+      "comment" : "Confirmation dialog title before stopping active group recording.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stop recording on ^[%lld camera](inflect: true)?"
+          }
+        }
+      }
+    },
+    "Stop recording on ^[%lld rolling camera](inflect: true)" : {
+      "comment" : "VoiceOver accessibility label for the Stop All global transport button.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stop recording on ^[%lld rolling camera](inflect: true)"
+          }
+        }
+      }
+    },
+    "STOPPED" : {
+      "comment" : "Camera tally status when confirmed idle/stopped.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "STOPPED"
+          }
+        }
+      }
+    },
+    "Stopped" : {
+      "comment" : "VoiceOver accessibility value on the record shutter button while stopped.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stopped"
+          }
+        }
+      }
+    },
+    "Switch optical lens" : {
+      "comment" : "VoiceOver hint on an inactive optical lens pill.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Switch optical lens"
+          }
+        }
+      }
+    },
+    "Timecode Jam & Director" : {
+      "comment" : "Show Tools menu action to open timecode jam and Live Director controls.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Timecode Jam & Director"
+          }
+        }
+      }
+    },
+    "UNKNOWN" : {
+      "comment" : "Honest camera tally state when recording telemetry has not been confirmed.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "UNKNOWN"
+          }
+        }
+      }
+    },
+    "Wi-Fi and Direct Camera SoftAP options" : {
+      "comment" : "VoiceOver label for the top-leading Wi-Fi menu button.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wi-Fi and Direct Camera SoftAP options"
+          }
+        }
+      }
+    },
+    "Wireless Clips & Offload" : {
+      "comment" : "Show Tools menu action for wireless media offload.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wireless Clips & Offload"
+          }
+        }
+      }
+    },
+    "Woodstock Mosaic" : {
+      "comment" : "iPadOS Menu Bar command to enter full-screen Woodstock multi-camera mosaic.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Woodstock Mosaic"
+          }
+        }
+      }
+    },
+    "Working" : {
+      "comment" : "VoiceOver accessibility value on the record shutter button while a command is in flight.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Working"
+          }
+        }
+      }
+    },
+    "Working…" : {
+      "comment" : "In-flight status label on the Start All transport button.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Working…"
+          }
+        }
+      }
+    }
+  },
+  "version" : "1.0"
+}
