@@ -2511,16 +2511,35 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                 let nowInstant = self.now()
                 self.receivedBytesSinceLastTick += annexB.count
                 if self.usesContinuousWarmPreview {
-                    let accepted = self.liveVideo.ingestAccessUnit(annexB, at: nowInstant)
-                    if !self.loggedLatchedParams && self.liveVideo.hasLatchedParameterSets {
-                        self.loggedLatchedParams = true
-                        self.log("livePreview warmVT latched codec=\(self.liveVideo.codecLabel ?? "unknown") accepted=\(accepted)")
+                    self.liveVideo.ingestAccessUnitOffMain(annexB, at: nowInstant) { [weak self] accepted in
+                        guard let self, self.generation == myGen else { return }
+                        if !self.loggedLatchedParams && self.liveVideo.hasLatchedParameterSets {
+                            self.loggedLatchedParams = true
+                            self.log("livePreview warmVT latched codec=\(self.liveVideo.codecLabel ?? "unknown") accepted=\(accepted)")
+                        }
+                        if self.isLivePreviewRequested {
+                            if !self.loggedFirstLiveAU {
+                                self.loggedFirstLiveAU = true
+                                let nals = LiveVideoFrameParser.diagnosticNALSummary(annexB, knownCodec: self.liveVideo.detectedCodec)
+                                self.log("livePreview firstAU bytes=\(annexB.count) accepted=\(accepted) warmOut=\(self.liveVideo.hasWarmDecodedOutput) codec=\(self.liveVideo.codecLabel ?? "detecting") hasParams=\(self.liveVideo.hasLatchedParameterSets) nals=\(nals)")
+                            } else if !self.liveVideo.hasRenderedPicture,
+                                      !self.loggedNoPictureDiagnostic,
+                                      let started = self.lastLiveViewEnableAt,
+                                      (nowInstant - started) >= .seconds(3)
+                            {
+                                self.loggedNoPictureDiagnostic = true
+                                let nals = LiveVideoFrameParser.diagnosticNALSummary(annexB, knownCodec: self.liveVideo.detectedCodec)
+                                self.log("livePreview diagnostic 3s noPicture bytes=\(annexB.count) warmOut=\(self.liveVideo.hasWarmDecodedOutput) codec=\(self.liveVideo.codecLabel ?? "detecting") hasParams=\(self.liveVideo.hasLatchedParameterSets) enqueued=\(self.liveVideo.enqueuedFrames) dropped=\(self.liveVideo.droppedFrames) nals=\(nals)")
+                            }
+                        }
                     }
-                    if self.isLivePreviewRequested {
+                } else if self.isLivePreviewRequested {
+                    self.liveVideo.ingestAccessUnitOffMain(annexB, at: nowInstant) { [weak self] accepted in
+                        guard let self, self.generation == myGen else { return }
                         if !self.loggedFirstLiveAU {
                             self.loggedFirstLiveAU = true
                             let nals = LiveVideoFrameParser.diagnosticNALSummary(annexB, knownCodec: self.liveVideo.detectedCodec)
-                            self.log("livePreview firstAU bytes=\(annexB.count) accepted=\(accepted) warmOut=\(self.liveVideo.hasWarmDecodedOutput) codec=\(self.liveVideo.codecLabel ?? "detecting") hasParams=\(self.liveVideo.hasLatchedParameterSets) nals=\(nals)")
+                            self.log("livePreview firstAU bytes=\(annexB.count) accepted=\(accepted) codec=\(self.liveVideo.codecLabel ?? "detecting") hasParams=\(self.liveVideo.hasLatchedParameterSets) nals=\(nals)")
                         } else if !self.liveVideo.hasRenderedPicture,
                                   !self.loggedNoPictureDiagnostic,
                                   let started = self.lastLiveViewEnableAt,
@@ -2528,31 +2547,19 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                         {
                             self.loggedNoPictureDiagnostic = true
                             let nals = LiveVideoFrameParser.diagnosticNALSummary(annexB, knownCodec: self.liveVideo.detectedCodec)
-                            self.log("livePreview diagnostic 3s noPicture bytes=\(annexB.count) warmOut=\(self.liveVideo.hasWarmDecodedOutput) codec=\(self.liveVideo.codecLabel ?? "detecting") hasParams=\(self.liveVideo.hasLatchedParameterSets) enqueued=\(self.liveVideo.enqueuedFrames) dropped=\(self.liveVideo.droppedFrames) nals=\(nals)")
+                            self.log("livePreview diagnostic 3s noPicture bytes=\(annexB.count) codec=\(self.liveVideo.codecLabel ?? "detecting") hasParams=\(self.liveVideo.hasLatchedParameterSets) enqueued=\(self.liveVideo.enqueuedFrames) dropped=\(self.liveVideo.droppedFrames) nals=\(nals)")
                         }
                     }
-                } else if self.isLivePreviewRequested {
-                    let accepted = self.liveVideo.ingestAccessUnit(annexB, at: nowInstant)
-                    if !self.loggedFirstLiveAU {
-                        self.loggedFirstLiveAU = true
-                        let nals = LiveVideoFrameParser.diagnosticNALSummary(annexB, knownCodec: self.liveVideo.detectedCodec)
-                        self.log("livePreview firstAU bytes=\(annexB.count) accepted=\(accepted) codec=\(self.liveVideo.codecLabel ?? "detecting") hasParams=\(self.liveVideo.hasLatchedParameterSets) nals=\(nals)")
-                    } else if !self.liveVideo.hasRenderedPicture,
-                              !self.loggedNoPictureDiagnostic,
-                              let started = self.lastLiveViewEnableAt,
-                              (nowInstant - started) >= .seconds(3)
-                    {
-                        self.loggedNoPictureDiagnostic = true
-                        let nals = LiveVideoFrameParser.diagnosticNALSummary(annexB, knownCodec: self.liveVideo.detectedCodec)
-                        self.log("livePreview diagnostic 3s noPicture bytes=\(annexB.count) codec=\(self.liveVideo.codecLabel ?? "detecting") hasParams=\(self.liveVideo.hasLatchedParameterSets) enqueued=\(self.liveVideo.enqueuedFrames) dropped=\(self.liveVideo.droppedFrames) nals=\(nals)")
-                    }
                 } else {
-                    if self.liveVideo.latchParameterSetsOnly(annexB),
-                       self.liveVideo.hasLatchedParameterSets,
-                       !self.loggedLatchedParams
-                    {
-                        self.loggedLatchedParams = true
-                        self.log("livePreview latched parameter sets passively codec=\(self.liveVideo.codecLabel ?? "unknown")")
+                    self.liveVideo.latchParameterSetsOffMain(annexB) { [weak self] changed in
+                        guard let self, self.generation == myGen else { return }
+                        if changed,
+                           self.liveVideo.hasLatchedParameterSets,
+                           !self.loggedLatchedParams
+                        {
+                            self.loggedLatchedParams = true
+                            self.log("livePreview latched parameter sets passively codec=\(self.liveVideo.codecLabel ?? "unknown")")
+                        }
                     }
                 }
             },

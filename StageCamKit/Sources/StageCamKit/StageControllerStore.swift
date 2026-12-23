@@ -163,6 +163,29 @@ public enum StopAllDialogPresenter: Equatable, Hashable, Sendable {
     case woodstock
 }
 
+/// Summary of caches shed in response to an iOS memory warning (`UIApplication.didReceiveMemoryWarningNotification`).
+public struct MemoryWarningReport: Equatable, Sendable {
+    public let shedInlinePreviewCount: Int
+    public let clearedPhoneCacheCount: Int
+    public let flushedDisplayLayerCount: Int
+    public let preservedWarmDecoderCount: Int
+    public let trimmedLogEntryCount: Int
+
+    public init(
+        shedInlinePreviewCount: Int,
+        clearedPhoneCacheCount: Int,
+        flushedDisplayLayerCount: Int,
+        preservedWarmDecoderCount: Int,
+        trimmedLogEntryCount: Int
+    ) {
+        self.shedInlinePreviewCount = shedInlinePreviewCount
+        self.clearedPhoneCacheCount = clearedPhoneCacheCount
+        self.flushedDisplayLayerCount = flushedDisplayLayerCount
+        self.preservedWarmDecoderCount = preservedWarmDecoderCount
+        self.trimmedLogEntryCount = trimmedLogEntryCount
+    }
+}
+
 /// Top-level `@MainActor` controller coordinating the minimal saved kit, Keychain-backed `SHOW`
 /// credentials, BLE discovery/station commissioning, Bonjour iPhone Camera Node discovery,
 /// manual IP fallback, and active multi-vendor sessions.
@@ -170,6 +193,7 @@ public enum StopAllDialogPresenter: Equatable, Hashable, Sendable {
 @Observable
 public final class StageControllerStore {
     public static let showPasswordAccount = "show-network-password"
+    public static let memoryWarningRetainedLogEntries = 100
     public static func phoneAuthAccount(for cameraID: UUID) -> String {
         "phone-node-auth-\(cameraID.uuidString)"
     }
@@ -226,7 +250,13 @@ public final class StageControllerStore {
         let timecodeAtStop: String?
     }
 
-    public private(set) var activeTake: ShowTakeSidecar?
+    public private(set) var activeTake: ShowTakeSidecar? {
+        didSet {
+            syncLocationProviderTakeState()
+        }
+    }
+    public private(set) var locationTaggingStatus: LocationTaggingStatus = .disabled
+    public var locationTaggingWarning: String? { locationTaggingStatus.warningMessage }
     private var activeTakeGlobalOverrideAtStart = false
     private var activeTakeHasKnownRecordingStart = false
     private var activeTakeParticipantTokens: [UUID: ActiveTakeParticipantToken] = [:]
@@ -269,6 +299,8 @@ public final class StageControllerStore {
     @ObservationIgnored private let persistence: any ShowKitPersistence
     @ObservationIgnored private let secrets: any SecretStore
     @ObservationIgnored private let takeSidecars: any ShowTakeSidecarPersistence
+    @ObservationIgnored private let persistenceActor: StageCamPersistenceActor
+    @ObservationIgnored private var kitSaveRevision: UInt64 = 0
     @ObservationIgnored private let gearInventoryStore: GearInventoryStore
     @ObservationIgnored private let locationProvider: any LocationTaggingProvider
     @ObservationIgnored private let dateNow: @Sendable () -> Date
@@ -313,6 +345,11 @@ public final class StageControllerStore {
         self.persistence = persistence
         self.secrets = secrets
         self.takeSidecars = takeSidecars
+        self.persistenceActor = StageCamPersistenceActor(
+            kitStore: persistence,
+            sidecarStore: takeSidecars,
+            secretStore: secrets
+        )
         let resolvedGearPersistence: any GearInventoryPersistence
         if let gearInventoryPersistence {
             resolvedGearPersistence = gearInventoryPersistence
@@ -643,10 +680,21 @@ public final class StageControllerStore {
         self.locationProvider.onSample = { [weak self] sample in
             self?.recordLocationSample(sample)
         }
+        self.locationProvider.onStatusChanged = { [weak self] nextStatus in
+            guard let self else { return }
+            let previous = self.locationTaggingStatus
+            self.locationTaggingStatus = nextStatus
+            if case .denied(let reason) = nextStatus, previous != nextStatus {
+                self.activityLog.append("system", "GPS tagging denied: \(reason)", severity: .warning)
+            } else if case .unavailable(let reason) = nextStatus, previous != nextStatus {
+                self.activityLog.append("system", "GPS tagging unavailable: \(reason)", severity: .warning)
+            }
+        }
         // Strictly opt-in: never touch CoreLocation unless already explicitly enabled by the user.
         if self.kit.preferences.locationTaggingEnabled {
             self.locationEnabledAt = self.dateNow()
             self.locationProvider.setEnabled(true)
+            self.locationTaggingStatus = self.locationProvider.status
         }
 
         for saved in kit.cameras {
@@ -1014,6 +1062,7 @@ public final class StageControllerStore {
         if previous.locationTaggingEnabled != next.locationTaggingEnabled {
             locationEnabledAt = next.locationTaggingEnabled ? dateNow() : nil
             locationProvider.setEnabled(next.locationTaggingEnabled)
+            syncLocationProviderTakeState()
             if !next.locationTaggingEnabled, let take = activeTake {
                 // Immediately strip GPS from any in-flight take if the user disables location tagging.
                 let sanitized = take.sanitizedForPrivacy(locationTaggingEnabled: false)
@@ -1033,6 +1082,57 @@ public final class StageControllerStore {
         }
         lastError = nil
         return true
+    }
+
+    /// Updates and persists `showTitle` off `@MainActor` via `StageCamPersistenceActor` (used by
+    /// debounced `PreferencesView` edits so typing never stalls MainActor disk I/O).
+    @discardableResult
+    public func updateShowTitleAsync(_ title: String) async -> Bool {
+        if let loadError = showKitLoadError {
+            lastError = "\(loadError) Retry loading or explicitly reset Show Kit before saving changes."
+            return false
+        }
+        var nextPrefs = kit.preferences
+        nextPrefs.showTitle = title
+        nextPrefs.normalize()
+        guard nextPrefs.showTitle != kit.preferences.showTitle else { return true }
+
+        let previousTitle = kit.preferences.showTitle
+        kit.preferences.showTitle = nextPrefs.showTitle
+        kitSaveRevision &+= 1
+        let saveRevision = kitSaveRevision
+        let kitSnapshot = kit
+        do {
+            try await persistenceActor.saveKit(kitSnapshot)
+            // If another mutation ran concurrently while the off-main save was in flight,
+            // converge on disk with the latest in-memory ShowKit snapshot.
+            if kitSaveRevision != saveRevision, showKitLoadError == nil {
+                try await persistenceActor.saveKit(kit)
+            }
+            lastError = nil
+            return true
+        } catch {
+            if kitSaveRevision == saveRevision && kit.preferences.showTitle == nextPrefs.showTitle {
+                kit.preferences.showTitle = previousTitle
+            }
+            lastError = "Failed to save show title: \(error.localizedDescription)"
+            return false
+        }
+    }
+
+    /// Propagates iOS scene background/foreground transitions to `LocationTaggingProvider` so GPS
+    /// hardware stays stopped while idle/backgrounded and resumes cleanly for active takes.
+    public func setAppInBackground(_ inBackground: Bool) {
+        locationProvider.setAppInBackground(inBackground)
+        locationTaggingStatus = locationProvider.status
+    }
+
+    private func syncLocationProviderTakeState() {
+        let needsGPSForTake = kit.preferences.locationTaggingEnabled
+            && activeTake != nil
+            && activeTake?.stoppedAtUTC == nil
+        locationProvider.setTakeActive(needsGPSForTake)
+        locationTaggingStatus = locationProvider.status
     }
 
     /// True when any configured camera is currently confirmed recording, executing a command,
@@ -1160,6 +1260,7 @@ public final class StageControllerStore {
         notifications.updateLifespan(nextKit.preferences.notificationLifespan)
         locationEnabledAt = nextKit.preferences.locationTaggingEnabled ? dateNow() : nil
         locationProvider.setEnabled(nextKit.preferences.locationTaggingEnabled)
+        syncLocationProviderTakeState()
 
         for saved in nextKit.cameras {
             switch saved.family {
@@ -2448,9 +2549,12 @@ public final class StageControllerStore {
         guard kit.preferences.locationTaggingEnabled,
               let sample = locationProvider.latestSample
         else { return nil }
-        let age = abs(nowDate.timeIntervalSince(sample.timestampUTC))
-        guard age <= 60 else { return nil }
-        if let consentAt = locationEnabledAt, sample.timestampUTC < consentAt.addingTimeInterval(-1) {
+        guard LocationFixValidator.accepts(
+            timestamp: sample.timestampUTC,
+            horizontalAccuracyMeters: sample.horizontalAccuracyMeters,
+            now: nowDate,
+            enabledAt: locationEnabledAt
+        ) else {
             return nil
         }
         return sample
@@ -2624,7 +2728,12 @@ public final class StageControllerStore {
               var take = activeTake,
               take.stoppedAtUTC == nil
         else { return }
-        if let consentAt = locationEnabledAt, sample.timestampUTC < consentAt.addingTimeInterval(-1) {
+        guard LocationFixValidator.accepts(
+            timestamp: sample.timestampUTC,
+            horizontalAccuracyMeters: sample.horizontalAccuracyMeters,
+            now: dateNow(),
+            enabledAt: locationEnabledAt
+        ) else {
             return
         }
         take.appendLocation(sample)
@@ -2668,6 +2777,11 @@ public final class StageControllerStore {
     /// silently collapsing them to an empty string.
     public func loadShowNetworkPassword() throws -> String? {
         try secrets.readSecret(account: Self.showPasswordAccount)
+    }
+
+    /// Reads the stored `SHOW` Wi-Fi password off `@MainActor` through `StageCamPersistenceActor`.
+    public func loadShowNetworkPasswordAsync() async throws -> String? {
+        try await persistenceActor.readSecret(account: Self.showPasswordAccount)
     }
 
     /// Saves `ssid` to the kit JSON and updates the Keychain password when `password` is non-nil.
@@ -3863,6 +3977,113 @@ public final class StageControllerStore {
             syncSessionInlinePreview(for: id)
         }
         refreshLivePreviewPolicies()
+    }
+
+    /// Suspends all optional controller preview demand when switching device role from Controller
+    /// to Camera Node so controller previews do not compete with local `AVCaptureSession` capture.
+    /// Hard safety rule: NEVER stops active recordings or drops camera control datalinks.
+    public func suspendControllerPreviewsForRoleSwitch() {
+        if isWoodstockPreviewActive {
+            setWoodstockPreviewActive(false)
+        }
+        disableAllInlinePreviews()
+        for phone in phoneSessions.values {
+            phone.clearDecodedPreviewCache()
+        }
+        for dji in sessions.values {
+            dji.liveVideo.flushDisplayBufferForMemoryWarning(removeDisplayedImage: true)
+        }
+        if let direct = activeDirectDJISession {
+            direct.liveVideo.flushDisplayBufferForMemoryWarning(removeDisplayedImage: true)
+        }
+        activityLog.append(
+            "system",
+            "suspended optional controller previews for Camera Node role switch (recordings and links preserved)",
+            severity: .info
+        )
+    }
+
+    /// Handles `UIApplication.didReceiveMemoryWarningNotification` by shedding optional/non-solo
+    /// preview caches and trimming in-memory log buffers without touching `session.log` on disk,
+    /// without ever stopping active recordings or dropping camera control links, and without
+    /// breaking Pocket 3's warm hardware decode reference chain.
+    @discardableResult
+    public func handleMemoryWarning() -> MemoryWarningReport {
+        var shedInlineCount = 0
+        var clearedPhoneCount = 0
+        var flushedDisplayCount = 0
+        var preservedWarmCount = 0
+
+        // Snapshot which phone sessions hold preview caches BEFORE disabling inline previews
+        // (since disabling inline preview also drops the session's preview buffer).
+        var phoneIDsWithPreviewCache = Set<UUID>()
+        for phone in phoneSessions.values {
+            let hadCache = phone.latestPreviewJPEG != nil
+            #if canImport(CoreGraphics)
+            let hadDecoded = phone.latestDecodedPreviewCGImage != nil
+            #else
+            let hadDecoded = false
+            #endif
+            if hadCache || hadDecoded {
+                phoneIDsWithPreviewCache.insert(phone.cameraID)
+            }
+        }
+
+        // 1. Shed non-expanded inline Controls previews (transient only; never mutates saved preferences).
+        let retainedExpandedID = expandedInlinePreviewCameraID
+        let nonExpandedInlineIDs = inlinePreviewEnabledIDs.filter { $0 != retainedExpandedID }
+        if !nonExpandedInlineIDs.isEmpty {
+            shedInlineCount = nonExpandedInlineIDs.count
+            for id in nonExpandedInlineIDs {
+                inlinePreviewEnabledIDs.remove(id)
+                syncSessionInlinePreview(for: id)
+            }
+            refreshLivePreviewPolicies()
+        }
+
+        // 2. Clear decoded Phone Camera Node preview JPEG caches (active links & recordings untouched).
+        clearedPhoneCount = phoneIDsWithPreviewCache.count
+        for phone in phoneSessions.values {
+            phone.clearDecodedPreviewCache()
+        }
+
+        // 3. Flush non-essential DJI display buffers while preserving Pocket 3 warm reference chains.
+        let soloID = isWoodstockPreviewActive ? woodstockSoloCameraID : nil
+        let allDJISessions: [DJIStationSession] = Array(sessions.values)
+            + (activeDirectDJISession.map { [$0] } ?? [])
+        for dji in allDJISessions {
+            let isHero = (soloID == dji.cameraID) || (retainedExpandedID == dji.cameraID)
+            if dji.liveVideo.isWarmDecodingActive {
+                preservedWarmCount += 1
+                // Never reset warm VT or drop Pocket 3's DPB reference chain; only flush display
+                // surfaces when this warm feed is hidden or non-solo.
+                if !dji.liveVideo.isPresentationActive || (soloID != nil && !isHero) {
+                    dji.liveVideo.flushDisplayBufferForMemoryWarning(removeDisplayedImage: true)
+                    flushedDisplayCount += 1
+                }
+            } else if !isHero {
+                let removeImage = !dji.liveVideo.isPresentationActive || (soloID != nil && !isHero)
+                dji.liveVideo.flushDisplayBufferForMemoryWarning(removeDisplayedImage: removeImage)
+                flushedDisplayCount += 1
+            }
+        }
+
+        // 4. Trim in-memory Activity Log ring buffer without touching on-disk `session.log`.
+        let trimmedLogs = activityLog.trimInMemoryEntries(keepingLatest: Self.memoryWarningRetainedLogEntries)
+
+        activityLog.append(
+            "system",
+            "memory warning: shed inline=\(shedInlineCount) phoneCaches=\(clearedPhoneCount) displayBuffers=\(flushedDisplayCount) warmPreserved=\(preservedWarmCount) trimmedLogs=\(trimmedLogs) (recordings and links preserved)",
+            severity: .warning
+        )
+
+        return MemoryWarningReport(
+            shedInlinePreviewCount: shedInlineCount,
+            clearedPhoneCacheCount: clearedPhoneCount,
+            flushedDisplayLayerCount: flushedDisplayCount,
+            preservedWarmDecoderCount: preservedWarmCount,
+            trimmedLogEntryCount: trimmedLogs
+        )
     }
 
     /// Opt-in toggle controlling whether per-camera inline preview selections are remembered for
@@ -5207,6 +5428,7 @@ public final class StageControllerStore {
             lastError = "\(loadError) Retry loading or explicitly reset Show Kit before saving changes."
             return false
         }
+        kitSaveRevision &+= 1
         do {
             try persistence.save(kit)
             return true

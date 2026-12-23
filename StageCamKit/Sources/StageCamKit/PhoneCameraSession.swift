@@ -1,6 +1,173 @@
 import Foundation
 import Observation
 import OpenCineCore
+#if canImport(CoreGraphics)
+import CoreGraphics
+#endif
+#if canImport(ImageIO)
+import ImageIO
+#endif
+#if canImport(UIKit)
+import UIKit
+#endif
+
+/// Platform-neutral decoded preview image container produced off `@MainActor`.
+public struct PhonePreviewDecodedImage: @unchecked Sendable {
+    #if canImport(CoreGraphics)
+    public let cgImage: CGImage
+    #endif
+    #if canImport(UIKit)
+    public let uiImage: UIImage
+    #endif
+
+    #if canImport(UIKit)
+    public init(cgImage: CGImage, uiImage: UIImage) {
+        self.cgImage = cgImage
+        self.uiImage = uiImage
+    }
+    #elseif canImport(CoreGraphics)
+    public init(cgImage: CGImage) {
+        self.cgImage = cgImage
+    }
+    #endif
+}
+
+/// Dedicated off-`@MainActor` JPEG preview decoder with single-slot drop-if-busy backpressure
+/// and monotonic generation gating so stale or superseded preview frames never pile up in RAM
+/// or overwrite newer/cleared preview state.
+public final class PhonePreviewJPEGDecoder: @unchecked Sendable {
+    public typealias DecodeTransform = @Sendable (Data) -> PhonePreviewDecodedImage?
+
+    private let decodeQueue = DispatchQueue(
+        label: "com.littledoginds.stagecam.phone-jpeg-decode",
+        qos: .userInitiated
+    )
+    private let lock = NSLock()
+    private var generation: UInt64 = 0
+    private var isDecoding = false
+    private var pendingJPEG: Data?
+    private var droppedCount = 0
+    private var decodedCount = 0
+    private let decodeTransform: DecodeTransform
+    private var onDecoded: (@Sendable (PhonePreviewDecodedImage, UInt64, Int, Int) -> Void)?
+
+    public init(
+        decodeTransform: @escaping DecodeTransform = PhonePreviewJPEGDecoder.defaultDecodeJPEG,
+        onDecoded: (@Sendable (PhonePreviewDecodedImage, UInt64, Int, Int) -> Void)? = nil
+    ) {
+        self.decodeTransform = decodeTransform
+        self.onDecoded = onDecoded
+    }
+
+    public func setOnDecoded(_ handler: (@Sendable (PhonePreviewDecodedImage, UInt64, Int, Int) -> Void)?) {
+        lock.withLock {
+            onDecoded = handler
+        }
+    }
+
+    public var currentGeneration: UInt64 {
+        lock.withLock { generation }
+    }
+
+    public var stats: (decoded: Int, dropped: Int) {
+        lock.withLock { (decodedCount, droppedCount) }
+    }
+
+    /// Enqueues a JPEG payload for off-main decoding. If a decode is already running, replaces the
+    /// single pending slot (dropping any older unstarted frame) instead of building an unbounded queue.
+    /// Returns the number of dropped frames observed so far.
+    @discardableResult
+    public func enqueue(_ jpeg: Data) -> Int {
+        var shouldStartDrain = false
+        var currentDropped = 0
+        lock.lock()
+        if isDecoding {
+            if pendingJPEG != nil {
+                droppedCount += 1
+            }
+            pendingJPEG = jpeg
+        } else {
+            isDecoding = true
+            pendingJPEG = jpeg
+            shouldStartDrain = true
+        }
+        currentDropped = droppedCount
+        lock.unlock()
+
+        if shouldStartDrain {
+            decodeQueue.async { [weak self] in
+                self?.drainOnQueue()
+            }
+        }
+        return currentDropped
+    }
+
+    /// Invalidates all in-flight and pending decodes immediately and releases queued JPEG bytes.
+    @discardableResult
+    public func reset() -> UInt64 {
+        lock.withLock {
+            generation &+= 1
+            pendingJPEG = nil
+            return generation
+        }
+    }
+
+    private func drainOnQueue() {
+        while true {
+            let work: (jpeg: Data, expectedGen: UInt64)? = lock.withLock {
+                guard let next = pendingJPEG else {
+                    isDecoding = false
+                    return nil
+                }
+                pendingJPEG = nil
+                return (next, generation)
+            }
+            guard let work else { return }
+
+            let decoded = decodeTransform(work.jpeg)
+            let delivery: (
+                handler: (@Sendable (PhonePreviewDecodedImage, UInt64, Int, Int) -> Void)?,
+                gen: UInt64,
+                decodedTotal: Int,
+                droppedTotal: Int
+            )? = lock.withLock {
+                guard generation == work.expectedGen, decoded != nil else { return nil }
+                decodedCount += 1
+                return (onDecoded, work.expectedGen, decodedCount, droppedCount)
+            }
+            if let decoded, let delivery {
+                delivery.handler?(decoded, delivery.gen, delivery.decodedTotal, delivery.droppedTotal)
+            }
+        }
+    }
+
+    /// Decodes JPEG bytes off `@MainActor` via ImageIO and prepares display backing on UIKit so
+    /// SwiftUI view evaluation never runs synchronous `UIImage(data:)` decompression on MainActor.
+    public static func defaultDecodeJPEG(_ jpeg: Data) -> PhonePreviewDecodedImage? {
+        #if canImport(ImageIO) && canImport(CoreGraphics)
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithData(jpeg as CFData, sourceOptions as CFDictionary) else {
+            return nil
+        }
+        let decodeOptions: [CFString: Any] = [
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+        ]
+        guard let cgImage = CGImageSourceCreateImageAtIndex(source, 0, decodeOptions as CFDictionary) else {
+            return nil
+        }
+        #if canImport(UIKit)
+        let baseUIImage = UIImage(cgImage: cgImage)
+        let prepared = baseUIImage.preparingForDisplay() ?? baseUIImage
+        return PhonePreviewDecodedImage(cgImage: cgImage, uiImage: prepared)
+        #else
+        return PhonePreviewDecodedImage(cgImage: cgImage)
+        #endif
+        #else
+        return nil
+        #endif
+    }
+}
 
 /// Controller-side session driving one iPhone Camera Node over StageCam's local-LAN TCP protocol.
 ///
@@ -59,8 +226,16 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
     public private(set) var videoCodec: String?
     public private(set) var clockSyncEstimate: PhoneClockSyncEstimate?
     public private(set) var latestPreviewJPEG: Data?
+    #if canImport(CoreGraphics)
+    public private(set) var latestDecodedPreviewCGImage: CGImage?
+    #endif
+    #if canImport(UIKit)
+    public private(set) var latestDecodedPreviewImage: UIImage?
+    #endif
     public private(set) var previewState: LivePreviewState = .idle
     public private(set) var previewFramesReceived: Int = 0
+    public private(set) var previewFramesDecoded: Int = 0
+    public private(set) var previewDecodesDropped: Int = 0
     public private(set) var isWoodstockPreviewRequested = false
     public private(set) var isInlinePreviewEnabled = false
     /// True whenever either Woodstock mosaic or the main Controls card's inline preview is enabled.
@@ -118,6 +293,8 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
     @ObservationIgnored private var clockSyncEstimator = PhoneClockSyncEstimator()
     @ObservationIgnored private var batteryDrainEstimator = BatteryDrainEstimator()
     @ObservationIgnored private var previewPolicy = PreviewPanePolicy(decodeEnabled: true, keyframeOnly: false)
+    @ObservationIgnored private let previewDecoder: PhonePreviewJPEGDecoder
+    @ObservationIgnored private var previewDecodeGeneration: UInt64 = 0
 
     private struct ReplyResult: Sendable {
         let accepted: Bool
@@ -145,7 +322,8 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
         dateNow: @escaping @Sendable () -> Date = Date.init,
         // Named Sendable function default for Swift 6.2 cross-module compatibility.
         sleep: @escaping @Sendable (Duration) async throws -> Void = hostSleep(for:),
-        logStore: SessionLogStore? = SessionLogStore.shared
+        logStore: SessionLogStore? = SessionLogStore.shared,
+        previewDecoder: PhonePreviewJPEGDecoder? = nil
     ) {
         self.cameraID = camera.id
         // Unique session ID per instance so replacing a session always invalidates pending Stop plans.
@@ -161,6 +339,26 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
         self.dateNow = dateNow
         self.sleep = sleep
         self.logStore = logStore
+        self.previewDecoder = previewDecoder ?? PhonePreviewJPEGDecoder()
+        self.previewDecodeGeneration = self.previewDecoder.currentGeneration
+        self.previewDecoder.setOnDecoded { [weak self] decoded, expectedGen, decodedTotal, droppedTotal in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      self.previewDecodeGeneration == expectedGen,
+                      self.isLivePreviewRequested,
+                      self.previewPolicy.decodeEnabled,
+                      self.linkStatus.isConnected
+                else { return }
+                #if canImport(CoreGraphics)
+                self.latestDecodedPreviewCGImage = decoded.cgImage
+                #endif
+                #if canImport(UIKit)
+                self.latestDecodedPreviewImage = decoded.uiImage
+                #endif
+                self.previewFramesDecoded = decodedTotal
+                self.previewDecodesDropped = droppedTotal
+            }
+        }
     }
 
     /// Projects this iPhone Camera Node session onto `OpenCineCore.CameraSnapshot` so
@@ -698,18 +896,39 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
         syncPreviewStreamingState()
     }
 
+    /// Releases retained compressed and decoded preview frame caches (for example under iOS memory
+    /// pressure) without dropping the TCP control link or interrupting active recordings.
+    public func clearDecodedPreviewCache() {
+        clearPreviewFrameBuffers()
+        lastPreviewFrameAt = nil
+        if isLivePreviewRequested && previewState == .streaming {
+            previewState = .waitingForKeyframe
+        }
+    }
+
+    private func clearPreviewFrameBuffers() {
+        previewDecodeGeneration = previewDecoder.reset()
+        latestPreviewJPEG = nil
+        #if canImport(CoreGraphics)
+        latestDecodedPreviewCGImage = nil
+        #endif
+        #if canImport(UIKit)
+        latestDecodedPreviewImage = nil
+        #endif
+    }
+
     private func syncPreviewStreamingState() {
         let active = isLivePreviewRequested
         guard linkStatus.isConnected, let handle, !handle.isClosed else {
             previewState = .idle
-            latestPreviewJPEG = nil
+            clearPreviewFrameBuffers()
             lastSentPreviewCommand = nil
             return
         }
         if active {
             if !previewPolicy.decodeEnabled {
                 previewState = .pausedForThermal
-                latestPreviewJPEG = nil
+                clearPreviewFrameBuffers()
                 sendPreviewControlIfChanged(start: false)
             } else {
                 previewState = latestPreviewJPEG != nil ? .streaming : .waitingForKeyframe
@@ -717,7 +936,7 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
             }
         } else {
             previewState = .idle
-            latestPreviewJPEG = nil
+            clearPreviewFrameBuffers()
             sendPreviewControlIfChanged(start: false)
         }
     }
@@ -727,7 +946,7 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
         previewPolicy = policy
         guard isLivePreviewRequested, linkStatus.isConnected else { return }
         if !policy.decodeEnabled {
-            latestPreviewJPEG = nil
+            clearPreviewFrameBuffers()
             previewState = .pausedForThermal
             sendPreviewControlIfChanged(start: false)
         } else {
@@ -1298,6 +1517,7 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
                 guard isLivePreviewRequested, previewPolicy.decodeEnabled else { continue }
                 if preview.codec == .jpeg, !preview.data.isEmpty {
                     latestPreviewJPEG = preview.data
+                    previewDecodesDropped = previewDecoder.enqueue(preview.data)
                     lastPreviewFrameAt = currentNow
                     previewFramesReceived += 1
                     if previewState != .streaming {
@@ -1518,7 +1738,7 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
         // Clear stale preview frames whenever the phone reports preview streaming has stopped
         // (e.g., thermal pause or capture interruption on the phone) so a frozen image never looks live.
         if isLivePreviewRequested && !status.isPreviewStreaming {
-            latestPreviewJPEG = nil
+            clearPreviewFrameBuffers()
             lastPreviewFrameAt = nil
             if status.thermalState >= .critical || !previewPolicy.decodeEnabled {
                 previewState = .pausedForThermal
@@ -1665,7 +1885,7 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
                    let lastPreview = self.lastPreviewFrameAt,
                    (currentNow - lastPreview) >= self.timing.stalePreviewTimeout
                 {
-                    self.latestPreviewJPEG = nil
+                    self.clearPreviewFrameBuffers()
                     self.lastPreviewFrameAt = nil
                     self.previewState = .waitingForKeyframe
                 }
@@ -1722,7 +1942,7 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
         handle = nil
         decoder.reset()
         linkMetrics = .offline
-        latestPreviewJPEG = nil
+        clearPreviewFrameBuffers()
         lastPreviewFrameAt = nil
         previewState = .idle
         lastSentPreviewCommand = nil

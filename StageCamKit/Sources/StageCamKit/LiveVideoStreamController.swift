@@ -549,8 +549,14 @@ public protocol WarmVideoDecoding: AnyObject, Sendable {
 /// Decoded `CVPixelBuffer`s are released immediately while presentation is inactive, and only the
 /// newest decoded frame is delivered to `AVSampleBufferDisplayLayer` when presentation is active.
 internal final class WarmHardwareVideoDecoder: WarmVideoDecoding, @unchecked Sendable {
-    private static let maxPendingSubmissions = 64
-    private static let maxPendingBytes = 8 * 1024 * 1024
+    internal static let maxPendingSubmissions = 64
+    internal static let maxPendingBytes = 8 * 1024 * 1024
+
+    private struct QueuedSubmission {
+        let generation: UInt64
+        let parsed: LiveVideoFrameParser.ParsedAccessUnit
+        let byteCount: Int
+    }
 
     private let decodeQueue = DispatchQueue(
         label: "com.littledoginds.stagecam.warm-vt",
@@ -559,8 +565,10 @@ internal final class WarmHardwareVideoDecoder: WarmVideoDecoding, @unchecked Sen
     private let lock = NSLock()
     private var generation: UInt64 = 0
     private var presenting = false
-    private var pendingSubmissions = 0
+    private var pendingQueue: [QueuedSubmission] = []
     private var pendingBytes = 0
+    private var drainScheduled = false
+    private var drainPausedForTesting = false
     private var lastHiddenHeartbeatUptime: TimeInterval = 0
     private var latestPendingPixelBuffer: CVPixelBuffer?
     private var pendingDeliveryScheduled = false
@@ -590,7 +598,9 @@ internal final class WarmHardwareVideoDecoder: WarmVideoDecoding, @unchecked Sen
     func reset() {
         lock.lock()
         generation &+= 1
-        pendingSubmissions = 0
+        // Immediately evict and release all queued compressed payloads instead of leaving them
+        // retained inside pending GCD closures.
+        pendingQueue.removeAll(keepingCapacity: false)
         pendingBytes = 0
         lastHiddenHeartbeatUptime = 0
         latestPendingPixelBuffer = nil
@@ -603,39 +613,90 @@ internal final class WarmHardwareVideoDecoder: WarmVideoDecoding, @unchecked Sen
 
     func submit(_ parsed: LiveVideoFrameParser.ParsedAccessUnit) {
         let byteCount = parsed.vclNALs.reduce(0) { $0 + $1.count }
+        var shouldScheduleDrain = false
+        var overflowGeneration: UInt64?
+
         lock.lock()
-        if pendingSubmissions >= Self.maxPendingSubmissions
+        if pendingQueue.count >= Self.maxPendingSubmissions
             || (pendingBytes + byteCount) > Self.maxPendingBytes
         {
             generation &+= 1
-            let overflowGen = generation
-            pendingSubmissions = 0
+            overflowGeneration = generation
+            // Immediately drop and deallocate every queued compressed payload on overflow.
+            pendingQueue.removeAll(keepingCapacity: false)
             pendingBytes = 0
             latestPendingPixelBuffer = nil
             pendingDeliveryScheduled = false
-            lock.unlock()
+        } else {
+            pendingQueue.append(
+                QueuedSubmission(generation: generation, parsed: parsed, byteCount: byteCount)
+            )
+            pendingBytes += byteCount
+            if !drainScheduled && !drainPausedForTesting {
+                drainScheduled = true
+                shouldScheduleDrain = true
+            }
+        }
+        lock.unlock()
+
+        if let overflowGen = overflowGeneration {
             decodeQueue.async { [weak self] in
                 self?.teardownSessionOnQueue()
             }
             notifyError(kVTVideoDecoderMalfunctionErr, generation: overflowGen)
             return
         }
-        pendingSubmissions += 1
-        pendingBytes += byteCount
-        let expectedGen = generation
-        lock.unlock()
 
-        decodeQueue.async { [weak self] in
-            guard let self else { return }
-            self.lock.lock()
-            let matches = (self.generation == expectedGen)
-            if matches {
-                self.pendingSubmissions = max(0, self.pendingSubmissions - 1)
-                self.pendingBytes = max(0, self.pendingBytes - byteCount)
+        if shouldScheduleDrain {
+            decodeQueue.async { [weak self] in
+                self?.drainPendingQueueOnQueue()
             }
-            self.lock.unlock()
-            guard matches else { return }
-            self.decodeOnQueue(parsed, generation: expectedGen)
+        }
+    }
+
+    private func drainPendingQueueOnQueue() {
+        while true {
+            let next: QueuedSubmission? = lock.withLock {
+                if drainPausedForTesting {
+                    drainScheduled = false
+                    return nil
+                }
+                while !pendingQueue.isEmpty {
+                    let item = pendingQueue.removeFirst()
+                    pendingBytes = max(0, pendingBytes - item.byteCount)
+                    if item.generation == generation {
+                        return item
+                    }
+                }
+                drainScheduled = false
+                return nil
+            }
+            guard let next else { return }
+            decodeOnQueue(next.parsed, generation: next.generation)
+        }
+    }
+
+    internal var pendingSubmissionCountForTesting: Int {
+        lock.withLock { pendingQueue.count }
+    }
+
+    internal var pendingByteCountForTesting: Int {
+        lock.withLock { pendingBytes }
+    }
+
+    internal func setDrainPausedForTesting(_ paused: Bool) {
+        let shouldResume: Bool = lock.withLock {
+            drainPausedForTesting = paused
+            if !paused && !pendingQueue.isEmpty && !drainScheduled {
+                drainScheduled = true
+                return true
+            }
+            return false
+        }
+        if shouldResume {
+            decodeQueue.async { [weak self] in
+                self?.drainPendingQueueOnQueue()
+            }
         }
     }
 
@@ -950,10 +1011,39 @@ public final class LiveVideoStreamController {
     @ObservationIgnored private let now: @MainActor () -> MonotonicInstant
     @ObservationIgnored private let warmDecoderFactory: (@MainActor () -> any WarmVideoDecoding)?
     @ObservationIgnored private var warmDecoder: (any WarmVideoDecoding)?
-    @ObservationIgnored private var parser = LiveVideoFrameParser()
     @ObservationIgnored private var frameIndex: Int64 = 0
     @ObservationIgnored private var active = false
     @ObservationIgnored private var didNotifyFirstPicture = false
+
+    private struct QueuedRawAU {
+        let generation: UInt64
+        let annexB: [UInt8]
+        let timestamp: MonotonicInstant
+        let latchOnly: Bool
+        let onProcessed: (@MainActor @Sendable (Bool) -> Void)?
+    }
+
+    private final class OffMainParserState: @unchecked Sendable {
+        static let maxPendingRawAUs = 16
+        static let maxPendingRawBytes = 4 * 1024 * 1024
+
+        let lock = NSLock()
+        let parseQueue = DispatchQueue(
+            label: "com.littledoginds.stagecam.video-parse",
+            qos: .userInitiated
+        )
+        var parser = LiveVideoFrameParser()
+        var generation: UInt64 = 0
+        var pendingRawAUs: [QueuedRawAU] = []
+        var pendingRawBytes = 0
+        var drainScheduled = false
+        var active = false
+        var isWarmDecodingActive = false
+        var policy = PreviewPanePolicy(decodeEnabled: true, keyframeOnly: false)
+        var warmDecoder: (any WarmVideoDecoding)?
+    }
+
+    @ObservationIgnored private let parserState = OffMainParserState()
 
     #if canImport(AVFoundation) && canImport(CoreMedia)
     @ObservationIgnored private var _displayLayer: AVSampleBufferDisplayLayer?
@@ -1024,22 +1114,334 @@ public final class LiveVideoStreamController {
     /// inactive (zero `AVSampleBufferDisplayLayer` allocation or VideoToolbox CPU/GPU work).
     @discardableResult
     public func latchParameterSetsOnly(_ annexB: [UInt8]) -> Bool {
-        let previousCodec = parser.codec
-        let changed = parser.latchParameterSets(from: annexB)
-        if let previousCodec, let nextCodec = parser.codec, previousCodec != nextCodec {
+        let (previousCodec, changed, nextCodec) = parserState.lock.withLock { () -> (LiveVideoFrameParser.Codec?, Bool, LiveVideoFrameParser.Codec?) in
+            let prev = parserState.parser.codec
+            let didChange = parserState.parser.latchParameterSets(from: annexB)
+            return (prev, didChange, parserState.parser.codec)
+        }
+        if let previousCodec, let nextCodec, previousCodec != nextCodec {
             resetDecoderForCodecChange(newCodec: nextCodec)
-        } else if let detected = parser.codec?.rawValue, codecLabel != detected {
+        } else if let detected = nextCodec?.rawValue, codecLabel != detected {
             codecLabel = detected
         }
         return changed
     }
 
-    private func resetDecoderForCodecChange(newCodec: LiveVideoFrameParser.Codec) {
+    /// Passively latches parameter sets off `@MainActor` on the video parser queue.
+    public func latchParameterSetsOffMain(
+        _ annexB: [UInt8],
+        onProcessed: (@MainActor @Sendable (Bool) -> Void)? = nil
+    ) {
+        enqueueOffMain(annexB, at: now(), latchOnly: true, onProcessed: onProcessed)
+    }
+
+    /// Parses compressed Annex-B frames strictly off `@MainActor` with a bounded pending queue
+    /// that evicts stale payloads immediately under backpressure.
+    public func ingestAccessUnitOffMain(
+        _ annexB: [UInt8],
+        at timestamp: MonotonicInstant,
+        onProcessed: (@MainActor @Sendable (Bool) -> Void)? = nil
+    ) {
+        enqueueOffMain(annexB, at: timestamp, latchOnly: false, onProcessed: onProcessed)
+    }
+
+    private func enqueueOffMain(
+        _ annexB: [UInt8],
+        at timestamp: MonotonicInstant,
+        latchOnly: Bool,
+        onProcessed: (@MainActor @Sendable (Bool) -> Void)?
+    ) {
+        var shouldScheduleDrain = false
+        var droppedDueToOverflow = false
+        parserState.lock.lock()
+        let byteCount = annexB.count
+        if parserState.pendingRawAUs.count >= OffMainParserState.maxPendingRawAUs
+            || (parserState.pendingRawBytes + byteCount) > OffMainParserState.maxPendingRawBytes
+        {
+            // Evict stale raw compressed AUs immediately and require a fresh keyframe.
+            parserState.pendingRawAUs.removeAll(keepingCapacity: false)
+            parserState.pendingRawBytes = 0
+            parserState.parser.resetForDiscontinuity()
+            droppedDueToOverflow = true
+        }
+        parserState.pendingRawAUs.append(
+            QueuedRawAU(
+                generation: parserState.generation,
+                annexB: annexB,
+                timestamp: timestamp,
+                latchOnly: latchOnly,
+                onProcessed: onProcessed
+            )
+        )
+        parserState.pendingRawBytes += byteCount
+        if !parserState.drainScheduled {
+            parserState.drainScheduled = true
+            shouldScheduleDrain = true
+        }
+        parserState.lock.unlock()
+
+        if droppedDueToOverflow {
+            droppedFrames += 1
+        }
+        if shouldScheduleDrain {
+            parserState.parseQueue.async { [weak self] in
+                self?.drainOffMainParseQueue()
+            }
+        }
+    }
+
+    private nonisolated func drainOffMainParseQueue() {
+        while true {
+            let item: QueuedRawAU? = parserState.lock.withLock {
+                while !parserState.pendingRawAUs.isEmpty {
+                    let next = parserState.pendingRawAUs.removeFirst()
+                    parserState.pendingRawBytes = max(0, parserState.pendingRawBytes - next.annexB.count)
+                    if next.generation == parserState.generation {
+                        return next
+                    }
+                }
+                parserState.drainScheduled = false
+                return nil
+            }
+            guard let item else { return }
+
+            if item.latchOnly {
+                let (prevCodec, changed, nextCodec, currentGen) = parserState.lock.withLock {
+                    () -> (LiveVideoFrameParser.Codec?, Bool, LiveVideoFrameParser.Codec?, UInt64) in
+                    guard item.generation == parserState.generation else {
+                        return (nil, false, nil, parserState.generation)
+                    }
+                    let prev = parserState.parser.codec
+                    let didChange = parserState.parser.latchParameterSets(from: item.annexB)
+                    return (prev, didChange, parserState.parser.codec, parserState.generation)
+                }
+                guard currentGen == item.generation else { continue }
+                if (prevCodec != nil && nextCodec != nil && prevCodec != nextCodec) || changed || item.onProcessed != nil {
+                    Task { @MainActor [weak self] in
+                        guard let self, self.parserState.lock.withLock({ self.parserState.generation == item.generation }) else {
+                            return
+                        }
+                        if let prevCodec, let nextCodec, prevCodec != nextCodec {
+                            self.resetDecoderForCodecChange(newCodec: nextCodec)
+                        } else if let detected = nextCodec?.rawValue, self.codecLabel != detected {
+                            self.codecLabel = detected
+                        }
+                        item.onProcessed?(changed)
+                    }
+                }
+                continue
+            }
+
+            // Full off-main parse path.
+            enum OffMainParseOutcome {
+                case stale
+                case inactive
+                case pausedForThermal(prevCodec: LiveVideoFrameParser.Codec?, nextCodec: LiveVideoFrameParser.Codec?)
+                case dropped(prevCodec: LiveVideoFrameParser.Codec?, nextCodec: LiveVideoFrameParser.Codec?)
+                case submittedToWarm(parsed: LiveVideoFrameParser.ParsedAccessUnit, prevCodec: LiveVideoFrameParser.Codec?, nextCodec: LiveVideoFrameParser.Codec?)
+                case warmWithoutDecoder(parsed: LiveVideoFrameParser.ParsedAccessUnit, prevCodec: LiveVideoFrameParser.Codec?, nextCodec: LiveVideoFrameParser.Codec?)
+                case readyForDisplay(parsed: LiveVideoFrameParser.ParsedAccessUnit, lengthPrefixedBytes: [UInt8], prevCodec: LiveVideoFrameParser.Codec?, nextCodec: LiveVideoFrameParser.Codec?)
+                case presentationPaused(parsed: LiveVideoFrameParser.ParsedAccessUnit, prevCodec: LiveVideoFrameParser.Codec?, nextCodec: LiveVideoFrameParser.Codec?)
+            }
+
+            let outcome: OffMainParseOutcome = parserState.lock.withLock {
+                guard item.generation == parserState.generation else { return .stale }
+                guard parserState.isWarmDecodingActive || parserState.active else { return .inactive }
+                let policy = parserState.policy
+                if !policy.decodeEnabled {
+                    let prev = parserState.parser.codec
+                    _ = parserState.parser.latchParameterSets(from: item.annexB)
+                    return .pausedForThermal(prevCodec: prev, nextCodec: parserState.parser.codec)
+                }
+                let effectiveKeyframeOnly = parserState.isWarmDecodingActive ? false : policy.keyframeOnly
+                let prev = parserState.parser.codec
+                let parsed = parserState.parser.parse(item.annexB, keyframeOnly: effectiveKeyframeOnly)
+                let next = parserState.parser.codec
+                guard let parsed else {
+                    return .dropped(prevCodec: prev, nextCodec: next)
+                }
+                if parserState.isWarmDecodingActive {
+                    if let warm = parserState.warmDecoder {
+                        if let prev, let next, prev != next {
+                            warm.reset()
+                        }
+                        warm.submit(parsed)
+                        return .submittedToWarm(parsed: parsed, prevCodec: prev, nextCodec: next)
+                    }
+                    return .warmWithoutDecoder(parsed: parsed, prevCodec: prev, nextCodec: next)
+                }
+                if policy.presentationPausedForThermal {
+                    return .presentationPaused(parsed: parsed, prevCodec: prev, nextCodec: next)
+                }
+                let lengthPrefixed = LiveVideoFrameParser.lengthPrefixedBytes(from: parsed.vclNALs)
+                return .readyForDisplay(
+                    parsed: parsed,
+                    lengthPrefixedBytes: lengthPrefixed,
+                    prevCodec: prev,
+                    nextCodec: next
+                )
+            }
+
+            switch outcome {
+            case .stale:
+                continue
+            case .inactive:
+                if let cb = item.onProcessed {
+                    Task { @MainActor in cb(false) }
+                }
+            case .pausedForThermal(let prevCodec, let nextCodec):
+                Task { @MainActor [weak self] in
+                    guard let self, self.parserState.lock.withLock({ self.parserState.generation == item.generation }) else { return }
+                    if let prevCodec, let nextCodec, prevCodec != nextCodec {
+                        self.resetDecoderForCodecChange(newCodec: nextCodec)
+                    } else if let detected = nextCodec?.rawValue, self.codecLabel != detected {
+                        self.codecLabel = detected
+                    }
+                    if self.active || self.isPresentationActive {
+                        self.state = .pausedForThermal
+                    }
+                    self.droppedFrames += 1
+                    item.onProcessed?(false)
+                }
+            case .dropped(let prevCodec, let nextCodec):
+                Task { @MainActor [weak self] in
+                    guard let self, self.parserState.lock.withLock({ self.parserState.generation == item.generation }) else { return }
+                    if let prevCodec, let nextCodec, prevCodec != nextCodec {
+                        self.resetDecoderForCodecChange(newCodec: nextCodec)
+                    }
+                    self.droppedFrames += 1
+                    item.onProcessed?(false)
+                }
+            case .submittedToWarm(let parsed, let prevCodec, let nextCodec):
+                Task { @MainActor [weak self] in
+                    guard let self, self.parserState.lock.withLock({ self.parserState.generation == item.generation }) else { return }
+                    if let prevCodec, let nextCodec, prevCodec != nextCodec {
+                        // Warm decoder was already reset on `parseQueue` BEFORE submitting `parsed`;
+                        // update main-actor codec/display state without evicting the new keyframe.
+                        self.resetDecoderForCodecChange(newCodec: nextCodec, resetWarmDecoder: false)
+                    }
+                    if self.codecLabel != parsed.codec.rawValue {
+                        self.codecLabel = parsed.codec.rawValue
+                    }
+                    self.enqueuedFrames += 1
+                    item.onProcessed?(true)
+                }
+            case .warmWithoutDecoder(let parsed, let prevCodec, let nextCodec):
+                Task { @MainActor [weak self] in
+                    guard let self, self.parserState.lock.withLock({ self.parserState.generation == item.generation }) else { return }
+                    if let prevCodec, let nextCodec, prevCodec != nextCodec {
+                        self.resetDecoderForCodecChange(newCodec: nextCodec)
+                    }
+                    self.codecLabel = parsed.codec.rawValue
+                    self.enqueuedFrames += 1
+                    self.lastFrameAt = item.timestamp
+                    self.hasWarmDecodedOutput = true
+                    if self.isPresentationActive && !self.policy.presentationPausedForThermal {
+                        self.confirmRenderedPicture()
+                    }
+                    self.onWarmDecoderOutput?()
+                    item.onProcessed?(true)
+                }
+            case .presentationPaused(let parsed, let prevCodec, let nextCodec):
+                Task { @MainActor [weak self] in
+                    guard let self, self.parserState.lock.withLock({ self.parserState.generation == item.generation }) else { return }
+                    if let prevCodec, let nextCodec, prevCodec != nextCodec {
+                        self.resetDecoderForCodecChange(newCodec: nextCodec)
+                    }
+                    self.codecLabel = parsed.codec.rawValue
+                    if self.active || self.isPresentationActive {
+                        self.state = .pausedForThermal
+                    }
+                    self.droppedFrames += 1
+                    item.onProcessed?(false)
+                }
+            case .readyForDisplay(let parsed, let lengthPrefixedBytes, let prevCodec, let nextCodec):
+                Task { @MainActor [weak self] in
+                    guard let self, self.parserState.lock.withLock({ self.parserState.generation == item.generation }) else { return }
+                    if let prevCodec, let nextCodec, prevCodec != nextCodec {
+                        self.resetDecoderForCodecChange(newCodec: nextCodec)
+                    }
+                    self.codecLabel = parsed.codec.rawValue
+                    guard self.active, !self.policy.presentationPausedForThermal else {
+                        item.onProcessed?(false)
+                        return
+                    }
+                    #if canImport(AVFoundation) && canImport(CoreMedia)
+                    guard self.enqueueToDisplayLayer(parsed, prepackedBytes: lengthPrefixedBytes) else {
+                        self.parserState.lock.withLock { self.parserState.parser.resetForDiscontinuity() }
+                        self.droppedFrames += 1
+                        item.onProcessed?(false)
+                        return
+                    }
+                    self.enqueuedFrames += 1
+                    self.lastFrameAt = item.timestamp
+                    if #available(macOS 14.4, iOS 17.4, *) {
+                        if self.displayLayer.isReadyForDisplay && self.displayLayer.sampleBufferRenderer.status != .failed {
+                            self.confirmRenderedPicture()
+                        }
+                    }
+                    item.onProcessed?(true)
+                    #else
+                    self.enqueuedFrames += 1
+                    self.lastFrameAt = item.timestamp
+                    self.confirmRenderedPicture()
+                    item.onProcessed?(true)
+                    #endif
+                }
+            }
+        }
+    }
+
+    /// Synchronizes parser queue state when controller flags change on `@MainActor`.
+    private func syncParserState(invalidateQueuedAUs: Bool = false) {
+        parserState.lock.withLock {
+            parserState.active = active
+            parserState.isWarmDecodingActive = isWarmDecodingActive
+            parserState.policy = policy
+            parserState.warmDecoder = warmDecoder
+            if invalidateQueuedAUs {
+                parserState.generation &+= 1
+                parserState.pendingRawAUs.removeAll(keepingCapacity: false)
+                parserState.pendingRawBytes = 0
+            }
+        }
+    }
+
+    /// Flushes non-essential CoreAnimation/AVFoundation display buffers under iOS memory pressure
+    /// WITHOUT tearing down warm hardware decoding (preserving Pocket 3's reference chain).
+    public func flushDisplayBufferForMemoryWarning(removeDisplayedImage: Bool) {
+        parserState.lock.withLock {
+            if !isWarmDecodingActive {
+                parserState.generation &+= 1
+                parserState.pendingRawAUs.removeAll(keepingCapacity: false)
+                parserState.pendingRawBytes = 0
+                parserState.parser.resetForDiscontinuity()
+            }
+        }
+        #if canImport(AVFoundation) && canImport(CoreMedia)
+        _displayLayer?.sampleBufferRenderer.flush(removingDisplayedImage: removeDisplayedImage)
+        #endif
+        if removeDisplayedImage {
+            hasRenderedPicture = false
+            didNotifyFirstPicture = false
+        }
+    }
+
+    internal func flushOffMainParseQueueForTesting() {
+        parserState.parseQueue.sync {}
+    }
+
+    private func resetDecoderForCodecChange(
+        newCodec: LiveVideoFrameParser.Codec,
+        resetWarmDecoder: Bool = true
+    ) {
         codecLabel = newCodec.rawValue
         hasWarmDecodedOutput = false
         hasRenderedPicture = false
         didNotifyFirstPicture = false
-        warmDecoder?.reset()
+        if resetWarmDecoder {
+            warmDecoder?.reset()
+        }
         #if canImport(AVFoundation) && canImport(CoreMedia)
         formatDescription = nil
         activeParameterSets = nil
@@ -1054,11 +1456,11 @@ public final class LiveVideoStreamController {
     }
 
     public var hasLatchedParameterSets: Bool {
-        parser.hasCompleteParameterSets
+        parserState.lock.withLock { parserState.parser.hasCompleteParameterSets }
     }
 
     public var detectedCodec: LiveVideoFrameParser.Codec? {
-        parser.codec
+        parserState.lock.withLock { parserState.parser.codec }
     }
 
     /// Starts continuous hardware decoding (without displaying yet) so cameras without periodic
@@ -1066,7 +1468,9 @@ public final class LiveVideoStreamController {
     public func startWarmDecoding() {
         isWarmDecodingActive = true
         hasWarmDecodedOutput = false
-        parser.resetForDiscontinuity()
+        parserState.lock.withLock {
+            parserState.parser.resetForDiscontinuity()
+        }
         if warmDecoder == nil {
             let decoder: (any WarmVideoDecoding)?
             if let factory = warmDecoderFactory {
@@ -1104,6 +1508,7 @@ public final class LiveVideoStreamController {
                 warmDecoder = decoder
             }
         }
+        syncParserState()
         warmDecoder?.setPresenting(isPresentationActive && policy.canPresentVideo)
     }
 
@@ -1112,6 +1517,7 @@ public final class LiveVideoStreamController {
     public func setPresentationActive(_ presenting: Bool) {
         isPresentationActive = presenting
         active = presenting
+        syncParserState()
         warmDecoder?.setPresenting(presenting && policy.canPresentVideo)
         if presenting {
             didNotifyFirstPicture = false
@@ -1138,13 +1544,17 @@ public final class LiveVideoStreamController {
         hasWarmDecodedOutput = false
         warmDecoder?.reset()
         warmDecoder = nil
+        syncParserState(invalidateQueuedAUs: true)
         deactivate(preserveParameterSets: false)
     }
 
     public func activate() {
         active = true
         isPresentationActive = true
-        parser.resetForDiscontinuity()
+        parserState.lock.withLock {
+            parserState.parser.resetForDiscontinuity()
+        }
+        syncParserState(invalidateQueuedAUs: true)
         if !policy.canPresentVideo {
             state = .pausedForThermal
             return
@@ -1157,12 +1567,17 @@ public final class LiveVideoStreamController {
     public func deactivate(preserveParameterSets: Bool = false) {
         active = false
         isPresentationActive = false
-        if preserveParameterSets {
-            parser.resetForDiscontinuity()
-        } else {
-            parser.resetAll()
+        parserState.lock.withLock {
+            if preserveParameterSets {
+                parserState.parser.resetForDiscontinuity()
+            } else {
+                parserState.parser.resetAll()
+            }
+        }
+        if !preserveParameterSets {
             codecLabel = nil
         }
+        syncParserState(invalidateQueuedAUs: true)
         frameIndex = 0
         enqueuedFrames = 0
         decodedFrames = 0
@@ -1183,9 +1598,11 @@ public final class LiveVideoStreamController {
         let wasPresentationPaused = policy.presentationPausedForThermal
         let leavingKeyframeOnly = policy.keyframeOnly && !next.keyframeOnly
         policy = next
+        syncParserState()
         if !next.decodeEnabled {
             let wasWarm = isWarmDecodingActive
-            parser.resetForDiscontinuity()
+            parserState.lock.withLock { parserState.parser.resetForDiscontinuity() }
+            syncParserState(invalidateQueuedAUs: true)
             hasWarmDecodedOutput = false
             hasRenderedPicture = false
             didNotifyFirstPicture = false
@@ -1214,13 +1631,13 @@ public final class LiveVideoStreamController {
             #endif
         } else if (active || isPresentationActive) && (state == .pausedForThermal || wasDecodeDisabled || wasPresentationPaused) {
             if wasDecodeDisabled || !isWarmDecodingActive {
-                parser.resetForDiscontinuity()
+                parserState.lock.withLock { parserState.parser.resetForDiscontinuity() }
             }
             warmDecoder?.setPresenting(isPresentationActive)
             state = .waitingForKeyframe
         } else if leavingKeyframeOnly && !isWarmDecodingActive {
             // Inter-frames arriving after keyframe-only throttling may reference discarded frames.
-            parser.resetForDiscontinuity()
+            parserState.lock.withLock { parserState.parser.resetForDiscontinuity() }
             if active && state == .streaming {
                 state = .waitingForKeyframe
             }
@@ -1228,7 +1645,8 @@ public final class LiveVideoStreamController {
     }
 
     public func noteDiscontinuity() {
-        parser.resetForDiscontinuity()
+        parserState.lock.withLock { parserState.parser.resetForDiscontinuity() }
+        syncParserState(invalidateQueuedAUs: true)
         hasWarmDecodedOutput = false
         warmDecoder?.reset()
         #if canImport(AVFoundation) && canImport(CoreMedia)
@@ -1274,7 +1692,8 @@ public final class LiveVideoStreamController {
 
     /// Invoked when the hardware display layer reports an asynchronous decode failure.
     public func handleDecodeFailure() {
-        parser.resetForDiscontinuity()
+        parserState.lock.withLock { parserState.parser.resetForDiscontinuity() }
+        syncParserState(invalidateQueuedAUs: true)
         hasWarmDecodedOutput = false
         hasRenderedPicture = false
         decodedFrames = 0
@@ -1294,7 +1713,8 @@ public final class LiveVideoStreamController {
     }
 
     private func handleWarmDecodeError(_ status: Int32) {
-        parser.resetForDiscontinuity()
+        parserState.lock.withLock { parserState.parser.resetForDiscontinuity() }
+        syncParserState(invalidateQueuedAUs: true)
         hasWarmDecodedOutput = false
         hasRenderedPicture = false
         droppedFrames += 1
@@ -1322,9 +1742,13 @@ public final class LiveVideoStreamController {
         }
 
         let effectiveKeyframeOnly = isWarmDecodingActive ? false : policy.keyframeOnly
-        let previousCodec = parser.codec
-        let parsed = parser.parse(annexB, keyframeOnly: effectiveKeyframeOnly)
-        if let previousCodec, let nextCodec = parser.codec, previousCodec != nextCodec {
+        let (previousCodec, parsed, nextCodec) = parserState.lock.withLock {
+            () -> (LiveVideoFrameParser.Codec?, LiveVideoFrameParser.ParsedAccessUnit?, LiveVideoFrameParser.Codec?) in
+            let prev = parserState.parser.codec
+            let p = parserState.parser.parse(annexB, keyframeOnly: effectiveKeyframeOnly)
+            return (prev, p, parserState.parser.codec)
+        }
+        if let previousCodec, let nextCodec, previousCodec != nextCodec {
             resetDecoderForCodecChange(newCodec: nextCodec)
         }
         guard let parsed else {
@@ -1360,10 +1784,10 @@ public final class LiveVideoStreamController {
         }
 
         #if canImport(AVFoundation) && canImport(CoreMedia)
-        guard enqueueToDisplayLayer(parsed) else {
+        guard enqueueToDisplayLayer(parsed, prepackedBytes: nil) else {
             // If the renderer drops a frame (backpressure/error), require a fresh keyframe so
             // dependent inter-frames never corrupt or freeze the display layer.
-            parser.resetForDiscontinuity()
+            parserState.lock.withLock { parserState.parser.resetForDiscontinuity() }
             droppedFrames += 1
             return false
         }
@@ -1465,11 +1889,14 @@ public final class LiveVideoStreamController {
     }
 
     #if canImport(AVFoundation) && canImport(CoreMedia)
-    private func enqueueToDisplayLayer(_ parsed: LiveVideoFrameParser.ParsedAccessUnit) -> Bool {
+    private func enqueueToDisplayLayer(
+        _ parsed: LiveVideoFrameParser.ParsedAccessUnit,
+        prepackedBytes: [UInt8]? = nil
+    ) -> Bool {
         let renderer = displayLayer.sampleBufferRenderer
         if renderer.status == .failed {
             renderer.flush(removingDisplayedImage: false)
-            parser.resetForDiscontinuity()
+            parserState.lock.withLock { parserState.parser.resetForDiscontinuity() }
             guard parsed.isKeyframe else { return false }
         }
 
@@ -1482,7 +1909,7 @@ public final class LiveVideoStreamController {
         }
         guard let format = formatDescription else { return false }
 
-        let bytes = LiveVideoFrameParser.lengthPrefixedBytes(from: parsed.vclNALs)
+        let bytes = prepackedBytes ?? LiveVideoFrameParser.lengthPrefixedBytes(from: parsed.vclNALs)
         guard !bytes.isEmpty else { return false }
 
         var blockBuffer: CMBlockBuffer?
