@@ -314,7 +314,7 @@ struct PreferencesView: View {
                 } header: {
                     Text("Notifications & Activity Log")
                 } footer: {
-                    Text("Controls how long informational notices stay on Controls and Woodstock before disappearing into the Activity Log. Set to Off (Log Only) to keep the main screen quiet. Safety warnings and critical errors always stay pinned until acknowledged or resolved.")
+                    Text("Defaults to Off (Log Only) so routine info and warning logs stay on the Activity Log page. Only critical alerts stay pinned at the top of Controls and Woodstock until acknowledged or resolved.")
                 }
 
                 Section {

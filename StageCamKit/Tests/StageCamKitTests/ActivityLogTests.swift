@@ -373,7 +373,7 @@ struct ActivityLogTests {
         }
         """
         let decodedLegacy = try JSONDecoder().decode(ControllerPreferences.self, from: Data(legacyJSON.utf8))
-        #expect(decodedLegacy.notificationLifespan == .fiveSeconds)
+        #expect(decodedLegacy.notificationLifespan == .off)
 
         for option in NotificationLifespan.allCases {
             var prefs = ControllerPreferences()
@@ -398,8 +398,8 @@ struct ActivityLogTests {
             timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero),
             activityLog: SessionLogStore(fileURL: logURL)
         )
-        #expect(store.kit.preferences.notificationLifespan == .fiveSeconds)
-        #expect(store.notifications.lifespan == .fiveSeconds)
+        #expect(store.kit.preferences.notificationLifespan == .off)
+        #expect(store.notifications.lifespan == .off)
 
         #expect(store.updatePreferences { $0.notificationLifespan = .tenSeconds })
         #expect(store.notifications.lifespan == .tenSeconds)
@@ -419,7 +419,7 @@ struct ActivityLogTests {
         let suiteName = "com.littledoginds.stagecam.tests.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
-        #expect(NotificationLifespanStore.load(defaults: defaults) == .fiveSeconds)
+        #expect(NotificationLifespanStore.load(defaults: defaults) == .off)
         NotificationLifespanStore.save(.off, defaults: defaults)
         #expect(NotificationLifespanStore.load(defaults: defaults) == .off)
     }
@@ -532,7 +532,7 @@ struct ActivityLogTests {
         #expect(logStore.entries.count == 2)
     }
 
-    @Test("Warning and critical alerts stay pinned beyond display limit, clear stale toasts, never double-count, and drive unread badge")
+    @Test("Only critical alerts pin at the top of the screen while warnings stay on the Activity Log page and drive the unread badge")
     @MainActor
     func warningsAndCriticalAlwaysPinnedAndUnreadBadgeClearsOnOpen() async {
         let (dir, logURL) = makeTempLogURL()
@@ -546,61 +546,73 @@ struct ActivityLogTests {
             sleep: { duration in try await gate.sleep(for: duration) }
         )
 
-        // An active `.stay` info toast MUST be cleared directly by `route` when a safety alert arrives
-        // (verified while `.stay` is still active — NOT by switching lifespan to `.off`).
+        // An active `.stay` info toast stays untouched by routine `.warning` entries, which stay
+        // on the Activity Log page and increment the unread badge without pinning a top banner.
         controller.post(category: "group", message: "Started 3 cameras", severity: .info)
         #expect(controller.activeInfoToast != nil)
 
-        let warning = controller.post(
+        _ = controller.post(
             category: "dji",
             message: "Pocket 3 battery at 12%",
             severity: .warning,
             dedupeKey: "battery-pocket3"
         )
-        #expect(controller.activeInfoToast == nil)
+        #expect(controller.pinnedAlerts.isEmpty)
+        #expect(controller.visiblePinnedAlerts.isEmpty)
+        #expect(controller.unreadAlertCount == 1)
 
-        // Switching to `.off` must keep warnings/criticals pinned and still allow new criticals to pin.
-        controller.updateLifespan(.off)
+        // A `.critical` alert clears any active `.stay` info toast and pins at the top of the page.
         let critical = controller.post(
             category: "group",
             message: "Wide camera failed to stop recording",
             severity: .critical
         )
         #expect(controller.activeInfoToast == nil)
-        #expect(controller.pinnedAlerts.count == 2)
+        #expect(controller.pinnedAlerts.count == 1)
         #expect(controller.unreadAlertCount == 2)
         #expect(await gate.durations().isEmpty)
 
-        // routeExistingEntry on an already-logged warning or critical must NOT double-count OR create duplicate banners.
+        // Switching to `.off` keeps critical alerts pinned and still allows new criticals to pin.
+        controller.updateLifespan(.off)
         let existingWarning = logStore.append("marker", "Cue 1 persisted=false", severity: .warning)
         #expect(controller.unreadAlertCount == 3)
-        let countBeforeReRoute = controller.pinnedAlerts.count
+        #expect(controller.pinnedAlerts.count == 1)
         controller.routeExistingEntry(existingWarning, detail: "Disk full", dedupeKey: "marker-fail")
         #expect(controller.unreadAlertCount == 3)
-        #expect(controller.pinnedAlerts.count == countBeforeReRoute)
+        #expect(controller.pinnedAlerts.count == 1)
 
-        // Subsystem-logged critical failure automatically pins in pinnedAlerts.
-        logStore.append("cam:Wide", "stopRecording -> outcomeUnknown")
+        // Subsystem-logged critical failure automatically pins in pinnedAlerts, and routeExistingEntry never double-counts.
+        let existingCritical = logStore.append("cam:Wide", "stopRecording -> outcomeUnknown")
         #expect(controller.unreadAlertCount == 4)
+        #expect(controller.pinnedAlerts.count == 2)
         let criticalStopPinned = controller.pinnedAlerts.contains { $0.message.contains("outcomeUnknown") }
         #expect(criticalStopPinned)
+        controller.routeExistingEntry(existingCritical, detail: "No ACK", dedupeKey: "stop-unknown")
+        #expect(controller.unreadAlertCount == 4)
+        #expect(controller.pinnedAlerts.count == 2)
 
-        // Posting 10 additional distinct warnings NEVER evicts earlier unresolved critical alerts!
+        // Posting 10 additional distinct warnings NEVER pins banners or evicts earlier critical alerts.
         for idx in 1...10 {
             controller.post(category: "offload", message: "Warning #\(idx)", severity: .warning)
         }
+        #expect(controller.pinnedAlerts.count == 2)
+
+        // Posting extra distinct critical alerts retains all unresolved criticals beyond the visible banner cap.
+        let extraCritical = controller.post(category: "dji", message: "Pocket 3 storage full", severity: .critical)
         let originalCriticalStillRetained = controller.pinnedAlerts.contains { $0.id == critical.id }
         #expect(originalCriticalStillRetained)
+        #expect(controller.pinnedAlerts.count == 3)
         #expect(controller.visiblePinnedAlerts.count == ActivityNotificationController.maxVisiblePinnedBanners)
         #expect(controller.hiddenPinnedAlertCount == controller.pinnedAlerts.count - ActivityNotificationController.maxVisiblePinnedBanners)
-        #expect(controller.visiblePinnedAlerts.first?.severity == .critical)
+        let allVisibleCritical = controller.visiblePinnedAlerts.allSatisfy { $0.severity == .critical }
+        #expect(allVisibleCritical)
 
-        // Updating lifespan must NEVER dismiss pinned safety alerts.
+        // Updating lifespan must NEVER dismiss pinned critical alerts.
         let countBeforeLifespanChange = controller.pinnedAlerts.count
         controller.updateLifespan(.threeSeconds)
         #expect(controller.pinnedAlerts.count == countBeforeLifespanChange)
 
-        // Opening Activity Log clears unread badge while keeping pinned safety banners until acknowledged.
+        // Opening Activity Log clears unread badge while keeping pinned critical banners until acknowledged.
         controller.setActivityLogPresented(true)
         #expect(controller.unreadAlertCount == 0)
         #expect(controller.pinnedAlerts.count == countBeforeLifespanChange)
@@ -610,9 +622,9 @@ struct ActivityLogTests {
         #expect(controller.unreadAlertCount == 0)
 
         controller.setActivityLogPresented(false)
-        controller.dismissPinnedAlert(id: warning.id)
-        let warningRemoved = !controller.pinnedAlerts.contains { $0.id == warning.id }
-        #expect(warningRemoved)
+        controller.dismissPinnedAlert(id: extraCritical.id)
+        let extraCriticalRemoved = !controller.pinnedAlerts.contains { $0.id == extraCritical.id }
+        #expect(extraCriticalRemoved)
         controller.dismissAllPinnedAlerts()
         #expect(controller.pinnedAlerts.isEmpty)
     }

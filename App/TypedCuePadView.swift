@@ -19,7 +19,7 @@ struct TypedCuePadView: View {
     let style: TypedCuePadStyle
     let markerCount: Int
     let sloMoCameraSummary: String?
-    var notificationLifespan: NotificationLifespan = .fiveSeconds
+    var notificationLifespan: NotificationLifespan = .off
     let onTapCue: (ShowCueType) -> ShowCueAddResult?
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
