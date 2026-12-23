@@ -20,9 +20,9 @@ Target hardware: **DJI Osmo Pocket 4 Pro** (`0x0022`), **Osmo Pocket 3** (`0x002
 
 Every authoritative open-source DJI DUML source tracked in [reference-repos.md](../reference-repos.md) was audited directly:
 
-### 1. Pinned OpenCine (`936570cc38416701be5669f7d33c838b574d478f`) & Upstream OpenCine (`eb302d290a2f`)
+### 1. Pinned OpenCine (`eb302d290a2f49c6a878e988350ad5c50cf1c9a8`) & Prior Pin (`936570cc3841`)
 
-- **Diff check:** Upstream `erik-sutton95/OpenCine` `Sources/OpenCineDJI/Commands.swift` and `Sources/OpenCineDJI/CameraControl+DJIWire.swift` at `eb302d290a2f` (2026-12-22) are **byte-for-byte identical** to StageCam's pinned revision `936570cc3841`.
+- **Diff check:** `erik-sutton95/OpenCine` `Sources/OpenCineDJI/Commands.swift` and `Sources/OpenCineDJI/CameraControl+DJIWire.swift` at StageCam's current pinned revision `eb302d290a2f` are byte-for-byte identical to prior pin `936570cc3841`.
 - **Complete `0x02/0x8E` `CameraParam` PID table in OpenCine:**
   - `0x0009` — `fov` (`FovSetting`)
   - `0x000F` — `isoLimit` (`IsoLimit`, Auto ISO ceiling)

@@ -6,6 +6,38 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- Action 6 Voice Control pre-show kill-switch (`DJIVoiceControlSafety`, `0x02/0x8E` PID `0x000A = 00` with mandatory GET readback) wired into Pre-Show Checklist and DJI Camera Inspector (#98).
+- Pocket 4 Pro (`0x0022`-only) sleeping BLE `0x00/0x2B` wake reply (`DJIPocket4ProWake`) with deterministic pre-handshake stream buffering (#99).
+- Dual-protocol pre-roll wall-clock sync (`DJIClockSync`: `0x00/0x6A`, Pocket 3 `0x00/0x4A`, and `0x00/0x4B` readback) and recording-only R SDK `0xAA 00/11` highlight mirror (`DJIRSDKHighlight`, `0x02/0xFF` readback) (#106).
+- Length-preserving 27-byte `DJIAudioDspBlobCodec`, logical-count `DJINamedPropertyCodec` (`0x00/0x99` `flags 0x40` ACK), and read-only `DJIExtendedTelemetry` decoders (`timecode_info`, Action 6 `0x02/0x8E` telemetry, `cam_auto_aperture_range`, R SDK `1D/02` thermal state) (#97).
+- Direct Camera Wi-Fi (SoftAP) mode (`DJIDirectSoftAP`, `DirectSoftAPSheet`, `Config/StageCam.entitlements`) supporting BLE Auto-Join (`HotspotConfiguration`) and manual-join (`192.168.2.1` / `192.168.42.1`) media offload and live preview with active-recording refusal and clean hotspot teardown (#114).
+- Bring All Cameras to Current Wi-Fi (`CurrentWiFiCommissioning`, `BringToCurrentWiFiSheet`) with `NEHotspotNetwork.fetchCurrent()` SSID detection, a per-SSID Keychain vault separate from saved `SHOW` credentials, warm-LAN skip, and serialized BLE commissioning (#116).
+- Scrollable in-app Activity Log (`ActivityLogView`, `SessionLogStore` structured ring buffer with secret/GPS redaction) and configurable toast lifespan (`Off`, `3s`, `5s`, `10s`, `Stay`) in Preferences (`ActivityNotificationController`) keeping warnings and critical alerts pinned (#109).
+- Structured LAN discovery diagnostics (`DJILANDiscovery`), coalesced shared subnet sweeps with lower-concurrency retry, non-`en0` iPad USB-C Ethernet route support, correlated `0x07/0x07` identity verification, and explicit Local Network denial propagation (#113).
+
+### Changed
+
+- Bumped pinned OpenCine revision to `eb302d290a2f49c6a878e988350ad5c50cf1c9a8` (adopting verified DJI station reuse), added pending-record reconnect deferral, and bounded `probeForIdentity` deadlines (#100).
+- Updated `docs/protocols/dji-stealth-duml.md` and `docs/reference-repos.md` with physical Action 6 `rvictl` capture findings, per-model onboard fallbacks, `0x53` UI service status, and audited Osmo protocol references (#93).
+
+### Fixed
+
+- Hardened recording-epoch safety across capability tests (requiring ACK + continuous fresh `0x02/0x80` evidence), modeled explicit 2-bit `0x02/0x80` transitions (`0x41` starting, `0xC1` stopping), bound record retries to take epochs, guarded cancelled LAN retries before BLE fallback, enforced AP-restore safety guards, and prevented redundant non-Pocket-3 `0x09/0xA8` GOP resets (#112).
+- Enforced exclusive camera playback ownership during wireless clip offload, strongly retained `SessionDjiAppleMediaPort`, required fresh post-exit `0x02/0x80` confirmation before recording, and added HTTP `Content-Range` and exact-size transfer validation (#108).
+- Wired 27-byte `DJIAudioDspBlobCodec` and Pocket 4 Pro `-62` to `+218` degree pan bounds + cross-stop checks into active controls, separated requested controls from confirmed camera readback, validated `camcap_video_format` before preset `0x02/0x18` writes, hardened Pocket 3 format-poke recovery, and eliminated a wall-clock timing flake in `DJICameraControlsTests` (#115).
+- Reset Pocket 3 `warmPrimeAttempts` after sustained healthy video output, guarded stale-generation VideoToolbox callbacks and AVC/HEVC codec switches, gated `0x0D/0x02 @27` dock detection strictly to verified Osmo Nano (`0x0019`), tracked storage and remaining-time freshness independently, added Nano `0xD6` USB and manual-exposure `0xE3` Pro-mode hints, gated Pocket 3 WB tint on readback, cleared stale capability evidence on manual-IP DHCP reuse, and retained zoom restrictions on unknown color profiles (#117).
+- Resolved duplicate `DJIVoiceControlState` enum declaration after merging parallel PRs #97 and #98 (#111).
+
+### Security
+
+- Stored per-SSID Wi-Fi passphrases in the iOS Keychain keyed by SHA-256 of the exact SSID (`AfterFirstUnlockThisDeviceOnly`), separated from the default `SHOW` secret, and redacted passwords, raw station identities, and GPS coordinates across `session.log` and `ActivityLogView` (#109, #113, #116).
+
+### Internal
+
+- Expanded `StageCamKit` verification to 439 Swift tests across 43 suites (macOS host + iPad Simulator) and improved `scripts/test.sh` iOS Simulator failure logging (#97, #98, #99, #100, #106, #108, #109, #111, #112, #113, #114, #115, #116, #117).
+
 ## [0.5.0] - 2026-12-22
 
 StageCam v0.5.0 rolls up the v0.3.0 multi-vendor core, v0.4.0 dark-auditorium UX and camera drivers, Phase 2 local macOS post-production tools, and v0.5.0 Broadcast Control Room features into one release on top of v0.2.0.

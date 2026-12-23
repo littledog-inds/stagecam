@@ -29,7 +29,7 @@ StageCam requires macOS with Xcode 26 or later (verified on Xcode 27.3 locally a
 ```sh
 scripts/check-pin.sh --strict            # Exact OpenCine pin and zero Team ID leaks
 scripts/build.sh                         # iOS Simulator Debug + unsigned arm64 Device Release + BuildMetadata.json check
-scripts/test.sh                          # macOS host swift test + iPad Simulator xcodebuild test (275 tests, 29 suites)
+scripts/test.sh                          # macOS host swift test + iPad Simulator xcodebuild test (439 tests, 43 suites)
 swift test --package-path StageCamSync   # macOS post-production sync & FCPXML v1.11 tests (28 tests, 5 suites)
 swift test --package-path StageCamAI     # macOS offline AI editor tests (16 tests, 2 suites)
 ```
@@ -40,7 +40,7 @@ Physical device deployment requires `Config/Local.xcconfig` (copied from `Config
 
 Keep `StageCam.xcodeproj/project.xcworkspace/` (`contents.xcworkspacedata` and `xcshareddata/swiftpm/Package.resolved`) tracked in git and ignore only `xcuserdata/`. A paid Apple Developer Program account avoids 7-day provisioning expiry on show devices.
 
-Reference hardware: iPad mini 5th gen (A12, iPadOS 26) as the controller baseline and an iPhone on iOS 26+ for Camera Node mode. Keep decode and UI performance fast enough for the A12.
+Reference hardware: iPad mini 5th gen (A12, iPadOS 26) as the performance baseline, iPad mini (A20 Pro, iPadOS 26) as the secondary controller test unit, and an iPhone on iOS 26+ for Camera Node mode. Keep decode and UI performance fast enough for the A12.
 
 ## Project layout
 
@@ -49,19 +49,21 @@ Reference hardware: iPad mini 5th gen (A12, iPadOS 26) as the controller baselin
 - `StageCamSync/`: macOS Swift 6 CLI and library (`stagecam-sync`) for deterministic timecode, LTC, and waveform multicam sync + FCPXML v1.11 export.
 - `StageCamAI/`: macOS Swift 6 CLI and library (`stagecam-edit`) for 100% offline Apple Silicon Vision and SoundAnalysis rough cuts.
 - `AndroidCompanion/`: Kotlin + Android Camera2 Camera Node companion app.
-- `Config/*.xcconfig`: build settings (iOS 26.0 deployment target, devices `1,2`, Swift 6 language mode). Change settings here so diffs stay reviewable.
+- `Config/`: build settings (`Shared.xcconfig`, `Debug.xcconfig`, `Release.xcconfig`, gitignored `Local.xcconfig`), `Info.plist`, and `StageCam.entitlements` (`HotspotConfiguration` and `wifi-info`). Change build settings here so diffs stay reviewable.
 - `docs/`: design document, chunk plans, protocol specs, hardware notes, screenshots, protocol references, and future work.
 
 ## Swift 6.2 and CI compatibility rules
 
 - Never use closure-literal `async` default arguments in public initializers (for example, `sleep: ... = { try await Task.sleep(for: $0) }`). On `Xcode 26.6` (`macos-26` CI), Swift 6.2 triggers `swift_task_dealloc: freed pointer was not the last allocation` across module boundaries (`swiftlang/swift#92017`). Pass a named `Sendable` function such as OpenCineCore's `hostSleep(for:)` instead.
+- Never place closure-bearing `.contains(where:)` calls directly inside Swift Testing `#expect(...)` macros; assign the `Bool` to a local variable first to avoid Swift 6.2 macro expansion failures.
+- Decompose complex SwiftUI view bodies into `@ViewBuilder` subviews so type checking stays fast on Xcode 26.6 CI.
 - Guard newer Apple SDK properties (such as `AVSampleBufferDisplayLayer.isReadyForDisplay`) with `#available(macOS 14.4, iOS 17.4, *)` so `swift test` on macOS stays green.
 
 ## OpenCine pin policy
 
 [OpenCine](https://github.com/erik-sutton95/OpenCine) (Apache 2.0) provides the DJI driver, Insta360 Luna protocol, media HTTP helpers, and multicam engine. It is pinned to an exact 40-character commit SHA in `openCineRevision` inside `StageCamKit/Package.swift`. `OpenCinePin.revision` and both `Package.resolved` files must match; `scripts/check-pin.sh --strict` enforces this.
 
-- Current pin `eb302d290a2f49c6a878e988350ad5c50cf1c9a8` adopts verified DJI station reuse (OpenCine #575, `58bbc1f1`); physical `SHOW` LAN verification across the four-camera kit is tracked in #89 (previous pin `936570cc3841` was hardware-verified across four DJI cameras).
+- Current pin `eb302d290a2f49c6a878e988350ad5c50cf1c9a8` adopts verified DJI station reuse (OpenCine #575, `58bbc1f1`, PR `#100`); physical `SHOW` LAN verification across the four-camera kit is tracked in `#107` (previous pin `936570cc3841` was hardware-verified across four DJI cameras).
 - Upgrade OpenCine only between shows using `scripts/bump-opencine.sh`, in its own reviewed PR verified on physical hardware.
 - Never point OpenCine at a branch or version range, and obey the module import rules in OpenCine's `Package.swift`.
 

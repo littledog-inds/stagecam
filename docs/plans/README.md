@@ -38,6 +38,14 @@ Phase 1a hardware gate: one app drives four cameras through two consecutive full
 | Phase 2b | Local on-device macOS AI editor (`StageCamAI/`, `stagecam-edit`, Apple Silicon Vision/SoundAnalysis, editorial guardrails, FCPXML v1.11, zero cloud) (`#36`) | [phase2b-local-ai-editor.md](phase2b-local-ai-editor.md) | **Done** (`2026-12-22`, 16/16 tests across 2 suites, PR `#69`, shipped in `v0.5.0`) |
 | Phase 3 | OpenCine `TimecodeJam` pre-roll sync and guardrailed live director (`#37`) | — | **Done (software)** (`2026-12-22`, PR `#67`, shipped in `v0.5.0`) |
 
-Total automated verification at `v0.5.0`: `274` `StageCamKit` tests across `29` suites (macOS host + iPad Simulator), `28` `StageCamSync` tests across `5` suites, `16` `StageCamAI` tests across `2` suites, and `16` `AndroidCompanion` Kotlin unit tests across `5` JUnit 4 suites.
+## Post-`v0.5.0` protocol hardening and Wi-Fi workflows (on `main`, unreleased)
+
+| Area | Scope | Status |
+|---|---|---|
+| DJI protocol additions & OpenCine `eb302d29` | OpenCine station reuse bump (`#89` / PR `#100`), Action 6 Voice Control kill-switch (`#88` / PR `#98`), Pocket 4 Pro sleeping BLE `0x00/0x2B` wake (`#90` / PR `#99`), dual-protocol clock sync & R SDK highlight mirror (`#91` / PR `#106`), 27-byte Audio DSP / `0x00/0x99` logical-count / extended telemetry codecs (`#92` / PR `#97`), and DUML research docs (`#87` / PR `#93`) | **Done (software)** (physical bench checklist tracked in `#107`) |
+| Off-kit Wi-Fi workflows & Activity Log | Direct Camera Wi-Fi SoftAP mode (`#94` / PR `#114`), Bring All Cameras to Current Wi-Fi + per-SSID Keychain vault (`#95` / PR `#116`), scrollable `ActivityLogView` & toast lifespan Preferences (`#96` / PR `#109`) | **Done (software)** (physical bench checklist tracked in `#107`) |
+| Safety, discovery, offload, controls & preview hardening | P0 recording-epoch & 2-bit `0x02/0x80` transitions (`#101` / PR `#112`), structured LAN discovery + shared sweep + USB-C Ethernet routes (`#102` / PR `#113`), active 27-byte Audio DSP / `218` degree pan clamp / readback confirmation / format-poke hardening (`#103` / PR `#115`), media offload playback ownership & HTTP `Content-Range` integrity (`#104` / PR `#108`), Pocket 3 warm-prime reset / VideoToolbox / Nano dock / operator hints (`#105` / PR `#117`), duplicate enum hotfix (`#110` / PR `#111`) | **Done** (`2026-12-23`, 10/10 CI green across all PRs) |
+
+Total automated verification on `main`: `439` `StageCamKit` tests across `43` suites (macOS host + iPad Simulator), `28` `StageCamSync` tests across `5` suites, `16` `StageCamAI` tests across `2` suites, and `16` `AndroidCompanion` Kotlin unit tests across `5` JUnit 4 suites.
 
 See [design.md](../design.md) and [ROADMAP.md](../../ROADMAP.md).

@@ -17,18 +17,20 @@ Captured on the iPad mini Simulator with `scripts/screenshots.sh`, which drives 
 StageCam `v0.5.0` runs on an iPad mini 5 (`iPadOS 26`) controlling four DJI cameras simultaneously with live multi-angle video previews, and adds multi-vendor camera drivers, broadcast control-room tools, an Android Camera2 companion app, and local macOS post-production CLIs.
 
 Current on `main` (`v0.5.0` plus unreleased updates):
-- Universal iOS/iPadOS 26 Swift 6 app (`StageCam`) and `StageCamKit` package pinned to exact OpenCine commit `eb302d290a2f` (`v0.5.0` shipped on `936570cc3841`), verified by `macos-26` CI (275 Swift tests across 29 suites on macOS host and iPad Simulator).
-- DJI station-mode cameras (Osmo Pocket 4 Pro, Pocket 3, Osmo Nano, Action 6) with globally serialized BLE commissioning (`BluetoothSerialGate`), automatic BLE-to-Wi-Fi re-join, `0x07/0x48 00` AP-reset recovery, two-phase `Connect All`, Wi-Fi subnet mismatch checks (`ShowSubnetAudit`), capability-gated DJI Camera Inspector (`0x02/0x8E` settings, tap-to-focus, virtual stick, ActiveTrack), robotic gimbal and lens Shot Recall Presets, smooth PPM audio meters, and capability-gated Auditorium Stealth UI (marked `Unverified DUML` with zero bytes transmitted until physical captures complete).
+- Universal iOS/iPadOS 26 Swift 6 app (`StageCam`) and `StageCamKit` package pinned to exact OpenCine commit `eb302d290a2f` (`v0.5.0` shipped on `936570cc3841`), verified by `macos-26` CI (439 Swift tests across 43 suites on macOS host and iPad Simulator).
+- DJI connectivity and Wi-Fi workflows (Osmo Pocket 4 Pro, Pocket 3, Osmo Nano, Action 6): globally serialized BLE commissioning (`BluetoothSerialGate`), automatic BLE-to-Wi-Fi re-join, `0x07/0x48 00` AP-reset recovery, two-phase `Connect All`, Wi-Fi subnet checks (`ShowSubnetAudit`), structured LAN discovery diagnostics with shared sweeps and USB-C Ethernet iPad routes (`DJILANDiscovery`), Direct Camera Wi-Fi SoftAP mode (`DirectSoftAPSheet`), and Bring All Cameras to Current Wi-Fi with a per-SSID Keychain vault (`BringToCurrentWiFiSheet`).
+- DJI protocol safety and camera controls: Pocket 4 Pro sleeping BLE `0x00/0x2B` wake, Action 6 Voice Control pre-show kill-switch (`0x02/0x8E` PID `0x000A`), dual-protocol pre-roll wall-clock sync (`0x00/0x6A` and Pocket 3 `0x00/0x4A`), recording-only R SDK highlight mirror (`0xAA 00/11`), capability-gated DJI Camera Inspector (27-byte `AudioDspBlob` preservation, Pocket 4 Pro `-62` to `+218` degree pan clamp, readback-before-confirm state, tap-to-focus, virtual stick, ActiveTrack), robotic Shot Recall Presets, smooth PPM audio meters, and capability-gated Auditorium Stealth UI (marked `Unverified DUML` with zero bytes transmitted until physical captures complete).
 - Multi-vendor drivers behind `CameraSessionController`: universal iPhone Camera Node mode (fragmented local QuickTime capture + Bonjour/LAN control, wired into the iPad controller), an open-source Kotlin Android Camera2 companion app (`AndroidCompanion/`) speaking the same LAN protocol, plus tested `StageCamKit` library drivers for Insta360 GO 3S, X3/X4/X5/X6 (`CE80` GPS Remote BLE), OpenCine Luna, and Zoom BTA-1 BLE (transmit-guarded until physical GATT capture; controller UI integration and bench verification pending).
-- Pure full-screen Woodstock live HEVC/AVC video mosaic with solo angle expansion, inline pinch/slider zoom, drag-to-swap layout, persistent `Role · Camera` labels, REC timer, Osmo Pocket 3 warm hardware `VTDecompressionSession` decoding, and A12 thermal guardrails (`PreviewThermalPolicy`).
-- Broadcast Control Room workflows: Virtual Live Switcher (Director Mode) logging live `CUT` and `AUTO` switches to `show-take.json` and FCPXML v1.11, EVS-style Highlight & Typed Cue Pad (`Mark`, `Highlight`, `Slo-Mo`, `Segment`, `Bad Take`), inline per-camera live preview toggle on Controls, flattened tally cards, labeled `Controls | Woodstock` toolbar switcher, custom pre-roll preset manager, Auditorium Dim Mode, brand-neutral multi-lens optical selector, SMPTE 12M LTC audio sync chirp, pre-show readiness checklist, OpenCine `TimecodeJam` pre-roll sync, data-driven camera catalog and owned-unit gear inventory, and embedded Git and GitHub Actions build metadata in About.
-- Per-take sidecars (`show-take.json`, GPX 1.1 `track.gpx`, Final Cut Pro `take.fcpxml` v1.11), strictly opt-in GPS tagging (off by default), lossless QuickTime/MP4 passthrough metadata injection, and wireless clip / `.LRF` proxy offload to Photos, Files / iCloud Drive, or USB-C SSD.
+- Pure full-screen Woodstock live HEVC/AVC video mosaic with solo angle expansion, inline pinch/slider zoom, drag-to-swap layout, persistent `Role · Camera` labels, REC timer, Osmo Pocket 3 warm hardware `VTDecompressionSession` decoding (with sustained-output warm-prime budget reset and hardened format-poke recovery), and A12 thermal guardrails (`PreviewThermalPolicy`).
+- Broadcast Control Room workflows: Virtual Live Switcher (Director Mode) logging live `CUT` and `AUTO` switches to `show-take.json` and FCPXML v1.11, EVS-style Highlight & Typed Cue Pad (`Mark`, `Highlight`, `Slo-Mo`, `Segment`, `Bad Take`), inline per-camera live preview toggle on Controls, flattened tally cards, labeled `Controls | Woodstock` toolbar switcher, custom pre-roll preset manager, Auditorium Dim Mode, scrollable Activity Log with configurable toast lifespan (`Off`, `3s`, `5s`, `10s`, `Stay`), brand-neutral multi-lens optical selector, SMPTE 12M LTC audio sync chirp, pre-show readiness checklist, OpenCine `TimecodeJam` pre-roll sync, data-driven camera catalog and owned-unit gear inventory, and embedded Git and GitHub Actions build metadata in About.
+- Per-take sidecars (`show-take.json`, GPX 1.1 `track.gpx`, Final Cut Pro `take.fcpxml` v1.11), strictly opt-in GPS tagging (off by default), lossless QuickTime/MP4 passthrough metadata injection, and wireless clip / `.LRF` proxy offload to Photos, Files / iCloud Drive, or USB-C SSD with exclusive playback ownership and HTTP `Content-Range` integrity checks.
 - Local Apple Silicon macOS post-production packages: `StageCamSync` (`stagecam-sync`, 28 tests across 5 suites) for deterministic hybrid timecode, LTC, and audio waveform multicam sync to FCPXML v1.11, and `StageCamAI` (`stagecam-edit`, 16 tests across 2 suites) for offline Vision and SoundAnalysis rough cuts.
 
 Open physical hardware gates:
 - `#14`: Sustained 4-camera live HEVC Woodstock soak telemetry on iPad mini 5 (memory, thermal state, command latency) plus physical preset/zoom sign-off.
 - `#29`: Two consecutive full-length 4-camera endurance rehearsals with deliberate controller disconnects and app restarts (Phase 1a reliability gate).
 - `#79`: Isolated physical packet capture to verify DJI DUML tally LED and system beep mute bytes on Osmo camera bodies.
+- `#107`: Physical camera and iPad bench verification for Action 6 Voice Control kill-switch, OpenCine `eb302d29` station reuse, Pocket 4 Pro sleeping BLE wake, dual-protocol clock sync and R SDK highlight mirror, Direct Camera Wi-Fi SoftAP offload, Bring All Cameras to Current Wi-Fi, and Activity Log toast behavior.
 
 See [ROADMAP.md](ROADMAP.md) for milestone status, [docs/plans/README.md](docs/plans/README.md) for the chunk tracker, and [GitHub Issues](https://github.com/littledog-inds/stagecam/issues) for active work.
 
@@ -45,11 +47,11 @@ See [ROADMAP.md](ROADMAP.md) for milestone status, [docs/plans/README.md](docs/p
 | iPhone (iOS 26+) | Camera node | Local Wi-Fi LAN (`_stagecam._tcp`) + fragmented local capture | Controller-integrated & unit tested; physical endurance soak tracked in `#29` |
 | Android phone (Samsung / Pixel, Android 9+) | Camera node | `AndroidCompanion/` Camera2 app over local Wi-Fi | Protocol-compatible with controller Phone Camera Node (16 Kotlin unit tests + Swift wire tests); APK bench check pending |
 | Zoom H4essential / Q8n-4K (BTA-1) | Audio / video recorder | Bluetooth LE (BTA-1) | `StageCamKit` library driver & protocol spec implemented; controller wiring pending and transmit-blocked until physical GATT capture (`docs/protocols/zoom-bta1.md`) |
-| iPad (iPadOS 26+) | Controller | Runs StageCam controller UI (tested on iPad mini 5) | Hardware verified |
+| iPad (iPadOS 26+) | Controller | Runs StageCam controller UI (tested on iPad mini 5 and iPad mini A20 Pro) | Hardware verified |
 
 StageCam works with any 5 GHz WPA2 router on a clean non-DFS channel, as long as client isolation (AP isolation) is disabled so the iPad reaches each camera directly on the LAN. Use channels 149 to 165 in the US because the Osmo Nano requires 5.725 to 5.850 GHz, and disable 802.11k/v fast roaming to prevent live-preview drops. Enter your SSID and password in StageCam; the password stays in the iOS Keychain rather than in `show-kit.json`. If you use a GL.iNet Mudi 7 (GL-E5800), [scripts/configure-mudi7.sh](scripts/configure-mudi7.sh) verifies or applies this 5 GHz profile.
 
-DJI cameras cannot cold-wake over Bluetooth once powered completely off. Keep Auto Power Off disabled or run cameras on USB-C power during shows.
+DJI cameras cannot cold-wake over Bluetooth once powered completely off, so keep Auto Power Off disabled or run cameras on USB-C power during shows. Folded, sleeping Osmo Pocket 4 Pro units respond to StageCam's `0x00/0x2B` BLE wake reply (`#90`).
 
 ## What the app does
 
@@ -57,7 +59,11 @@ DJI cameras cannot cold-wake over Bluetooth once powered completely off. Keep Au
 
 StageCam pairs with each DJI camera over Bluetooth, sends your show Wi-Fi credentials, closes the BLE link before LAN discovery, and waits for the camera to appear on the local network. `BluetoothSerialGate` serializes all BLE commissioning operations so tapping multiple offline cameras avoids CoreBluetooth contention. `ShowSubnetAudit` watches the iPad's active Wi-Fi interface with `NWPathMonitor` and warns when the iPad's IPv4 `/24` subnet differs from your saved cameras' last-known `/24` prefix (two routers sharing the same `/24` prefix cannot be distinguished by IP alone).
 
-Tapping `Connect All` connects offline cameras in two phases: a parallel LAN fast path for cameras already on the network, followed by a serial Bluetooth fallback for cameras that rebooted or lost their Wi-Fi session. If a camera stalls in a stale station-mode session and stops answering Bluetooth identity probes (seen on the Osmo Pocket 3), StageCam sends a Bluetooth AP-reset command (`0x07/0x48 00`), pauses briefly, and retries the Wi-Fi join.
+Tapping `Connect All` connects offline cameras in two phases: a shared parallel LAN sweep (with bounded lower-concurrency retry and support for non-`en0` iPad USB-C Ethernet routes) for cameras already on the network, followed by a serial Bluetooth fallback for cameras that rebooted or lost their Wi-Fi session. If a camera stalls in a stale station-mode session and stops answering Bluetooth identity probes (seen on the Osmo Pocket 3), StageCam sends a Bluetooth AP-reset command (`0x07/0x48 00`), pauses briefly, and retries the Wi-Fi join. Local Network permission denials and unsupported subnets surface explicitly in both the UI and `session.log`.
+
+Two additional Wi-Fi workflows handle off-kit shoots without touching saved `SHOW` credentials:
+- **Direct Camera Wi-Fi (SoftAP)**: Connect straight to a single camera's own Wi-Fi access point via BLE Auto-Join (`NEHotspotConfigurationManager`) or manual join (`192.168.2.1` for DJI, `192.168.42.1` for Insta360 Luna) for single-hop post-show media offload or quick bench checks. Entry is blocked whenever any camera is recording, and disconnecting removes the temporary hotspot configuration cleanly.
+- **Bring All Cameras to Current Wi-Fi**: Detect the controller's active Wi-Fi SSID with `NEHotspotNetwork.fetchCurrent()`, prompt once for an unfamiliar network's password, store it in a separate per-SSID iOS Keychain vault, skip cameras already reachable on the current subnet, and commission remaining BLE cameras onto that network without overwriting your saved `SHOW` kit profile.
 
 ### Live Woodstock mosaic, Controls polish, and inline preview
 
@@ -85,13 +91,13 @@ In `Controls` (Asymmetric or List layout, plus one-tap Auditorium Dim Mode from 
 
 While recording, tap the EVS-style Typed Cue Pad (`Mark`, `Highlight -10/+5s`, `Slo-Mo -5/+5s`, `Segment`, `Bad Take`) or switch angles in Virtual Live Switcher (Director Mode) with `CUT` and `AUTO` transitions. Live switcher decisions log non-destructively to `show-take.json` and export to editable Final Cut Pro FCPXML v1.11 multicam timelines without ever interrupting camera recording.
 
-Before rolling, open `Preferences > Pre-Show Checklist & LTC Chirp` to step through your readiness checks, or trigger OpenCine `TimecodeJam` pre-roll sync from the Director sheet. Once all cameras are recording, play the pure-Swift SMPTE 12M LTC audio sync chirp over the iPad speaker so every camera records the chirp into its audio track for `StageCamSync` to decode in post-production.
+Before rolling, open `Preferences > Pre-Show Checklist & LTC Chirp` to step through readiness checks, disable Osmo Action 6 Voice Control (`0x02/0x8E` PID `0x000A` with GET readback so stage speech cannot trigger "Stop Recording" or "Shut Down"), or run dual-protocol pre-roll wall-clock sync (`0x00/0x6A` and Pocket 3 `0x00/0x4A` with `0x00/0x4B` readback) and OpenCine `TimecodeJam` from the Director sheet. Once all cameras are recording, play the pure-Swift SMPTE 12M LTC audio sync chirp over the iPad speaker so every camera records the chirp into its audio track for `StageCamSync` to decode in post-production. On actively recording Action 6 units, tapping a highlight also mirrors a recording-only R SDK `0xAA 00/11` in-camera marker with `0x02/0xFF` readback.
 
 Every take writes an atomic local sidecar folder under `Library/Application Support/StageCam/Takes/` containing `show-take.json` (show title, UTC start/stop timestamps, camera nicknames, roles, models, firmware, timecode, typed cue markers, and Director Mode cuts) and a Final Cut Pro `take.fcpxml` (v1.11). When you opt in to GPS tagging in Preferences (off by default), StageCam also writes a GPX 1.1 `track.gpx` and includes coordinates in `show-take.json`. `LosslessVideoMetadataInjector` embeds those tags into `.mov` or `.mp4` clips via `AVAssetExportPresetPassthrough` without re-encoding.
 
-Between takes, open **Offload** to browse connected DJI cameras over local Wi-Fi and pull full-resolution clips or lightweight `.LRF` proxies directly to Apple Photos (syncing to iCloud Photos once back online), Files / iCloud Drive, or a USB-C SSD. Offload reserves aggregate iPad disk headroom, validates downloaded files, matches take sidecars when available, and refuses to browse or download whenever any connected camera is recording or unknown.
+Between takes, open **Offload** to browse connected DJI cameras over local Wi-Fi (or Direct SoftAP) and pull full-resolution clips or lightweight `.LRF` proxies directly to Apple Photos (syncing to iCloud Photos once back online), Files / iCloud Drive, or a USB-C SSD. Offload enforces exclusive camera playback ownership, verifies fresh post-exit `0x02/0x80` state before re-enabling recording, validates HTTP `Content-Range` responses and exact file sizes, reserves aggregate iPad disk headroom, matches take sidecars when available, and refuses to browse or download whenever any connected camera is recording or unknown.
 
-StageCam writes connection, group-control, storage, and recovery events to a rolling 256 KB UTF-8 `session.log` file, exportable from Preferences through the system share sheet.
+StageCam writes redacted connection, discovery, group-control, storage, and recovery events to a rolling 256 KB UTF-8 `session.log` file, viewable in-app through the scrollable **Activity Log** sheet and exportable from Preferences through the system share sheet. Informational toasts on Controls and Woodstock auto-dismiss on your chosen Preferences lifespan (`Off`, `3s`, `5s`, `10s`, or `Stay`), while warnings and critical alerts stay pinned until resolved.
 
 ## Mac post-production tools (`StageCamSync` and `StageCamAI`)
 
@@ -154,7 +160,7 @@ swift test --package-path StageCamSync
 swift test --package-path StageCamAI
 ```
 
-`scripts/build.sh` resolves Swift packages, verifies the pinned OpenCine commit (`eb302d290a2f49c6a878e988350ad5c50cf1c9a8`), builds Debug for the iOS Simulator, builds an unsigned Release binary for `arm64` iOS devices, and checks that `BuildMetadata.json` is embedded in both bundles. `scripts/test.sh` runs the `StageCamKit` Swift Testing suite (275 tests across 29 suites) on macOS and on the newest available iPad simulator running iOS 26 or later.
+`scripts/build.sh` resolves Swift packages, verifies the pinned OpenCine commit (`eb302d290a2f49c6a878e988350ad5c50cf1c9a8`), builds Debug for the iOS Simulator, builds an unsigned Release binary for `arm64` iOS devices, and checks that `BuildMetadata.json` is embedded in both bundles. `scripts/test.sh` runs the `StageCamKit` Swift Testing suite (439 tests across 43 suites) on macOS and on the newest available iPad simulator running iOS 26 or later.
 
 ### Running on a physical iPad or iPhone
 
@@ -171,7 +177,7 @@ DEVELOPMENT_TEAM = ABCDE12345
 BUNDLE_ID_PREFIX = com.yourname
 ```
 
-3. Open `StageCam.xcodeproj`, choose your iPad or iPhone target, and click Run.
+3. Open `StageCam.xcodeproj`, choose your iPad or iPhone target, and click Run. Xcode provisions `Config/StageCam.entitlements` (`HotspotConfiguration` and `Access WiFi Information`) automatically when signed with a paid Apple Developer Program team.
 
 Do not pick a team in Xcode's Signing & Capabilities pane. That writes your Team ID directly into `StageCam.xcodeproj/project.pbxproj`, and `scripts/check-pin.sh` rejects the build until you revert it.
 
@@ -197,19 +203,23 @@ The script never writes passwords to disk or passes them on the command line.
 ```text
 App/                     Thin SwiftUI shell (ControllerView, WoodstockMosaicView, VirtualLiveSwitcherView,
                          TypedCuePadView, InlineCameraPreviewView, CameraInspectorView, ShotRecallPresetView,
-                         LiveDirectorSheet, MediaOffloadView, PhoneCameraView, PhoneCameraRecorder,
-                         PreShowChecklistView, GearInventoryView, PreferencesView, AboutView, StageCamApp)
+                         LiveDirectorSheet, MediaOffloadView, DirectSoftAPSheet, BringToCurrentWiFiSheet,
+                         ActivityLogView, PhoneCameraView, PhoneCameraRecorder, PreShowChecklistView,
+                         GearInventoryView, PreferencesView, AboutView, StageCamApp)
 StageCamKit/             Local Swift 6 package holding all camera, video, switcher, cue, sync, offload, and store logic
-  Sources/StageCamKit/   CameraSessionController seam, DJI station transport & inspector/stealth/shot-recall/PPM meters,
+  Sources/StageCamKit/   CameraSessionController seam, DJI station transport, LAN discovery, Direct SoftAP,
+                         Current Wi-Fi vault, Voice Control safety, Pocket 4 Pro BLE wake, clock sync, R SDK highlights,
+                         27-byte AudioDspBlob & 00/99 named-property codecs, inspector/stealth/shot-recall/PPM meters,
                          Insta360 CE80 & OpenCine Luna, iPhone/Android Camera Node LAN protocol & server, Zoom BTA-1 BLE,
                          LiveVideoStreamController, InlinePreviewPolicy, WoodstockInteractionState, VirtualLiveSwitcherService,
                          LiveDirectorService, TimecodeJamService, OpticalLensSelector, LTCGenerator, PreShowChecklist,
-                         MediaOffloadService, GroupRecordCoordinator, ShowTakeMetadata, GearInventoryStore, BuildMetadata
-  Tests/StageCamKitTests/ Swift Testing suites (275 tests across 29 suites; macOS host + iPad Simulator)
+                         MediaOffloadService, GroupRecordCoordinator, ActivityNotificationController, SessionLogStore,
+                         ShowTakeMetadata, GearInventoryStore, BuildMetadata
+  Tests/StageCamKitTests/ Swift Testing suites (439 tests across 43 suites; macOS host + iPad Simulator)
 StageCamSync/            macOS Swift 6 CLI & library for deterministic LTC/timecode/waveform sync + FCPXML v1.11 (28 tests, 5 suites)
 StageCamAI/              macOS Swift 6 CLI & library for offline Apple Silicon Vision/SoundAnalysis rough cuts (16 tests, 2 suites)
 AndroidCompanion/        Kotlin + Android Camera2 Camera Node companion app (16 unit tests across 5 JUnit 4 suites)
-Config/                  Shared, Debug, Release, and gitignored Local xcconfig files
+Config/                  Shared, Debug, Release, gitignored Local xcconfig, Info.plist, and StageCam.entitlements
 StageCam.xcodeproj/      Universal iOS/iPadOS 26 Xcode project
 scripts/                 Pin check, OpenCine bumper, build metadata, build, test, screenshot, and Mudi 7 scripts
 docs/                    Design doc, development guide, chunk plans, protocol specs, screenshots, hardware notes
@@ -225,7 +235,7 @@ docs/                    Design doc, development guide, chunk plans, protocol sp
 | `scripts/bump-opencine.sh` | Updates the OpenCine commit SHA across `Package.swift` and `OpenCinePin.swift`, re-resolves packages, and runs build and test checks. |
 | `scripts/generate-build-metadata.sh` | Emits non-secret Git and GitHub Actions provenance into `BuildMetadata.json` during Xcode builds. |
 | `scripts/build.sh` | Runs package resolution, strict pin check, Simulator Debug build, unsigned Device Release build, and embedded `BuildMetadata.json` verification. |
-| `scripts/test.sh` | Runs `check-pin.sh`, macOS host `swift test`, and iPad Simulator `xcodebuild test` (275 tests across 29 suites). |
+| `scripts/test.sh` | Runs `check-pin.sh`, macOS host `swift test`, and iPad Simulator `xcodebuild test` (439 tests across 43 suites). |
 | `scripts/configure-mudi7.sh` | Audits or applies a 5 GHz show Wi-Fi profile on a GL.iNet Mudi 7 over SSH. |
 | `scripts/screenshots.sh` | Builds StageCam (Debug), stages AI-disclosed demo stills into the Simulator sandbox, and captures updated iPad Simulator PNGs into `docs/screenshots/`. |
 
@@ -254,4 +264,4 @@ StageCam is released under the [MIT License](LICENSE). It links [OpenCine](https
 
 StageCam is an independent open-source project and is not affiliated with, endorsed by, or sponsored by DJI, Insta360, Zoom, GL.iNet, Samsung, Google, Blackmagic Design, or Apple. All product names and trademarks belong to their respective owners.
 
-Last reviewed: 2026-12-22
+Last reviewed: 2026-12-23
