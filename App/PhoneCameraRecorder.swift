@@ -23,6 +23,7 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
     static let nodeIDDefaultsKey = "com.littledoginds.stagecam.phoneNodeID"
     static let nodeNameDefaultsKey = "com.littledoginds.stagecam.phoneNodeName"
     static let fragmentIntervalDefaultsKey = "com.littledoginds.stagecam.phoneFragmentInterval"
+    static let shareStorageDefaultsKey = "com.littledoginds.stagecam.phoneShareStorageTelemetry"
     static let passcodeKeychainAccount = "phone-node-local-passcode"
 
     @ObservationIgnored let captureSession = AVCaptureSession()
@@ -54,6 +55,13 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
     private(set) var interruptionBanner: String?
     private(set) var lastError: String?
     private(set) var recentClipURLs: [URL] = []
+    /// Explicit opt-in required under Apple's `85F4.1` DiskSpace rule before transmitting free/total
+    /// storage capacity over the local network to a connected StageCam controller. Defaults to `false`.
+    var shareStorageWithController: Bool {
+        didSet {
+            UserDefaults.standard.set(shareStorageWithController, forKey: Self.shareStorageDefaultsKey)
+        }
+    }
     var nodeDisplayName: String {
         didSet {
             let trimmed = nodeDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -109,6 +117,7 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
         self.movieFragmentIntervalSeconds = savedFragment >= 1.0
             ? min(savedFragment, 30.0)
             : PhoneCameraProtocol.defaultFragmentIntervalSeconds
+        self.shareStorageWithController = UserDefaults.standard.bool(forKey: Self.shareStorageDefaultsKey)
 
         self.modelName = Self.hardwareModelDisplayName()
         self.osVersion = "iOS \(UIDevice.current.systemVersion)"
@@ -145,6 +154,32 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
         } else {
             try? secretStore.writeSecret(trimmed, account: Self.passcodeKeychainAccount)
         }
+    }
+
+    enum EraseError: LocalizedError {
+        case recordingActive
+
+        var errorDescription: String? {
+            switch self {
+            case .recordingActive:
+                return "Stop recording before erasing local Camera Node data."
+            }
+        }
+    }
+
+    /// Erases Camera Node local preferences and Keychain passcode while idle (never touches active
+    /// recordings or already-captured `.mov` clips). Throws if recording started before confirmation.
+    func eraseLocalNodeData() throws {
+        guard !isRecordingOrTransitioning else {
+            throw EraseError.recordingActive
+        }
+        try secretStore.deleteSecret(account: Self.passcodeKeychainAccount)
+        UserDefaults.standard.removeObject(forKey: Self.nodeNameDefaultsKey)
+        UserDefaults.standard.removeObject(forKey: Self.fragmentIntervalDefaultsKey)
+        UserDefaults.standard.removeObject(forKey: Self.shareStorageDefaultsKey)
+        shareStorageWithController = false
+        nodeDisplayName = UIDevice.current.name
+        movieFragmentIntervalSeconds = PhoneCameraProtocol.defaultFragmentIntervalSeconds
     }
 
     // MARK: - Fragment Interval
@@ -247,9 +282,9 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
             movieFragmentIntervalSeconds: movieFragmentIntervalSeconds,
             batteryPercent: batteryPercent,
             isCharging: isCharging,
-            storageFreeMB: storageFreeMB,
-            storageTotalMB: storageTotalMB,
-            recordRemainingSeconds: recordRemainingSeconds,
+            storageFreeMB: shareStorageWithController ? storageFreeMB : nil,
+            storageTotalMB: shareStorageWithController ? storageTotalMB : nil,
+            recordRemainingSeconds: shareStorageWithController ? recordRemainingSeconds : nil,
             thermalState: thermalState,
             timecode: timecode,
             audioLeftDBFS: audioLeftDBFS,

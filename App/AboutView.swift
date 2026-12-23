@@ -280,6 +280,16 @@ struct AboutView: View {
                 }
                 .padding(.vertical, 2)
             }
+
+            Link(destination: info.privacyPolicyURL) {
+                HStack {
+                    Label("Privacy Policy", systemImage: "hand.raised")
+                    Spacer()
+                    Image(systemName: "arrow.up.right")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
         }
     }
 
