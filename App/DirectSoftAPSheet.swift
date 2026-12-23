@@ -164,15 +164,20 @@ struct DirectSoftAPSheet: View {
 
                 activeSessionActions(for: session)
 
-                Button(role: .destructive) {
+                Button {
                     Task { await coordinator.disconnectDirectSoftAP() }
                 } label: {
                     Label("Disconnect Direct Wi-Fi", systemImage: "wifi.slash")
-                        .font(.subheadline.weight(.bold))
-                        .frame(maxWidth: .infinity, minHeight: 46)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(ConsolePalette.elevatedSurface, in: RoundedRectangle(cornerRadius: 10))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10)
+                                .strokeBorder(ConsolePalette.amberWarning.opacity(0.65), lineWidth: 1)
+                        )
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.red)
+                .buttonStyle(.plain)
                 .disabled(coordinator.state.isBusy)
                 .accessibilityLabel("Disconnect Direct Camera Wi-Fi and return to show network")
 
@@ -183,10 +188,10 @@ struct DirectSoftAPSheet: View {
                 }
             }
             .padding(14)
-            .background(Color(white: 0.10), in: RoundedRectangle(cornerRadius: 14))
+            .background(ConsolePalette.cardSurface, in: RoundedRectangle(cornerRadius: 14))
             .overlay(
                 RoundedRectangle(cornerRadius: 14)
-                    .strokeBorder(Color.green.opacity(0.45), lineWidth: 1)
+                    .strokeBorder(ConsolePalette.emeraldBorder.opacity(0.55), lineWidth: 1)
             )
         }
     }
@@ -206,10 +211,10 @@ struct DirectSoftAPSheet: View {
                 } label: {
                     Label("Open Media Offload (.LRF / .MP4)", systemImage: "tray.and.arrow.down.fill")
                         .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .frame(maxWidth: .infinity, minHeight: 36)
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(.blue)
+                .tint(ConsolePalette.steelInteractive)
 
                 HStack(spacing: 8) {
                     Button {

@@ -102,6 +102,11 @@ struct VirtualLiveSwitcherView: View {
     private var headerControlsCluster: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
+                Text(switcher.directTapToCutEnabled ? "Tap pane: Cut" : "Tap pane: Preview")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.62))
+                    .lineLimit(1)
+                    .padding(.trailing, 2)
                 safetyLockChip
                 directTapChip
                 latencyStepperPill
@@ -126,19 +131,21 @@ struct VirtualLiveSwitcherView: View {
                 Text(locked ? "SAFE LOCK" : "Safe")
                     .font(.caption2.weight(.semibold))
             }
-            .foregroundStyle(locked ? Color.white : Color.white.opacity(0.82))
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
+            .foregroundStyle(locked ? Color.white : Color.white.opacity(0.84))
+            .padding(.horizontal, 10)
+            .frame(minHeight: 34)
             .background(
-                locked ? Color(red: 0.16, green: 0.44, blue: 0.80) : Color.white.opacity(0.10),
+                locked ? ConsolePalette.steelInteractive : Color.white.opacity(0.10),
                 in: Capsule()
             )
             .overlay(
                 Capsule().strokeBorder(
-                    locked ? Color.blue.opacity(0.85) : Color.white.opacity(0.18),
+                    locked ? ConsolePalette.steelHighlight : Color.white.opacity(0.18),
                     lineWidth: 1
                 )
             )
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(locked ? "Release wide safety lock" : "Engage wide safety lock")
@@ -157,19 +164,21 @@ struct VirtualLiveSwitcherView: View {
                 Text(enabled ? "Tap Cut ON" : "Tap Cut")
                     .font(.caption2.weight(.semibold))
             }
-            .foregroundStyle(enabled ? Color.black : Color.white.opacity(0.82))
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
+            .foregroundStyle(enabled ? Color.black : Color.white.opacity(0.84))
+            .padding(.horizontal, 10)
+            .frame(minHeight: 34)
             .background(
-                enabled ? Color(red: 0.90, green: 0.62, blue: 0.16) : Color.white.opacity(0.10),
+                enabled ? ConsolePalette.amberWarning : Color.white.opacity(0.10),
                 in: Capsule()
             )
             .overlay(
                 Capsule().strokeBorder(
-                    enabled ? Color.orange : Color.white.opacity(0.18),
+                    enabled ? ConsolePalette.amberText : Color.white.opacity(0.18),
                     lineWidth: 1
                 )
             )
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Direct tap-to-cut mode")
@@ -178,42 +187,60 @@ struct VirtualLiveSwitcherView: View {
 
     @ViewBuilder
     private var latencyStepperPill: some View {
-        HStack(spacing: 4) {
+        let presets: [Double] = [0.0, 0.10, 0.15, 0.20, 0.25, 0.35, 0.50, 0.75, 1.00]
+        Menu {
             Button {
                 switcher.adjustPreviewLatencyOffset(by: -0.05)
                 triggerHaptic(.light)
             } label: {
-                Image(systemName: "minus")
-                    .font(.system(size: 10, weight: .bold))
-                    .frame(width: 20, height: 20)
+                Label("Decrease 0.05s", systemImage: "minus.circle")
             }
-            .buttonStyle(.plain)
             .disabled(switcher.previewLatencyOffsetSeconds <= VirtualLiveSwitcherService.previewLatencyOffsetRange.lowerBound)
-            .accessibilityLabel("Decrease preview latency offset")
-
-            Text(String(format: "-%.2fs", locale: Locale(identifier: "en_US_POSIX"), switcher.previewLatencyOffsetSeconds))
-                .font(.caption2.monospacedDigit().weight(.semibold))
-                .foregroundStyle(.white.opacity(0.88))
 
             Button {
                 switcher.adjustPreviewLatencyOffset(by: 0.05)
                 triggerHaptic(.light)
             } label: {
-                Image(systemName: "plus")
-                    .font(.system(size: 10, weight: .bold))
-                    .frame(width: 20, height: 20)
+                Label("Increase 0.05s", systemImage: "plus.circle")
             }
-            .buttonStyle(.plain)
             .disabled(switcher.previewLatencyOffsetSeconds >= VirtualLiveSwitcherService.previewLatencyOffsetRange.upperBound)
-            .accessibilityLabel("Increase preview latency offset")
+
+            Divider()
+
+            ForEach(presets, id: \.self) { seconds in
+                Button {
+                    let delta = seconds - switcher.previewLatencyOffsetSeconds
+                    switcher.adjustPreviewLatencyOffset(by: delta)
+                    triggerHaptic(.light)
+                } label: {
+                    let isSelected = abs(switcher.previewLatencyOffsetSeconds - seconds) < 0.01
+                    let label = String(format: "-%.2fs offset", locale: Locale(identifier: "en_US_POSIX"), seconds)
+                    if isSelected {
+                        Label(label, systemImage: "checkmark")
+                    } else {
+                        Text(label)
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text(String(format: "-%.2fs", locale: Locale(identifier: "en_US_POSIX"), switcher.previewLatencyOffsetSeconds))
+                    .font(.caption2.monospacedDigit().weight(.semibold))
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8, weight: .bold))
+            }
+            .foregroundStyle(.white.opacity(0.88))
+            .padding(.horizontal, 10)
+            .frame(minHeight: 34)
+            .background(Color.white.opacity(0.10), in: Capsule())
+            .overlay(
+                Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
+            )
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
-        .foregroundStyle(.white.opacity(0.85))
-        .padding(.horizontal, 6)
-        .padding(.vertical, 2)
-        .background(Color.white.opacity(0.10), in: Capsule())
-        .overlay(
-            Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
-        )
+        .accessibilityLabel("Preview latency offset")
+        .accessibilityValue(String(format: "-%.2f seconds", locale: Locale(identifier: "en_US_POSIX"), switcher.previewLatencyOffsetSeconds))
     }
 
     @ViewBuilder
@@ -233,15 +260,21 @@ struct VirtualLiveSwitcherView: View {
                 }
             }
         } label: {
-            Text(String(format: "Mix %.2gs", locale: Locale(identifier: "en_US_POSIX"), switcher.autoDissolveDurationSeconds))
-                .font(.caption2.monospacedDigit().weight(.semibold))
-                .foregroundStyle(.white.opacity(0.85))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(Color.white.opacity(0.10), in: Capsule())
-                .overlay(
-                    Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
-                )
+            HStack(spacing: 4) {
+                Text(String(format: "Mix %.2gs", locale: Locale(identifier: "en_US_POSIX"), switcher.autoDissolveDurationSeconds))
+                    .font(.caption2.monospacedDigit().weight(.semibold))
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8, weight: .bold))
+            }
+            .foregroundStyle(.white.opacity(0.88))
+            .padding(.horizontal, 10)
+            .frame(minHeight: 34)
+            .background(Color.white.opacity(0.10), in: Capsule())
+            .overlay(
+                Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
+            )
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
         .accessibilityLabel("AUTO dissolve duration")
     }
@@ -251,12 +284,21 @@ struct VirtualLiveSwitcherView: View {
         Button {
             onToggleHUD()
         } label: {
-            Image(systemName: "slider.horizontal.3")
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(.white.opacity(0.85))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(Color.white.opacity(0.10), in: Capsule())
+            HStack(spacing: 4) {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.caption2.weight(.semibold))
+                Text("HUD")
+                    .font(.caption2.weight(.semibold))
+            }
+            .foregroundStyle(.white.opacity(0.88))
+            .padding(.horizontal, 10)
+            .frame(minHeight: 34)
+            .background(Color.white.opacity(0.10), in: Capsule())
+            .overlay(
+                Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
+            )
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Toggle Woodstock HUD")
@@ -268,11 +310,12 @@ struct VirtualLiveSwitcherView: View {
             onExitDirectorMode()
         } label: {
             Image(systemName: "xmark")
-                .font(.caption2.weight(.bold))
-                .foregroundStyle(.white.opacity(0.85))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.white.opacity(0.88))
+                .frame(minWidth: 34, minHeight: 34)
                 .background(Color.white.opacity(0.12), in: Capsule())
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Close Director Mode")
@@ -427,28 +470,6 @@ struct VirtualLiveSwitcherView: View {
     private var markButton: some View {
         let markerCount = store.activeTake?.markers.count ?? 0
         HStack(spacing: 2) {
-            Button {
-                triggerTypedCue(.mark)
-            } label: {
-                VStack(spacing: 2) {
-                    Image(systemName: "bookmark.fill")
-                        .font(.subheadline.weight(.bold))
-                    Text(markerCount > 0 ? "MARK \(markerCount)" : "MARK")
-                        .font(.system(size: 10, weight: .bold).monospacedDigit())
-                        .lineLimit(1)
-                }
-                .foregroundStyle(.white)
-                .frame(minWidth: 58, minHeight: 54)
-                .padding(.horizontal, 6)
-                .background(Color(red: 0.20, green: 0.44, blue: 0.78), in: RoundedRectangle(cornerRadius: 10))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10)
-                        .strokeBorder(Color(red: 0.40, green: 0.66, blue: 1.0), lineWidth: 1.2)
-                )
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Drop live Mark cue")
-
             Menu {
                 ForEach(ShowCueType.allCases) { cueType in
                     Button {
@@ -458,13 +479,30 @@ struct VirtualLiveSwitcherView: View {
                     }
                 }
             } label: {
-                Image(systemName: "chevron.up")
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(.white.opacity(0.85))
-                    .frame(width: 24, height: 54)
-                    .background(Color(red: 0.16, green: 0.34, blue: 0.62), in: RoundedRectangle(cornerRadius: 8))
+                VStack(spacing: 2) {
+                    HStack(spacing: 3) {
+                        Image(systemName: "bookmark.fill")
+                            .font(.subheadline.weight(.bold))
+                        Image(systemName: "chevron.up")
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.75))
+                    }
+                    Text(markerCount > 0 ? "MARK \(markerCount)" : "MARK")
+                        .font(.system(size: 10, weight: .bold).monospacedDigit())
+                        .lineLimit(1)
+                }
+                .foregroundStyle(.white)
+                .frame(minWidth: 68, minHeight: 54)
+                .padding(.horizontal, 8)
+                .background(ConsolePalette.steelInteractive, in: RoundedRectangle(cornerRadius: 10))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10)
+                        .strokeBorder(ConsolePalette.steelHighlight, lineWidth: 1.2)
+                )
+            } primaryAction: {
+                triggerTypedCue(.mark)
             }
-            .accessibilityLabel("More typed cue markers")
+            .accessibilityLabel("Drop live Mark cue; press and hold for typed cues")
         }
     }
 
@@ -574,14 +612,14 @@ private struct SwitcherBusRowView: View {
                         .frame(width: 5, height: 5)
                 }
             }
-            .padding(.horizontal, 10)
-            .frame(minHeight: 30)
+            .padding(.horizontal, 12)
+            .frame(minWidth: 56, minHeight: 44)
             .background(
                 isSelected ? activeTint : Color.white.opacity(0.10),
-                in: RoundedRectangle(cornerRadius: 7)
+                in: RoundedRectangle(cornerRadius: 8)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 7)
+                RoundedRectangle(cornerRadius: 8)
                     .strokeBorder(
                         isSelected ? borderTint : Color.white.opacity(0.16),
                         lineWidth: isSelected ? 1.5 : 1

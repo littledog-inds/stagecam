@@ -38,6 +38,7 @@ struct AboutView: View {
             safetyGuaranteesSection
             openSourceSection
         }
+        .consoleFormStyle()
         .navigationTitle("About StageCam")
         .navigationBarTitleDisplayMode(.inline)
         .onDisappear {
@@ -415,6 +416,7 @@ struct LicensesView: View {
                     .foregroundStyle(.secondary)
             }
         }
+        .consoleFormStyle()
         .navigationTitle("Licenses & Notices")
         .navigationBarTitleDisplayMode(.inline)
         .preferredColorScheme(.dark)

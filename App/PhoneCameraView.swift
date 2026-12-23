@@ -105,90 +105,218 @@ struct PhoneCameraView: View {
                     .font(.headline.monospacedDigit())
                     .foregroundStyle(recorder.isRecording ? Color.red.opacity(0.65) : Color.white.opacity(0.28))
             }
-            Text("Tap anywhere to wake viewfinder · Screen stays awake")
+            Text("Double-tap anywhere to wake viewfinder · Screen stays awake")
                 .font(.caption2)
-                .foregroundStyle(Color.white.opacity(0.20))
+                .foregroundStyle(Color.white.opacity(0.24))
             Spacer()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.black)
         .contentShape(Rectangle())
-        .onTapGesture {
+        .onTapGesture(count: 2) {
             isScreenDimmed = false
         }
+        .accessibilityLabel("Screen blacked out. Double-tap to wake viewfinder.")
     }
 
     private var activeCameraNodeUI: some View {
+        GeometryReader { proxy in
+            let isLandscape = proxy.size.width > proxy.size.height
+            if isLandscape {
+                landscapeCameraNodeUI
+            } else {
+                portraitCameraNodeUI
+            }
+        }
+    }
+
+    private var portraitCameraNodeUI: some View {
         VStack(spacing: 10) {
             tallyHeader
-
-            if let permissionError = recorder.permissionError {
-                warningBanner(permissionError, tint: .red)
-            }
-            if let interruption = recorder.interruptionBanner {
-                warningBanner(interruption, tint: .orange)
-            }
-            if let error = recorder.lastError ?? server.lastError {
-                warningBanner(error, tint: .orange)
-            }
-
-            // Live local camera viewfinder
-            ZStack(alignment: .bottomLeading) {
-                if recorder.isConfigured {
-                    CameraPreviewLayerView(session: recorder.captureSession)
-                } else {
-                    ZStack {
-                        Color(white: 0.06)
-                        VStack(spacing: 8) {
-                            Image(systemName: "video.fill")
-                                .font(.largeTitle)
-                                .foregroundStyle(.secondary)
-                            Text(recorder.permissionError == nil ? "Starting camera preview…" : "Camera unavailable")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-
-                // Bottom-left technical pill on viewfinder
-                HStack(spacing: 8) {
-                    Text("\(recorder.resolution.label) · \(recorder.frameRate)p")
-                    Text("·")
-                    Text("\(Int(recorder.movieFragmentIntervalSeconds))s frag MOV")
-                    if recorder.isPreviewStreaming {
-                        Text("· LAN Preview")
-                            .foregroundStyle(.cyan)
-                    }
-                }
-                .font(.caption2.monospacedDigit().weight(.semibold))
-                .foregroundStyle(.white.opacity(0.88))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(Color.black.opacity(0.65), in: Capsule())
-                .padding(10)
-            }
-            .clipShape(RoundedRectangle(cornerRadius: 14))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14)
-                    .strokeBorder(
-                        recorder.isRecording ? Color.red : Color.white.opacity(0.14),
-                        lineWidth: recorder.isRecording ? 3 : 1
-                    )
-            )
-
-            // Physical lens selector pills
+            cameraNodeBanners
+            viewfinderCard
             if !recorder.availableLenses.isEmpty {
                 lensSelectorRow
             }
-
-            // Telemetry & LAN network strip
             telemetryCard
-
-            // Bottom local manual control bar
             bottomControls
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
+    }
+
+    /// Broadcast cinema-camera layout for landscape tripod orientation: full-bleed viewfinder
+    /// on the left with a compact vertical control rail on the right.
+    private var landscapeCameraNodeUI: some View {
+        HStack(spacing: 10) {
+            VStack(spacing: 8) {
+                tallyHeader
+                cameraNodeBanners
+                viewfinderCard
+                telemetryCard
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            VStack(spacing: 10) {
+                Button {
+                    showingSettings = true
+                } label: {
+                    Image(systemName: "gearshape.fill")
+                        .font(.title3)
+                        .frame(width: 52, height: 48)
+                }
+                .buttonStyle(.bordered)
+                .tint(.white)
+                .accessibilityLabel("Camera Node Settings")
+
+                if !recorder.availableLenses.isEmpty {
+                    VStack(spacing: 6) {
+                        ForEach(recorder.availableLenses) { descriptor in
+                            let selected = recorder.activeLens == descriptor.lens
+                            Button {
+                                Task { _ = await recorder.selectLens(descriptor.lens) }
+                            } label: {
+                                Text(descriptor.displayLabel)
+                                    .font(.caption.weight(.bold).monospacedDigit())
+                                    .frame(width: 56, height: 44)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(selected ? ConsolePalette.steelInteractive : ConsolePalette.elevatedSurface)
+                            .disabled(recorder.isRecordingOrTransitioning || !recorder.isConfigured)
+                        }
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                landscapeRecordButton
+
+                Spacer(minLength: 4)
+
+                Button {
+                    isScreenDimmed = true
+                } label: {
+                    VStack(spacing: 2) {
+                        Image(systemName: "moon.fill")
+                            .font(.subheadline)
+                        Text("Dim")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .frame(width: 56, height: 48)
+                }
+                .buttonStyle(.bordered)
+                .tint(.white)
+                .accessibilityLabel("Black out screen for dark auditorium")
+            }
+            .padding(.vertical, 6)
+            .padding(.horizontal, 6)
+            .background(ConsolePalette.cardSurface, in: RoundedRectangle(cornerRadius: 14))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14)
+                    .strokeBorder(ConsolePalette.hairline, lineWidth: 1)
+            )
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
+
+    @ViewBuilder
+    private var landscapeRecordButton: some View {
+        if recorder.isRecording {
+            Button {
+                stopTargetTakeID = recorder.activeTakeID
+                confirmLocalStop = true
+            } label: {
+                VStack(spacing: 3) {
+                    Image(systemName: "stop.fill")
+                        .font(.title3.weight(.bold))
+                    Text("STOP")
+                        .font(.caption2.weight(.heavy))
+                }
+                .frame(width: 56, height: 64)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(ConsolePalette.neutralTransportFill)
+            .disabled(isLocalCommandBusy || recorder.isRecordingTransitionInFlight)
+            .accessibilityLabel("Stop Recording")
+        } else {
+            Button {
+                Task {
+                    isLocalCommandBusy = true
+                    _ = await recorder.startRecording()
+                    isLocalCommandBusy = false
+                }
+            } label: {
+                VStack(spacing: 3) {
+                    Image(systemName: "record.circle.fill")
+                        .font(.title3.weight(.bold))
+                    Text(recorder.isRecordingTransitionInFlight ? "…" : "REC")
+                        .font(.caption2.weight(.heavy))
+                }
+                .frame(width: 56, height: 64)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(ConsolePalette.crimsonTally)
+            .disabled(isLocalCommandBusy || recorder.isRecordingTransitionInFlight || !recorder.isConfigured)
+            .accessibilityLabel("Start Recording")
+        }
+    }
+
+    @ViewBuilder
+    private var cameraNodeBanners: some View {
+        if let permissionError = recorder.permissionError {
+            warningBanner(permissionError, tint: ConsolePalette.crimsonBadge)
+        }
+        if let interruption = recorder.interruptionBanner {
+            warningBanner(interruption, tint: ConsolePalette.amberWarning)
+        }
+        if let error = recorder.lastError ?? server.lastError {
+            warningBanner(error, tint: ConsolePalette.amberWarning)
+        }
+    }
+
+    private var viewfinderCard: some View {
+        ZStack(alignment: .bottomLeading) {
+            if recorder.isConfigured {
+                CameraPreviewLayerView(session: recorder.captureSession)
+            } else {
+                ZStack {
+                    Color(white: 0.06)
+                    VStack(spacing: 8) {
+                        Image(systemName: "video.fill")
+                            .font(.largeTitle)
+                            .foregroundStyle(.secondary)
+                        Text(recorder.permissionError == nil ? "Starting camera preview…" : "Camera unavailable")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            HStack(spacing: 8) {
+                Text("\(recorder.resolution.label) · \(recorder.frameRate)p")
+                Text("·")
+                Text("\(Int(recorder.movieFragmentIntervalSeconds))s frag MOV")
+                if recorder.isPreviewStreaming {
+                    Text("· LAN Preview")
+                        .foregroundStyle(ConsolePalette.steelHighlight)
+                }
+            }
+            .font(.caption2.monospacedDigit().weight(.semibold))
+            .foregroundStyle(.white.opacity(0.88))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(Color.black.opacity(0.68), in: Capsule())
+            .padding(10)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14)
+                .strokeBorder(
+                    recorder.isRecording ? ConsolePalette.crimsonBadge : ConsolePalette.hairline,
+                    lineWidth: recorder.isRecording ? 3 : 1
+                )
+        )
     }
 
     private var tallyHeader: some View {
@@ -248,10 +376,10 @@ struct PhoneCameraView: View {
                                 .font(.caption2)
                         }
                     }
-                    .frame(maxWidth: .infinity, minHeight: 40)
+                    .frame(maxWidth: .infinity, minHeight: 44)
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(selected ? Color.blue : Color(white: 0.16))
+                .tint(selected ? ConsolePalette.steelInteractive : ConsolePalette.elevatedSurface)
                 .disabled(recorder.isRecordingOrTransitioning || !recorder.isConfigured)
             }
         }
@@ -488,7 +616,7 @@ private struct PhoneCameraNodeSettingsSheet: View {
                                         .lineLimit(1)
                                     if let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) {
                                         Text(ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file))
-                                            .font(.caption2)
+                                            .font(.caption2.monospacedDigit())
                                             .foregroundStyle(.secondary)
                                     }
                                 }
@@ -507,6 +635,7 @@ private struct PhoneCameraNodeSettingsSheet: View {
                     }
                 }
             }
+            .consoleFormStyle()
             .navigationTitle("Camera Node")
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {

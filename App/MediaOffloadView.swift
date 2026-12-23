@@ -13,6 +13,7 @@ struct MediaOffloadView: View {
     let store: StageControllerStore
     var initialCameraID: UUID? = nil
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     @State private var selectedCameraID: UUID?
     @State private var showingDirectSoftAPSheet = false
@@ -20,6 +21,8 @@ struct MediaOffloadView: View {
     @State private var photosFeedback: String?
     @State private var photosFeedbackIsError = false
     @State private var isSavingToPhotos = false
+    @State private var confirmClearCache = false
+    @State private var isBatchPullingProxies = false
 
     private var offload: MediaOffloadCoordinator { store.mediaOffload }
     private var availableSessions: [DJIStationSession] { store.mediaOffloadSessions }
@@ -132,10 +135,9 @@ struct MediaOffloadView: View {
             .toolbar {
                 ToolbarItemGroup(placement: .topBarLeading) {
                     Button("Clear Cache") {
-                        offload.clearDownloadedCache()
-                        photosFeedback = nil
+                        confirmClearCache = true
                     }
-                    .disabled(offload.hasActiveTransfers)
+                    .disabled(offload.hasActiveTransfers || completedCachedCount == 0)
 
                     Button {
                         showingDirectSoftAPSheet = true
@@ -147,6 +149,19 @@ struct MediaOffloadView: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
                 }
+            }
+            .confirmationDialog(
+                "Clear \(completedCachedCount) Downloaded Clip\(completedCachedCount == 1 ? "" : "s")?",
+                isPresented: $confirmClearCache,
+                titleVisibility: .visible
+            ) {
+                Button("Delete Cached Files", role: .destructive) {
+                    offload.clearDownloadedCache()
+                    photosFeedback = nil
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Removes temporary downloaded clips from StageCam storage on this iPad. Original clips on camera SD cards stay untouched.")
             }
             .onAppear {
                 if selectedCameraID == nil {
@@ -251,7 +266,7 @@ struct MediaOffloadView: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(.blue)
+                .tint(ConsolePalette.steelInteractive)
                 .disabled(
                     selectedSession == nil
                         || selectedSession?.linkStatus.isConnected != true
@@ -259,6 +274,31 @@ struct MediaOffloadView: View {
                         || offload.browsingCameraID != nil
                 )
                 .accessibilityLabel("Browse recorded clips on selected camera")
+            }
+
+            if !pendingProxyClips.isEmpty {
+                Button {
+                    Task { await pullAllPendingProxies() }
+                } label: {
+                    Label(
+                        isBatchPullingProxies
+                            ? "Pulling .LRF Proxies…"
+                            : "Pull All .LRF Proxies (\(pendingProxyClips.count))",
+                        systemImage: "arrow.down.circle.fill"
+                    )
+                    .font(.subheadline.weight(.semibold).monospacedDigit())
+                    .frame(maxWidth: .infinity, minHeight: 36)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(ConsolePalette.steelInteractive)
+                .disabled(
+                    isBatchPullingProxies
+                        || offload.hasActiveTransfers
+                        || selectedSession?.linkStatus.isConnected != true
+                        || blockReason != nil
+                        || overallPreflight.severity == .blocked
+                )
+                .accessibilityLabel("Download all \(pendingProxyClips.count) remaining LRF proxy clips")
             }
 
             HStack(spacing: 10) {
@@ -445,43 +485,12 @@ struct MediaOffloadView: View {
                     .accessibilityLabel("Remove temporary downloaded copy of \(record.clip.fileName)")
                 }
 
-                HStack(spacing: 8) {
-                    Label(
-                        tagged ? "Ready (tagged)" : "Ready on iPad",
-                        systemImage: "checkmark.circle.fill"
-                    )
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.green)
-
-                    Spacer()
-
-                    Button {
-                        Task { await saveToPhotos(url: localURL, isVideo: record.clip.isVideo, fileName: record.clip.fileName) }
-                    } label: {
-                        Label("Photos", systemImage: "photo.on.rectangle.angled")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.blue)
-                    .controlSize(.small)
-                    .disabled(isSavingToPhotos)
-
-                    Button {
-                        exportingFileURL = localURL
-                    } label: {
-                        Label("Files / SSD", systemImage: "externaldrive.badge.plus")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-
-                    ShareLink(item: localURL) {
-                        Label("Share", systemImage: "square.and.arrow.up")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
+                completedClipExportRow(
+                    localURL: localURL,
+                    isVideo: record.clip.isVideo,
+                    fileName: record.clip.fileName,
+                    tagged: tagged
+                )
             }
             .padding(12)
             .background(Color(white: 0.09), in: RoundedRectangle(cornerRadius: 12))
@@ -647,45 +656,12 @@ struct MediaOffloadView: View {
                 }
 
             case .completed(let localURL, let tagged):
-                HStack(spacing: 8) {
-                    Label(
-                        tagged ? "Ready (tagged)" : "Ready on iPad",
-                        systemImage: "checkmark.circle.fill"
-                    )
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.green)
-
-                    Spacer()
-
-                    Button {
-                        Task { await saveToPhotos(url: localURL, isVideo: clip.isVideo, fileName: clip.fileName) }
-                    } label: {
-                        Label("Photos", systemImage: "photo.on.rectangle.angled")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.blue)
-                    .controlSize(.small)
-                    .disabled(isSavingToPhotos)
-                    .accessibilityLabel("Save \(clip.fileName) to Apple Photos")
-
-                    Button {
-                        exportingFileURL = localURL
-                    } label: {
-                        Label("Files / SSD", systemImage: "externaldrive.badge.plus")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .accessibilityLabel("Export \(clip.fileName) to Files, iCloud Drive, or USB-C SSD")
-
-                    ShareLink(item: localURL) {
-                        Label("Share", systemImage: "square.and.arrow.up")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
+                completedClipExportRow(
+                    localURL: localURL,
+                    isVideo: clip.isVideo,
+                    fileName: clip.fileName,
+                    tagged: tagged
+                )
 
             case .failed(let message):
                 Text(message)
@@ -720,7 +696,7 @@ struct MediaOffloadView: View {
             } label: {
                 Label("Cancel", systemImage: "xmark.circle.fill")
                     .font(.caption.weight(.semibold))
-                    .frame(minHeight: 36)
+                    .frame(minHeight: 44)
             }
             .buttonStyle(.bordered)
 
@@ -730,10 +706,10 @@ struct MediaOffloadView: View {
             } label: {
                 Label("Resume", systemImage: "play.fill")
                     .font(.caption.weight(.semibold))
-                    .frame(minHeight: 36)
+                    .frame(minHeight: 44)
             }
             .buttonStyle(.borderedProminent)
-            .tint(.blue)
+            .tint(ConsolePalette.steelInteractive)
             .disabled(!cameraOnline || blockReason != nil || storageBlocked)
 
         case .completed:
@@ -741,7 +717,7 @@ struct MediaOffloadView: View {
                 offload.cancelTransfer(for: clip, quality: quality)
             } label: {
                 Image(systemName: "trash")
-                    .frame(minWidth: 36, minHeight: 36)
+                    .frame(minWidth: 44, minHeight: 44)
             }
             .buttonStyle(.bordered)
             .accessibilityLabel("Remove temporary downloaded copy of \(clip.fileName)")
@@ -755,11 +731,130 @@ struct MediaOffloadView: View {
                     systemImage: "arrow.down.circle.fill"
                 )
                 .font(.caption.weight(.semibold))
-                .frame(minHeight: 36)
+                .frame(minHeight: 44)
             }
             .buttonStyle(.borderedProminent)
-            .tint(proxyMissing ? .gray : .blue)
+            .tint(proxyMissing ? .gray : ConsolePalette.steelInteractive)
             .disabled(!cameraOnline || blockReason != nil || proxyMissing || storageBlocked)
+        }
+    }
+
+    private var completedCachedCount: Int {
+        offload.transfers.values.filter { $0.status.completedFileURL != nil }.count
+    }
+
+    private var pendingProxyClips: [CameraMediaClip] {
+        guard let id = selectedSession?.cameraID else { return [] }
+        let listed = offload.clipsByCameraID[id] ?? []
+        return listed.filter { clip in
+            guard clip.hasProxy else { return false }
+            let status = offload.transferRecord(for: clip, quality: .proxyLRF)?.status ?? .idle
+            if case .completed = status { return false }
+            if case .downloading = status { return false }
+            if case .taggingMetadata = status { return false }
+            return true
+        }
+    }
+
+    private func pullAllPendingProxies() async {
+        guard !isBatchPullingProxies else { return }
+        isBatchPullingProxies = true
+        defer { isBatchPullingProxies = false }
+        let clipsToPull = pendingProxyClips
+        for clip in clipsToPull {
+            guard selectedSession?.linkStatus.isConnected == true, blockReason == nil else { break }
+            _ = await offload.downloadClip(clip, quality: .proxyLRF)
+        }
+    }
+
+    @ViewBuilder
+    private func completedClipExportRow(
+        localURL: URL,
+        isVideo: Bool,
+        fileName: String,
+        tagged: Bool
+    ) -> some View {
+        let isCompact = horizontalSizeClass == .compact
+        if isCompact {
+            VStack(alignment: .leading, spacing: 8) {
+                Label(
+                    tagged ? "Ready (tagged)" : "Ready on iPad",
+                    systemImage: "checkmark.circle.fill"
+                )
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(ConsolePalette.emeraldText)
+
+                HStack(spacing: 8) {
+                    Button {
+                        Task { await saveToPhotos(url: localURL, isVideo: isVideo, fileName: fileName) }
+                    } label: {
+                        Label("Photos", systemImage: "photo.on.rectangle.angled")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 36)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(ConsolePalette.steelInteractive)
+                    .disabled(isSavingToPhotos)
+                    .accessibilityLabel("Save \(fileName) to Apple Photos")
+
+                    Button {
+                        exportingFileURL = localURL
+                    } label: {
+                        Label("Files", systemImage: "externaldrive.badge.plus")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 36)
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityLabel("Export \(fileName) to Files, iCloud Drive, or USB-C SSD")
+
+                    ShareLink(item: localURL) {
+                        Label("Share", systemImage: "square.and.arrow.up")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 36)
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+        } else {
+            HStack(spacing: 8) {
+                Label(
+                    tagged ? "Ready (tagged)" : "Ready on iPad",
+                    systemImage: "checkmark.circle.fill"
+                )
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(ConsolePalette.emeraldText)
+
+                Spacer()
+
+                Button {
+                    Task { await saveToPhotos(url: localURL, isVideo: isVideo, fileName: fileName) }
+                } label: {
+                    Label("Photos", systemImage: "photo.on.rectangle.angled")
+                        .font(.caption.weight(.semibold))
+                        .frame(minHeight: 36)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(ConsolePalette.steelInteractive)
+                .disabled(isSavingToPhotos)
+                .accessibilityLabel("Save \(fileName) to Apple Photos")
+
+                Button {
+                    exportingFileURL = localURL
+                } label: {
+                    Label("Files / SSD", systemImage: "externaldrive.badge.plus")
+                        .font(.caption.weight(.semibold))
+                        .frame(minHeight: 36)
+                }
+                .buttonStyle(.bordered)
+                .accessibilityLabel("Export \(fileName) to Files, iCloud Drive, or USB-C SSD")
+
+                ShareLink(item: localURL) {
+                    Label("Share", systemImage: "square.and.arrow.up")
+                        .font(.caption.weight(.semibold))
+                        .frame(minHeight: 36)
+                }
+                .buttonStyle(.bordered)
+            }
         }
     }
 

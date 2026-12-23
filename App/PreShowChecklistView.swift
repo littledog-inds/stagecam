@@ -244,6 +244,7 @@ struct PreShowChecklistView: View {
                 Text("Confirm physical items StageCam cannot read over Wi-Fi or Bluetooth.")
             }
         }
+        .consoleFormStyle(dimmed: store.isAuditoriumDimActive)
         .navigationTitle("Pre-Show & Sync")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {

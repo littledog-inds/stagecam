@@ -154,13 +154,15 @@ struct TypedCuePadView: View {
                 }
             }
             .foregroundStyle(Color.white.opacity(0.92))
-            .padding(.horizontal, 10)
-            .frame(minHeight: 34)
+            .padding(.horizontal, 12)
+            .frame(minHeight: 36)
             .background(tint.opacity(0.26), in: Capsule())
             .overlay(
                 Capsule()
                     .strokeBorder(tint.opacity(0.55), lineWidth: 1)
             )
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(accessibilityLabel(for: cueType))

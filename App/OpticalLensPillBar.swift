@@ -92,10 +92,12 @@ struct OpticalLensPillBar: View {
                     .font(.caption.weight(isSelected ? .bold : .semibold).monospacedDigit())
             }
             .foregroundStyle(foregroundColor(option: option, isSelected: isSelected))
-            .padding(.horizontal, 10)
-            .frame(minWidth: 36, minHeight: showCameraLabel ? 28 : 30)
+            .padding(.horizontal, 11)
+            .frame(minWidth: 44, minHeight: 36)
             .background(backgroundColor(option: option, isSelected: isSelected), in: Capsule())
             .overlay(pillBorder(option: option, isSelected: isSelected))
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(!isEnabled)
@@ -123,7 +125,7 @@ struct OpticalLensPillBar: View {
             return Color.white.opacity(0.03)
         }
         if isSelected {
-            return Color.blue.opacity(0.85)
+            return ConsolePalette.steelInteractive
         }
         return Color.white.opacity(isInteractive ? 0.11 : 0.06)
     }

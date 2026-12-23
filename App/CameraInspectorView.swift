@@ -66,6 +66,7 @@ struct CameraInspectorView: View {
                     auditoriumStealthSection
                 }
             }
+            .consoleFormStyle(dimmed: store.isAuditoriumDimActive)
             .navigationTitle(session.camera.nickname)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

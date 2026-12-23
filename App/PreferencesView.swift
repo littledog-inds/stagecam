@@ -485,6 +485,7 @@ struct PreferencesView: View {
                     }
                 }
             }
+            .consoleFormStyle(dimmed: store.isAuditoriumDimActive)
             .navigationTitle("Preferences")
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -614,6 +615,7 @@ private struct PresetEditorSheet: View {
                     }
                 }
             }
+            .consoleFormStyle()
             .navigationTitle(existingPreset == nil ? "New Preset" : "Edit Preset")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

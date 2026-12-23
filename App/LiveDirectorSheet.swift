@@ -6,6 +6,7 @@ import SwiftUI
 /// guardrailed `LiveDirectorService`. Never exposes any stop-recording control.
 struct LiveDirectorSheet: View {
     let store: StageControllerStore
+    var onOpenWoodstockDirector: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
 
     @State private var selectedMode: TimecodeJamMode = .freeRun
@@ -24,7 +25,8 @@ struct LiveDirectorSheet: View {
                     cueLogSection
                 }
             }
-            .navigationTitle("Timecode & Live Director")
+            .consoleFormStyle(dimmed: store.isAuditoriumDimActive)
+            .navigationTitle("Timecode Jam & Director Setup")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -84,12 +86,13 @@ struct LiveDirectorSheet: View {
                         jamService.isJamming ? "Jamming Cameras…" : "Pre-Roll Timecode Jam",
                         systemImage: "clock.arrow.2.circlepath"
                     )
-                    .font(.headline)
+                    .font(.subheadline.weight(.bold))
                     Spacer()
                 }
-                .padding(.vertical, 4)
+                .frame(minHeight: 36)
             }
             .buttonStyle(.borderedProminent)
+            .tint(ConsolePalette.steelInteractive)
             .disabled(jamService.isJamming)
 
             if let record = jamService.lastSidecarRecord {
@@ -124,6 +127,7 @@ struct LiveDirectorSheet: View {
         } footer: {
             Text("Blocked automatically on recording, unknown-state, offline, or unverified cameras.")
         }
+        .consoleFormRow()
     }
 
     private var liveDirectorSection: some View {
@@ -132,7 +136,11 @@ struct LiveDirectorSheet: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(director.isActive ? (director.isPaused ? "Paused" : "Active") : "Standby")
                         .font(.headline)
-                        .foregroundStyle(director.isActive ? (director.isPaused ? .orange : .green) : .secondary)
+                        .foregroundStyle(
+                            director.isActive
+                                ? (director.isPaused ? ConsolePalette.amberText : ConsolePalette.emeraldText)
+                                : .secondary
+                        )
                     if let safety = director.safetyWideEndpoint {
                         Text("Safety Wide Lock: \(safety.angleDisplayName)")
                             .font(.caption)
@@ -162,7 +170,25 @@ struct LiveDirectorSheet: View {
                         _ = director.activate()
                     }
                     .buttonStyle(.borderedProminent)
+                    .tint(ConsolePalette.steelInteractive)
                 }
+            }
+
+            if let onOpenWoodstockDirector, !director.endpoints.isEmpty {
+                Button {
+                    if !director.isActive {
+                        _ = director.activate()
+                    }
+                    store.virtualSwitcher.setDirectorModeActive(true)
+                    dismiss()
+                    onOpenWoodstockDirector()
+                } label: {
+                    Label("Open Live Switcher in Woodstock", systemImage: "rectangle.split.2x2.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: 36)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(ConsolePalette.crimsonTally)
             }
 
             if !director.endpoints.isEmpty {
@@ -206,16 +232,25 @@ struct LiveDirectorSheet: View {
                                 if endpoint.cameraID == director.safetyWideCameraID {
                                     Text("SAFETY")
                                         .font(.caption2.weight(.bold))
+                                        .foregroundStyle(ConsolePalette.steelHighlight)
                                         .padding(.horizontal, 6)
                                         .padding(.vertical, 2)
-                                        .background(Color.blue.opacity(0.25), in: Capsule())
+                                        .background(ConsolePalette.steelInteractive.opacity(0.26), in: Capsule())
                                 }
                                 if endpoint.cameraID == director.activeProgramCameraID {
                                     Text("PGM")
                                         .font(.caption2.weight(.bold))
+                                        .foregroundStyle(.white)
                                         .padding(.horizontal, 6)
                                         .padding(.vertical, 2)
-                                        .background(Color.green.opacity(0.25), in: Capsule())
+                                        .background(ConsolePalette.crimsonTally, in: Capsule())
+                                } else if endpoint.cameraID == store.virtualSwitcher.previewCameraID {
+                                    Text("PVW")
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(ConsolePalette.emeraldReady, in: Capsule())
                                 }
                             }
                             Text(endpoint.linkStatus.isConnected ? "Connected · \(endpoint.linkHealth.rawValue)" : "Offline")
@@ -247,10 +282,11 @@ struct LiveDirectorSheet: View {
         } footer: {
             Text("Structurally incapable of stopping recording. Keeps a locked wide safety angle and logs every cut to take.fcpxml.")
         }
+        .consoleFormRow()
     }
 
     private var cueLogSection: some View {
-        Section("Logged Switching Cues (\(director.loggedCues.count))") {
+        Section {
             ForEach(director.loggedCues.reversed()) { cue in
                 VStack(alignment: .leading, spacing: 2) {
                     HStack {
@@ -266,6 +302,10 @@ struct LiveDirectorSheet: View {
                         .foregroundStyle(.secondary)
                 }
             }
+        } header: {
+            Text("Logged Switching Cues (\(director.loggedCues.count))")
+                .monospacedDigit()
         }
+        .consoleFormRow()
     }
 }
