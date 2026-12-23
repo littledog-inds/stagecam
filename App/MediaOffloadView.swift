@@ -24,6 +24,7 @@ struct MediaOffloadView: View {
     @State private var isSavingToPhotos = false
     @State private var confirmClearCache = false
     @State private var isBatchPullingProxies = false
+    @State private var batchPullStoppedByBackground = false
 
     private var offload: MediaOffloadCoordinator { store.mediaOffload }
     private var availableSessions: [DJIStationSession] { store.mediaOffloadSessions }
@@ -180,6 +181,11 @@ struct MediaOffloadView: View {
                     selectedCameraID = initialCameraID ?? selectedSession?.cameraID
                 }
                 offload.refreshAvailableStorage()
+            }
+            .onChange(of: scenePhase) { _, nextPhase in
+                if nextPhase != .active {
+                    batchPullStoppedByBackground = true
+                }
             }
             .onChange(of: availableSessions.map(\.cameraID)) { _, ids in
                 if let directID = store.activeDirectDJISession?.cameraID, ids.contains(directID) {
@@ -773,15 +779,16 @@ struct MediaOffloadView: View {
     private func pullAllPendingProxies() async {
         guard !isBatchPullingProxies else { return }
         isBatchPullingProxies = true
+        batchPullStoppedByBackground = (scenePhase != .active)
         defer { isBatchPullingProxies = false }
         let clipsToPull = pendingProxyClips
         for clip in clipsToPull {
             guard selectedSession?.linkStatus.isConnected == true,
                   blockReason == nil,
-                  scenePhase == .active
+                  !batchPullStoppedByBackground
             else { break }
             _ = await offload.downloadClip(clip, quality: .proxyLRF)
-            if offload.lastTransferPausedByBackgroundExpiration || scenePhase != .active {
+            if offload.lastTransferPausedByBackgroundExpiration || batchPullStoppedByBackground {
                 break
             }
         }

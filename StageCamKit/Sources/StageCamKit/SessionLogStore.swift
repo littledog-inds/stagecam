@@ -641,18 +641,26 @@ public final class SessionLogStore: @unchecked Sendable {
                let existing = try? Data(contentsOf: fileURL)
             {
                 let retained = Self.trimmedToLineBoundary(existing, keepBytes: keepBytes)
-                try? StorageProtection.writeProtectedAtomically(
-                    retained + data,
-                    to: fileURL,
-                    excludeFromBackup: true
-                )
-                appliedFileAttributes = true
+                do {
+                    try StorageProtection.writeProtectedAtomically(
+                        retained + data,
+                        to: fileURL,
+                        excludeFromBackup: true
+                    )
+                    appliedFileAttributes = true
+                } catch {
+                    appliedFileAttributes = false
+                }
                 return
             }
             if !appliedFileAttributes {
-                try? StorageProtection.applyFileProtection(at: fileURL)
-                try? StorageProtection.setExcludedFromBackup(true, at: fileURL)
-                appliedFileAttributes = true
+                do {
+                    try StorageProtection.applyFileProtection(at: fileURL)
+                    try StorageProtection.setExcludedFromBackup(true, at: fileURL)
+                    appliedFileAttributes = true
+                } catch {
+                    appliedFileAttributes = false
+                }
             }
             if let handle = try? FileHandle(forWritingTo: fileURL) {
                 defer { try? handle.close() }
@@ -660,12 +668,16 @@ public final class SessionLogStore: @unchecked Sendable {
                 try? handle.write(contentsOf: data)
             }
         } else {
-            try? StorageProtection.writeProtectedAtomically(
-                data,
-                to: fileURL,
-                excludeFromBackup: true
-            )
-            appliedFileAttributes = true
+            do {
+                try StorageProtection.writeProtectedAtomically(
+                    data,
+                    to: fileURL,
+                    excludeFromBackup: true
+                )
+                appliedFileAttributes = true
+            } catch {
+                appliedFileAttributes = false
+            }
         }
     }
 

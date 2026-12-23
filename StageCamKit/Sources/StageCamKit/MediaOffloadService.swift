@@ -604,21 +604,26 @@ public enum TakeSidecarMatcher {
             let rawIntervalEnd = camRecord.stoppedAtUTC ?? take.stoppedAtUTC ?? fallbackEnd
             let intervalEnd = max(intervalStart, rawIntervalEnd)
 
-            let overlaps = (clipStart <= intervalEnd && clipEnd >= intervalStart)
+            let overlaps: Bool
             let overlapSeconds: TimeInterval
             let boundaryGapSeconds: TimeInterval
-            if overlaps {
+            if clipDuration > 0 && intervalEnd > intervalStart {
                 let overlapStart = max(clipStart, intervalStart)
                 let overlapEnd = min(clipEnd, intervalEnd)
-                overlapSeconds = max(0, overlapEnd.timeIntervalSince(overlapStart))
+                let duration = overlapEnd.timeIntervalSince(overlapStart)
+                overlaps = duration > 0
+                overlapSeconds = max(0, duration)
+            } else {
+                overlaps = (clipStart >= intervalStart && clipStart <= intervalEnd)
+                overlapSeconds = 0
+            }
+            if overlaps {
                 boundaryGapSeconds = 0
             } else if clipStart < intervalStart {
                 // Non-overlapping pre-take clip: measure from clipStart so a long independent
-                // earlier recording whose tail merely ends near take start never attaches to the take.
-                overlapSeconds = 0
+                // earlier recording whose tail merely touches or ends near take start never attaches.
                 boundaryGapSeconds = intervalStart.timeIntervalSince(clipStart)
             } else {
-                overlapSeconds = 0
                 boundaryGapSeconds = clipStart.timeIntervalSince(intervalEnd)
             }
 
@@ -926,6 +931,7 @@ public final class MediaOffloadCoordinator {
     @ObservationIgnored private var activeReservationsByKey: [String: ActiveStorageReservation] = [:]
     @ObservationIgnored private var previousCompletedByKey: [String: CompletedTransferSnapshot] = [:]
     @ObservationIgnored private var persistedEntriesByKey: [String: PersistedReadyClipEntry] = [:]
+    @ObservationIgnored private var indexLoadFailed: Bool = false
     @ObservationIgnored private var ownedTempFiles: Set<URL> = []
 
     private struct CompletedTransferSnapshot {
@@ -1670,48 +1676,55 @@ public final class MediaOffloadCoordinator {
                                     if self.cancelReasons[key] == .userCancel {
                                         try? FileManager.default.removeItem(at: taggedTempURL)
                                     } else {
-                                        let taggedPromoted = try self.promoteCompletedClipToStaging(
-                                            from: taggedTempURL,
-                                            clip: clip,
-                                            quality: resolvedQuality,
-                                            metadataTagged: true
-                                        )
-                                        let hasGPS = match.take.locationTaggingEnabled
-                                            && (match.take.startLocation != nil || !match.take.locationTrack.isEmpty)
-                                        let taggedMeta = CompletedClipMetadata(
-                                            metadataTagged: true,
-                                            takeTitle: match.take.displayTitle,
-                                            embeddedGPS: hasGPS
-                                        )
-                                        let taggedEntry = PersistedReadyClipEntry(
-                                            transferID: key,
-                                            clip: clip,
-                                            quality: resolvedQuality,
-                                            relativePath: taggedPromoted.relativePath,
-                                            metadataTagged: true,
-                                            embeddedTakeTitle: match.take.displayTitle,
-                                            embeddedGPSLocation: hasGPS,
-                                            completedAtUTC: Date(),
-                                            fileSizeBytes: taggedPromoted.fileSizeBytes
-                                        )
-                                        // Commit the index with the tagged copy BEFORE deleting the raw copy.
                                         do {
-                                            self.persistedEntriesByKey[key] = taggedEntry
-                                            try self.persistReadyIndex()
-                                            let oldRawURL = activeURL
-                                            activeURL = taggedPromoted.url
-                                            activeEntry = taggedEntry
-                                            activeMetadata = taggedMeta
-                                            metadataTagged = true
-                                            if oldRawURL != activeURL {
-                                                self.removeStagedFile(at: oldRawURL)
+                                            let taggedPromoted = try self.promoteCompletedClipToStaging(
+                                                from: taggedTempURL,
+                                                clip: clip,
+                                                quality: resolvedQuality,
+                                                metadataTagged: true
+                                            )
+                                            let hasGPS = match.take.locationTaggingEnabled
+                                                && (match.take.startLocation != nil || !match.take.locationTrack.isEmpty)
+                                            let taggedMeta = CompletedClipMetadata(
+                                                metadataTagged: true,
+                                                takeTitle: match.take.displayTitle,
+                                                embeddedGPS: hasGPS
+                                            )
+                                            let taggedEntry = PersistedReadyClipEntry(
+                                                transferID: key,
+                                                clip: clip,
+                                                quality: resolvedQuality,
+                                                relativePath: taggedPromoted.relativePath,
+                                                metadataTagged: true,
+                                                embeddedTakeTitle: match.take.displayTitle,
+                                                embeddedGPSLocation: hasGPS,
+                                                completedAtUTC: Date(),
+                                                fileSizeBytes: taggedPromoted.fileSizeBytes
+                                            )
+                                            // Commit the index with the tagged copy BEFORE deleting the raw copy.
+                                            do {
+                                                self.persistedEntriesByKey[key] = taggedEntry
+                                                try self.persistReadyIndex()
+                                                let oldRawURL = activeURL
+                                                activeURL = taggedPromoted.url
+                                                activeEntry = taggedEntry
+                                                activeMetadata = taggedMeta
+                                                metadataTagged = true
+                                                if oldRawURL != activeURL {
+                                                    self.removeStagedFile(at: oldRawURL)
+                                                }
+                                            } catch {
+                                                // Roll back to the already-committed raw staged clip.
+                                                self.persistedEntriesByKey[key] = activeEntry
+                                                self.removeStagedFile(at: taggedPromoted.url)
+                                                self.lastNotice = "Downloaded \(clip.fileName), but could not commit tagged metadata index: \(error.localizedDescription)"
+                                                self.logStore?.append("offload", "tagged index commit failed for \(clip.fileName); retained validated raw clip")
                                             }
                                         } catch {
-                                            // Roll back to the already-committed raw staged clip.
-                                            self.persistedEntriesByKey[key] = activeEntry
-                                            self.removeStagedFile(at: taggedPromoted.url)
-                                            self.lastNotice = "Downloaded \(clip.fileName), but could not commit tagged metadata index: \(error.localizedDescription)"
-                                            self.logStore?.append("offload", "tagged index commit failed for \(clip.fileName); retained validated raw clip")
+                                            // Empty/unreadable tagged output: discard it and preserve the validated raw clip!
+                                            try? FileManager.default.removeItem(at: taggedTempURL)
+                                            self.lastNotice = "Downloaded \(clip.fileName), but lossless metadata tagging produced an unreadable file and was skipped."
+                                            self.logStore?.append("offload", "tagged clip promotion failed for \(clip.fileName); retained validated raw clip: \(error.localizedDescription)")
                                         }
                                     }
                                 }
@@ -2176,8 +2189,11 @@ public final class MediaOffloadCoordinator {
             try? fm.removeItem(at: sourceParent)
         }
 
-        let attrs = try? fm.attributesOfItem(atPath: destURL.path)
-        let size = (attrs?[.size] as? NSNumber)?.uint64Value ?? 0
+        let attrs = try fm.attributesOfItem(atPath: destURL.path)
+        guard let size = (attrs[.size] as? NSNumber)?.uint64Value, size > 0 else {
+            removeStagedFile(at: destURL)
+            throw MediaOffloadError.transferFailed("Staged clip is empty (0 bytes) or unreadable.")
+        }
         return (
             url: destURL,
             relativePath: "Ready/\(folderName)/\(exportName)",
@@ -2239,15 +2255,40 @@ public final class MediaOffloadCoordinator {
 
     private func loadAndReconcilePersistedIndex() {
         let fm = FileManager.default
-        guard fm.fileExists(atPath: indexFileURL.path),
-              let data = try? Data(contentsOf: indexFileURL)
-        else { return }
+        let data: Data
+        do {
+            data = try Data(contentsOf: indexFileURL)
+        } catch {
+            if Self.isConfirmedNotFoundError(error) {
+                indexLoadFailed = false
+            } else {
+                // Existing index could not be read: block automatic overwrites so previously
+                // staged clips are never silently orphaned or wiped on a subsequent launch.
+                indexLoadFailed = true
+                logStore?.append(
+                    "offload",
+                    "could not read offload staging index (\(error.localizedDescription)); preserving existing staging directory",
+                    severity: .warning
+                )
+            }
+            return
+        }
 
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        guard let index = try? decoder.decode(PersistedOffloadStagingIndex.self, from: data) else {
+        let index: PersistedOffloadStagingIndex
+        do {
+            index = try decoder.decode(PersistedOffloadStagingIndex.self, from: data)
+        } catch {
+            indexLoadFailed = true
+            logStore?.append(
+                "offload",
+                "could not decode offload staging index (\(error.localizedDescription)); preserving existing staging directory",
+                severity: .warning
+            )
             return
         }
+        indexLoadFailed = false
 
         var needsRewrite = false
         var truncatedNames: [String] = []
@@ -2375,6 +2416,15 @@ public final class MediaOffloadCoordinator {
     }
 
     private func persistReadyIndex() throws {
+        if indexLoadFailed {
+            // Re-attempt recovery before refusing to overwrite an unreadable/corrupt index file.
+            loadAndReconcilePersistedIndex()
+            if indexLoadFailed {
+                throw MediaOffloadError.transferFailed(
+                    "Existing offload staging index could not be recovered; refusing to overwrite staged clips."
+                )
+            }
+        }
         let sortedEntries = persistedEntriesByKey.values.sorted { lhs, rhs in
             if lhs.completedAtUTC != rhs.completedAtUTC {
                 return lhs.completedAtUTC > rhs.completedAtUTC

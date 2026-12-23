@@ -853,7 +853,8 @@ struct BackgroundOffloadStorageTests {
         )
         #expect(perCamResolution.unambiguousCandidate?.take.id == subsequentTake.id)
 
-        // 2b. Unrelated long earlier clip ending 60s before Take 1 MUST NOT attach to Take 1!
+        // 2b. Unrelated long earlier clip ending 60s before Take 1 (or ending AT exact Take 1 start!)
+        // MUST NOT attach to Take 1!
         let earlierUnrelatedClip = CameraMediaClip(
             fileName: "DJI_EARLIER_UNRELATED.MP4",
             remotePath: "DCIM/DJI_001/DJI_EARLIER_UNRELATED.MP4",
@@ -865,6 +866,18 @@ struct BackgroundOffloadStorageTests {
         )
         #expect(TakeSidecarMatcher.resolve(clip: earlierUnrelatedClip, in: [longTake1]) == .none)
         #expect(TakeSidecarMatcher.match(clip: earlierUnrelatedClip, in: [longTake1]) == nil)
+
+        let exactBoundaryClip = CameraMediaClip(
+            fileName: "DJI_EXACT_BOUNDARY.MP4",
+            remotePath: "DCIM/DJI_001/DJI_EXACT_BOUNDARY.MP4",
+            sizeBytes: 4_000_000_000,
+            createdAt: t0.addingTimeInterval(-1800),
+            durationSeconds: 1800, // ends at EXACT t0 (zero overlap!)
+            cameraID: cam.id,
+            cameraNickname: cam.nickname
+        )
+        #expect(TakeSidecarMatcher.resolve(clip: exactBoundaryClip, in: [longTake1]) == .none)
+        #expect(TakeSidecarMatcher.match(clip: exactBoundaryClip, in: [longTake1]) == nil)
 
         // 3. Ambiguous multi-take match (clip spans across both Take 1 and Take 2):
         // automatic match returns nil and skips GPS injection until operator confirms!
@@ -1366,5 +1379,61 @@ struct BackgroundOffloadStorageTests {
             logStore: nil
         )
         #expect(recoveredAfterTransient.transferRecord(for: recClip, quality: .proxyLRF)?.status.completedFileURL != nil)
+
+        // 10. Empty (0-byte) tagged metadata output is rejected and keeps the validated raw clip intact!
+        let emptyTagCoord = MediaOffloadCoordinator(
+            transport: mediaTransport,
+            sessionsProvider: { [session] },
+            takesProvider: { [takeA] },
+            availableStorageProvider: { 32_000_000_000 },
+            metadataInjector: { _, dest, _, _ in
+                try Data().write(to: dest) // 0 bytes!
+            },
+            stagingDirectory: stagingDir,
+            backgroundTaskDriver: driver,
+            logStore: nil
+        )
+        let emptyTagClip = CameraMediaClip(
+            fileName: "DJI_EMPTY_TAG.MP4",
+            remotePath: "DCIM/DJI_001/DJI_EMPTY_TAG.MP4",
+            proxyPath: "DCIM/DJI_001/DJI_EMPTY_TAG.LRF",
+            sizeBytes: 2048,
+            proxySizeBytes: 512,
+            createdAt: t0.addingTimeInterval(40),
+            durationSeconds: 30,
+            cameraID: cam.id,
+            cameraNickname: cam.nickname
+        )
+        let keptRawURL = try #require(await emptyTagCoord.downloadClip(emptyTagClip, quality: .proxyLRF))
+        #expect(FileManager.default.fileExists(atPath: keptRawURL.path))
+        if case .completed(_, let tagged) = emptyTagCoord.transferRecord(for: emptyTagClip, quality: .proxyLRF)?.status {
+            #expect(tagged == false)
+        } else {
+            Issue.record("Expected validated raw clip retained when tagged output is 0 bytes")
+        }
+
+        // 11. Malformed ready-index.json blocks overwriting the index so previously staged clips
+        // are NEVER wiped by a subsequent download or relaunch!
+        let corruptDir = try makeTempDirectory(prefix: "stagecam-corrupt-index")
+        defer { try? FileManager.default.removeItem(at: corruptDir) }
+        let existingReadyDir = corruptDir.appendingPathComponent("Ready/KEEP-ME", isDirectory: true)
+        try FileManager.default.createDirectory(at: existingReadyDir, withIntermediateDirectories: true)
+        let preservedClipFile = existingReadyDir.appendingPathComponent("KEEP_ME.mp4")
+        try Data("precious-clip".utf8).write(to: preservedClipFile)
+        try Data("{corrupt-json".utf8).write(to: corruptDir.appendingPathComponent("ready-index.json"))
+
+        let corruptCoord = MediaOffloadCoordinator(
+            transport: mediaTransport,
+            sessionsProvider: { [session] },
+            availableStorageProvider: { 32_000_000_000 },
+            stagingDirectory: corruptDir,
+            logStore: nil
+        )
+        // Corrupt index must NOT have deleted KEEP_ME.mp4!
+        #expect(FileManager.default.fileExists(atPath: preservedClipFile.path))
+        // Subsequent download must refuse to overwrite the unrecovered index rather than wiping prior clips.
+        let blockedDownload = await corruptCoord.downloadClip(emptyTagClip, quality: .proxyLRF)
+        #expect(blockedDownload == nil)
+        #expect(FileManager.default.fileExists(atPath: preservedClipFile.path))
     }
 }
