@@ -458,8 +458,7 @@ struct InlinePhoneCameraPreviewSection: View {
                         .padding(.horizontal, 8)
                 }
             } else if session.previewState == .streaming,
-                      let jpeg = session.latestPreviewJPEG,
-                      let image = UIImage(data: jpeg)
+                      let image = session.latestDecodedPreviewImage
             {
                 Image(uiImage: image)
                     .resizable()
@@ -803,8 +802,7 @@ struct ExpandedCameraPreviewView: View {
             }
             .padding(.horizontal, 16)
         } else if session.previewState == .streaming,
-                  let jpeg = session.latestPreviewJPEG,
-                  let image = UIImage(data: jpeg)
+                  let image = session.latestDecodedPreviewImage
         {
             Image(uiImage: image)
                 .resizable()
