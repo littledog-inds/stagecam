@@ -124,13 +124,23 @@ public struct CameraLinkMetrics: Equatable, Hashable, Sendable {
 }
 
 /// Live audio levels reported by a camera in dBFS (nil channels mean unreported, not silence).
-public struct AudioChannelLevel: Equatable, Hashable, Sendable {
+/// Optional `leftPeakDBFS` / `rightPeakDBFS` carry broadcast PPM peak-hold markers when available.
+public struct AudioChannelLevel: Codable, Equatable, Hashable, Sendable {
     public var leftDBFS: Double?
     public var rightDBFS: Double?
+    public var leftPeakDBFS: Double?
+    public var rightPeakDBFS: Double?
 
-    public init(leftDBFS: Double? = nil, rightDBFS: Double? = nil) {
+    public init(
+        leftDBFS: Double? = nil,
+        rightDBFS: Double? = nil,
+        leftPeakDBFS: Double? = nil,
+        rightPeakDBFS: Double? = nil
+    ) {
         self.leftDBFS = leftDBFS
         self.rightDBFS = rightDBFS
+        self.leftPeakDBFS = leftPeakDBFS
+        self.rightPeakDBFS = rightPeakDBFS
     }
 }
 

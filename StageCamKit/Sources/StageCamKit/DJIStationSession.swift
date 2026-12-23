@@ -158,6 +158,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     @ObservationIgnored private var receivedBytesSinceLastTick = 0
     @ObservationIgnored private var lastCommandRTTMs: Int?
     @ObservationIgnored private var batteryDrainEstimator = BatteryDrainEstimator()
+    @ObservationIgnored private var audioMeterDecoder = DJIAudioMeterDecoder.StreamDecoder()
+    @ObservationIgnored private var audioMeterBallistics = AudioMeterBallisticsFilter()
+    @ObservationIgnored private var lastFallbackAudioMeters: AudioMeterLevels?
     @ObservationIgnored private var lastBatteryFrameAt: MonotonicInstant?
     @ObservationIgnored private var lastObservedAdmissionFingerprint: AdmissionFingerprint?
     @ObservationIgnored private var lastObservedZoomStops: [Double] = []
@@ -1543,6 +1546,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         lastSampleInstant = currentNow
         receivedBytesSinceLastTick = 0
         batteryDrainEstimator.reset()
+        audioMeterDecoder.reset()
+        audioMeterBallistics.reset()
+        lastFallbackAudioMeters = nil
         lastError = nil
         commandStatusMessage = nil
         linkStatus = .connected(host: host)
@@ -3151,6 +3157,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         lastMetricErrors = 0
         receivedBytesSinceLastTick = 0
         batteryDrainEstimator.reset()
+        audioMeterDecoder.reset()
+        audioMeterBallistics.reset()
+        lastFallbackAudioMeters = nil
         lastBatteryFrameAt = nil
         lastLiveViewEnableAt = nil
         liveViewRecoveryAttempts = 0
@@ -3229,15 +3238,15 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         if linkMetrics != .offline {
             linkMetrics = .offline
         }
+        if audioLevels != nil {
+            audioLevels = nil
+        }
         if resetRecordingToUnknown {
             // Clear connection-scoped telemetry so reconnecting never surfaces stale low-battery
             // alerts, zoom factors, or firmware strings from a previous link before fresh reports land.
             let cleared = CameraTelemetry(recording: .unknown)
             if cleared != telemetry {
                 telemetry = cleared
-            }
-            if audioLevels != nil {
-                audioLevels = nil
             }
             if timecode != nil {
                 timecode = nil
@@ -3632,11 +3641,15 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         // (`cam_lens_state` valid lens, or `cam_fov` non-zero raw when no lens is cached).
         var clearedStaleSubscribeField = false
         var isEffectiveZoomFeedback = false
-        if allowStatusDecode,
-           frame.cmdSet == 0x00,
-           frame.cmdId == 0x99,
-           let item = SubscribePush.parse(frame.payload)
+        let subscribePush: (name: String, value: [UInt8])? = if allowStatusDecode,
+            frame.cmdSet == 0x00,
+            frame.cmdId == 0x99
         {
+            SubscribePush.parse(frame.payload)
+        } else {
+            nil
+        }
+        if let item = subscribePush {
             if item.name == "cam_image_effect",
                item.value.count > 2,
                ColorMode.parseImageEffect(item.value, model: resolvedModel) == nil,
@@ -3680,6 +3693,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                 gimbalStickMapping.noteBodyFace(controlPort.rawStatus.gimbalFace)
             }
             let isBatteryFrame = (frame.cmdSet == 0x0D && frame.cmdId == 0x02)
+            let isAudioFrame = subscribePush?.name == "cam_audio_status_v2"
             let isZoomFrame = Self.carriesFreshZoomTelemetry(
                 frame,
                 hasCachedLensPosition: controlPort.rawStatus.zoomLens != nil
@@ -3709,6 +3723,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                 syncTelemetry(
                     from: controlPort.rawStatus,
                     isBatteryUpdate: isBatteryFrame,
+                    isAudioUpdate: isAudioFrame,
                     isZoomUpdate: isZoomFrame,
                     isZoomFeedbackUpdate: isEffectiveZoomFeedback,
                     at: currentNow
@@ -3771,6 +3786,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     private func syncTelemetry(
         from status: CameraStatus,
         isBatteryUpdate: Bool,
+        isAudioUpdate: Bool,
         isZoomUpdate: Bool,
         isZoomFeedbackUpdate: Bool,
         at currentNow: MonotonicInstant
@@ -3832,11 +3848,56 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             nil
         }
 
-        let audio: AudioChannelLevel? = status.audioMeters.map {
-            AudioChannelLevel(leftDBFS: $0.left.levelDB, rightDBFS: $0.right.levelDB)
-        }
-        if audio != audioLevels {
-            audioLevels = audio
+        if isAudioUpdate {
+            if let raw = status.audioStatusRaw {
+                lastFallbackAudioMeters = nil
+                if let decoded = audioMeterDecoder.decode(raw: raw) {
+                    let smoothed = audioMeterBallistics.process(decoded, at: currentNow)
+                    if smoothed != audioLevels {
+                        audioLevels = smoothed
+                    }
+                } else {
+                    // Clear visible levels and ballistics on malformed/unknown payloads, while
+                    // retaining any connection-scoped signed scale until disconnect/reconnect.
+                    audioMeterBallistics.reset()
+                    if audioLevels != nil {
+                        audioLevels = nil
+                    }
+                }
+            } else if let fallback = status.audioMeters {
+                lastFallbackAudioMeters = fallback
+                let incoming = AudioChannelLevel(
+                    leftDBFS: fallback.left.levelDB,
+                    rightDBFS: fallback.right.levelDB,
+                    leftPeakDBFS: fallback.left.peakDB,
+                    rightPeakDBFS: fallback.right.peakDB
+                )
+                let smoothed = audioMeterBallistics.process(incoming, at: currentNow)
+                if smoothed != audioLevels {
+                    audioLevels = smoothed
+                }
+            } else {
+                audioMeterBallistics.reset()
+                lastFallbackAudioMeters = nil
+                if audioLevels != nil {
+                    audioLevels = nil
+                }
+            }
+        } else if status.audioStatusRaw == nil,
+                  let fallback = status.audioMeters,
+                  fallback != lastFallbackAudioMeters
+        {
+            lastFallbackAudioMeters = fallback
+            let incoming = AudioChannelLevel(
+                leftDBFS: fallback.left.levelDB,
+                rightDBFS: fallback.right.levelDB,
+                leftPeakDBFS: fallback.left.peakDB,
+                rightPeakDBFS: fallback.right.peakDB
+            )
+            let smoothed = audioMeterBallistics.process(incoming, at: currentNow)
+            if smoothed != audioLevels {
+                audioLevels = smoothed
+            }
         }
 
         let formattedTimecode: String? = status.timecodeValue.map { tc in

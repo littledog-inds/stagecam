@@ -2582,6 +2582,7 @@ private struct AudioMeterBar: View {
     var dimmed: Bool = false
 
     private func normalizedLevel(_ dbfs: Double) -> CGFloat {
+        guard dbfs.isFinite else { return 0 }
         // Map -60 dBFS...0 dBFS into 0.0...1.0
         let clamped = min(max(dbfs, -60.0), 0.0)
         return CGFloat((clamped + 60.0) / 60.0)
@@ -2599,10 +2600,10 @@ private struct AudioMeterBar: View {
         {
             VStack(spacing: 2) {
                 if let left = levels.leftDBFS {
-                    meterChannel(label: "L", dbfs: left)
+                    meterChannel(label: "L", dbfs: left, peakDBFS: levels.leftPeakDBFS)
                 }
                 if let right = levels.rightDBFS {
-                    meterChannel(label: "R", dbfs: right)
+                    meterChannel(label: "R", dbfs: right, peakDBFS: levels.rightPeakDBFS)
                 }
             }
             .opacity(dimmed ? 0.45 : 1.0)
@@ -2611,18 +2612,27 @@ private struct AudioMeterBar: View {
         }
     }
 
-    private func meterChannel(label: String, dbfs: Double) -> some View {
+    private func meterChannel(label: String, dbfs: Double, peakDBFS: Double?) -> some View {
         HStack(spacing: 5) {
             Text(label)
                 .font(.system(size: 8, weight: .bold, design: .monospaced))
                 .foregroundStyle(.secondary)
                 .frame(width: 10, alignment: .leading)
             GeometryReader { geo in
+                let width = geo.size.width
+                let levelWidth = max(2, width * normalizedLevel(dbfs))
                 ZStack(alignment: .leading) {
                     Capsule().fill(Color.white.opacity(0.08))
                     Capsule()
                         .fill(barColor(dbfs))
-                        .frame(width: max(2, geo.size.width * normalizedLevel(dbfs)))
+                        .frame(width: levelWidth)
+                    if let peakDBFS, peakDBFS.isFinite, peakDBFS > -59.5 {
+                        let peakX = min(max(0, width * normalizedLevel(peakDBFS) - 2), max(0, width - 2))
+                        RoundedRectangle(cornerRadius: 0.75)
+                            .fill(barColor(peakDBFS))
+                            .frame(width: 2, height: 5)
+                            .offset(x: peakX)
+                    }
                 }
             }
             .frame(height: 5)
