@@ -19,6 +19,7 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
         public var commandTimeout: Duration
         public var keepaliveInterval: Duration
         public var staleStatusTimeout: Duration
+        public var stalePreviewTimeout: Duration
         public var reconnectDelays: [Duration]
         public var capabilityTestHold: Duration
 
@@ -26,12 +27,14 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
             commandTimeout: Duration = .seconds(5),
             keepaliveInterval: Duration = .seconds(2),
             staleStatusTimeout: Duration = .seconds(10),
+            stalePreviewTimeout: Duration = .seconds(4),
             reconnectDelays: [Duration] = [.seconds(1), .seconds(2), .seconds(4), .seconds(8)],
             capabilityTestHold: Duration = .seconds(3)
         ) {
             self.commandTimeout = commandTimeout
             self.keepaliveInterval = keepaliveInterval
             self.staleStatusTimeout = staleStatusTimeout
+            self.stalePreviewTimeout = stalePreviewTimeout
             self.reconnectDelays = reconnectDelays
             self.capabilityTestHold = capabilityTestHold
         }
@@ -43,6 +46,8 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
     public private(set) var linkMetrics: CameraLinkMetrics = .offline
     public private(set) var timecode: String?
     public private(set) var audioLevels: AudioChannelLevel?
+    public private(set) var isAudioAvailable: Bool = true
+    public private(set) var recordingAlert: String?
     public private(set) var activeLens: PhoneCameraLens?
     public private(set) var availableLenses: [PhoneLensDescriptor] = []
     public private(set) var activeTakeID: UUID?
@@ -106,6 +111,7 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
     @ObservationIgnored private var previewCommandSequence: UInt64 = 0
     @ObservationIgnored private var lastInboundAt: MonotonicInstant?
     @ObservationIgnored private var lastStatusAt: MonotonicInstant?
+    @ObservationIgnored private var lastPreviewFrameAt: MonotonicInstant?
     @ObservationIgnored private var receivedBytesSinceTick = 0
     @ObservationIgnored private var receivedFramesSinceTick = 0
     @ObservationIgnored private var pendingPingSentAt: [Int64: MonotonicInstant] = [:]
@@ -121,6 +127,8 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
     }
 
     @ObservationIgnored private var pendingReplies: [UUID: CheckedContinuation<ReplyResult?, Never>] = [:]
+    @ObservationIgnored private var identityWaiter: (requestID: UUID, continuation: CheckedContinuation<UUID?, Never>)?
+    @ObservationIgnored private var bufferedIdentity: (requestID: UUID, nodeID: UUID)?
     @ObservationIgnored private var welcomeWaiter: CheckedContinuation<PhoneCameraStatus?, Never>?
     @ObservationIgnored private var bufferedWelcomeStatus: PhoneCameraStatus?
     @ObservationIgnored private var welcomeRejected = false
@@ -751,18 +759,52 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
             self.decoder.reset()
             self.lastInboundAt = now()
             self.lastStatusAt = nil
+            self.lastPreviewFrameAt = nil
             self.receivedBytesSinceTick = 0
             self.receivedFramesSinceTick = 0
             self.batteryDrainEstimator.reset()
+            self.bufferedIdentity = nil
             self.bufferedWelcomeStatus = nil
             self.welcomeRejected = false
+
+            let resolvedToken = authTokenProvider()?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let nonEmptyToken = (resolvedToken?.isEmpty == false) ? resolvedToken : nil
+
+            // When a saved passcode AND an expected nodeID exist, verify peer identity BEFORE
+            // transmitting credentials so a reassigned IP can never harvest the passcode.
+            if let expectedID = camera.phoneNodeID, nonEmptyToken != nil {
+                let probeID = UUID()
+                let probeData = try PhoneCameraFrameCodec.encodeCommand(.probeIdentity(requestID: probeID))
+                try await opened.send(probeData)
+                guard !Task.isCancelled, generation == myGen, !intentionallyDisconnected else {
+                    opened.close()
+                    return
+                }
+                let answeredNodeID = await awaitIdentityProbe(requestID: probeID, generation: myGen)
+                guard !Task.isCancelled, generation == myGen, !intentionallyDisconnected else {
+                    opened.close()
+                    return
+                }
+                if answeredNodeID != expectedID {
+                    opened.close()
+                    teardownConnection(resetRecordingToUnknown: true)
+                    lastError = answeredNodeID == nil
+                        ? "Could not verify Camera Node identity at \(opened.resolvedHost); passcode was not sent."
+                        : "A different Camera Node answered at \(opened.resolvedHost); passcode was not sent."
+                    if !isReconnectAttempt {
+                        linkStatus = .disconnected
+                        admissionRevision &+= 1
+                    }
+                    return
+                }
+            }
 
             // Send hello and wait for authoritative `welcome(status:)` before marking connected.
             let hello = PhoneCameraCommand.hello(
                 protocolVersion: Int(PhoneCameraProtocol.protocolVersion),
                 controllerID: controllerID,
                 controllerName: controllerName,
-                authToken: authTokenProvider()
+                authToken: nonEmptyToken
             )
             let helloData = try PhoneCameraFrameCodec.encodeCommand(hello)
             try await opened.send(helloData)
@@ -1164,7 +1206,8 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
 
     private func awaitWelcome(generation myGen: Int) async -> PhoneCameraStatus? {
         if let buffered = bufferedWelcomeStatus {
-            bufferedWelcomeStatus = nil
+            bufferedIdentity = nil
+        bufferedWelcomeStatus = nil
             return buffered
         }
         if welcomeRejected {
@@ -1255,6 +1298,7 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
                 guard isLivePreviewRequested, previewPolicy.decodeEnabled else { continue }
                 if preview.codec == .jpeg, !preview.data.isEmpty {
                     latestPreviewJPEG = preview.data
+                    lastPreviewFrameAt = currentNow
                     previewFramesReceived += 1
                     if previewState != .streaming {
                         previewState = .streaming
@@ -1268,8 +1312,35 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
         }
     }
 
+    private func awaitIdentityProbe(requestID: UUID, generation myGen: Int) async -> UUID? {
+        if let buffered = bufferedIdentity, buffered.requestID == requestID {
+            bufferedIdentity = nil
+            return buffered.nodeID
+        }
+        let timeout = min(timing.commandTimeout, .seconds(2))
+        return await withCheckedContinuation { continuation in
+            self.identityWaiter = (requestID: requestID, continuation: continuation)
+            Task { @MainActor [weak self] in
+                try? await self?.sleep(timeout)
+                guard let self, self.generation == myGen else { return }
+                if let waiter = self.identityWaiter, waiter.requestID == requestID {
+                    self.identityWaiter = nil
+                    waiter.continuation.resume(returning: nil)
+                }
+            }
+        }
+    }
+
     private func handleEvent(_ event: PhoneCameraEvent, at instant: MonotonicInstant) {
         switch event {
+        case let .identity(requestID, nodeID, _, _):
+            if let waiter = identityWaiter, waiter.requestID == requestID {
+                identityWaiter = nil
+                waiter.continuation.resume(returning: nodeID)
+            } else {
+                bufferedIdentity = (requestID: requestID, nodeID: nodeID)
+            }
+
         case let .welcome(_, status):
             if let waiter = welcomeWaiter {
                 welcomeWaiter = nil
@@ -1317,11 +1388,24 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
         case let .error(code, message):
             lastError = message
             log("node error code=\(code) message=\(message)")
-            if code == "unauthorized" || code == "unsupported_version" {
-                welcomeRejected = true
-                if let waiter = welcomeWaiter {
-                    welcomeWaiter = nil
-                    waiter.resume(returning: nil)
+            if code == "decode_error", let waiter = identityWaiter {
+                identityWaiter = nil
+                waiter.continuation.resume(returning: nil)
+            }
+            if code == "unauthorized" || code == "auth_unavailable" || code == "unsupported_version" {
+                if linkStatus.isConnected {
+                    // Active session revoked (e.g., passcode changed on Camera Node): mark disconnected
+                    // immediately and reset recording state to `.unknown` instead of retaining stale state.
+                    teardownConnection(resetRecordingToUnknown: true)
+                    linkStatus = .disconnected
+                    admissionRevision &+= 1
+                    onLinkDropped?()
+                } else {
+                    welcomeRejected = true
+                    if let waiter = welcomeWaiter {
+                        welcomeWaiter = nil
+                        waiter.resume(returning: nil)
+                    }
                 }
             }
         }
@@ -1370,7 +1454,27 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
             onRecordingStateChanged?(nextRecording)
         }
         timecode = status.timecode
-        if status.audioLeftDBFS != nil || status.audioRightDBFS != nil {
+        if let audioAvail = status.isAudioAvailable {
+            isAudioAvailable = audioAvail
+            if !audioAvail {
+                audioLevels = nil
+            }
+        }
+        if let alert = status.recordingAlert, !alert.isEmpty {
+            if recordingAlert != alert {
+                recordingAlert = alert
+                lastError = alert
+                log("node recording alert: \(alert)", severity: .critical)
+            }
+        } else if status.recordingAlert == nil {
+            if let previousAlert = recordingAlert {
+                recordingAlert = nil
+                if lastError == previousAlert {
+                    lastError = nil
+                }
+            }
+        }
+        if isAudioAvailable, status.audioLeftDBFS != nil || status.audioRightDBFS != nil {
             audioLevels = AudioChannelLevel(
                 leftDBFS: status.audioLeftDBFS,
                 rightDBFS: status.audioRightDBFS
@@ -1412,9 +1516,10 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
         }
 
         // Clear stale preview frames whenever the phone reports preview streaming has stopped
-        // (e.g., thermal pause on the phone) so a frozen image never looks live.
+        // (e.g., thermal pause or capture interruption on the phone) so a frozen image never looks live.
         if isLivePreviewRequested && !status.isPreviewStreaming {
             latestPreviewJPEG = nil
+            lastPreviewFrameAt = nil
             if status.thermalState >= .critical || !previewPolicy.decodeEnabled {
                 previewState = .pausedForThermal
                 lastSentPreviewCommand = nil
@@ -1553,6 +1658,18 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
                     break
                 }
 
+                // Expire frozen preview independently of control telemetry so a stalled phone
+                // capture session never retains a LIVE badge over an old JPEG frame.
+                if self.isLivePreviewRequested,
+                   self.previewState == .streaming,
+                   let lastPreview = self.lastPreviewFrameAt,
+                   (currentNow - lastPreview) >= self.timing.stalePreviewTimeout
+                {
+                    self.latestPreviewJPEG = nil
+                    self.lastPreviewFrameAt = nil
+                    self.previewState = .waitingForKeyframe
+                }
+
                 let health: LinkHealth = if let rtt = self.linkMetrics.lastCommandRTTMs, rtt > 500 {
                     .fair
                 } else {
@@ -1582,8 +1699,13 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
     private func teardownConnection(resetRecordingToUnknown: Bool) {
         keepaliveTask?.cancel()
         keepaliveTask = nil
+        bufferedIdentity = nil
         bufferedWelcomeStatus = nil
         welcomeRejected = false
+        if let waiter = identityWaiter {
+            identityWaiter = nil
+            waiter.continuation.resume(returning: nil)
+        }
         if let waiter = welcomeWaiter {
             welcomeWaiter = nil
             waiter.resume(returning: nil)
@@ -1601,6 +1723,7 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
         decoder.reset()
         linkMetrics = .offline
         latestPreviewJPEG = nil
+        lastPreviewFrameAt = nil
         previewState = .idle
         lastSentPreviewCommand = nil
         shotRecallToken &+= 1
