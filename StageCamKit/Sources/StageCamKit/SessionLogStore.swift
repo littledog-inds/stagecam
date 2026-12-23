@@ -226,7 +226,7 @@ public enum ActivityLogCategory: String, Codable, CaseIterable, Identifiable, Ha
             return .recording
         case "dji", "phone", "phoneserver", "phonecamera", "connectall",
              "preset", "fps", "shotrecall", "insta360", "insta360-ble", "insta360-luna",
-             "zoom", "zoom-bta1", "woodstock", "camera", "cameras":
+             "zoom", "zoom-bta1", "woodstock", "camera", "cameras", "audio":
             return .cameras
         case "stealth":
             return .stealth

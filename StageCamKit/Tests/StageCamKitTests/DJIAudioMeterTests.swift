@@ -475,7 +475,7 @@ struct DJIAudioMeterTests {
             role: "Close-up",
             family: .djiStation,
             modelName: "Osmo Pocket 3",
-            modelId: 0x0018,
+            modelId: 0x0020,
             lastKnownHost: "192.168.8.203"
         )
         let session = DJIStationSession(
@@ -485,6 +485,7 @@ struct DJIAudioMeterTests {
             now: { clock.now() },
             logStore: nil
         )
+        #expect(session.resolvedModel.isPocket3)
 
         await session.connect()
         #expect(session.audioLevels == nil)
@@ -597,7 +598,7 @@ struct DJIAudioMeterTests {
             role: "Main",
             family: .djiStation,
             modelName: "Osmo Pocket 3",
-            modelId: 0x0018,
+            modelId: 0x0020,
             lastKnownHost: "192.168.8.203"
         )
         let session = DJIStationSession(
@@ -607,6 +608,7 @@ struct DJIAudioMeterTests {
             now: { clock.now() },
             logStore: nil
         )
+        #expect(session.resolvedModel.isPocket3)
 
         await session.connect()
         transport.lastOnFrame?(makeAudioSubscribeFrame(raw: makePocketV2Payload(left: 14, right: 12), seq: 1))
@@ -639,7 +641,21 @@ struct DJIAudioMeterTests {
 
         // Fresh audio frame after expiry starts clean from fresh ballistics.
         clock.advance(milliseconds: 100)
-        transport.lastOnFrame?(makeAudioSubscribeFrame(raw: openCineLive1Louder, seq: 2))
+        transport.lastOnFrame?(makeAudioSubscribeFrame(raw: makePocketV2Payload(left: 14, right: 14), seq: 2))
+        #expect(session.audioLevels?.leftDBFS == 0.0)
+        #expect(session.audioLevels?.leftPeakDBFS == 0.0)
+
+        // Codex P2 regression: resuming with quiet audio after >= 4.0 s WITHOUT an intervening
+        // decay tick must reset expired ballistics so the old 0.0 dBFS peak is never retained.
+        clock.advance(milliseconds: 4500)
+        transport.lastOnFrame?(makeAudioSubscribeFrame(raw: openCineLive1Quiet, seq: 10))
+        let expectedQuietDB = -60.0 * 12.0 / 14.0
+        #expect(abs((session.audioLevels?.leftDBFS ?? 0) - expectedQuietDB) < 0.001)
+        #expect(abs((session.audioLevels?.leftPeakDBFS ?? 0) - expectedQuietDB) < 0.001)
+
+        // Fresh louder frame before playback entry.
+        clock.advance(milliseconds: 100)
+        transport.lastOnFrame?(makeAudioSubscribeFrame(raw: openCineLive1Louder, seq: 11))
         #expect(abs((session.audioLevels?.leftDBFS ?? 0) - (-60.0 * 6.0 / 14.0)) < 0.001)
 
         // Entering playback via 0x02/0x80 immediately clears audioLevels and resets ballistics.
@@ -653,14 +669,25 @@ struct DJIAudioMeterTests {
         transport.lastOnFrame?(makeAudioSubscribeFrame(raw: makePocketV2Payload(left: 14, right: 14), seq: 4))
         #expect(session.audioLevels == nil)
 
-        // Exiting playback allows subsequent live audio pushes to display cleanly with fresh ballistics.
+        // Codex P2 regression: a stray signed-Int16 `-180` frame during playback must NOT latch
+        // `.tenthsDB` on the live decoder and corrupt subsequent `.wholeDB` readings after exit.
+        clock.advance(milliseconds: 100)
+        transport.lastOnFrame?(makeAudioSubscribeFrame(raw: makeInt16LEPayload([-180, -180]), seq: 12))
+        #expect(session.audioLevels == nil)
+
+        // Exiting playback allows subsequent live audio pushes to display cleanly with fresh ballistics
+        // and unpoisoned whole-dB decoding.
         clock.advance(milliseconds: 100)
         transport.lastOnFrame?(makeStatus0280Frame(inPlayback: false, seq: 5))
         #expect(session.isInPlaybackMode == false)
         clock.advance(milliseconds: 100)
+        transport.lastOnFrame?(makeAudioSubscribeFrame(raw: makeInt16LEPayload([-20, -24]), seq: 13))
+        #expect(session.audioLevels?.leftDBFS == -20.0)
+        #expect(session.audioLevels?.rightDBFS == -24.0)
+
+        clock.advance(milliseconds: 100)
         transport.lastOnFrame?(makeAudioSubscribeFrame(raw: openCineLive1Quiet, seq: 6))
-        #expect(abs((session.audioLevels?.leftDBFS ?? 0) - (-60.0 * 12.0 / 14.0)) < 0.001)
-        #expect(abs((session.audioLevels?.leftPeakDBFS ?? 0) - (-60.0 * 12.0 / 14.0)) < 0.001)
+        #expect(abs((session.audioLevels?.leftPeakDBFS ?? 0) - (-20.0)) < 0.001)
     }
 
     @Test("DJIStationSession emits bounded, throttled, secret-free cam_audio_status_v2 hex diagnostics")
@@ -678,7 +705,7 @@ struct DJIAudioMeterTests {
             role: "Close-up",
             family: .djiStation,
             modelName: "Osmo Pocket 3",
-            modelId: 0x0018,
+            modelId: 0x0020,
             lastKnownHost: "192.168.8.203"
         )
         let session = DJIStationSession(
@@ -688,6 +715,7 @@ struct DJIAudioMeterTests {
             now: { clock.now() },
             logStore: logStore
         )
+        #expect(session.resolvedModel.isPocket3)
 
         await session.connect()
 
@@ -703,7 +731,9 @@ struct DJIAudioMeterTests {
         let burstEntries = audioEntries()
         #expect(burstEntries.count == 5)
         let allInfoSeverity = burstEntries.allSatisfy { $0.severity == .info }
+        let allCameraCategory = burstEntries.allSatisfy { $0.category == .cameras }
         #expect(allInfoSeverity)
+        #expect(allCameraCategory)
         let firstMsg = burstEntries.first?.message ?? ""
         #expect(firstMsg.contains("cam_audio_status_v2"))
         #expect(firstMsg.contains("len=114"))
@@ -742,12 +772,21 @@ struct DJIAudioMeterTests {
         #expect(oversizedMsg.contains("decoded=nil"))
         #expect(oversizedMsg.hasSuffix("..."))
 
-        // Disconnect + reconnect resets initial 5-frame burst budget.
+        // Codex P2 regression: per-connection cap prevents continuous multi-camera audio from
+        // evicting the 500-entry Activity Log ring buffer or rotating the 256 KB disk log.
+        for step in 0..<30 {
+            clock.advance(milliseconds: 2500)
+            let seg = UInt16(step % 15)
+            transport.lastOnFrame?(makeAudioSubscribeFrame(raw: makePocketV2Payload(left: seg, right: seg), seq: UInt16(20 + step)))
+        }
+        #expect(audioEntries().count == DJIStationSession.audioDiagMaxPerConnection)
+
+        // Disconnect + reconnect resets both initial burst and per-connection budget.
         session.disconnect()
         await session.connect()
         clock.advance(milliseconds: 50)
-        transport.lastOnFrame?(makeAudioSubscribeFrame(raw: openCineLive1Quiet, seq: 11))
-        #expect(audioEntries().count == 9)
+        transport.lastOnFrame?(makeAudioSubscribeFrame(raw: openCineLive1Quiet, seq: 99))
+        #expect(audioEntries().count == DJIStationSession.audioDiagMaxPerConnection + 1)
     }
 
     @Test("AudioChannelLevel Codable backward compatibility preserves optional peak fields")

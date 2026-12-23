@@ -316,6 +316,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     internal static let audioMeterDecayHoldDuration: Duration = .milliseconds(1500)
     internal static let audioMeterStaleTimeout: Duration = .seconds(4)
     internal static let audioDiagInitialBurstLimit = 5
+    internal static let audioDiagMaxPerConnection = 20
     internal static let audioDiagChangeThrottleInterval: Duration = .seconds(2)
     internal static let audioDiagMaxHexBytes = 128
     @ObservationIgnored private var lastBatteryFrameAt: MonotonicInstant?
@@ -6391,21 +6392,27 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         if isAudioUpdate {
             if let raw = status.audioStatusRaw {
                 lastFallbackAudioMeters = nil
-                let decoded = audioMeterDecoder.decode(raw: raw)
-                maybeLogAudioStatusDiagnostic(raw: raw, decoded: decoded, at: currentNow)
                 if status.inPlayback {
+                    maybeLogAudioStatusDiagnostic(raw: raw, decoded: nil, at: currentNow)
                     audioMeterBallistics.reset()
                     lastAudioLevelAt = nil
                     if audioLevels != nil {
                         audioLevels = nil
                     }
-                } else if let decoded {
+                } else if let decoded = audioMeterDecoder.decode(raw: raw) {
+                    maybeLogAudioStatusDiagnostic(raw: raw, decoded: decoded, at: currentNow)
+                    if let previousAudioAt = lastAudioLevelAt,
+                       (currentNow - previousAudioAt) >= Self.audioMeterStaleTimeout
+                    {
+                        audioMeterBallistics.reset()
+                    }
                     lastAudioLevelAt = currentNow
                     let smoothed = audioMeterBallistics.process(decoded, at: currentNow)
                     if smoothed != audioLevels {
                         audioLevels = smoothed
                     }
                 } else {
+                    maybeLogAudioStatusDiagnostic(raw: raw, decoded: nil, at: currentNow)
                     // Clear visible levels and ballistics on malformed/unknown payloads, while
                     // retaining any connection-scoped signed scale until disconnect/reconnect.
                     audioMeterBallistics.reset()
@@ -6422,6 +6429,11 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                 }
             } else if let fallback = status.audioMeters {
                 lastFallbackAudioMeters = fallback
+                if let previousAudioAt = lastAudioLevelAt,
+                   (currentNow - previousAudioAt) >= Self.audioMeterStaleTimeout
+                {
+                    audioMeterBallistics.reset()
+                }
                 lastAudioLevelAt = currentNow
                 let incoming = AudioChannelLevel(
                     leftDBFS: fallback.left.levelDB,
@@ -6447,6 +6459,11 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                   fallback != lastFallbackAudioMeters
         {
             lastFallbackAudioMeters = fallback
+            if let previousAudioAt = lastAudioLevelAt,
+               (currentNow - previousAudioAt) >= Self.audioMeterStaleTimeout
+            {
+                audioMeterBallistics.reset()
+            }
             lastAudioLevelAt = currentNow
             let incoming = AudioChannelLevel(
                 leftDBFS: fallback.left.levelDB,
@@ -6844,6 +6861,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         at currentNow: MonotonicInstant
     ) {
         guard let logStore else { return }
+        guard audioDiagLoggedFrames < Self.audioDiagMaxPerConnection else { return }
         let shouldLog: Bool
         if audioDiagLoggedFrames < Self.audioDiagInitialBurstLimit {
             shouldLog = true
