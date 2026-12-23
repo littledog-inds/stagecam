@@ -1459,4 +1459,76 @@ struct DJIStationSessionTests {
         #expect(session.commandLog.contains(where: { $0.stage == "duplicateReplyIgnored" }))
         session.disconnect()
     }
+
+    @Test("Watchdog keeps pending record link alive during transient unhealthy/stale ticks until confirmation")
+    @MainActor
+    func pendingRecordConfirmationDefersAutomaticReconnect() async throws {
+        let transport = FakeDJIStationTransport()
+        let clock = ManualClock()
+        var recordSent = false
+        transport.onOpen = { handle, _ in
+            handle.onSend = { _, frame in
+                if frame.cmdSet == 0x02 && frame.cmdId == 0x02 {
+                    recordSent = true
+                }
+            }
+        }
+
+        let session = DJIStationSession(
+            camera: KitCamera(
+                nickname: "Pocket 4P",
+                family: .djiStation,
+                modelName: "Osmo Pocket 4 Pro",
+                modelId: 0x0022,
+                lastKnownHost: "192.168.8.203"
+            ),
+            transport: transport,
+            timing: .init(
+                retransmitDelay: .zero,
+                keepaliveInterval: .milliseconds(15),
+                staleLinkTimeout: .seconds(5),
+                reconnectDelays: [.milliseconds(10)]
+            ),
+            now: { clock.now() }
+        )
+
+        await session.connect()
+        let handle = try #require(transport.lastOpenedHandle)
+        transport.lastOnFrame?(makeStatus0280Frame(recording: false))
+
+        let startTask = Task { @MainActor in
+            await session.startRecording()
+        }
+        for _ in 0..<40 where !recordSent {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(recordSent)
+
+        // Simulate transient unhealthy flow + stale heartbeat while Start confirmation is pending.
+        let keepalivesBefore = handle.keepaliveCount
+        handle.isFlowHealthy = false
+        clock.advance(milliseconds: 6_000)
+        for _ in 0..<40 where handle.keepaliveCount < keepalivesBefore + 2 {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(handle.keepaliveCount >= keepalivesBefore + 2)
+        #expect(!handle.isClosed)
+        #expect(session.linkStatus.isConnected)
+
+        // Deliver recording telemetry: pending start confirms on the preserved link.
+        handle.isFlowHealthy = true
+        transport.lastOnFrame?(makeStatus0280Frame(recording: true, elapsedSeconds: 1))
+        let outcome = await startTask.value
+        #expect(outcome == .confirmed)
+        #expect(session.telemetry.recording == .recording(elapsedSeconds: 1))
+
+        // Once no recording confirmation is pending, an unhealthy link still triggers reconnect.
+        transport.reachableHosts = []
+        handle.isFlowHealthy = false
+        for _ in 0..<60 where !handle.isClosed {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(handle.isClosed)
+        session.disconnect()
+    }
 }

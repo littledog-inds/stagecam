@@ -179,6 +179,8 @@ public final class StageControllerStore {
     public private(set) var lastPresetOutcomeSucceeded = true
     public private(set) var lastStealthSummary: AuditoriumStealthSummary?
     public private(set) var isApplyingStealthMode = false
+    public private(set) var lastVoiceControlSummary: DJIVoiceControlBatchSummary?
+    public private(set) var isApplyingVoiceControlKillSwitch = false
     public private(set) var activeTake: ShowTakeSidecar?
     private var activeTakeGlobalOverrideAtStart = false
     private var activeTakeHasKnownRecordingStart = false
@@ -2996,6 +2998,158 @@ public final class StageControllerStore {
                 logToStore: false
             )
         }
+        return summary
+    }
+
+    /// Ordered DJI Osmo Action 6 (`0x0018`) sessions eligible for the Voice Control kill-switch.
+    public var action6Sessions: [DJIStationSession] {
+        orderedSessions.filter(\.voiceControlCapability.isSupported)
+    }
+
+    public func dismissVoiceControlSummary() {
+        lastVoiceControlSummary = nil
+    }
+
+    /// Queries Voice Control status (`0x02/0x8E` PID `0x000A`) on connected, idle, confirmed-stopped
+    /// Action 6 (`0x0018`) cameras only. Never transmits to non-Action-6, recording, or unknown bodies.
+    /// Uses structured concurrency so parent cancellation propagates immediately.
+    public func queryAction6VoiceControl() async {
+        let eligible = action6Sessions.filter { session in
+            session.linkStatus.isConnected
+                && session.telemetry.recording.isConfirmedStopped
+                && !session.isCommandInFlight
+                && !session.isControlCommandInFlight
+                && !session.isTestingCapabilities
+                && !isRestoringCamera(session.cameraID)
+        }
+        guard !eligible.isEmpty else { return }
+        await withTaskGroup(of: Void.self) { group in
+            for session in eligible {
+                group.addTask {
+                    _ = await session.queryVoiceControlState()
+                }
+            }
+        }
+    }
+
+    /// One-tap pre-show Action 6 (`0x0018`) Voice Control kill-switch (`0x02/0x8E` PID `0x000A = 00`)
+    /// with strict `0x00` ACK + GET readback verification.
+    ///
+    /// Separate from Auditorium Stealth (LEDs/beeps). Only targets Action 6 (`0x0018`) cameras and
+    /// strictly skips recording, unknown-state, offline, or busy bodies without sending packets.
+    @discardableResult
+    public func disableAction6VoiceControl() async -> DJIVoiceControlBatchSummary {
+        let targets = action6Sessions
+        guard !isApplyingVoiceControlKillSwitch else {
+            let busyResults = targets.map {
+                DJIVoiceControlCameraResult(
+                    cameraID: $0.cameraID,
+                    nickname: $0.camera.nickname,
+                    modelName: $0.camera.modelName,
+                    status: .skippedBusy
+                )
+            }
+            return DJIVoiceControlBatchSummary(results: busyResults)
+        }
+
+        isApplyingVoiceControlKillSwitch = true
+        defer { isApplyingVoiceControlKillSwitch = false }
+
+        var preclassified: [UUID: DJIVoiceControlCameraResult] = [:]
+        var eligible: [DJIStationSession] = []
+
+        for session in targets {
+            if !session.linkStatus.isConnected {
+                preclassified[session.cameraID] = DJIVoiceControlCameraResult(
+                    cameraID: session.cameraID,
+                    nickname: session.camera.nickname,
+                    modelName: session.camera.modelName,
+                    status: .skippedDisconnected
+                )
+                continue
+            }
+            if session.isCommandInFlight
+                || session.isControlCommandInFlight
+                || session.isTestingCapabilities
+                || isRestoringCamera(session.cameraID)
+            {
+                preclassified[session.cameraID] = DJIVoiceControlCameraResult(
+                    cameraID: session.cameraID,
+                    nickname: session.camera.nickname,
+                    modelName: session.camera.modelName,
+                    status: .skippedBusy
+                )
+                continue
+            }
+            switch session.telemetry.recording {
+            case .recording:
+                preclassified[session.cameraID] = DJIVoiceControlCameraResult(
+                    cameraID: session.cameraID,
+                    nickname: session.camera.nickname,
+                    modelName: session.camera.modelName,
+                    status: .skippedRecording
+                )
+                continue
+            case .unknown:
+                preclassified[session.cameraID] = DJIVoiceControlCameraResult(
+                    cameraID: session.cameraID,
+                    nickname: session.camera.nickname,
+                    modelName: session.camera.modelName,
+                    status: .skippedRecordingStateUnknown
+                )
+                continue
+            case .stopped:
+                break
+            }
+            eligible.append(session)
+        }
+
+        var executed: [UUID: DJIVoiceControlCameraResult] = [:]
+        await withTaskGroup(of: DJIVoiceControlCameraResult.self) { group in
+            for session in eligible {
+                let cameraID = session.cameraID
+                let nickname = session.camera.nickname
+                let modelName = session.camera.modelName
+                group.addTask {
+                    let outcome = await session.disableVoiceControl()
+                    let status: DJIVoiceControlCameraResult.Status
+                    switch outcome {
+                    case .confirmedOff:
+                        status = .confirmedOff
+                    case .readbackMismatch(let reported):
+                        status = .readbackMismatch(reported: reported)
+                    case .unsupported(let reason):
+                        status = .unsupported(reason)
+                    case .skippedRecording:
+                        status = .skippedRecording
+                    case .skippedRecordingStateUnknown:
+                        status = .skippedRecordingStateUnknown
+                    case .skippedDisconnected:
+                        status = .skippedDisconnected
+                    case .skippedBusy:
+                        status = .skippedBusy
+                    default:
+                        status = .failed(outcome.userMessage ?? "Voice Control disable failed.")
+                    }
+                    return DJIVoiceControlCameraResult(
+                        cameraID: cameraID,
+                        nickname: nickname,
+                        modelName: modelName,
+                        status: status
+                    )
+                }
+            }
+            for await result in group {
+                executed[result.cameraID] = result
+            }
+        }
+
+        let orderedResults: [DJIVoiceControlCameraResult] = targets.compactMap { session in
+            executed[session.cameraID] ?? preclassified[session.cameraID]
+        }
+        let summary = DJIVoiceControlBatchSummary(results: orderedResults)
+        lastVoiceControlSummary = summary
+        SessionLogStore.shared.append("voiceControlSafety", summary.summaryText)
         return summary
     }
 

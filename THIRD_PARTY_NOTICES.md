@@ -5,7 +5,7 @@ StageCam is licensed under the MIT License (see [LICENSE](LICENSE)). Any binary 
 ## OpenCine (linked as a Swift package)
 
 - Source: https://github.com/erik-sutton95/OpenCine
-- Pinned revision: `936570cc38416701be5669f7d33c838b574d478f` (see `StageCamKit/Package.swift`)
+- Pinned revision: `eb302d290a2f49c6a878e988350ad5c50cf1c9a8` (see `StageCamKit/Package.swift`)
 - License: Apache License 2.0
 - Copyright 2026 Erik Sutton and OpenCine contributors
 - Upstream `LICENSE`, `NOTICE`, and `THIRD-PARTY-NOTICES.md` live in the resolved SwiftPM checkout (Xcode: Package Dependencies > OpenCine). `OPENCINE-LICENSE.txt` and `OPENCINE-NOTICE.txt` are bundled in `StageCamKit/Sources/StageCamKit/Resources/` alongside `STAGECAM-LICENSE.txt` and `CKCP-LICENSE.txt`.

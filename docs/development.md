@@ -29,7 +29,7 @@ StageCam requires macOS with Xcode 26 or later (verified on Xcode 27.3 locally a
 ```sh
 scripts/check-pin.sh --strict            # Exact OpenCine pin and zero Team ID leaks
 scripts/build.sh                         # iOS Simulator Debug + unsigned arm64 Device Release + BuildMetadata.json check
-scripts/test.sh                          # macOS host swift test + iPad Simulator xcodebuild test (274 tests, 29 suites)
+scripts/test.sh                          # macOS host swift test + iPad Simulator xcodebuild test (275 tests, 29 suites)
 swift test --package-path StageCamSync   # macOS post-production sync & FCPXML v1.11 tests (28 tests, 5 suites)
 swift test --package-path StageCamAI     # macOS offline AI editor tests (16 tests, 2 suites)
 ```
@@ -61,7 +61,7 @@ Reference hardware: iPad mini 5th gen (A12, iPadOS 26) as the controller baselin
 
 [OpenCine](https://github.com/erik-sutton95/OpenCine) (Apache 2.0) provides the DJI driver, Insta360 Luna protocol, media HTTP helpers, and multicam engine. It is pinned to an exact 40-character commit SHA in `openCineRevision` inside `StageCamKit/Package.swift`. `OpenCinePin.revision` and both `Package.resolved` files must match; `scripts/check-pin.sh --strict` enforces this.
 
-- Current pin `936570cc38416701be5669f7d33c838b574d478f` is hardware-verified across four DJI cameras.
+- Current pin `eb302d290a2f49c6a878e988350ad5c50cf1c9a8` adopts verified DJI station reuse (OpenCine #575, `58bbc1f1`); physical `SHOW` LAN verification across the four-camera kit is tracked in #89 (previous pin `936570cc3841` was hardware-verified across four DJI cameras).
 - Upgrade OpenCine only between shows using `scripts/bump-opencine.sh`, in its own reviewed PR verified on physical hardware.
 - Never point OpenCine at a branch or version range, and obey the module import rules in OpenCine's `Package.swift`.
 
