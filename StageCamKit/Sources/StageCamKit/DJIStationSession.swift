@@ -215,6 +215,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     public private(set) var lastAcceptedZoomRequest: AcceptedZoomRequest?
     public private(set) var opticalCaptureContext: OpticalCaptureContext = OpticalCaptureContext()
     public private(set) var pendingOpticalLensID: String?
+    /// Identifier of an optical or digital zoom stop currently awaiting camera ACK, if any.
+    public private(set) var pendingZoomStopID: String?
     /// Separate serialization flag for live zoom (`0x02/0xB8`) so concurrent zoom taps across
     /// pill/overflow/Woodstock controls never race while never blocking recording commands.
     public private(set) var isZoomCommandInFlight = false
@@ -276,6 +278,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     @ObservationIgnored private let sleep: @Sendable (Duration) async throws -> Void
     @ObservationIgnored private let logStore: SessionLogStore?
     @ObservationIgnored private let opticalLensProfileOverride: OpticalLensProfile?
+    /// Optional closure reading Gear Inventory's `lastSeenFirmware` for this camera so live
+    /// zoom controls, Shot Recall, and Gear Inventory share one consistent firmware priority.
+    @ObservationIgnored public var lastSeenInventoryFirmwareProvider: (@MainActor () -> String?)?
     @ObservationIgnored private let stealthWireProfileOverride: DJIStealthWireProfile?
 
     @ObservationIgnored private var datalink: (any DJIDatalinkHandle)?
@@ -940,6 +945,36 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         opticalLensProfileOverride ?? OpticalLensProfile.from(djiModel: resolvedModel)
     }
 
+    /// Unified, brand-neutral hardware capability profile layering catalog defaults, OpenCine DJI
+    /// driver capability profiles, and live runtime capture/firmware probes.
+    /// Does not observe high-frequency `timecode` or `audioLevels` so A12 tile rendering stays isolated.
+    public var featureProfile: CameraFeatureProfile {
+        _ = zoomStopsRevision
+        return CameraFeatureProfile.resolve(
+            camera: camera,
+            driver: .dji(
+                model: resolvedModel,
+                modelId: camera.modelId,
+                captureProfile: resolvedModel.captureProfile,
+                controlCapabilities: controlCapabilities,
+                stealthCapability: stealthCapability,
+                voiceControlCapability: voiceControlCapability,
+                shotRecallCapability: shotRecallCapability,
+                opticalLensProfileOverride: opticalLensProfileOverride
+            ),
+            probe: CameraFeatureRuntimeProbe(
+                telemetryFirmware: telemetry.firmware,
+                lastSeenInventoryFirmware: lastSeenInventoryFirmwareProvider?(),
+                captureContext: opticalCaptureContext,
+                recordingState: telemetry.recording,
+                linkStatus: linkStatus,
+                isInPlaybackMode: isInPlaybackMode || isPlaybackExitUncertain || isMediaBrowseHoldingCamera,
+                reportedZoomFactor: reportedZoomFactor,
+                lastAcceptedZoomRequest: lastAcceptedZoomRequest
+            )
+        )
+    }
+
     /// Model-aware usable mechanical gimbal pan range (`-62°…+218°` on Pocket 4 Pro;
     /// `-48°…+225°` on Pocket 3 / default).
     public var gimbalPanRange: ClosedRange<Double> {
@@ -1329,8 +1364,23 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             }
             let profile = opticalLensProfile
             let context = opticalCaptureContext
+            let featureZoom = featureProfile.lensAndZoom
             if let blockReason = profile.zoomWriteBlockReason(in: context) {
                 return .blocked(reason: blockReason)
+            }
+            func firmwareCeilingBlockReason(for factor: Double) -> String? {
+                if let matched = featureZoom.matchingStop(forZoomFactor: factor), !matched.isAvailable {
+                    return matched.unavailableReason ?? "\(matched.displayLabel) is unavailable on current firmware."
+                }
+                if let maxLegal = featureZoom.legalZoomFactors.max(), factor > maxLegal + 1e-6 {
+                    if let fwBlocked = featureZoom.stops.first(where: {
+                        !$0.isAvailable && $0.firmwareRequirement != nil && factor >= $0.zoomFactor - OpticalLensProfile.zoomMatchTolerance
+                    }), let reason = fwBlocked.unavailableReason {
+                        return reason
+                    }
+                    return "\(camera.nickname) caps zoom at \(OpticalLens.formatZoomLabel(maxLegal)) on current firmware."
+                }
+                return nil
             }
             if let requestedLensID = normalized.opticalLensID, cap.supportsOpticalLens {
                 guard let matchedLens = profile.lenses.first(where: { $0.id == requestedLensID }) else {
@@ -1348,6 +1398,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                     ) {
                         return .blocked(reason: reason)
                     }
+                    if let fwReason = firmwareCeilingBlockReason(for: targetFactor) {
+                        return .blocked(reason: fwReason)
+                    }
                     let effectiveLens = profile.activeLens(forZoomFactor: targetFactor) ?? matchedLens
                     return .setZoom(factor: targetFactor, lens: effectiveLens)
                 }
@@ -1358,6 +1411,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                 ) {
                     return .blocked(reason: reason)
                 }
+                if let fwReason = firmwareCeilingBlockReason(for: matchedLens.zoomFactor) {
+                    return .blocked(reason: fwReason)
+                }
                 return .setZoom(factor: matchedLens.zoomFactor, lens: matchedLens)
             }
             if let requestedZoom = normalized.zoomFactor, cap.supportsDigitalZoom {
@@ -1367,6 +1423,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                     cameraName: camera.nickname
                 ) {
                     return .blocked(reason: reason)
+                }
+                if let fwReason = firmwareCeilingBlockReason(for: requestedZoom) {
+                    return .blocked(reason: fwReason)
                 }
                 let effectiveLens = profile.isMultiLens ? profile.activeLens(forZoomFactor: requestedZoom) : nil
                 return .setZoom(factor: requestedZoom, lens: effectiveLens)
@@ -1505,10 +1564,13 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                 let myZoomToken = zoomCommandToken
                 isZoomCommandInFlight = true
                 pendingOpticalLensID = targetLens?.id
+                pendingZoomStopID = featureProfile.lensAndZoom.matchingStop(forZoomFactor: targetFactor)?.id
+                    ?? CameraZoomStopOption.digitalID(forZoomFactor: targetFactor)
                 defer {
                     if zoomCommandToken == myZoomToken {
                         isZoomCommandInFlight = false
                         pendingOpticalLensID = nil
+                        pendingZoomStopID = nil
                     }
                 }
 
@@ -1709,9 +1771,27 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         guard opticalLensProfile.zoomWriteBlockReason(in: opticalCaptureContext) == nil else {
             return []
         }
+        let resolvedFW = CameraFeatureProfile.resolveEffectiveFirmware(
+            liveTelemetryFirmware: telemetry.firmware,
+            lastSeenInventoryFirmware: lastSeenInventoryFirmwareProvider?(),
+            recordedFirmwareWhenTested: camera.firmwareWhenTested
+        ).version
+        let stopFWReqs: [Double: FeatureFirmwareRequirement] = resolvedModel.isPocket4Pro
+            ? [18.0: CameraFeatureProfile.pocket4Pro18xFirmwareRequirement]
+            : [:]
         let stops = opticalLensProfile
             .legalZoomStops(in: opticalCaptureContext)
-            .filter { $0 >= 1.0 }
+            .filter { factor in
+                guard factor >= 1.0 else { return false }
+                for (gatedFactor, req) in stopFWReqs
+                    where abs(gatedFactor - factor) <= OpticalLensProfile.zoomMatchTolerance
+                {
+                    if !req.evaluate(effectiveFirmware: resolvedFW).isAllowed {
+                        return false
+                    }
+                }
+                return true
+            }
         return stops.count > 1 ? stops : []
     }
 
@@ -3064,10 +3144,12 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         let myZoomToken = zoomCommandToken
         isZoomCommandInFlight = true
         pendingOpticalLensID = canonicalLens.id
+        pendingZoomStopID = canonicalLens.id
         defer {
             if zoomCommandToken == myZoomToken {
                 isZoomCommandInFlight = false
                 pendingOpticalLensID = nil
+                pendingZoomStopID = nil
             }
         }
 
@@ -3131,6 +3213,39 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         return true
     }
 
+    /// Selects any optical or digital zoom stop derived from `featureProfile`, validating
+    /// availability (mode, resolution, color, firmware, and playback/recording safety) without
+    /// disrupting active recording.
+    @discardableResult
+    public func selectZoomStop(_ stop: CameraZoomStopOption) async -> Bool {
+        let zoomCaps = featureProfile.lensAndZoom
+        guard zoomCaps.zoomWriteSupport.isInteractive else {
+            let reason = zoomCaps.zoomWriteSupport.detailText
+                ?? "\(camera.nickname) does not support remote zoom writes."
+            lastError = "\(camera.nickname): \(reason)"
+            return false
+        }
+        if let blockReason = zoomCaps.writeBlockReason {
+            lastError = "\(camera.nickname): \(blockReason)"
+            return false
+        }
+        guard let matchedStop = zoomCaps.stops.first(where: { $0.id == stop.id })
+            ?? zoomCaps.matchingStop(forZoomFactor: stop.zoomFactor)
+        else {
+            lastError = "\(camera.nickname) does not offer \(stop.displayLabel)."
+            return false
+        }
+        guard matchedStop.isAvailable else {
+            let reason = matchedStop.unavailableReason ?? "\(matchedStop.displayLabel) is currently unavailable."
+            lastError = "\(camera.nickname): \(reason)"
+            return false
+        }
+        if matchedStop.isOpticalNative, opticalLensProfile.isMultiLens, let opticalLens = matchedStop.opticalLens {
+            return await selectOpticalLens(opticalLens)
+        }
+        return await setZoom(factor: matchedStop.zoomFactor)
+    }
+
     /// Sends a live zoom factor (`0x02/0xB8`) on zoom-capable bodies and confirms the camera reply
     /// before marking zoom supported or updating the displayed stop. Safe while recording or stopped.
     @discardableResult
@@ -3166,9 +3281,12 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         zoomCommandToken &+= 1
         let myZoomToken = zoomCommandToken
         isZoomCommandInFlight = true
+        let pendingStop = featureProfile.lensAndZoom.matchingStop(forZoomFactor: clamped)
+        pendingZoomStopID = pendingStop?.id ?? CameraZoomStopOption.digitalID(forZoomFactor: clamped)
         defer {
             if zoomCommandToken == myZoomToken {
                 isZoomCommandInFlight = false
+                pendingZoomStopID = nil
             }
         }
 
@@ -4980,6 +5098,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         shotRecallToken &+= 1
         isZoomCommandInFlight = false
         pendingOpticalLensID = nil
+        pendingZoomStopID = nil
         activeShotPresetID = nil
         pendingShotPresetID = nil
         lastShotRecallResult = nil

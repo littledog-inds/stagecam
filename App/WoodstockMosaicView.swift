@@ -1216,10 +1216,10 @@ struct WoodstockMosaicView: View {
 
     @ViewBuilder
     private func hudMultiLensStrip(shownDJISessions: [DJIStationSession]) -> some View {
-        let multiLensSessions = shownDJISessions.filter { $0.availableOpticalLenses.count > 1 }
-        if !multiLensSessions.isEmpty {
+        let zoomCapableSessions = shownDJISessions.filter { $0.featureProfile.lensAndZoom.hasSelectableStops }
+        if !zoomCapableSessions.isEmpty {
             VStack(spacing: 6) {
-                if let failedSession = multiLensSessions.first(where: { $0.lastError != nil }),
+                if let failedSession = zoomCapableSessions.first(where: { $0.lastError != nil }),
                    let error = failedSession.lastError
                 {
                     HStack(spacing: 6) {
@@ -1242,21 +1242,21 @@ struct WoodstockMosaicView: View {
 
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
-                        ForEach(multiLensSessions, id: \.cameraID) { session in
+                        ForEach(zoomCapableSessions, id: \.cameraID) { session in
                             OpticalLensPillBar(
                                 cameraName: session.camera.nickname,
-                                options: session.opticalLensOptions,
-                                activeLens: session.activeOpticalLens,
-                                pendingLensID: session.pendingOpticalLensID,
-                                isZoomBusy: session.isZoomCommandInFlight,
-                                zoomWriteBlockReason: session.opticalLensProfile.zoomWriteBlockReason(in: session.opticalCaptureContext),
+                                lensAndZoom: session.featureProfile.lensAndZoom,
                                 currentZoomFactor: session.currentZoomFactor,
+                                hasReportedZoomFactor: session.hasReportedZoomFactor,
+                                pendingStopID: session.pendingZoomStopID ?? session.pendingOpticalLensID,
+                                isZoomBusy: session.isZoomCommandInFlight,
                                 isInteractive: session.linkStatus.isConnected
                                     && !session.isInPlaybackMode
                                     && !session.isPlaybackExitUncertain,
                                 showCameraLabel: true,
-                                onSelect: { lens in
-                                    Task { _ = await session.selectOpticalLens(lens) }
+                                showRestrictionCaption: false,
+                                onSelect: { stop in
+                                    Task { _ = await session.selectZoomStop(stop) }
                                     scheduleHUDAutoHide()
                                 }
                             )

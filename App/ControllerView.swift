@@ -2021,7 +2021,7 @@ private struct WoodstockPhoneCameraTile: View {
                     .frame(minHeight: 44)
                 }
             }
-            if session.linkStatus.isConnected && session.availableLenses.count > 1 && isStopped {
+            if session.linkStatus.isConnected && session.featureProfile.lensAndZoom.hasSelectableStops {
                 phoneLensRow
             }
         }
@@ -2057,38 +2057,27 @@ private struct WoodstockPhoneCameraTile: View {
 
     @ViewBuilder
     private var phoneLensRow: some View {
+        let lensAndZoom = session.featureProfile.lensAndZoom
         HStack(spacing: 6) {
-            ForEach(session.availableLenses) { descriptor in
-                let selected = session.activeLens == descriptor.lens
-                Button {
-                    Task { _ = await session.selectLens(descriptor.lens) }
-                } label: {
-                    Text(descriptor.displayLabel)
-                        .font(.caption.weight(selected ? .bold : .semibold).monospacedDigit())
-                        .foregroundStyle(selected ? .white : .white.opacity(0.84))
-                        .padding(.horizontal, 11)
-                        .frame(minWidth: 44, minHeight: 34)
-                        .background(
-                            selected ? ConsolePalette.steelInteractive : ConsolePalette.elevatedSurface,
-                            in: Capsule()
-                        )
-                        .overlay(
-                            Capsule().strokeBorder(
-                                selected ? ConsolePalette.steelHighlight.opacity(0.55) : ConsolePalette.hairline,
-                                lineWidth: 1
-                            )
-                        )
-                        .frame(minWidth: 44, minHeight: 44)
-                        .contentShape(Rectangle())
+            OpticalLensPillBar(
+                cameraName: session.camera.nickname,
+                lensAndZoom: lensAndZoom,
+                currentZoomFactor: session.currentZoomFactor,
+                hasReportedZoomFactor: session.hasReportedZoomFactor,
+                pendingStopID: session.pendingZoomStopID,
+                isZoomBusy: isBusy,
+                isInteractive: session.linkStatus.isConnected,
+                showCameraLabel: false,
+                showRestrictionCaption: true,
+                onSelect: { stop in
+                    Task { _ = await session.selectZoomStop(stop) }
                 }
-                .buttonStyle(.plain)
-                .disabled(isBusy)
-            }
-            Spacer(minLength: 0)
+            )
             if let frag = session.movieFragmentIntervalSeconds {
                 Text("\(Int(frag))s frag")
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
+                    .fixedSize()
             }
         }
     }
@@ -2808,21 +2797,22 @@ private struct WoodstockCameraTile: View {
 
     @ViewBuilder
     private var opticalLensRow: some View {
-        if session.availableOpticalLenses.count > 1 {
+        let lensAndZoom = session.featureProfile.lensAndZoom
+        if lensAndZoom.hasSelectableStops {
             OpticalLensPillBar(
                 cameraName: session.camera.nickname,
-                options: session.opticalLensOptions,
-                activeLens: session.activeOpticalLens,
-                pendingLensID: session.pendingOpticalLensID,
-                isZoomBusy: session.isZoomCommandInFlight,
-                zoomWriteBlockReason: session.opticalLensProfile.zoomWriteBlockReason(in: session.opticalCaptureContext),
+                lensAndZoom: lensAndZoom,
                 currentZoomFactor: session.currentZoomFactor,
+                hasReportedZoomFactor: session.hasReportedZoomFactor,
+                pendingStopID: session.pendingZoomStopID ?? session.pendingOpticalLensID,
+                isZoomBusy: session.isZoomCommandInFlight,
                 isInteractive: session.linkStatus.isConnected
                     && !session.isInPlaybackMode
                     && !session.isPlaybackExitUncertain,
                 showCameraLabel: false,
-                onSelect: { lens in
-                    Task { _ = await session.selectOpticalLens(lens) }
+                showRestrictionCaption: true,
+                onSelect: { stop in
+                    Task { _ = await session.selectZoomStop(stop) }
                 }
             )
         }
