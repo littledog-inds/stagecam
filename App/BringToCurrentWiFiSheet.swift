@@ -3,8 +3,8 @@ import SwiftUI
 
 /// One-tap "Bring All Cameras to Current Wi-Fi" sheet with automatic `NEHotspotNetwork.fetchCurrent()`
 /// SSID detection, per-SSID Keychain vault indicator/first-use password prompt, explicit opt-in
-/// "Save as default SHOW" toggle (OFF by default), pre-flight safety/DFS/isolation banners, and
-/// live per-camera progress/result list.
+/// "Save as default SHOW" toggle (OFF by default), pre-flight safety/DFS/isolation banners,
+/// explicit unsaved BLE target opt-in, and live per-camera progress/result list.
 struct BringToCurrentWiFiSheet: View {
     let store: StageControllerStore
     @Environment(\.dismiss) private var dismiss
@@ -17,6 +17,8 @@ struct BringToCurrentWiFiSheet: View {
     @State private var isOpenNetwork = false
     @State private var saveAsDefaultShowWiFi = false
     @State private var vaultStatusMessage: String?
+    @State private var scannedDuringThisSheet = false
+    @State private var selectedUnsavedBLEIDs: Set<UUID> = []
 
     private var coordinator: BringAllToCurrentWiFiCoordinator {
         store.currentWiFiCommissioning
@@ -53,6 +55,13 @@ struct BringToCurrentWiFiSheet: View {
     private var savedShowLabel: String {
         let trimmed = store.kit.showNetworkSSID.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? "not configured" : trimmed
+    }
+
+    /// Unsaved nearby BLE cameras discovered explicitly during this sheet session.
+    private var unsavedDiscoveredCameras: [DJIDiscoveredCamera] {
+        guard scannedDuringThisSheet else { return [] }
+        let savedBLEIDs = Set(store.kit.cameras.compactMap(\.bleIdentifier))
+        return store.discoveredCameras.filter { !savedBLEIDs.contains($0.id) }
     }
 
     private var canStartBringAll: Bool {
@@ -93,20 +102,35 @@ struct BringToCurrentWiFiSheet: View {
             .task {
                 _ = await coordinator.refreshCurrentNetwork()
             }
-            .onChange(of: manualSSID) { _, next in
-                _ = coordinator.evaluatePreFlightWarnings(targetSSID: next)
+            .onChange(of: effectiveSSID) { _, nextSSID in
+                // Clear all credential drafts and SHOW default opt-in whenever the target SSID
+                // changes so a password entered for Network A can never be saved under Network B.
+                passwordInput = ""
+                showPassword = false
+                editingSavedPassword = false
+                isOpenNetwork = false
+                saveAsDefaultShowWiFi = false
+                vaultStatusMessage = nil
+                _ = coordinator.evaluatePreFlightWarnings(targetSSID: nextSSID.isEmpty ? nil : nextSSID)
             }
             .onChange(of: scenePhase) { _, phase in
                 if phase != .active {
                     showPassword = false
                 } else if !coordinator.state.isBusy {
-                    Task { _ = await coordinator.refreshCurrentNetwork(targetSSIDOverride: manualSSID.isEmpty ? nil : manualSSID) }
+                    Task {
+                        _ = await coordinator.refreshCurrentNetwork(
+                            targetSSIDOverride: manualSSID.isEmpty ? nil : manualSSID
+                        )
+                    }
                 }
             }
             .onDisappear {
                 store.stopBLEScan()
                 showPassword = false
                 passwordInput = ""
+                saveAsDefaultShowWiFi = false
+                scannedDuringThisSheet = false
+                selectedUnsavedBLEIDs = []
             }
         }
         .preferredColorScheme(.dark)
@@ -227,6 +251,16 @@ struct BringToCurrentWiFiSheet: View {
                 message: report.summaryText,
                 icon: report.failedCount == 0 ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
                 tint: report.failedCount == 0 ? .green : .orange
+            )
+
+        case .cancelled(let report):
+            banner(
+                title: report.wasCancelledForRecording
+                    ? "Stopped for Recording — \(report.targetSSID)"
+                    : "Cancelled — \(report.targetSSID)",
+                message: report.summaryText,
+                icon: report.wasCancelledForRecording ? "record.circle.fill" : "xmark.circle.fill",
+                tint: report.wasCancelledForRecording ? .red : .orange
             )
 
         case .refused(let reason):
@@ -438,7 +472,7 @@ struct BringToCurrentWiFiSheet: View {
         }
     }
 
-    // MARK: - Nearby BLE Discovery Section
+    // MARK: - Target Cameras & Explicit Nearby BLE Opt-In
 
     @ViewBuilder
     private var nearbyBLESection: some View {
@@ -456,6 +490,8 @@ struct BringToCurrentWiFiSheet: View {
                     if store.isScanningBLE {
                         store.stopBLEScan()
                     } else {
+                        scannedDuringThisSheet = true
+                        selectedUnsavedBLEIDs = []
                         store.startBLEScan()
                     }
                 } label: {
@@ -470,10 +506,15 @@ struct BringToCurrentWiFiSheet: View {
                 .disabled(isBlocked || coordinator.state.isBusy)
             }
 
-            if !store.discoveredCameras.isEmpty {
-                Text("\(store.discoveredCameras.count) nearby BLE camera\(store.discoveredCameras.count == 1 ? "" : "s") detected.")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+            if !unsavedDiscoveredCameras.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Unsaved Nearby BLE Cameras (opt in to include):")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    ForEach(unsavedDiscoveredCameras) { cam in
+                        unsavedBLERow(cam)
+                    }
+                }
             }
         }
         .padding(14)
@@ -482,6 +523,35 @@ struct BringToCurrentWiFiSheet: View {
             RoundedRectangle(cornerRadius: 14)
                 .strokeBorder(Color.white.opacity(0.10), lineWidth: 1)
         )
+    }
+
+    private func unsavedBLERow(_ cam: DJIDiscoveredCamera) -> some View {
+        let isSelected = selectedUnsavedBLEIDs.contains(cam.id)
+        return Button {
+            if isSelected {
+                selectedUnsavedBLEIDs.remove(cam.id)
+            } else {
+                selectedUnsavedBLEIDs.insert(cam.id)
+            }
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(isSelected ? .blue : .secondary)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(cam.name)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    Text(cam.modelName)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+            .padding(8)
+            .background(Color(white: 0.13), in: RoundedRectangle(cornerRadius: 8))
+        }
+        .buttonStyle(.plain)
+        .disabled(coordinator.state.isBusy)
     }
 
     // MARK: - Live Per-Camera Progress & Results
@@ -552,6 +622,9 @@ struct BringToCurrentWiFiSheet: View {
             case .skippedUnsupported:
                 Image(systemName: "minus.circle.fill")
                     .foregroundStyle(.secondary)
+            case .cancelled:
+                Image(systemName: "xmark.circle.fill")
+                    .foregroundStyle(.orange)
             case .failed:
                 Image(systemName: "exclamationmark.triangle.fill")
                     .foregroundStyle(.orange)
@@ -572,6 +645,7 @@ struct BringToCurrentWiFiSheet: View {
                 if let host { "Joined current Wi-Fi (\(host))" } else { "Joined current Wi-Fi over BLE" }
             case .skippedRecording: "Skipped — recording active"
             case .skippedUnsupported(let reason): "Skipped — \(reason)"
+            case .cancelled: "Cancelled"
             case .failed(let reason): reason
             }
         }
@@ -586,6 +660,7 @@ struct BringToCurrentWiFiSheet: View {
             case .commissioned: .blue
             case .skippedRecording: .red
             case .skippedUnsupported: .secondary
+            case .cancelled: .orange
             case .failed: .orange
             }
         }
@@ -603,12 +678,14 @@ struct BringToCurrentWiFiSheet: View {
             explicitPassword = nil
         }
         let updateDefault = saveAsDefaultShowWiFi
+        let selectedExtras = selectedUnsavedBLEIDs
         Task {
             _ = await coordinator.bringAllCameras(
                 toSSID: target,
                 password: explicitPassword,
                 savePasswordToVault: true,
-                saveAsDefaultShowWiFi: updateDefault
+                saveAsDefaultShowWiFi: updateDefault,
+                includeDiscoveredBLEIDs: selectedExtras
             )
             if coordinator.hasSavedPassword(forSSID: target) {
                 editingSavedPassword = false

@@ -18,7 +18,7 @@ public enum CurrentWiFiVaultError: Error, Equatable, LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .invalidSSID:
-            "Wi-Fi network name (SSID) cannot be empty or contain control characters."
+            "Wi-Fi network name (SSID) cannot be empty, whitespace-only, or contain control characters."
         case .secretStoreFailed(let detail):
             "Keychain access failed: \(detail)"
         }
@@ -29,9 +29,10 @@ public enum CurrentWiFiVaultError: Error, Equatable, LocalizedError, Sendable {
 /// (`"show-network-password"`).
 ///
 /// Security invariants:
-/// - Keychain accounts use `stagecam.wifi.ssid.<sha256-hex>` so arbitrary SSID characters (spaces,
-///   colons, Unicode, punctuation) never collide, never conflict with `SHOW` or phone-node accounts,
-///   and never expose raw SSID strings in Keychain account metadata.
+/// - Keychain accounts use `stagecam.wifi.ssid.<sha256-hex>` over the exact validated UTF-8 SSID
+///   bytes so arbitrary SSIDs (including leading/trailing spaces, colons, Unicode, punctuation)
+///   never collide, never conflict with `SHOW` or phone-node accounts, and never expose raw SSID
+///   strings in Keychain account metadata.
 /// - Passphrases are NEVER logged, embedded in errors, or stored in `UserDefaults` or `show-kit.json`.
 public struct WiFiSSIDCredentialVault: Sendable {
     public static let accountPrefix = "stagecam.wifi.ssid."
@@ -42,23 +43,27 @@ public struct WiFiSSIDCredentialVault: Sendable {
         self.secrets = secrets
     }
 
-    /// Normalizes and validates an operator or system SSID.
-    /// Rejects empty/whitespace-only strings and embedded control characters (`\0`, `\r`, `\n`).
+    /// Validates an SSID while preserving its exact UTF-8 bytes (including intentional leading or
+    /// trailing spaces) so distinct 802.11 SSIDs never collide in Keychain or change on the wire.
+    /// Rejects empty, whitespace-only, and ASCII control-character (`< 0x20`, `0x7F`) strings.
     public static func normalizeSSID(_ raw: String) -> String? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        let containsControl = trimmed.unicodeScalars.contains { scalar in
+        guard !raw.isEmpty,
+              !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else {
+            return nil
+        }
+        let containsControl = raw.unicodeScalars.contains { scalar in
             scalar.value < 0x20 || scalar.value == 0x7F
         }
         guard !containsControl else { return nil }
-        return trimmed
+        return raw
     }
 
     /// Deterministic Keychain account identifier for `rawSSID`, strictly disjoint from
     /// `StageControllerStore.showPasswordAccount` and phone-node auth accounts.
     public static func accountKey(forSSID rawSSID: String) -> String? {
-        guard let normalized = normalizeSSID(rawSSID) else { return nil }
-        let digest = SHA256.hash(data: Data(normalized.utf8))
+        guard let validated = normalizeSSID(rawSSID) else { return nil }
+        let digest = SHA256.hash(data: Data(validated.utf8))
         let hex = digest.map { byte in
             let hi = byte >> 4
             let lo = byte & 0x0F
@@ -184,11 +189,15 @@ public struct CurrentWiFiNetworkInfo: Equatable, Hashable, Sendable {
         self.ssidUnavailableReason = ssidUnavailableReason
     }
 
-    /// `true` when an active private/local station IPv4 route exists (strictly `false` on
+    /// `true` when an active private/local Wi-Fi IPv4 route exists (strictly `false` on
     /// cellular-only, Wi-Fi off, loopback, or link-local `169.254/16`).
     public var hasActiveLocalWiFi: Bool {
-        if localRoute != nil {
-            return true
+        if let localRoute {
+            // On iOS/macOS, en0 is the Wi-Fi interface; accept non-en0 only when backed by a real detected Wi-Fi SSID.
+            if localRoute.interfaceName == "en0" || ssid != nil {
+                return true
+            }
+            return false
         }
         guard let ip = localIPv4,
               let parsed = DJILANInterfacePicker.parseIPv4(ip),
@@ -269,8 +278,9 @@ public final class UnavailableCurrentWiFiNetworkProvider: CurrentWiFiNetworkProv
 
 #if os(iOS)
 /// Real iOS `CurrentWiFiNetworkProvider` combining `NEHotspotNetwork.fetchCurrent()`,
-/// `DJILANInterfacePicker.currentStationRoutes()`, and strictly on-demand `CLLocationManager`
-/// When-In-Use authorization (never starts GPS updates or logs coordinates).
+/// `DJILANInterfacePicker.currentStationRoutes()` (strictly checking Wi-Fi `en0` so USB-C Ethernet
+/// with Wi-Fi off is never mistaken for an active Wi-Fi network), and strictly on-demand
+/// `CLLocationManager` When-In-Use authorization (never starts GPS updates or logs coordinates).
 @MainActor
 public final class AppleCurrentWiFiNetworkProvider: NSObject, CurrentWiFiNetworkProvider {
     public var onAuthorizationChanged: (@MainActor () -> Void)?
@@ -281,10 +291,15 @@ public final class AppleCurrentWiFiNetworkProvider: NSObject, CurrentWiFiNetwork
     }
 
     public func fetchCurrentNetwork() async -> CurrentWiFiNetworkInfo {
-        let route = DJILANInterfacePicker.currentStationRoutes().first
+        let stationRoutes = DJILANInterfacePicker.currentStationRoutes()
         let auth = currentLocationAuthorization()
+        let detectedSSID = await Self.fetchCurrentHotspotSSID()
 
-        guard let route else {
+        // Strictly require Wi-Fi (`en0`), or a route explicitly corroborated by NEHotspotNetwork.
+        let wifiRoute: DJILANRoute? = stationRoutes.first(where: { $0.interfaceName == "en0" })
+            ?? (detectedSSID != nil ? stationRoutes.first : nil)
+
+        guard let route = wifiRoute else {
             return CurrentWiFiNetworkInfo(
                 ssid: nil,
                 localRoute: nil,
@@ -294,7 +309,6 @@ public final class AppleCurrentWiFiNetworkProvider: NSObject, CurrentWiFiNetwork
             )
         }
 
-        let detectedSSID = await Self.fetchCurrentHotspotSSID()
         let unavailableReason: String?
         if detectedSSID != nil {
             unavailableReason = nil
@@ -356,8 +370,8 @@ public final class AppleCurrentWiFiNetworkProvider: NSObject, CurrentWiFiNetwork
         await withCheckedContinuation { continuation in
             NEHotspotNetwork.fetchCurrent { network in
                 let raw = network?.ssid
-                let normalized = raw.flatMap { WiFiSSIDCredentialVault.normalizeSSID($0) }
-                continuation.resume(returning: normalized)
+                let validated = raw.flatMap { WiFiSSIDCredentialVault.normalizeSSID($0) }
+                continuation.resume(returning: validated)
             }
         }
         #endif
@@ -718,12 +732,13 @@ public enum CurrentWiFiCameraOutcome: Equatable, Hashable, Sendable {
     case commissioned(host: String?)
     case skippedRecording
     case skippedUnsupported(String)
+    case cancelled
     case failed(String)
 
     public var isSuccess: Bool {
         switch self {
         case .alreadyOnCurrentLAN, .commissioned: true
-        case .skippedRecording, .skippedUnsupported, .failed: false
+        case .skippedRecording, .skippedUnsupported, .cancelled, .failed: false
         }
     }
 }
@@ -777,6 +792,8 @@ public struct CurrentWiFiCommissionReport: Equatable, Hashable, Sendable {
     public let targetSSID: String
     public let localIPv4: String?
     public let savedAsDefaultShowWiFi: Bool
+    public let wasCancelledByUser: Bool
+    public let wasCancelledForRecording: Bool
     public let results: [CurrentWiFiCameraResult]
     public let warnings: [CurrentWiFiPreFlightWarning]
     public let completedAt: Date
@@ -785,6 +802,8 @@ public struct CurrentWiFiCommissionReport: Equatable, Hashable, Sendable {
         targetSSID: String,
         localIPv4: String?,
         savedAsDefaultShowWiFi: Bool,
+        wasCancelledByUser: Bool = false,
+        wasCancelledForRecording: Bool = false,
         results: [CurrentWiFiCameraResult],
         warnings: [CurrentWiFiPreFlightWarning],
         completedAt: Date
@@ -792,9 +811,15 @@ public struct CurrentWiFiCommissionReport: Equatable, Hashable, Sendable {
         self.targetSSID = targetSSID
         self.localIPv4 = localIPv4
         self.savedAsDefaultShowWiFi = savedAsDefaultShowWiFi
+        self.wasCancelledByUser = wasCancelledByUser
+        self.wasCancelledForRecording = wasCancelledForRecording
         self.results = results
         self.warnings = warnings
         self.completedAt = completedAt
+    }
+
+    public var isCancelled: Bool {
+        wasCancelledByUser || wasCancelledForRecording
     }
 
     public var alreadyOnLANCount: Int {
@@ -815,9 +840,13 @@ public struct CurrentWiFiCommissionReport: Equatable, Hashable, Sendable {
         results.filter {
             switch $0.outcome {
             case .skippedRecording, .skippedUnsupported: true
-            case .alreadyOnCurrentLAN, .commissioned, .failed: false
+            case .alreadyOnCurrentLAN, .commissioned, .cancelled, .failed: false
             }
         }.count
+    }
+
+    public var cancelledCount: Int {
+        results.filter { $0.outcome == .cancelled }.count
     }
 
     public var failedCount: Int {
@@ -829,7 +858,7 @@ public struct CurrentWiFiCommissionReport: Equatable, Hashable, Sendable {
 
     public var summaryText: String {
         if results.isEmpty {
-            return "No saved or nearby BLE cameras found to bring to \(targetSSID)."
+            return "No saved or selected BLE cameras found to bring to \(targetSSID)."
         }
         var parts: [String] = []
         if commissionedCount > 0 {
@@ -838,13 +867,23 @@ public struct CurrentWiFiCommissionReport: Equatable, Hashable, Sendable {
         if alreadyOnLANCount > 0 {
             parts.append("\(alreadyOnLANCount) already on LAN")
         }
+        if cancelledCount > 0 {
+            parts.append("\(cancelledCount) cancelled")
+        }
         if skippedCount > 0 {
             parts.append("\(skippedCount) skipped")
         }
         if failedCount > 0 {
             parts.append("\(failedCount) failed")
         }
-        return parts.joined(separator: " · ")
+        let body = parts.joined(separator: " · ")
+        if wasCancelledForRecording {
+            return "Stopped for recording — \(body)"
+        }
+        if wasCancelledByUser {
+            return "Cancelled — \(body)"
+        }
+        return body
     }
 }
 
@@ -853,7 +892,7 @@ public struct CurrentWiFiCommissionReport: Equatable, Hashable, Sendable {
 /// Orchestrates "Bring All Cameras to Current Wi-Fi" with:
 /// - Per-SSID Keychain vault lookup/save (strictly separated from saved `SHOW` credentials).
 /// - Hard pre-flight & mid-flight refusals while ANY camera is recording, connected-unknown,
-///   in Direct SoftAP mode, or without active local Wi-Fi.
+///   in transitional `02/80` states, in Direct SoftAP mode, or without active local Wi-Fi.
 /// - Warm-LAN fast-path reuse (zero redundant BLE traffic for cameras already on the current subnet).
 /// - Serialized BLE commissioning (`07/47` + `07/48` via `BluetoothSerialGate`) for remaining DJI cameras.
 @MainActor
@@ -864,13 +903,14 @@ public final class BringAllToCurrentWiFiCoordinator {
         case refreshingNetwork
         case running(targetSSID: String, detail: String)
         case completed(CurrentWiFiCommissionReport)
+        case cancelled(CurrentWiFiCommissionReport)
         case refused(CurrentWiFiCommissionBlockReason)
         case failed(String)
 
         public var isBusy: Bool {
             switch self {
             case .running: true
-            case .idle, .refreshingNetwork, .completed, .refused, .failed: false
+            case .idle, .refreshingNetwork, .completed, .cancelled, .refused, .failed: false
             }
         }
     }
@@ -903,6 +943,7 @@ public final class BringAllToCurrentWiFiCoordinator {
 
     private enum AbortError: Error {
         case blocked(CurrentWiFiCommissionBlockReason)
+        case networkChanged(String)
     }
 
     public private(set) var state: RunState = .idle
@@ -929,18 +970,24 @@ public final class BringAllToCurrentWiFiCoordinator {
     @ObservationIgnored private let onBeforeCommissioning: @MainActor () -> Void
     @ObservationIgnored private let onUpsertCommissionedCamera: @MainActor (KitCamera, Bool) -> Void
     @ObservationIgnored private let onSaveAsDefaultShowWiFi: @MainActor (String, String) -> Bool
+    @ObservationIgnored private let initialTelemetryWaitTimeout: Duration
+    @ObservationIgnored private let now: @Sendable () -> MonotonicInstant
+    @ObservationIgnored private let sleep: @Sendable (Duration) async throws -> Void
     @ObservationIgnored private let dateNow: @Sendable () -> Date
     @ObservationIgnored private let logStore: SessionLogStore?
 
     @ObservationIgnored private var activeRunTask: Task<CurrentWiFiCommissionReport?, Never>?
     @ObservationIgnored private var activeRunTaskID: UUID?
     @ObservationIgnored private var cancelledForRecording = false
+    @ObservationIgnored private var cancelledByUser = false
     @ObservationIgnored private var ownsBluetoothGate = false
-    /// Cameras whose LAN datalinks were opened by this coordinator during the current run.
-    /// Their initial pre-telemetry `.unknown` state after `adoptDatalink` must not self-cancel
-    /// the remaining cameras in the same batch, while confirmed `.recording` ALWAYS cancels.
-    @ObservationIgnored private var newlyConnectedDuringRunIDs: Set<UUID> = []
+    /// Cameras currently inside an in-flight `session.connect(...)` call launched by this coordinator.
+    /// Cleared immediately when `session.connect(...)` returns; never exempts any camera after its
+    /// first `02/80` telemetry frame arrives.
+    @ObservationIgnored private var connectingSessionIDs: Set<UUID> = []
 
+    /// Uses OpenCineCore's named `MonotonicInstant.now` and `hostSleep(for:)` defaults to avoid
+    /// Swift 6.2 cross-module closure-literal async default bugs (`swiftlang/swift#92017`).
     public init(
         vault: WiFiSSIDCredentialVault,
         networkProvider: any CurrentWiFiNetworkProvider,
@@ -960,6 +1007,9 @@ public final class BringAllToCurrentWiFiCoordinator {
         onBeforeCommissioning: @escaping @MainActor () -> Void = {},
         onUpsertCommissionedCamera: @escaping @MainActor (KitCamera, Bool) -> Void = { _, _ in },
         onSaveAsDefaultShowWiFi: @escaping @MainActor (String, String) -> Bool = { _, _ in false },
+        initialTelemetryWaitTimeout: Duration = .seconds(2),
+        now: @escaping @Sendable () -> MonotonicInstant = MonotonicInstant.now,
+        sleep: @escaping @Sendable (Duration) async throws -> Void = hostSleep(for:),
         dateNow: @escaping @Sendable () -> Date = Date.init,
         logStore: SessionLogStore? = SessionLogStore.shared
     ) {
@@ -981,6 +1031,9 @@ public final class BringAllToCurrentWiFiCoordinator {
         self.onBeforeCommissioning = onBeforeCommissioning
         self.onUpsertCommissionedCamera = onUpsertCommissionedCamera
         self.onSaveAsDefaultShowWiFi = onSaveAsDefaultShowWiFi
+        self.initialTelemetryWaitTimeout = initialTelemetryWaitTimeout
+        self.now = now
+        self.sleep = sleep
         self.dateNow = dateNow
         self.logStore = logStore
 
@@ -1038,50 +1091,25 @@ public final class BringAllToCurrentWiFiCoordinator {
     }
 
     public func currentBlockReason(networkOverride: CurrentWiFiNetworkInfo? = nil) -> CurrentWiFiCommissionBlockReason? {
-        currentBlockReason(networkOverride: networkOverride, ignoringInitialUnknownFor: [])
-    }
-
-    private func currentBlockReason(
-        networkOverride: CurrentWiFiNetworkInfo?,
-        ignoringInitialUnknownFor freshlyConnectedIDs: Set<UUID>
-    ) -> CurrentWiFiCommissionBlockReason? {
         let info = networkOverride ?? currentNetwork ?? CurrentWiFiNetworkInfo(
             ssid: nil,
             localIPv4: localStationIPProvider?()
         )
         let hasStationIP = effectiveHasLocalStationIP(for: info)
         let externalBTBusy = bluetoothGate.isBusy && !ownsBluetoothGate
-        let snapshots = safetySnapshotsProvider().map { snap -> CurrentWiFiCameraPreFlightSnapshot in
-            if freshlyConnectedIDs.contains(snap.cameraID), snap.isConnected, snap.recording == .unknown {
-                return CurrentWiFiCameraPreFlightSnapshot(
-                    cameraID: snap.cameraID,
-                    nickname: snap.nickname,
-                    modelName: snap.modelName,
-                    modelId: snap.modelId,
-                    family: snap.family,
-                    isConnected: false,
-                    connectedHost: snap.connectedHost,
-                    lastKnownHost: snap.lastKnownHost,
-                    recording: .unknown,
-                    isCommandInFlight: snap.isCommandInFlight,
-                    hasBLEIdentifier: snap.hasBLEIdentifier
-                )
-            }
-            return snap
-        }
         return CurrentWiFiCommissionPolicy.blockReason(
             networkInfo: info,
             hasLocalStationIP: hasStationIP,
-            cameras: snapshots,
+            cameras: safetySnapshotsProvider(),
             isGroupCommandInFlight: isGroupCommandInFlightProvider(),
             isDirectSoftAPActiveOrBusy: isDirectSoftAPActiveOrBusyProvider(),
             isCommissioningInProgress: isExternalCommissioningProvider() || externalBTBusy
         )
     }
 
-    /// True while this coordinator is opening a LAN datalink for `cameraID` during the current run.
+    /// True ONLY while this coordinator is actively executing `session.connect(...)` for `cameraID`.
     public func isInternallyConnectingCamera(_ cameraID: UUID) -> Bool {
-        newlyConnectedDuringRunIDs.contains(cameraID)
+        connectingSessionIDs.contains(cameraID)
     }
 
     public func evaluatePreFlightWarnings(
@@ -1113,7 +1141,7 @@ public final class BringAllToCurrentWiFiCoordinator {
         cameraProgress = []
     }
 
-    // MARK: - Recording-Safety Cancellation
+    // MARK: - Recording-Safety & User Cancellation
 
     public func cancelForRecording() {
         guard let task = activeRunTask else { return }
@@ -1129,34 +1157,88 @@ public final class BringAllToCurrentWiFiCoordinator {
     }
 
     public func cancelActiveRun() {
-        activeRunTask?.cancel()
+        guard let task = activeRunTask else { return }
+        cancelledByUser = true
+        task.cancel()
+        log("cancelled Bring-All-to-Current-Wi-Fi by operator")
     }
 
     // MARK: - Orchestration
 
-    /// Brings all saved and nearby BLE DJI cameras onto `rawSSID` (typically the controller's
-    /// auto-detected current Wi-Fi) while:
-    /// 1. Strictly refusing whenever ANY camera is recording, connected-unknown, busy, Direct
-    ///    SoftAP is active, or no local Wi-Fi is active.
-    /// 2. Preserving the saved `SHOW` kit profile and default Keychain secret untouched unless
+    /// Brings all saved kit cameras (plus any explicitly selected nearby BLE cameras in
+    /// `includeDiscoveredBLEIDs`) onto `rawSSID` while:
+    /// 1. Reserving single-run ownership synchronously before any `await`.
+    /// 2. Strictly refusing whenever ANY camera is recording, connected-unknown, in a transitional
+    ///    `02/80` state, busy, Direct SoftAP is active, or no local Wi-Fi is active.
+    /// 3. Verifying the controller's active Wi-Fi SSID/subnet matches `rawSSID` before saving
+    ///    credentials or transmitting BLE frames.
+    /// 4. Preserving the saved `SHOW` kit profile and default Keychain secret untouched unless
     ///    `saveAsDefaultShowWiFi` is explicitly `true` (default `false`).
-    /// 3. Skipping BLE commissioning for cameras already reachable on the current LAN subnet.
-    /// 4. Serializing BLE commissioning (`07/47` + `07/48`) through `BluetoothSerialGate` for
-    ///    remaining reachable DJI cameras.
+    /// 5. Skipping BLE commissioning for cameras already reachable on the current LAN subnet,
+    ///    confirming STOPPED telemetry on freshly connected cameras before subsequent BLE joins,
+    ///    and serializing BLE commissioning (`07/47` + `07/48`) through `BluetoothSerialGate`.
     @discardableResult
     public func bringAllCameras(
         toSSID rawSSID: String,
         password explicitPassword: String? = nil,
         savePasswordToVault: Bool = true,
-        saveAsDefaultShowWiFi: Bool = false
+        saveAsDefaultShowWiFi: Bool = false,
+        includeDiscoveredBLEIDs: Set<UUID> = []
     ) async -> CurrentWiFiCommissionReport? {
+        // Reserve single-run ownership synchronously BEFORE any `await` so rapid double-taps
+        // can never start overlapping runs or overwrite `activeRunTask`.
         guard !state.isBusy, activeRunTask == nil else {
             return nil
         }
 
-        // Refresh live network snapshot first so cellular-only / Wi-Fi changes are never stale.
+        let displayTarget = WiFiSSIDCredentialVault.normalizeSSID(rawSSID) ?? rawSSID
+        cancelledForRecording = false
+        cancelledByUser = false
+        state = .running(targetSSID: displayTarget, detail: "Checking current Wi-Fi…")
+
+        let runTaskID = UUID()
+        let task = Task<CurrentWiFiCommissionReport?, Never> { @MainActor [weak self] in
+            guard let self else { return nil }
+            defer {
+                if self.activeRunTaskID == runTaskID {
+                    self.activeRunTask = nil
+                    self.activeRunTaskID = nil
+                }
+                self.connectingSessionIDs.removeAll()
+            }
+            return await self.prepareAndPerformBringAll(
+                rawSSID: rawSSID,
+                explicitPassword: explicitPassword,
+                savePasswordToVault: savePasswordToVault,
+                saveAsDefaultShowWiFi: saveAsDefaultShowWiFi,
+                includeDiscoveredBLEIDs: includeDiscoveredBLEIDs
+            )
+        }
+        activeRunTaskID = runTaskID
+        activeRunTask = task
+        return await task.value
+    }
+
+    // MARK: - Private Execution Pipeline
+
+    private var isRunCancelled: Bool {
+        Task.isCancelled || cancelledForRecording || cancelledByUser
+    }
+
+    private func prepareAndPerformBringAll(
+        rawSSID: String,
+        explicitPassword: String?,
+        savePasswordToVault: Bool,
+        saveAsDefaultShowWiFi: Bool,
+        includeDiscoveredBLEIDs: Set<UUID>
+    ) async -> CurrentWiFiCommissionReport? {
         let freshNetwork = await networkProvider.fetchCurrentNetwork()
         currentNetwork = freshNetwork
+
+        if isRunCancelled {
+            state = .idle
+            return nil
+        }
 
         if let block = currentBlockReason(networkOverride: freshNetwork) {
             cameraProgress = []
@@ -1168,6 +1250,15 @@ public final class BringAllToCurrentWiFiCoordinator {
 
         guard let targetSSID = WiFiSSIDCredentialVault.normalizeSSID(rawSSID) else {
             state = .failed(CurrentWiFiVaultError.invalidSSID.localizedDescription)
+            return nil
+        }
+
+        // Reject stale target SSID if iOS reports the controller is now on a different Wi-Fi network.
+        if let detectedSSID = freshNetwork.ssid, detectedSSID != targetSSID {
+            cameraProgress = []
+            state = .failed("Controller Wi-Fi is currently \"\(detectedSSID)\", not \"\(targetSSID)\". Refresh and try again.")
+            preFlightWarnings = evaluatePreFlightWarnings(targetSSID: detectedSSID, networkOverride: freshNetwork)
+            log("refused ssidMismatch requested=\(targetSSID) active=\(detectedSSID)")
             return nil
         }
 
@@ -1208,49 +1299,36 @@ public final class BringAllToCurrentWiFiCoordinator {
             }
         }
 
-        cancelledForRecording = false
-        let runTaskID = UUID()
-        let task = Task<CurrentWiFiCommissionReport?, Never> { @MainActor [weak self] in
-            guard let self else { return nil }
-            defer {
-                if self.activeRunTaskID == runTaskID {
-                    self.activeRunTask = nil
-                    self.activeRunTaskID = nil
-                }
-            }
-            return await self.performBringAll(
-                targetSSID: targetSSID,
-                password: resolvedPassword,
-                networkInfo: freshNetwork,
-                savedAsDefaultShowWiFi: didSaveAsDefault
-            )
-        }
-        activeRunTaskID = runTaskID
-        activeRunTask = task
-        return await task.value
+        return await performBringAll(
+            targetSSID: targetSSID,
+            password: resolvedPassword,
+            networkInfo: freshNetwork,
+            savedAsDefaultShowWiFi: didSaveAsDefault,
+            includeDiscoveredBLEIDs: includeDiscoveredBLEIDs
+        )
     }
-
-    // MARK: - Private Execution Pipeline
 
     private func performBringAll(
         targetSSID: String,
         password: String,
         networkInfo: CurrentWiFiNetworkInfo,
-        savedAsDefaultShowWiFi: Bool
+        savedAsDefaultShowWiFi: Bool,
+        includeDiscoveredBLEIDs: Set<UUID>
     ) async -> CurrentWiFiCommissionReport? {
         onBeforeCommissioning()
-        newlyConnectedDuringRunIDs.removeAll()
-        defer { newlyConnectedDuringRunIDs.removeAll() }
         state = .running(targetSSID: targetSSID, detail: "Checking cameras on \(targetSSID)…")
         log("starting targetSSID=\(targetSSID) localIP=\(networkInfo.localIPv4 ?? "none") saveAsDefault=\(savedAsDefaultShowWiFi)")
 
-        // Build deduplicated target list: saved kit cameras first, then nearby BLE cameras not yet in kit.
+        // Build deduplicated target list: saved kit cameras first, plus ONLY explicitly selected
+        // unsaved nearby BLE cameras so stale scans from other sheets never receive credentials.
         let savedCameras = kitCamerasProvider()
         let savedBLEIDs = Set(savedCameras.compactMap(\.bleIdentifier))
-        let nearbyExtras = discoveredCamerasProvider().filter { !savedBLEIDs.contains($0.id) }
+        let selectedExtras = discoveredCamerasProvider().filter {
+            !savedBLEIDs.contains($0.id) && includeDiscoveredBLEIDs.contains($0.id)
+        }
 
         var targets: [TargetKind] = savedCameras.map { .savedKit($0) }
-        targets.append(contentsOf: nearbyExtras.map { .discoveredBLE($0) })
+        targets.append(contentsOf: selectedExtras.map { .discoveredBLE($0) })
 
         cameraProgress = targets.map {
             CurrentWiFiCameraProgress(
@@ -1264,6 +1342,7 @@ public final class BringAllToCurrentWiFiCoordinator {
         var outcomesByID: [UUID: CurrentWiFiCameraOutcome] = [:]
         var lanProbeTargets: [(KitCamera, DJIStationSession)] = []
         var bleQueue: [(target: TargetKind, discovered: DJIDiscoveredCamera, savedCamera: KitCamera?)] = []
+        var freshlyConnectedSessions: [DJIStationSession] = []
         var sawLocalNetworkDenied = false
         var postJoinUnreachableCount = 0
 
@@ -1336,42 +1415,28 @@ public final class BringAllToCurrentWiFiCoordinator {
             }
         }
 
-        // Step 2: Parallel Warm-LAN Fast-Path (`allowBLEFallback: false`) for offline or stale-subnet saved DJI cameras.
-        if !lanProbeTargets.isEmpty {
+        // Step 2: Structured parallel Warm-LAN Fast-Path (`allowBLEFallback: false`) with immediate
+        // cancellation propagation into each session's pending connect task.
+        if !lanProbeTargets.isEmpty && !isRunCancelled {
             state = .running(targetSSID: targetSSID, detail: "Checking \(lanProbeTargets.count) camera\(lanProbeTargets.count == 1 ? "" : "s") already on \(targetSSID)…")
-            let lanTasks: [(KitCamera, DJIStationSession, Task<Void, Never>)] = lanProbeTargets.map { cam, session in
-                newlyConnectedDuringRunIDs.insert(cam.id)
-                let task = Task { @MainActor in
-                    // If the session was still clinging to a different subnet while stopped, clear
-                    // the stale link cleanly before probing the current subnet.
-                    if case .connected(let oldHost) = session.linkStatus,
-                       !networkInfo.containsHostOnCurrentSubnet(oldHost)
-                    {
-                        guard session.telemetry.recording.isConfirmedStopped else { return }
-                        session.disconnect()
+            await withTaskGroup(of: Void.self) { group in
+                for (cam, session) in lanProbeTargets {
+                    group.addTask {
+                        await self.probeCameraOnCurrentLAN(
+                            cam: cam,
+                            session: session,
+                            networkInfo: networkInfo
+                        )
                     }
-                    let preferredHost: String?
-                    if let last = cam.lastKnownHost, networkInfo.containsHostOnCurrentSubnet(last) {
-                        preferredHost = last
-                    } else {
-                        // Empty string suppresses probing a stale off-subnet lastKnownHost while
-                        // letting openVerifiedDatalink sweep the current subnet by 07/07 identity.
-                        preferredHost = ""
-                    }
-                    await session.connect(explicitHost: preferredHost, allowBLEFallback: false)
                 }
-                return (cam, session, task)
-            }
-            for (_, _, task) in lanTasks {
-                await task.value
+                await group.waitForAll()
             }
 
-            let localDeniedMessage = DJIStationError.localNetworkDenied.localizedDescription
             let discoveredByID = Dictionary(uniqueKeysWithValues: discoveredCamerasProvider().map { ($0.id, $0) })
 
-            for (cam, session, _) in lanTasks {
-                if Task.isCancelled || cancelledForRecording {
-                    setOutcome(.skippedRecording, for: cam.id, outcomes: &outcomesByID)
+            for (cam, session) in lanProbeTargets {
+                if isRunCancelled {
+                    setOutcome(cancellationOutcome(), for: cam.id, outcomes: &outcomesByID)
                     continue
                 }
                 if session.telemetry.recording.isConfirmedRecording {
@@ -1381,12 +1446,17 @@ public final class BringAllToCurrentWiFiCoordinator {
                 if case .connected(let host) = session.linkStatus,
                    networkInfo.containsHostOnCurrentSubnet(host)
                 {
+                    freshlyConnectedSessions.append(session)
                     setOutcome(.alreadyOnCurrentLAN(host: host), for: cam.id, outcomes: &outcomesByID)
                     continue
                 }
-                if session.lastError == localDeniedMessage {
-                    sawLocalNetworkDenied = true
-                    setOutcome(.failed(localDeniedMessage), for: cam.id, outcomes: &outcomesByID)
+                // Skip BLE fallback for ALL permanent LAN failures (Local Network denied,
+                // unsupported subnet, or no local Wi-Fi), not just Local Network denial.
+                if let stationError = session.lastStationError, stationError.isPermanentLANFailure {
+                    if stationError == .localNetworkDenied {
+                        sawLocalNetworkDenied = true
+                    }
+                    setOutcome(.failed(stationError.localizedDescription), for: cam.id, outcomes: &outcomesByID)
                     continue
                 }
                 if let bleID = cam.bleIdentifier {
@@ -1405,30 +1475,59 @@ public final class BringAllToCurrentWiFiCoordinator {
                     )
                 }
             }
+        } else if !lanProbeTargets.isEmpty {
+            for (cam, _) in lanProbeTargets {
+                setOutcome(cancellationOutcome(), for: cam.id, outcomes: &outcomesByID)
+            }
+        }
+
+        // Before starting BLE commissioning for remaining cameras, wait briefly for any freshly
+        // connected Step 2 sessions to report confirmed STOPPED telemetry. If any reports
+        // recording, transitional STARTING/STOPPING (.unknown), or times out still .unknown,
+        // `currentBlockReason` will refuse all subsequent BLE work.
+        if !bleQueue.isEmpty && !freshlyConnectedSessions.isEmpty && !isRunCancelled {
+            await waitForConfirmedStopped(sessions: freshlyConnectedSessions)
         }
 
         // Step 3: Serialized BLE commissioning (`07/47` + `07/48`) for remaining DJI cameras.
         var abortBlockReason: CurrentWiFiCommissionBlockReason?
+        var abortNetworkError: String?
+        let expectedSubnetPrefix = networkInfo.localIPv4.flatMap(ShowSubnetAudit.ipv4Slash24Prefix)
+
         for item in bleQueue {
             let targetID = item.target.id
-            if Task.isCancelled || cancelledForRecording {
-                setOutcome(.skippedRecording, for: targetID, outcomes: &outcomesByID)
+            if isRunCancelled {
+                setOutcome(cancellationOutcome(), for: targetID, outcomes: &outcomesByID)
                 continue
             }
             if sawLocalNetworkDenied {
                 setOutcome(.failed(DJIStationError.localNetworkDenied.localizedDescription), for: targetID, outcomes: &outcomesByID)
                 continue
             }
-            if let midBlock = currentBlockReason(
-                networkOverride: networkInfo,
-                ignoringInitialUnknownFor: newlyConnectedDuringRunIDs
-            ) {
-                abortBlockReason = midBlock
-                if case .recordingInProgress = midBlock {
-                    setOutcome(.skippedRecording, for: targetID, outcomes: &outcomesByID)
-                } else {
-                    setOutcome(.failed(midBlock.localizedDescription), for: targetID, outcomes: &outcomesByID)
-                }
+            if let abortNetworkError {
+                setOutcome(.failed(abortNetworkError), for: targetID, outcomes: &outcomesByID)
+                continue
+            }
+            if let abortBlockReason {
+                setOutcome(outcomeForBlock(abortBlockReason), for: targetID, outcomes: &outcomesByID)
+                continue
+            }
+
+            // Re-verify live Wi-Fi network & safety state before acquiring BLE.
+            let preBLEVerification = await verifyLiveNetworkAndSafety(
+                targetSSID: targetSSID,
+                expectedSubnetPrefix: expectedSubnetPrefix
+            )
+            switch preBLEVerification {
+            case .ok:
+                break
+            case .blocked(let reason):
+                abortBlockReason = reason
+                setOutcome(outcomeForBlock(reason), for: targetID, outcomes: &outcomesByID)
+                continue
+            case .networkChanged(let message):
+                abortNetworkError = message
+                setOutcome(.failed(message), for: targetID, outcomes: &outcomesByID)
                 continue
             }
 
@@ -1446,14 +1545,20 @@ public final class BringAllToCurrentWiFiCoordinator {
                         defer { self.ownsBluetoothGate = false }
 
                         try Task.checkCancellation()
-                        if self.cancelledForRecording {
+                        if self.isRunCancelled {
                             throw CancellationError()
                         }
-                        if let gatedBlock = self.currentBlockReason(
-                            networkOverride: networkInfo,
-                            ignoringInitialUnknownFor: self.newlyConnectedDuringRunIDs
-                        ) {
-                            throw AbortError.blocked(gatedBlock)
+                        let gatedCheck = await self.verifyLiveNetworkAndSafety(
+                            targetSSID: targetSSID,
+                            expectedSubnetPrefix: expectedSubnetPrefix
+                        )
+                        switch gatedCheck {
+                        case .ok:
+                            break
+                        case .blocked(let reason):
+                            throw AbortError.blocked(reason)
+                        case .networkChanged(let message):
+                            throw AbortError.networkChanged(message)
                         }
 
                         let excluded = self.claimedHostsProvider(item.savedCamera?.id)
@@ -1470,6 +1575,12 @@ public final class BringAllToCurrentWiFiCoordinator {
                         )
                     }
                 )
+
+                // Check cancellation BEFORE mutating kit state or opening post-join LAN links.
+                if isRunCancelled {
+                    setOutcome(cancellationOutcome(), for: targetID, outcomes: &outcomesByID)
+                    continue
+                }
 
                 // Upsert / update camera identity & lastKnownHost without ever touching SHOW SSID/secret.
                 let updatedCamera = buildUpdatedCamera(
@@ -1489,32 +1600,67 @@ public final class BringAllToCurrentWiFiCoordinator {
                 }
 
                 if let verifiedHost = result.verifiedHost {
-                    if let session = djiSessionProvider(updatedCamera.id) {
-                        newlyConnectedDuringRunIDs.insert(updatedCamera.id)
-                        await session.connect(explicitHost: verifiedHost, allowBLEFallback: false)
-                        if session.lastError == DJIStationError.localNetworkDenied.localizedDescription {
+                    var connectedSession: DJIStationSession?
+                    if let session = djiSessionProvider(updatedCamera.id), !isRunCancelled {
+                        connectingSessionIDs.insert(updatedCamera.id)
+                        defer { connectingSessionIDs.remove(updatedCamera.id) }
+                        await withTaskCancellationHandler {
+                            await session.connect(explicitHost: verifiedHost, allowBLEFallback: false)
+                        } onCancel: {
+                            Task { @MainActor in
+                                session.cancelPendingConnect()
+                            }
+                        }
+                        if session.lastStationError == .localNetworkDenied {
                             sawLocalNetworkDenied = true
                             setOutcome(.failed(DJIStationError.localNetworkDenied.localizedDescription), for: targetID, outcomes: &outcomesByID)
                             continue
                         }
+                        if session.linkStatus.isConnected {
+                            connectedSession = session
+                        }
+                    }
+                    if isRunCancelled {
+                        setOutcome(cancellationOutcome(), for: targetID, outcomes: &outcomesByID)
+                        continue
                     }
                     setOutcome(.commissioned(host: verifiedHost), for: targetID, outcomes: &outcomesByID)
+                    // Wait for this newly commissioned camera to confirm STOPPED telemetry before
+                    // moving on to another BLE camera in the batch.
+                    if let connectedSession, bleQueue.last?.target.id != targetID {
+                        await waitForConfirmedStopped(sessions: [connectedSession])
+                    }
                 } else {
-                    // BLE join succeeded, try one fast LAN connect in case DHCP settled immediately after.
                     var connectedHost: String?
-                    if let session = djiSessionProvider(updatedCamera.id) {
-                        newlyConnectedDuringRunIDs.insert(updatedCamera.id)
-                        await session.connect(explicitHost: "", allowBLEFallback: false)
+                    var connectedSession: DJIStationSession?
+                    if let session = djiSessionProvider(updatedCamera.id), !isRunCancelled {
+                        connectingSessionIDs.insert(updatedCamera.id)
+                        defer { connectingSessionIDs.remove(updatedCamera.id) }
+                        await withTaskCancellationHandler {
+                            await session.connect(explicitHost: "", allowBLEFallback: false)
+                        } onCancel: {
+                            Task { @MainActor in
+                                session.cancelPendingConnect()
+                            }
+                        }
                         if case .connected(let host) = session.linkStatus,
                            networkInfo.containsHostOnCurrentSubnet(host)
                         {
                             connectedHost = host
-                        } else if session.lastError == DJIStationError.localNetworkDenied.localizedDescription {
+                            connectedSession = session
+                        } else if session.lastStationError == .localNetworkDenied {
                             sawLocalNetworkDenied = true
                         }
                     }
+                    if isRunCancelled {
+                        setOutcome(cancellationOutcome(), for: targetID, outcomes: &outcomesByID)
+                        continue
+                    }
                     if let connectedHost {
                         setOutcome(.commissioned(host: connectedHost), for: targetID, outcomes: &outcomesByID)
+                        if let connectedSession, bleQueue.last?.target.id != targetID {
+                            await waitForConfirmedStopped(sessions: [connectedSession])
+                        }
                     } else if sawLocalNetworkDenied {
                         setOutcome(.failed(DJIStationError.localNetworkDenied.localizedDescription), for: targetID, outcomes: &outcomesByID)
                     } else {
@@ -1528,14 +1674,13 @@ public final class BringAllToCurrentWiFiCoordinator {
                     }
                 }
             } catch is CancellationError {
-                setOutcome(.skippedRecording, for: targetID, outcomes: &outcomesByID)
+                setOutcome(cancellationOutcome(), for: targetID, outcomes: &outcomesByID)
             } catch AbortError.blocked(let reason) {
                 abortBlockReason = reason
-                if case .recordingInProgress = reason {
-                    setOutcome(.skippedRecording, for: targetID, outcomes: &outcomesByID)
-                } else {
-                    setOutcome(.failed(reason.localizedDescription), for: targetID, outcomes: &outcomesByID)
-                }
+                setOutcome(outcomeForBlock(reason), for: targetID, outcomes: &outcomesByID)
+            } catch AbortError.networkChanged(let message) {
+                abortNetworkError = message
+                setOutcome(.failed(message), for: targetID, outcomes: &outcomesByID)
             } catch {
                 let safeMessage = WiFiSSIDCredentialVault.redactSecret(password, in: error.localizedDescription)
                 setOutcome(.failed(safeMessage), for: targetID, outcomes: &outcomesByID)
@@ -1543,7 +1688,7 @@ public final class BringAllToCurrentWiFiCoordinator {
         }
 
         let orderedResults: [CurrentWiFiCameraResult] = targets.map { target in
-            let outcome = outcomesByID[target.id] ?? .failed("Commissioning did not complete.")
+            let outcome = outcomesByID[target.id] ?? (isRunCancelled ? cancellationOutcome() : .failed("Commissioning did not complete."))
             return CurrentWiFiCameraResult(
                 id: target.id,
                 nickname: target.nickname,
@@ -1552,29 +1697,136 @@ public final class BringAllToCurrentWiFiCoordinator {
             )
         }
 
+        let latestNetwork = currentNetwork ?? networkInfo
         let finalWarnings = evaluatePreFlightWarnings(
             targetSSID: targetSSID,
-            networkOverride: networkInfo,
+            networkOverride: latestNetwork,
             postJoinUnreachableCount: postJoinUnreachableCount,
             sawLocalNetworkDenied: sawLocalNetworkDenied
         )
+        let wasUserCancel = cancelledByUser || (Task.isCancelled && !cancelledForRecording)
         let report = CurrentWiFiCommissionReport(
             targetSSID: targetSSID,
-            localIPv4: networkInfo.localIPv4,
+            localIPv4: latestNetwork.localIPv4,
             savedAsDefaultShowWiFi: savedAsDefaultShowWiFi,
+            wasCancelledByUser: wasUserCancel,
+            wasCancelledForRecording: cancelledForRecording,
             results: orderedResults,
             warnings: finalWarnings,
             completedAt: dateNow()
         )
         lastReport = report
-        if let abortBlockReason, orderedResults.allSatisfy({ !$0.outcome.isSuccess }) {
+        if cancelledForRecording || wasUserCancel {
+            state = .cancelled(report)
+        } else if let abortBlockReason, orderedResults.allSatisfy({ !$0.outcome.isSuccess }) {
             state = .refused(abortBlockReason)
         } else {
             state = .completed(report)
         }
         // Zero credential logging: log SSID and counts only — never the password.
-        log("finished targetSSID=\(targetSSID) joined=\(report.commissionedCount) alreadyLAN=\(report.alreadyOnLANCount) skipped=\(report.skippedCount) failed=\(report.failedCount) isolated=\(postJoinUnreachableCount)")
+        log("finished targetSSID=\(targetSSID) joined=\(report.commissionedCount) alreadyLAN=\(report.alreadyOnLANCount) cancelled=\(report.cancelledCount) skipped=\(report.skippedCount) failed=\(report.failedCount) isolated=\(postJoinUnreachableCount)")
         return report
+    }
+
+    private func probeCameraOnCurrentLAN(
+        cam: KitCamera,
+        session: DJIStationSession,
+        networkInfo: CurrentWiFiNetworkInfo
+    ) async {
+        guard !isRunCancelled else { return }
+        if case .connected(let oldHost) = session.linkStatus,
+           !networkInfo.containsHostOnCurrentSubnet(oldHost)
+        {
+            guard session.telemetry.recording.isConfirmedStopped, !isRunCancelled else { return }
+            session.disconnect()
+        }
+        guard !isRunCancelled else { return }
+        let preferredHost: String
+        if let last = cam.lastKnownHost, networkInfo.containsHostOnCurrentSubnet(last) {
+            preferredHost = last
+        } else {
+            preferredHost = ""
+        }
+        connectingSessionIDs.insert(cam.id)
+        defer { connectingSessionIDs.remove(cam.id) }
+        await withTaskCancellationHandler {
+            await session.connect(explicitHost: preferredHost, allowBLEFallback: false)
+        } onCancel: {
+            Task { @MainActor in
+                session.cancelPendingConnect()
+            }
+        }
+    }
+
+    private enum LiveVerification {
+        case ok
+        case blocked(CurrentWiFiCommissionBlockReason)
+        case networkChanged(String)
+    }
+
+    private func verifyLiveNetworkAndSafety(
+        targetSSID: String,
+        expectedSubnetPrefix: String?
+    ) async -> LiveVerification {
+        let liveNetwork = await networkProvider.fetchCurrentNetwork()
+        currentNetwork = liveNetwork
+        if let reason = currentBlockReason(networkOverride: liveNetwork) {
+            return .blocked(reason)
+        }
+        if let detected = liveNetwork.ssid, detected != targetSSID {
+            return .networkChanged("Controller Wi-Fi switched to \"\(detected)\" mid-run; stopped commissioning onto \"\(targetSSID)\".")
+        }
+        if let expectedSubnetPrefix,
+           let livePrefix = liveNetwork.localIPv4.flatMap(ShowSubnetAudit.ipv4Slash24Prefix),
+           livePrefix != expectedSubnetPrefix
+        {
+            return .networkChanged("Controller Wi-Fi subnet changed from \(expectedSubnetPrefix).x to \(livePrefix).x mid-run; stopped commissioning.")
+        }
+        return .ok
+    }
+
+    /// Waits up to `initialTelemetryWaitTimeout` for freshly connected DJI sessions to deliver an
+    /// initial `0x02/0x80` STOPPED frame before allowing subsequent BLE commissioning. Stops early
+    /// immediately if any session reports confirmed recording, transitional STARTING/STOPPING, or cancels.
+    private func waitForConfirmedStopped(sessions: [DJIStationSession]) async {
+        guard initialTelemetryWaitTimeout > .zero else { return }
+        let deadline = now() + initialTelemetryWaitTimeout
+        while !isRunCancelled && now() < deadline {
+            var allResolved = true
+            for session in sessions {
+                guard session.linkStatus.isConnected else { continue }
+                if session.telemetry.recording.isConfirmedRecording {
+                    return
+                }
+                if session.status0280ObservationCount > 0 && !session.telemetry.recording.isConfirmedStopped {
+                    // Camera emitted a transitional STARTING/STOPPING or non-stopped 02/80 frame;
+                    // stop waiting immediately so currentBlockReason refuses subsequent BLE work.
+                    return
+                }
+                if !session.telemetry.recording.isConfirmedStopped {
+                    allResolved = false
+                }
+            }
+            if allResolved {
+                return
+            }
+            do {
+                try await sleep(.milliseconds(20))
+            } catch {
+                return
+            }
+        }
+    }
+
+    private func cancellationOutcome() -> CurrentWiFiCameraOutcome {
+        cancelledForRecording ? .skippedRecording : .cancelled
+    }
+
+    private func outcomeForBlock(_ reason: CurrentWiFiCommissionBlockReason) -> CurrentWiFiCameraOutcome {
+        if case .recordingInProgress = reason {
+            return .skippedRecording
+        }
+        return .failed(reason.localizedDescription)
     }
 
     private func buildUpdatedCamera(

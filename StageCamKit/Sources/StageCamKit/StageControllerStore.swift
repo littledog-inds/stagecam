@@ -200,6 +200,7 @@ public final class StageControllerStore {
     public private(set) var virtualSwitcher: VirtualLiveSwitcherService!
 
     @ObservationIgnored private var lastDirectorCuePersisted: Bool = true
+    @ObservationIgnored private var activeRecordingPreparationCount: Int = 0
 
     @ObservationIgnored private let transport: any DJIStationTransport
     @ObservationIgnored private let phoneTransport: (any PhoneCameraTransport)?
@@ -322,7 +323,8 @@ public final class StageControllerStore {
                 }
             },
             isGroupCommandInFlightProvider: { [weak self] in
-                self?.isGroupCommandInFlight == true
+                guard let self else { return false }
+                return self.isGroupCommandInFlight || self.activeRecordingPreparationCount > 0
             },
             isCommissioningProvider: { [weak self] in
                 self?.isCommissioning == true
@@ -338,9 +340,12 @@ public final class StageControllerStore {
                 guard let self else { return }
                 let directID = directSession.cameraID
                 directSession.onRecordingWillStart = { [weak self] in
-                    await self?.directSoftAP.cancelAndDrainPendingEntryForRecording()
-                    await self?.currentWiFiCommissioning.cancelAndDrainForRecording()
-                    await self?.mediaOffload.cancelAndDrainForRecording()
+                    guard let self else { return }
+                    self.activeRecordingPreparationCount += 1
+                    defer { self.activeRecordingPreparationCount = max(0, self.activeRecordingPreparationCount - 1) }
+                    await self.directSoftAP.cancelAndDrainPendingEntryForRecording()
+                    await self.currentWiFiCommissioning.cancelAndDrainForRecording()
+                    await self.mediaOffload.cancelAndDrainForRecording()
                 }
                 directSession.onRecordingStateChanged = { [weak self, weak directSession] nextState in
                     guard let self, let directSession else { return }
@@ -428,7 +433,8 @@ public final class StageControllerStore {
                 self?.allCurrentWiFiPreFlightSnapshots() ?? []
             },
             isGroupCommandInFlightProvider: { [weak self] in
-                self?.isGroupCommandInFlight == true
+                guard let self else { return false }
+                return self.isGroupCommandInFlight || self.activeRecordingPreparationCount > 0
             },
             isExternalCommissioningProvider: { [weak self] in
                 guard let self else { return false }
@@ -642,9 +648,17 @@ public final class StageControllerStore {
             } else {
                 connectedHost = nil
             }
-            let busy = managed.isCommandInFlight
-                || managed.isTestingCapabilities
-                || isRestoringCamera(managed.cameraID)
+            let busy: Bool
+            switch managed {
+            case .dji(let dji):
+                busy = dji.hasAnyCommandInFlight
+                    || dji.isMediaBrowseHoldingCamera
+                    || isRestoringCamera(dji.cameraID)
+            case .phone(let phone):
+                busy = phone.isCommandInFlight
+                    || phone.isTestingCapabilities
+                    || isRestoringCamera(phone.cameraID)
+            }
             return CurrentWiFiCameraPreFlightSnapshot(
                 cameraID: managed.cameraID,
                 nickname: managed.camera.nickname,
@@ -679,7 +693,7 @@ public final class StageControllerStore {
                     connectedHost: connectedHost,
                     lastKnownHost: direct.camera.lastKnownHost,
                     recording: direct.telemetry.recording,
-                    isCommandInFlight: direct.isCommandInFlight || direct.isTestingCapabilities,
+                    isCommandInFlight: direct.hasAnyCommandInFlight || direct.isMediaBrowseHoldingCamera,
                     hasBLEIdentifier: direct.camera.bleIdentifier != nil
                 )
             )
@@ -1056,6 +1070,8 @@ public final class StageControllerStore {
         lastError = nil
         // Hard safety rule: cancel any pending Direct SoftAP entry, current-Wi-Fi commissioning,
         // and wireless offload (waiting for playback exit) BEFORE transmitting Start All commands.
+        activeRecordingPreparationCount += 1
+        defer { activeRecordingPreparationCount = max(0, activeRecordingPreparationCount - 1) }
         await directSoftAP.cancelAndDrainPendingEntryForRecording()
         await currentWiFiCommissioning.cancelAndDrainForRecording()
         await mediaOffload.cancelAndDrainForRecording()
@@ -3712,19 +3728,18 @@ public final class StageControllerStore {
             timing: phoneTiming
         )
         session.onRecordingWillStart = { [weak self] in
-            await self?.directSoftAP.cancelAndDrainPendingEntryForRecording()
-            await self?.currentWiFiCommissioning.cancelAndDrainForRecording()
-            await self?.mediaOffload.cancelAndDrainForRecording()
+            guard let self else { return }
+            self.activeRecordingPreparationCount += 1
+            defer { self.activeRecordingPreparationCount = max(0, self.activeRecordingPreparationCount - 1) }
+            await self.directSoftAP.cancelAndDrainPendingEntryForRecording()
+            await self.currentWiFiCommissioning.cancelAndDrainForRecording()
+            await self.mediaOffload.cancelAndDrainForRecording()
         }
         session.onRecordingStateChanged = { [weak self, weak session] nextState in
             guard let self, let session else { return }
             if nextState.isConfirmedRecording || (session.linkStatus.isConnected && nextState == .unknown) {
                 self.directSoftAP.cancelPendingEntryForRecording()
-                if nextState.isConfirmedRecording
-                    || !self.currentWiFiCommissioning.isInternallyConnectingCamera(session.cameraID)
-                {
-                    self.currentWiFiCommissioning.cancelForRecording()
-                }
+                self.currentWiFiCommissioning.cancelForRecording()
                 self.mediaOffload.cancelActiveTransfersForRecording()
             }
         }
@@ -3779,17 +3794,20 @@ public final class StageControllerStore {
             stealthWireProfileOverride: stealthWireProfileProvider?(saved)
         )
         session.onRecordingWillStart = { [weak self] in
-            await self?.directSoftAP.cancelAndDrainPendingEntryForRecording()
-            await self?.currentWiFiCommissioning.cancelAndDrainForRecording()
-            await self?.mediaOffload.cancelAndDrainForRecording()
+            guard let self else { return }
+            self.activeRecordingPreparationCount += 1
+            defer { self.activeRecordingPreparationCount = max(0, self.activeRecordingPreparationCount - 1) }
+            await self.directSoftAP.cancelAndDrainPendingEntryForRecording()
+            await self.currentWiFiCommissioning.cancelAndDrainForRecording()
+            await self.mediaOffload.cancelAndDrainForRecording()
         }
         session.onRecordingStateChanged = { [weak self, weak session] nextState in
             guard let self, let session else { return }
             if nextState.isConfirmedRecording || (session.linkStatus.isConnected && nextState == .unknown) {
                 self.directSoftAP.cancelPendingEntryForRecording()
-                if nextState.isConfirmedRecording
-                    || !self.currentWiFiCommissioning.isInternallyConnectingCamera(session.cameraID)
-                {
+                let isInitialConnectHandshake = session.status0280ObservationCount == 0
+                    && self.currentWiFiCommissioning.isInternallyConnectingCamera(session.cameraID)
+                if nextState.isConfirmedRecording || !isInitialConnectHandshake {
                     self.currentWiFiCommissioning.cancelForRecording()
                 }
                 self.mediaOffload.cancelActiveTransfersForRecording()

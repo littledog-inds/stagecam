@@ -37,6 +37,7 @@ private final class CurrentWiFiTestDatalink: DJIDatalinkHandle {
 private final class MockCurrentWiFiNetworkProvider: CurrentWiFiNetworkProvider {
     var onAuthorizationChanged: (@MainActor () -> Void)?
     var info: CurrentWiFiNetworkInfo
+    var fetchDelay: Duration = .zero
     private(set) var fetchCount = 0
     private(set) var permissionRequestCount = 0
 
@@ -46,6 +47,9 @@ private final class MockCurrentWiFiNetworkProvider: CurrentWiFiNetworkProvider {
 
     func fetchCurrentNetwork() async -> CurrentWiFiNetworkInfo {
         fetchCount += 1
+        if fetchDelay > .zero {
+            try? await hostSleep(for: fetchDelay)
+        }
         return info
     }
 
@@ -65,9 +69,13 @@ private final class CurrentWiFiMockStationTransport: DJIStationTransport {
     var localIP: String? = "192.168.1.50"
     var reachableHosts: Set<String> = []
     var discoveredHosts: [String] = []
+    var discoverError: Error?
     var hostIdentityMap: [String: Data] = [:]
     var commissionResultsByBLEID: [UUID: Result<DJICommissionResult, Error>] = [:]
     var commissionDelay: Duration = .zero
+    var autoSendStoppedOnConnect = false
+    var onCommissionStarted: (@MainActor (UUID) -> Void)?
+    var onCommissionCompleted: (@MainActor (UUID) -> Void)?
 
     private(set) var commissionCalls: [CommissionCall] = []
     private(set) var maxConcurrentCommissions = 0
@@ -77,6 +85,7 @@ private final class CurrentWiFiMockStationTransport: DJIStationTransport {
     func localStationAddress() -> String? { localIP }
 
     func discoverCandidateHosts(excluding: Set<String>) async throws -> [String] {
+        if let discoverError { throw discoverError }
         guard localIP != nil else { throw DJIStationError.noLocalStationNetwork }
         return discoveredHosts.filter { !excluding.contains($0) }
     }
@@ -101,6 +110,11 @@ private final class CurrentWiFiMockStationTransport: DJIStationTransport {
             throw DJIStationError.identityMismatch(host)
         }
         frameHandlersByHost[host] = onFrame
+        if autoSendStoppedOnConnect {
+            Task { @MainActor in
+                onFrame(makeStatus0280Frame(stateByte0: 0x01))
+            }
+        }
         return CurrentWiFiTestDatalink(host: host)
     }
 
@@ -119,10 +133,12 @@ private final class CurrentWiFiMockStationTransport: DJIStationTransport {
         defer { activeCommissions -= 1 }
 
         commissionCalls.append(CommissionCall(cameraID: camera.id, ssid: ssid, password: password))
+        onCommissionStarted?(camera.id)
         progress("Joining \(ssid) over Bluetooth…")
         if commissionDelay > .zero {
             try await hostSleep(for: commissionDelay)
         }
+        defer { onCommissionCompleted?(camera.id) }
         if let outcome = commissionResultsByBLEID[camera.id] {
             switch outcome {
             case .success(let result):
@@ -188,11 +204,12 @@ private struct LeakingTransportError: Error, LocalizedError {
     var errorDescription: String? { raw }
 }
 
-private func makeRecordingStatusFrame(recording: Bool, elapsedSeconds: UInt32 = 0) -> Duml.Frame {
+/// Builds a 58-byte `0x02/0x80` status frame with exact 2-bit recording state byte 0:
+/// `0x01` = idle/stopped, `0x41` = starting, `0x81` = recording, `0xC1` = stopping.
+private func makeStatus0280Frame(stateByte0: UInt8) -> Duml.Frame {
     var payload = [UInt8](repeating: 0, count: 58)
-    payload[0] = recording ? 0x81 : 0x01
+    payload[0] = stateByte0
     payload[57] = 0x01
-    _ = elapsedSeconds
     return Duml.Frame(
         sender: Duml.rxCamera,
         receiver: Duml.senderApp,
@@ -202,6 +219,10 @@ private func makeRecordingStatusFrame(recording: Bool, elapsedSeconds: UInt32 = 
         cmdId: 0x80,
         payload: payload
     )
+}
+
+private func makeRecordingStatusFrame(recording: Bool) -> Duml.Frame {
+    makeStatus0280Frame(stateByte0: recording ? 0x81 : 0x01)
 }
 
 private func makeFastTiming() -> DJIStationSession.TimingPolicy {
@@ -221,7 +242,7 @@ private func makeFastTiming() -> DJIStationSession.TimingPolicy {
 @Suite("Current Wi-Fi Commissioning & Per-SSID Vault")
 struct CurrentWiFiCommissioningTests {
 
-    @Test("Per-SSID Keychain vault CRUD, arbitrary SSIDs, invalid SSID rejection, and SHOW isolation")
+    @Test("Per-SSID Keychain vault CRUD, arbitrary SSIDs, exact space preservation, invalid SSID rejection, and SHOW isolation")
     @MainActor
     func vaultCRUDAndIsolation() throws {
         let showAccount = StageControllerStore.showPasswordAccount
@@ -230,7 +251,7 @@ struct CurrentWiFiCommissioningTests {
         ])
         let vault = WiFiSSIDCredentialVault(secrets: secrets)
 
-        // Reject empty, whitespace, and control-character SSIDs.
+        // Reject empty, whitespace-only, and control-character SSIDs.
         #expect(WiFiSSIDCredentialVault.accountKey(forSSID: "") == nil)
         #expect(WiFiSSIDCredentialVault.accountKey(forSSID: "   \t ") == nil)
         #expect(WiFiSSIDCredentialVault.accountKey(forSSID: "Bad\nSSID") == nil)
@@ -242,9 +263,11 @@ struct CurrentWiFiCommissioningTests {
             _ = try vault.readPassword(forSSID: "")
         }
 
-        // Arbitrary SSID characters produce deterministic, collision-free, non-leaking keys.
+        // Exact SSID bytes are preserved so "Studio" and " Studio " NEVER collide in Keychain.
         let specialSSIDs = [
             "Home Wi-Fi 5GHz",
+            "Studio",
+            " Studio ",
             "Café:Studio/Stage #2",
             "Venue_AP (Main) 🎥",
             "SHOW",
@@ -265,9 +288,13 @@ struct CurrentWiFiCommissioningTests {
         #expect(vault.hasSavedPassword(forSSID: "Home Wi-Fi 5GHz"))
         #expect(try vault.readPassword(forSSID: "Home Wi-Fi 5GHz") == "FirstHomePass!")
 
-        // Updating overwrites only that SSID.
-        try vault.savePassword("UpdatedHomePass!", forSSID: "  Home Wi-Fi 5GHz  ")
+        // Updating overwrites only that exact SSID; distinct spaced SSID remains independent.
+        try vault.savePassword("UpdatedHomePass!", forSSID: "Home Wi-Fi 5GHz")
+        try vault.savePassword("SpacedPass!", forSSID: " Studio ")
+        try vault.savePassword("PlainPass!", forSSID: "Studio")
         #expect(try vault.readPassword(forSSID: "Home Wi-Fi 5GHz") == "UpdatedHomePass!")
+        #expect(try vault.readPassword(forSSID: " Studio ") == "SpacedPass!")
+        #expect(try vault.readPassword(forSSID: "Studio") == "PlainPass!")
 
         // Saving even an SSID literally named "SHOW" stays strictly isolated from default SHOW account.
         try vault.savePassword("VaultOnlyShowPass", forSSID: "SHOW")
@@ -300,6 +327,7 @@ struct CurrentWiFiCommissioningTests {
         ])
         let transport = CurrentWiFiMockStationTransport()
         transport.localIP = "192.168.1.50"
+        transport.autoSendStoppedOnConnect = true
         transport.commissionResultsByBLEID[bleID] = .success(
             DJICommissionResult(verifiedHost: "192.168.1.120", stationIdentity: Data([0x00, 0x04, 0x50, 0x34, 0x50, 0x31]))
         )
@@ -350,6 +378,11 @@ struct CurrentWiFiCommissioningTests {
         // Explicit opt-in saveAsDefaultShowWiFi: true updates saved SHOW default.
         store.disconnectCamera(cam.id)
         transport.reachableHosts.removeAll()
+        wifiProvider.info = CurrentWiFiNetworkInfo(
+            ssid: "VenueRouter-5G",
+            localRoute: DJILANRoute(interfaceName: "en0", ipv4: "192.168.1.50", netmask: "255.255.255.0"),
+            locationAuthorization: .authorizedWhenInUse
+        )
         let report3 = await store.currentWiFiCommissioning.bringAllCameras(
             toSSID: "VenueRouter-5G",
             password: "VenuePassword456",
@@ -362,7 +395,7 @@ struct CurrentWiFiCommissioningTests {
         #expect(try store.currentWiFiCommissioning.readSavedPassword(forSSID: "VenueRouter-5G") == "VenuePassword456")
     }
 
-    @Test("Hard refusals block commissioning while recording, connected-unknown, Direct SoftAP active, or no local Wi-Fi")
+    @Test("Hard refusals block commissioning while recording, connected-unknown, Direct SoftAP active, Ethernet-only, or no local Wi-Fi")
     @MainActor
     func hardRefusalsBlockCommissioning() async throws {
         let bleID = UUID()
@@ -419,7 +452,7 @@ struct CurrentWiFiCommissioningTests {
 
         // 2. Confirmed active recording -> HARD REFUSAL.
         let handler = try #require(transport.frameHandlersByHost["192.168.1.90"])
-        handler(makeRecordingStatusFrame(recording: true, elapsedSeconds: 12))
+        handler(makeRecordingStatusFrame(recording: true))
         #expect(session.telemetry.recording.isConfirmedRecording)
 
         let recordingRun = await store.currentWiFiCommissioning.bringAllCameras(
@@ -447,7 +480,21 @@ struct CurrentWiFiCommissioningTests {
         #expect(transport.commissionCalls.isEmpty)
         await store.directSoftAP.disconnectDirectSoftAP()
 
-        // 4. Cellular-only / no local Wi-Fi -> HARD REFUSAL.
+        // 4. Ethernet-only route (en2 with no detected Wi-Fi SSID) -> HARD REFUSAL (.noLocalWiFi).
+        wifiProvider.info = CurrentWiFiNetworkInfo(
+            ssid: nil,
+            localRoute: DJILANRoute(interfaceName: "en2", ipv4: "192.168.1.50", netmask: "255.255.255.0"),
+            locationAuthorization: .authorizedWhenInUse
+        )
+        let ethernetOnlyRun = await store.currentWiFiCommissioning.bringAllCameras(
+            toSSID: "HomeWiFi",
+            password: "Pass"
+        )
+        #expect(ethernetOnlyRun == nil)
+        #expect(store.currentWiFiCommissioning.state == .refused(.noLocalWiFi))
+        #expect(transport.commissionCalls.isEmpty)
+
+        // 5. Cellular-only / no local Wi-Fi -> HARD REFUSAL.
         wifiProvider.info = CurrentWiFiNetworkInfo(
             ssid: nil,
             localRoute: nil,
@@ -524,6 +571,7 @@ struct CurrentWiFiCommissioningTests {
         ])
         let transport = CurrentWiFiMockStationTransport()
         transport.localIP = "192.168.1.50"
+        transport.autoSendStoppedOnConnect = true
         transport.reachableHosts = ["192.168.1.101", "192.168.1.102"]
         transport.hostIdentityMap = [
             "192.168.1.101": Data([0x00, 0x02, 0x41, 0x31]),
@@ -590,6 +638,243 @@ struct CurrentWiFiCommissioningTests {
         // Saved SHOW profile remained untouched.
         #expect(store.kit.showNetworkSSID == "SHOW")
         #expect(try store.loadShowNetworkPassword() == "ShowPass")
+    }
+
+    @Test("Codex #1 regression: STARTING (0x41) and STOPPING (0xC1) transitional 02/80 frames block all subsequent BLE joins")
+    @MainActor
+    func transitional0280FramesBetweenBLEOperationsBlockSubsequentJoins() async throws {
+        for transitionByte in [UInt8(0x41), UInt8(0xC1)] {
+            let camWarm = KitCamera(
+                nickname: "Warm Cam",
+                family: .djiStation,
+                modelName: "Osmo Pocket 3",
+                modelId: 0x0020,
+                bleIdentifier: UUID(),
+                stationIdentity: Data([0x00, 0x02, 0x57, 0x31]),
+                lastKnownHost: "192.168.1.101"
+            )
+            let ble1 = UUID()
+            let camBLE1 = KitCamera(
+                nickname: "BLE Cam 1",
+                family: .djiStation,
+                modelName: "Osmo Action 6",
+                modelId: 0x0018,
+                bleIdentifier: ble1
+            )
+            let ble2 = UUID()
+            let camBLE2 = KitCamera(
+                nickname: "BLE Cam 2",
+                family: .djiStation,
+                modelName: "Osmo Nano",
+                modelId: 0x0019,
+                bleIdentifier: ble2
+            )
+
+            let transport = CurrentWiFiMockStationTransport()
+            transport.localIP = "192.168.1.50"
+            transport.autoSendStoppedOnConnect = true
+            transport.reachableHosts = ["192.168.1.101"]
+            transport.hostIdentityMap = ["192.168.1.101": Data([0x00, 0x02, 0x57, 0x31])]
+            transport.commissionResultsByBLEID[ble1] = .success(
+                DJICommissionResult(verifiedHost: "192.168.1.102", stationIdentity: Data([0x00, 0x02, 0x42, 0x31]))
+            )
+            transport.commissionResultsByBLEID[ble2] = .success(
+                DJICommissionResult(verifiedHost: "192.168.1.103", stationIdentity: Data([0x00, 0x02, 0x42, 0x32]))
+            )
+            // After BLE Cam 1 completes, Warm Cam enters STARTING (0x41) or STOPPING (0xC1).
+            transport.onCommissionCompleted = { [weak transport] completedBLEID in
+                guard completedBLEID == ble1,
+                      let handler = transport?.frameHandlersByHost["192.168.1.101"]
+                else { return }
+                handler(makeStatus0280Frame(stateByte0: transitionByte))
+            }
+
+            let wifiProvider = MockCurrentWiFiNetworkProvider(
+                info: CurrentWiFiNetworkInfo(
+                    ssid: "Studio-5G",
+                    localRoute: DJILANRoute(interfaceName: "en0", ipv4: "192.168.1.50", netmask: "255.255.255.0"),
+                    locationAuthorization: .authorizedWhenInUse
+                )
+            )
+            let store = StageControllerStore(
+                transport: transport,
+                persistence: InMemoryShowKitStore(initial: ShowKit(showNetworkSSID: "SHOW", cameras: [camWarm, camBLE1, camBLE2])),
+                secrets: InMemorySecretStore(),
+                takeSidecars: InMemoryShowTakeSidecarStore(),
+                currentWiFiProvider: wifiProvider,
+                timing: makeFastTiming()
+            )
+
+            let report = try #require(
+                await store.currentWiFiCommissioning.bringAllCameras(
+                    toSSID: "Studio-5G",
+                    password: "StudioPassword"
+                )
+            )
+
+            // BLE Cam 2 must NEVER be commissioned after transitional 0x41/0xC1 arrived on Warm Cam!
+            #expect(transport.commissionCalls.map(\.cameraID) == [ble1])
+            #expect(report.wasCancelledForRecording)
+            if case .cancelled = store.currentWiFiCommissioning.state {
+                // Expected cancelled state due to recording transition.
+            } else {
+                Issue.record("Expected cancelled state after transitional 02/80 frame, got \(store.currentWiFiCommissioning.state)")
+            }
+        }
+    }
+
+    @Test("Codex #2, #5, #8, #9, #11 regressions: single-run guard, SSID mismatch, scoped BLE discovery, permanent LAN failure, and user cancel state")
+    @MainActor
+    func adversarialHardeningRegressions() async throws {
+        // 1. Concurrent run guard reserves ownership synchronously before first await (Codex #2).
+        let ble1 = UUID()
+        let cam1 = KitCamera(nickname: "Cam 1", family: .djiStation, modelName: "Osmo Action 6", modelId: 0x0018, bleIdentifier: ble1)
+        let transport = CurrentWiFiMockStationTransport()
+        transport.localIP = "192.168.1.50"
+        transport.autoSendStoppedOnConnect = true
+        transport.commissionResultsByBLEID[ble1] = .success(
+            DJICommissionResult(verifiedHost: "192.168.1.110", stationIdentity: Data([0x00, 0x02, 0x43, 0x31]))
+        )
+        let wifiProvider = MockCurrentWiFiNetworkProvider(
+            info: CurrentWiFiNetworkInfo(
+                ssid: "NetA",
+                localRoute: DJILANRoute(interfaceName: "en0", ipv4: "192.168.1.50", netmask: "255.255.255.0"),
+                locationAuthorization: .authorizedWhenInUse
+            )
+        )
+        wifiProvider.fetchDelay = .milliseconds(30)
+        let store = StageControllerStore(
+            transport: transport,
+            persistence: InMemoryShowKitStore(initial: ShowKit(showNetworkSSID: "SHOW", cameras: [cam1])),
+            secrets: InMemorySecretStore(),
+            takeSidecars: InMemoryShowTakeSidecarStore(),
+            currentWiFiProvider: wifiProvider,
+            timing: makeFastTiming()
+        )
+
+        async let run1 = store.currentWiFiCommissioning.bringAllCameras(toSSID: "NetA", password: "PassA")
+        async let run2 = store.currentWiFiCommissioning.bringAllCameras(toSSID: "NetA", password: "PassA")
+        let (r1, r2) = await (run1, run2)
+        #expect((r1 == nil) != (r2 == nil))
+        #expect(transport.commissionCalls.count == 1)
+
+        // 2. Target SSID mismatch against detected Wi-Fi refuses BEFORE vault save or BLE (Codex #5).
+        wifiProvider.fetchDelay = .zero
+        wifiProvider.info = CurrentWiFiNetworkInfo(
+            ssid: "NetB",
+            localRoute: DJILANRoute(interfaceName: "en0", ipv4: "192.168.1.50", netmask: "255.255.255.0"),
+            locationAuthorization: .authorizedWhenInUse
+        )
+        store.disconnectCamera(cam1.id)
+        transport.reachableHosts.removeAll()
+        let mismatchRun = await store.currentWiFiCommissioning.bringAllCameras(toSSID: "NetA", password: "WrongNetPassword")
+        #expect(mismatchRun == nil)
+        if case .failed(let msg) = store.currentWiFiCommissioning.state {
+            #expect(msg.contains("NetB"))
+        } else {
+            Issue.record("Expected failed state on SSID mismatch")
+        }
+        #expect(try store.currentWiFiCommissioning.readSavedPassword(forSSID: "NetA") == "PassA")
+        #expect(transport.commissionCalls.count == 1)
+
+        // 3. Stale unsaved BLE discoveries are NOT commissioned unless explicitly selected (Codex #8).
+        let staleUnsavedBLE = DJIDiscoveredCamera(id: UUID(), name: "OsmoNano-STALE", modelName: "Osmo Nano", modelId: 0x0019)
+        let scopedTransport = CurrentWiFiMockStationTransport()
+        scopedTransport.localIP = "192.168.1.50"
+        let scopedCoordinator = BringAllToCurrentWiFiCoordinator(
+            vault: WiFiSSIDCredentialVault(secrets: InMemorySecretStore()),
+            networkProvider: wifiProvider,
+            transport: scopedTransport,
+            kitCamerasProvider: { [] },
+            discoveredCamerasProvider: { [staleUnsavedBLE] },
+            initialTelemetryWaitTimeout: .milliseconds(20)
+        )
+        let withoutSelection = try #require(
+            await scopedCoordinator.bringAllCameras(toSSID: "NetB", password: "PassB")
+        )
+        #expect(withoutSelection.results.isEmpty)
+        #expect(scopedTransport.commissionCalls.isEmpty)
+
+        scopedTransport.commissionResultsByBLEID[staleUnsavedBLE.id] = .success(
+            DJICommissionResult(verifiedHost: "192.168.1.150", stationIdentity: Data([0x00, 0x02, 0x4E, 0x31]))
+        )
+        let withExplicitSelection = try #require(
+            await scopedCoordinator.bringAllCameras(
+                toSSID: "NetB",
+                password: "PassB",
+                includeDiscoveredBLEIDs: [staleUnsavedBLE.id]
+            )
+        )
+        #expect(withExplicitSelection.commissionedCount == 1)
+        #expect(scopedTransport.commissionCalls.map(\.cameraID) == [staleUnsavedBLE.id])
+
+        // 4. Permanent LAN failure (.unsupportedSubnet) skips BLE fallback (Codex #9).
+        let bleSub = UUID()
+        let camSub = KitCamera(
+            nickname: "Subnet Cam",
+            family: .djiStation,
+            modelName: "Osmo Pocket 3",
+            modelId: 0x0020,
+            bleIdentifier: bleSub,
+            stationIdentity: Data([0x00, 0x02, 0x53, 0x31])
+        )
+        let subnetTransport = CurrentWiFiMockStationTransport()
+        subnetTransport.localIP = "10.0.0.5"
+        subnetTransport.discoverError = DJIStationError.unsupportedSubnet(interface: "en0", address: "10.0.0.5", netmask: "255.0.0.0")
+        let subnetWiFi = MockCurrentWiFiNetworkProvider(
+            info: CurrentWiFiNetworkInfo(
+                ssid: "HugeCorpWiFi",
+                localRoute: DJILANRoute(interfaceName: "en0", ipv4: "10.0.0.5", netmask: "255.0.0.0"),
+                locationAuthorization: .authorizedWhenInUse
+            )
+        )
+        let subnetStore = StageControllerStore(
+            transport: subnetTransport,
+            persistence: InMemoryShowKitStore(initial: ShowKit(showNetworkSSID: "SHOW", cameras: [camSub])),
+            secrets: InMemorySecretStore(),
+            takeSidecars: InMemoryShowTakeSidecarStore(),
+            currentWiFiProvider: subnetWiFi,
+            timing: makeFastTiming()
+        )
+        let subnetReport = try #require(
+            await subnetStore.currentWiFiCommissioning.bringAllCameras(toSSID: "HugeCorpWiFi", password: "Pass")
+        )
+        #expect(subnetTransport.commissionCalls.isEmpty)
+        #expect(subnetReport.failedCount == 1)
+
+        // 5. User cancellation produces .cancelled state & .cancelled outcomes (never green .completed or .skippedRecording) (Codex #11).
+        let cancelBLE1 = UUID()
+        let cancelBLE2 = UUID()
+        let cancelCam1 = KitCamera(nickname: "Cancel 1", family: .djiStation, modelName: "Osmo Action 6", modelId: 0x0018, bleIdentifier: cancelBLE1)
+        let cancelCam2 = KitCamera(nickname: "Cancel 2", family: .djiStation, modelName: "Osmo Nano", modelId: 0x0019, bleIdentifier: cancelBLE2)
+        let cancelTransport = CurrentWiFiMockStationTransport()
+        cancelTransport.localIP = "192.168.1.50"
+        cancelTransport.commissionDelay = .milliseconds(40)
+        cancelTransport.commissionResultsByBLEID[cancelBLE1] = .success(
+            DJICommissionResult(verifiedHost: "192.168.1.140", stationIdentity: Data([0x00, 0x02, 0x43, 0x31]))
+        )
+        let cancelCoordinator = BringAllToCurrentWiFiCoordinator(
+            vault: WiFiSSIDCredentialVault(secrets: InMemorySecretStore()),
+            networkProvider: wifiProvider,
+            transport: cancelTransport,
+            kitCamerasProvider: { [cancelCam1, cancelCam2] },
+            initialTelemetryWaitTimeout: .milliseconds(20)
+        )
+        cancelTransport.onCommissionStarted = { [weak cancelCoordinator] _ in
+            cancelCoordinator?.cancelActiveRun()
+        }
+        let cancelReport = try #require(
+            await cancelCoordinator.bringAllCameras(toSSID: "NetB", password: "PassB")
+        )
+        #expect(cancelReport.wasCancelledByUser)
+        #expect(!cancelReport.wasCancelledForRecording)
+        #expect(cancelReport.cancelledCount == 2)
+        #expect(cancelReport.skippedCount == 0)
+        if case .cancelled = cancelCoordinator.state {
+            // Expected distinct cancelled state.
+        } else {
+            Issue.record("Expected .cancelled run state, got \(cancelCoordinator.state)")
+        }
     }
 
     @Test("Pre-flight warnings flag Pocket 4 Pro DFS channels, guest Wi-Fi, post-join isolation, and missing Location permission")
@@ -773,6 +1058,7 @@ struct CurrentWiFiCommissioningTests {
                     )
                 ]
             },
+            initialTelemetryWaitTimeout: .milliseconds(20),
             logStore: logStore
         )
 
