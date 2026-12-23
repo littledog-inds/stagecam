@@ -107,6 +107,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     public private(set) var controlState = DJICameraControlState()
     /// Isolated ACK-verified stealth state (tally LED & system beep mute) for `CameraInspectorView`.
     public private(set) var stealthState = DJIStealthState()
+    /// Isolated readback-verified Action 6 (`0x0018`) Voice Control state (`0x02/0x8E` PID `0x000A`).
+    /// Remains `nil` until confirmed by a valid GET readback, and resets to `nil` on disconnect.
+    public private(set) var voiceControlState: DJIVoiceControlState?
     /// Inspector-scoped control error message, cleared on successful control writes or disconnect.
     public private(set) var controlError: String?
     public let liveVideo = LiveVideoStreamController()
@@ -241,6 +244,12 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             for: resolvedModel,
             verifiedProfileOverride: stealthWireProfileOverride
         )
+    }
+
+    /// Model-gated Action 6 (`0x0018`) Voice Control pre-show safety capability (`0x02/0x8E` PID `0x000A`).
+    /// Strictly gated to Osmo Action 6 (`0x0018`) only; separate from LED/beep stealth.
+    public var voiceControlCapability: DJIVoiceControlCapability {
+        DJIVoiceControlCapability.make(for: resolvedModel, modelId: camera.modelId)
     }
 
     /// Connected station LAN IPv4 host when `linkStatus` is `.connected`, otherwise `nil`.
@@ -2773,6 +2782,330 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         }
     }
 
+    // MARK: - Action 6 Voice Control Pre-Show Safety (0x02/0x8E PID 0x000A)
+
+    /// Queries Action 6 (`0x0018`) Voice Control state (`00 01 0A 00`) while strictly stopped.
+    /// Never transmits to non-Action-6 bodies or when recording state is `.recording` or `.unknown`.
+    @discardableResult
+    public func queryVoiceControlState() async -> DJIVoiceControlOutcome {
+        let capability = voiceControlCapability
+        guard capability.isSupported else {
+            recordControlError(capability.statusExplanation)
+            return .unsupported(capability.statusExplanation)
+        }
+        if let blocked = checkVoiceControlPreconditions() {
+            recordControlError(blocked.userMessage)
+            return blocked
+        }
+
+        let startGen = generation
+        let startedAt = now()
+        beginControlExecution(holdsRecordingLock: false)
+        defer { endControlExecution(holdsRecordingLock: false) }
+
+        let outcome = await executeVoiceControlGet(
+            expectedGeneration: startGen,
+            commandName: "getVoiceControl",
+            startedAt: startedAt
+        )
+        if generation == startGen {
+            switch outcome {
+            case .readState(let reported):
+                if voiceControlState != reported {
+                    voiceControlState = reported
+                }
+                clearControlError()
+            case .confirmedOff:
+                clearControlError()
+            case .unsupported, .refused, .malformedReply, .timedOut,
+                 .notSent, .readbackFailed, .readbackMismatch:
+                // Never retain a stale `.off` when a fresh check fails or is refused.
+                if voiceControlState != nil {
+                    voiceControlState = nil
+                }
+                recordControlError(outcome.userMessage)
+            case .skippedRecording, .skippedRecordingStateUnknown,
+                 .skippedDisconnected, .skippedBusy:
+                recordControlError(outcome.userMessage)
+            }
+        }
+        return outcome
+    }
+
+    /// Disables Action 6 (`0x0018`) Voice Control (`01 01 0A 00 01 00`) with strict single-byte
+    /// `0x00` ACK verification followed by a mandatory GET readback (`00 01 0A 00` -> `00`).
+    ///
+    /// Hard safety guarantees:
+    /// - Strictly gated to Osmo Action 6 (`0x0018`) only.
+    /// - Strictly pre-roll only (`telemetry.recording == .stopped` + connected + healthy datalink).
+    /// - Never sends when `.recording` or `.unknown`.
+    /// - Holds the session command lock across both SET and GET readback.
+    /// - Confirms `voiceControlState = .off` ONLY after both strict `[0x00]` SET ACK and GET `00` readback.
+    @discardableResult
+    public func disableVoiceControl() async -> DJIVoiceControlOutcome {
+        let capability = voiceControlCapability
+        guard capability.isSupported else {
+            recordControlError(capability.statusExplanation)
+            return .unsupported(capability.statusExplanation)
+        }
+        if let blocked = checkVoiceControlPreconditions() {
+            recordControlError(blocked.userMessage)
+            return blocked
+        }
+
+        let startGen = generation
+        let startedAt = now()
+        beginControlExecution(holdsRecordingLock: true)
+        defer { endControlExecution(holdsRecordingLock: true) }
+
+        // Step 1: Transmit SET PID 0x000A = 00 (`01 01 0A 00 01 00`) and verify strict 1-byte `[0x00]` ACK.
+        let setFrame = DJIVoiceControlWireCodec.encodeDisableFrame()
+        let setReply = await sendVoiceControlFrameAndAwaitReply(
+            setFrame,
+            expectedGeneration: startGen
+        )
+        switch setReply {
+        case .notSent(let reason):
+            if generation == startGen {
+                voiceControlState = nil
+                recordControlError(reason)
+            }
+            appendLog(command: "disableVoiceControl", stage: "notSent", startedAt: startedAt, detail: reason)
+            return .notSent(reason)
+        case .timedOut:
+            if generation == startGen {
+                voiceControlState = nil
+                recordControlError(DJIVoiceControlOutcome.timedOut.userMessage)
+            }
+            appendLog(command: "disableVoiceControl", stage: "timedOut", startedAt: startedAt, detail: "SET PID 0x000A")
+            return .timedOut
+        case .replied(let replyFrame, let seq):
+            guard generation == startGen else {
+                return .notSent("Connection changed before Voice Control disable completed.")
+            }
+            let ack = DJIVoiceControlWireCodec.decodeSetAckReply(replyFrame, expectedSeq: seq)
+            switch ack {
+            case .accepted:
+                break
+            case .unsupportedByFirmware:
+                voiceControlState = nil
+                let msg = "\(camera.nickname) firmware does not support remote Voice Control disable (0xE0)."
+                recordControlError(msg)
+                appendLog(command: "disableVoiceControl", stage: "unsupported", startedAt: startedAt, detail: "0xE0")
+                return .unsupported(msg)
+            case .rejected(let code, let reason):
+                voiceControlState = nil
+                let outcome = DJIVoiceControlOutcome.refused(code: code, reason: reason)
+                recordControlError(outcome.userMessage)
+                appendLog(
+                    command: "disableVoiceControl",
+                    stage: "refused",
+                    startedAt: startedAt,
+                    detail: String(format: "0x%02X (%@)", code, reason)
+                )
+                return outcome
+            case .malformed(let reason):
+                voiceControlState = nil
+                let msg = "\(camera.nickname) returned a malformed Voice Control SET ACK: \(reason)"
+                recordControlError(msg)
+                appendLog(command: "disableVoiceControl", stage: "malformedReply", startedAt: startedAt, detail: reason)
+                return .malformedReply(msg)
+            case .unmatched:
+                voiceControlState = nil
+                let msg = "\(camera.nickname) returned an unmatched Voice Control SET reply."
+                recordControlError(msg)
+                appendLog(command: "disableVoiceControl", stage: "malformedReply", startedAt: startedAt, detail: "unmatched")
+                return .malformedReply(msg)
+            }
+        }
+
+        // Step 2: Re-verify link health and `.stopped` recording state before transmitting GET readback.
+        guard generation == startGen, hasHealthyDatalinkForControls else {
+            if generation == startGen {
+                voiceControlState = nil
+                recordControlError("Connection changed before Voice Control readback completed.")
+            }
+            appendLog(command: "disableVoiceControl", stage: "readbackFailed", startedAt: startedAt, detail: "link changed")
+            return .readbackFailed("Connection changed before Voice Control readback completed.")
+        }
+        guard telemetry.recording.isConfirmedStopped else {
+            voiceControlState = nil
+            let reason = telemetry.recording.isConfirmedRecording
+                ? "Recording started before Voice Control readback could verify Off."
+                : "Recording state became unknown before Voice Control readback could verify Off."
+            recordControlError(reason)
+            appendLog(command: "disableVoiceControl", stage: "readbackFailed", startedAt: startedAt, detail: reason)
+            return .readbackFailed(reason)
+        }
+
+        // Step 3: Mandatory GET PID 0x000A (`00 01 0A 00`) readback verification.
+        let readback = await executeVoiceControlGet(
+            expectedGeneration: startGen,
+            commandName: "disableVoiceControl.readback",
+            startedAt: startedAt
+        )
+        guard generation == startGen else {
+            return .readbackFailed("Connection changed before Voice Control readback completed.")
+        }
+        switch readback {
+        case .readState(.off):
+            if voiceControlState != .off {
+                voiceControlState = .off
+            }
+            clearControlError()
+            appendLog(command: "disableVoiceControl", stage: "confirmed", startedAt: startedAt, detail: "PID 0x000A verified 00 (Off)")
+            return .confirmedOff
+        case .readState(.on):
+            if voiceControlState != .on {
+                voiceControlState = .on
+            }
+            let outcome = DJIVoiceControlOutcome.readbackMismatch(reported: .on)
+            recordControlError(outcome.userMessage)
+            appendLog(command: "disableVoiceControl", stage: "readbackMismatch", startedAt: startedAt, detail: "readback reported 01 (On)")
+            return outcome
+        case .unsupported(let reason):
+            voiceControlState = nil
+            let msg = "Voice Control readback unsupported: \(reason)"
+            recordControlError(msg)
+            return .readbackFailed(msg)
+        case .refused(let code, let reason):
+            voiceControlState = nil
+            let msg = String(format: "Voice Control readback refused (0x%02X: %@).", code, reason)
+            recordControlError(msg)
+            return .readbackFailed(msg)
+        case .malformedReply(let reason):
+            voiceControlState = nil
+            let msg = "Voice Control readback malformed: \(reason)"
+            recordControlError(msg)
+            return .readbackFailed(msg)
+        case .timedOut:
+            voiceControlState = nil
+            let msg = "Voice Control SET was acknowledged, but GET readback timed out."
+            recordControlError(msg)
+            return .readbackFailed(msg)
+        case .notSent(let reason), .readbackFailed(let reason):
+            voiceControlState = nil
+            recordControlError(reason)
+            return .readbackFailed(reason)
+        case .confirmedOff, .readbackMismatch, .skippedRecording,
+             .skippedRecordingStateUnknown, .skippedDisconnected, .skippedBusy:
+            voiceControlState = nil
+            let msg = readback.userMessage ?? "Voice Control readback failed."
+            recordControlError(msg)
+            return .readbackFailed(msg)
+        }
+    }
+
+    private enum VoiceControlFrameWaitResult {
+        case replied(frame: Duml.Frame, seq: UInt16)
+        case timedOut
+        case notSent(String)
+    }
+
+    private func checkVoiceControlPreconditions() -> DJIVoiceControlOutcome? {
+        guard linkStatus.isConnected, hasHealthyDatalinkForControls else {
+            return .skippedDisconnected("\(camera.nickname) is not connected.")
+        }
+        guard !isCommandInFlight, !isControlCommandInFlight, !isTestingCapabilities else {
+            return .skippedBusy("\(camera.nickname) is busy with another command.")
+        }
+        switch telemetry.recording {
+        case .stopped:
+            return nil
+        case .recording:
+            return .skippedRecording("Stop \(camera.nickname) before accessing Action 6 Voice Control.")
+        case .unknown:
+            return .skippedRecordingStateUnknown("\(camera.nickname) recording state is unknown; wait for camera status before accessing Action 6 Voice Control.")
+        }
+    }
+
+    private func executeVoiceControlGet(
+        expectedGeneration startGen: Int,
+        commandName: String,
+        startedAt: MonotonicInstant
+    ) async -> DJIVoiceControlOutcome {
+        let getFrame = DJIVoiceControlWireCodec.encodeGetFrame()
+        let waitResult = await sendVoiceControlFrameAndAwaitReply(
+            getFrame,
+            expectedGeneration: startGen
+        )
+        switch waitResult {
+        case .notSent(let reason):
+            appendLog(command: commandName, stage: "notSent", startedAt: startedAt, detail: reason)
+            return .notSent(reason)
+        case .timedOut:
+            appendLog(command: commandName, stage: "timedOut", startedAt: startedAt, detail: "GET PID 0x000A")
+            return .timedOut
+        case .replied(let replyFrame, let seq):
+            guard generation == startGen else {
+                return .notSent("Connection changed before Voice Control query completed.")
+            }
+            let decoded = DJIVoiceControlWireCodec.decodeGetReply(replyFrame, expectedSeq: seq)
+            switch decoded {
+            case .state(let state):
+                appendLog(command: commandName, stage: "confirmed", startedAt: startedAt, detail: state.label)
+                return .readState(state)
+            case .unsupportedByFirmware:
+                let msg = "\(camera.nickname) firmware does not support Voice Control query (0xE0)."
+                appendLog(command: commandName, stage: "unsupported", startedAt: startedAt, detail: "0xE0")
+                return .unsupported(msg)
+            case .rejected(let code, let reason):
+                appendLog(
+                    command: commandName,
+                    stage: "refused",
+                    startedAt: startedAt,
+                    detail: String(format: "0x%02X (%@)", code, reason)
+                )
+                return .refused(code: code, reason: reason)
+            case .malformed(let reason):
+                let msg = "\(camera.nickname) returned a malformed Voice Control GET reply: \(reason)"
+                appendLog(command: commandName, stage: "malformedReply", startedAt: startedAt, detail: reason)
+                return .malformedReply(msg)
+            case .unmatched:
+                let msg = "\(camera.nickname) returned an unmatched Voice Control GET reply."
+                appendLog(command: commandName, stage: "malformedReply", startedAt: startedAt, detail: "unmatched")
+                return .malformedReply(msg)
+            }
+        }
+    }
+
+    private func sendVoiceControlFrameAndAwaitReply(
+        _ frame: Duml.Frame,
+        expectedGeneration startGen: Int
+    ) async -> VoiceControlFrameWaitResult {
+        guard generation == startGen,
+              let seq = datalink?.send(frame)
+        else {
+            return .notSent("Unable to send Voice Control frame to \(camera.nickname).")
+        }
+
+        let key = PendingSettingKey(cmdSet: frame.cmdSet, cmdId: frame.cmdId, seq: seq)
+        awaitingSettingKeys.insert(key)
+        defer {
+            awaitingSettingKeys.remove(key)
+            receivedSettingReplies.removeValue(forKey: key)
+        }
+
+        let deadline = now() + timing.controlReplyTimeout
+        while !Task.isCancelled {
+            guard generation == startGen, datalink != nil else {
+                return .notSent("Connection changed before Voice Control reply arrived.")
+            }
+            if let entry = receivedSettingReplies.removeValue(forKey: key) {
+                return .replied(frame: entry.frame, seq: seq)
+            }
+            if now() >= deadline {
+                return .timedOut
+            }
+            do {
+                try await Task.sleep(for: .milliseconds(10))
+            } catch {
+                return .timedOut
+            }
+        }
+        return .timedOut
+    }
+
     private func sendSettingAndAwaitReply(
         _ frame: Duml.Frame,
         expectedGeneration: Int,
@@ -3231,6 +3564,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         }
         if stealthState != DJIStealthState() {
             stealthState = DJIStealthState()
+        }
+        if voiceControlState != nil {
+            voiceControlState = nil
         }
         if controlError != nil {
             controlError = nil
