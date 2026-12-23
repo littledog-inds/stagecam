@@ -827,7 +827,7 @@ public final class StageControllerStore {
             _ = session.isCommandInFlight
             _ = session.isTestingCapabilities
             _ = session.linkStatus
-            if session.hasUnresolvedFormatPoke {
+            if session.hasUnresolvedFormatPoke || session.isFormatPokeInFlight {
                 unresolvedPokeIDs.insert(session.cameraID)
             }
         }
@@ -3141,34 +3141,41 @@ public final class StageControllerStore {
         }
 
         let tasks = eligible.map { managed in
-            Task { @MainActor in
+            Task { @MainActor () -> (String, DJIStationSession.DJISettingWriteOutcome) in
                 switch managed {
                 case .dji(let s):
-                    let ok = await s.setFrameRate(targetFPS)
-                    return (s.camera.nickname, ok, s.lastError)
+                    let outcome = await s.setFrameRateOutcome(targetFPS)
+                    return (s.camera.nickname, outcome)
                 case .phone(let s):
                     let ok = await s.setFrameRate(targetFPS)
-                    return (s.camera.nickname, ok, s.lastError)
+                    return (s.camera.nickname, ok ? .confirmed : .rejected(s.lastError ?? "rejected"))
                 }
             }
         }
         var applied: [String] = []
+        var pendingReadback: [String] = []
         for task in tasks {
-            let (name, ok, error) = await task.value
-            if ok {
+            let (name, outcome) = await task.value
+            switch outcome {
+            case .confirmed:
                 applied.append(name)
-            } else {
-                skipped.append("\(name): \(error ?? "rejected")")
+            case .acceptedAwaitingReadback:
+                pendingReadback.append(name)
+            case .rejected(let reason):
+                skipped.append("\(name): \(reason)")
             }
         }
 
         let result = PresetBatchResult(
             presetName: "Align \(targetFPS.label)",
             appliedCameraNames: applied,
+            pendingReadbackCameraNames: pendingReadback,
             skippedReasons: skipped
         )
         lastPresetSummary = result.summary
-        lastPresetOutcomeSucceeded = result.skippedReasons.isEmpty && !result.appliedCameraNames.isEmpty
+        lastPresetOutcomeSucceeded = result.skippedReasons.isEmpty
+            && !result.appliedCameraNames.isEmpty
+            && result.pendingReadbackCameraNames.isEmpty
         let alignEntryID = UUID()
         if !lastPresetOutcomeSucceeded {
             notifications.markEntryHandledByDedicatedBanner(alignEntryID)
@@ -3216,34 +3223,41 @@ public final class StageControllerStore {
         }
 
         let tasks = eligible.map { managed in
-            Task { @MainActor in
+            Task { @MainActor () -> (String, DJIStationSession.DJISettingWriteOutcome) in
                 switch managed {
                 case .dji(let s):
-                    let ok = await s.applyPreset(preset)
-                    return (s.camera.nickname, ok, s.lastError)
+                    let outcome = await s.applyPresetOutcome(preset)
+                    return (s.camera.nickname, outcome)
                 case .phone(let s):
                     let ok = await s.applyPreset(preset)
-                    return (s.camera.nickname, ok, s.lastError)
+                    return (s.camera.nickname, ok ? .confirmed : .rejected(s.lastError ?? "rejected"))
                 }
             }
         }
         var applied: [String] = []
+        var pendingReadback: [String] = []
         for task in tasks {
-            let (name, ok, error) = await task.value
-            if ok {
+            let (name, outcome) = await task.value
+            switch outcome {
+            case .confirmed:
                 applied.append(name)
-            } else {
-                skipped.append("\(name): \(error ?? "rejected")")
+            case .acceptedAwaitingReadback:
+                pendingReadback.append(name)
+            case .rejected(let reason):
+                skipped.append("\(name): \(reason)")
             }
         }
 
         let result = PresetBatchResult(
             presetName: preset.name,
             appliedCameraNames: applied,
+            pendingReadbackCameraNames: pendingReadback,
             skippedReasons: skipped
         )
         lastPresetSummary = result.summary
-        lastPresetOutcomeSucceeded = result.skippedReasons.isEmpty && !result.appliedCameraNames.isEmpty
+        lastPresetOutcomeSucceeded = result.skippedReasons.isEmpty
+            && !result.appliedCameraNames.isEmpty
+            && result.pendingReadbackCameraNames.isEmpty
         let presetEntryID = UUID()
         if !lastPresetOutcomeSucceeded {
             notifications.markEntryHandledByDedicatedBanner(presetEntryID)

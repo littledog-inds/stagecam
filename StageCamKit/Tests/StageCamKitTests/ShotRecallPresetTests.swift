@@ -612,10 +612,13 @@ struct ShotRecallPresetTests {
         let result = await session.recallShotPreset(preset)
         #expect(result.isSuccess)
         #expect(result.outcome == .succeeded)
-        #expect(session.activeShotPresetID == preset.id)
+        // 0x00 ACK alone returns `.acceptedAwaitingReadback`, keeps requested zoom/lens separate from
+        // camera-reported telemetry, and does NOT highlight `activeShotPresetID` until fresh readback!
+        if case .acceptedAwaitingReadback = result.lensOrZoomStage {} else {
+            Issue.record("Expected .acceptedAwaitingReadback before cam_lens_state, got \(result.lensOrZoomStage)")
+        }
+        #expect(session.activeShotPresetID == nil)
         #expect(session.pendingShotPresetID == nil)
-        // 0x00 ACK alone keeps requested zoom/lens separate from camera-reported telemetry until
-        // fresh `cam_lens_state` arrives.
         #expect(session.requestedControlState.zoomFactor == 3.0)
         #expect(session.requestedControlState.opticalLensID == "tele-3x")
         #expect(!session.hasReportedZoomFactor)
@@ -628,6 +631,7 @@ struct ShotRecallPresetTests {
         transport.onFrameByHost["192.168.8.211"]?(
             makeSubscribePushFrame(key: "cam_lens_state", value: lensState3x)
         )
+        #expect(session.activeShotPresetID == preset.id)
         #expect(abs(session.currentZoomFactor - 3.0) < 0.01)
         #expect(session.activeOpticalLens?.id == "tele-3x")
         #expect(session.camera.capabilities[.switchLensOrZoom] == .confirmed)
@@ -707,6 +711,14 @@ struct ShotRecallPresetTests {
         )
         let okResult = await session.recallShotPreset(preset2x)
         #expect(okResult.isSuccess)
+        #expect(session.activeShotPresetID == nil)
+        let lens2xPos = CamFov.lensPosition(for: 2.0)
+        var lensState2x = [UInt8](repeating: 0, count: 16)
+        lensState2x[14] = UInt8(lens2xPos & 0xFF)
+        lensState2x[15] = UInt8(lens2xPos >> 8)
+        transport.onFrameByHost["192.168.8.212"]?(
+            makeSubscribePushFrame(key: "cam_lens_state", value: lensState2x)
+        )
         #expect(session.activeShotPresetID == preset2x.id)
         #expect(session.telemetry.recording.isConfirmedRecording)
         #expect(!handle.hasSentFrame(cmdSet: 0x02, cmdId: 0x02))

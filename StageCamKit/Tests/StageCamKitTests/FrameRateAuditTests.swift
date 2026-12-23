@@ -318,9 +318,11 @@ struct FrameRateAuditTests {
         #expect(store.frameRateAudit.breakdownSummary.contains("Action 6: 60p (override)"))
 
         // Aligning to 30p touches ONLY Pocket 3 — preserves its 1080p resolution, sends ZERO color
-        // writes (0x02/0x42), skips already-30p Pocket 4P, skips overridden Action 6, and skips unknown-FPS Nano!
+        // writes (0x02/0x42), skips already-30p Pocket 4P, skips overridden Action 6, skips unknown-FPS Nano,
+        // and reports Pocket 3 in `pendingReadbackCameraNames` (not prematurely confirmed in `appliedCameraNames`)!
         let alignResult = await store.alignIdleCamerasToFrameRate(.fps30)
-        #expect(alignResult.appliedCameraNames == ["Pocket 3"])
+        #expect(alignResult.appliedCameraNames.isEmpty)
+        #expect(alignResult.pendingReadbackCameraNames == ["Pocket 3"])
         #expect(alignResult.skippedReasons.contains("Osmo Nano: FPS unknown"))
         #expect(alignResult.skippedReasons.contains("Action 6: override"))
         #expect(transport.handlesByHost["192.168.8.10"]?.sentFrames.filter { $0.frame.cmdId == 0x18 }.isEmpty == true)
@@ -393,5 +395,51 @@ struct FrameRateAuditTests {
         #expect(store.kit.cameras.allSatisfy { !$0.allowMixedFrameRateOverride })
 
         for s in store.orderedSessions { s.disconnect() }
+    }
+
+    @Test("Issue #103: setFrameRateOutcome rejects contradictory fresh readback while preserving camera truth")
+    @MainActor
+    func setFrameRatePreservesContradictoryReadback() async {
+        let transport = FPSTestTransport()
+        let cam = KitCamera(
+            nickname: "Pocket 3 Contradict",
+            family: .djiStation,
+            modelName: "Osmo Pocket 3",
+            modelId: 0x0020,
+            lastKnownHost: "192.168.8.90",
+            capabilities: [.startStopRecording: .confirmed, .recordingState: .confirmed]
+        )
+        let session = DJIStationSession(
+            camera: cam,
+            transport: transport,
+            timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
+        )
+        await session.connect(explicitHost: "192.168.8.90", allowBLEFallback: false)
+        transport.onFrameByHost["192.168.8.90"]?(makeFPSStatusFrame(recording: false))
+        transport.onFrameByHost["192.168.8.90"]?(makeFPSVideoParamFrame(resolution: .p1080, frameRate: .fps24))
+
+        // Camera ACKs 0x02/0x18 for 30p, yet pushes fresh contradictory cam_video_param_v2(25p) during the ACK window.
+        let handle = transport.handlesByHost["192.168.8.90"]!
+        let previousOnSend = handle.onSend
+        handle.onSend = { seq, frame in
+            previousOnSend?(seq, frame)
+            if frame.cmdSet == 0x02 && frame.cmdId == 0x18 {
+                Task { @MainActor in
+                    transport.onFrameByHost["192.168.8.90"]?(makeFPSVideoParamFrame(resolution: .p1080, frameRate: .fps25))
+                }
+            }
+        }
+        let outcome = await session.setFrameRateOutcome(.fps30)
+        handle.onSend = previousOnSend
+
+        if case .rejected(let detail) = outcome {
+            #expect(detail.contains("25p"))
+        } else {
+            Issue.record("Expected contradictory 25p readback to return .rejected, got \(outcome)")
+        }
+        // Camera truth (25p) MUST remain intact rather than being wiped to nil!
+        #expect(session.telemetry.frameRate == 25)
+        #expect(session.requestedControlState.frameRate == nil)
+        session.disconnect()
     }
 }

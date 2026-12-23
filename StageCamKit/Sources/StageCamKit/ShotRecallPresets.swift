@@ -521,13 +521,15 @@ public enum ShotRecallStageStatus: Equatable, Hashable, Sendable {
     case skipped(reason: String)
     /// Notify-only DJI wire command (such as `0x04/0x14` timed gimbal move) sent with verified pose.
     case sentNoAck(detail: String)
-    /// Camera returned an explicit ACK (`0x00` / accepted reply).
+    /// Camera returned `0x00` ACK for the stage without fresh confirming readback yet.
+    case acceptedAwaitingReadback(detail: String)
+    /// Camera confirmed the target via explicit action ACK or matching fresh readback telemetry.
     case confirmed(detail: String)
     case failed(reason: String)
 
     public var isSuccess: Bool {
         switch self {
-        case .skipped, .sentNoAck, .confirmed: true
+        case .skipped, .sentNoAck, .acceptedAwaitingReadback, .confirmed: true
         case .failed: false
         }
     }
@@ -536,6 +538,7 @@ public enum ShotRecallStageStatus: Equatable, Hashable, Sendable {
         switch self {
         case .skipped(let reason): reason
         case .sentNoAck(let detail): detail
+        case .acceptedAwaitingReadback(let detail): detail
         case .confirmed(let detail): detail
         case .failed(let reason): reason
         }

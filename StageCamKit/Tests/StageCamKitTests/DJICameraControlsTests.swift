@@ -94,6 +94,8 @@ private final class ControlsTestTransport: DJIStationTransport {
                 let pidHi = frame.payload.count > 3 ? frame.payload[3] : 0
                 let pid = UInt16(pidLo) | (UInt16(pidHi) << 8)
                 switch pid {
+                case CameraParam.fov.rawValue:
+                    replyPayload = [0x00, 0x00, 0x01, pidLo, pidHi, 0x01, FovSetting.naturalWide.rawValue]
                 case CameraParam.audioChannel.rawValue:
                     replyPayload = [0x00, 0x00, 0x01, pidLo, pidHi, 0x01, AudioChannel.stereo.rawValue]
                 case CameraParam.vocalBoost.rawValue:
@@ -674,10 +676,14 @@ struct DJICameraControlsTests {
         #expect(session.controlState.directionalAudio == .front)
         #expect(session.requestedControlState.windNoiseReduction == .off)
 
-        // Fresh 0x02/0xA0 readback via refreshState() confirms Wind NR Off and clears requested state.
+        // Fresh 0x02/0xA0 readback via refreshState() confirms Wind NR Off, clears stale
+        // directionalAudio (.front -> nil), confirms FOV via 0x02/0x8E GET, and clears requested state.
         transport.audioDspBlob[2] = WindNoiseReduction.off.rawValue
         await session.controls.refreshState()
         #expect(session.controlState.windNoiseReduction == .off)
+        #expect(session.controlState.directionalAudio == nil)
+        #expect(session.controlState.fov == .naturalWide)
+        #expect(session.requestedControlState.fov == nil)
         #expect(session.requestedControlState.windNoiseReduction == nil)
         #expect(session.rawCameraStatus.audioDspBlob?.count == 27)
         #expect(session.rawCameraStatus.audioDspBlob?[26] == 0xAA)
@@ -989,15 +995,80 @@ struct DJICameraControlsTests {
 
         // If disconnect occurs during an active nudge, teardown sends a center rest frame before closing,
         // the interrupted nudge reports .notSent, and controlError stays cleared for future reconnects.
+        // Synchronize deterministically on the nudge's `controlSleep` entry instead of wall-clock sleeps.
         handle.isFlowHealthy = true
         handle.onSend = nil
-        let (session2, handle2) = await makeConnectedSession(
-            modelName: "Osmo Pocket 4 Pro", modelId: 0x0022, host: "192.168.8.227",
-            transport: transport, recording: true, nudgeDuration: .milliseconds(80)
+        final class NudgeSleepGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var entered = false
+            private var enteredWaiter: CheckedContinuation<Void, Never>?
+            private var releaseWaiter: CheckedContinuation<Void, Never>?
+
+            func enterAndHold() async {
+                await withCheckedContinuation { cont in
+                    let waiter: CheckedContinuation<Void, Never>? = lock.withLock {
+                        entered = true
+                        releaseWaiter = cont
+                        let w = enteredWaiter
+                        enteredWaiter = nil
+                        return w
+                    }
+                    waiter?.resume()
+                }
+            }
+
+            func waitUntilEntered() async {
+                await withCheckedContinuation { cont in
+                    let alreadyEntered: Bool = lock.withLock {
+                        if entered { return true }
+                        enteredWaiter = cont
+                        return false
+                    }
+                    if alreadyEntered { cont.resume() }
+                }
+            }
+
+            func release() {
+                let cont: CheckedContinuation<Void, Never>? = lock.withLock {
+                    let c = releaseWaiter
+                    releaseWaiter = nil
+                    return c
+                }
+                cont?.resume()
+            }
+        }
+        let nudgeGate = NudgeSleepGate()
+        let camera2 = KitCamera(
+            nickname: "Osmo Pocket 4 Pro",
+            family: .djiStation,
+            modelName: "Osmo Pocket 4 Pro",
+            modelId: 0x0022,
+            lastKnownHost: "192.168.8.227"
         )
-        let nudgeTask = Task { await session2.controls.nudgeGimbal(direction: .right, magnitude: 0.6) }
-        try? await Task.sleep(for: .milliseconds(15))
+        let session2 = DJIStationSession(
+            camera: camera2,
+            transport: transport,
+            timing: .init(
+                retransmitDelay: .zero,
+                keepaliveInterval: .zero,
+                controlReplyTimeout: .milliseconds(80),
+                gimbalNudgeDuration: .seconds(5)
+            ),
+            sleep: { _ in
+                await nudgeGate.enterAndHold()
+            }
+        )
+        await session2.connect(explicitHost: "192.168.8.227", allowBLEFallback: false)
+        transport.onFrameByHost["192.168.8.227"]?(makeRecordingStatusFrame(recording: true))
+        let handle2 = transport.handlesByHost["192.168.8.227"]!
+        handle2.sentFrames.removeAll()
+
+        let nudgeTask = Task { @MainActor in
+            await session2.controls.nudgeGimbal(direction: .right, magnitude: 0.6)
+        }
+        await nudgeGate.waitUntilEntered()
         session2.disconnect()
+        nudgeGate.release()
         let interrupted = await nudgeTask.value
         if case .notSent = interrupted {} else {
             Issue.record("Expected .notSent when disconnected mid-nudge, got \(interrupted)")
@@ -1264,7 +1335,7 @@ struct DJICameraControlsTests {
 
     @Test("Issue #103: DJIAudioDspBlobCodec preserves 27-byte Pocket 4 Pro/3 blobs and refuses truncated, unknown-encoding, and unqualified writes")
     @MainActor
-    func audioDspBlobCodec27BytePreservationAndRefusals() async {
+    func audioDspBlobCodec27BytePreservationAndRefusals() async throws {
         let transport = ControlsTestTransport()
 
         // 1. Pocket 4 Pro with truncated 26-byte blob -> MUST refuse before sending 0x02/0x9F!
@@ -1308,18 +1379,32 @@ struct DJICameraControlsTests {
         let ok27 = await p4p.controls.setWindNoiseReduction(.on)
         #expect(ok27 == .acceptedAwaitingReadback)
         #expect(p4pHandle.sentFrames.map(\.frame.cmdId) == [0xA0, 0x9F])
-        #expect(p4pHandle.sentFrames[1].frame.payload.count == 27)
-        #expect(p4pHandle.sentFrames[1].frame.payload[2] == WindNoiseReduction.on.rawValue)
-        #expect(p4pHandle.sentFrames[1].frame.payload[26] == 0x05)
+        let p4pSetFrame = try #require(p4pHandle.sentFrames.last?.frame)
+        #expect(p4pSetFrame.payload.count == 27)
+        #expect(p4pSetFrame.payload[2] == WindNoiseReduction.on.rawValue)
+        #expect(p4pSetFrame.payload[26] == 0x05)
         // Camera-reported state remains .off until fresh 0x02/0xA0 readback arrives.
         #expect(p4p.controlState.windNoiseReduction == .off)
         #expect(p4p.requestedControlState.windNoiseReduction == .on)
 
-        // 4. Unqualified Osmo model ("Osmo Pocket 2") -> refuses cleanly with ZERO wire traffic!
-        let (unqualified, unqHandle) = await makeConnectedSession(
-            modelName: "Osmo Pocket 2", modelId: 0x0010, host: "192.168.8.241",
-            transport: transport, recording: false
+        // 4. Unqualified Osmo model ("Osmo Pocket 2" with nil modelId) -> refuses cleanly with ZERO wire traffic!
+        let unqCamera = KitCamera(
+            nickname: "Osmo Pocket 2",
+            family: .djiStation,
+            modelName: "Osmo Pocket 2",
+            modelId: nil,
+            lastKnownHost: "192.168.8.241"
         )
+        let unqualified = DJIStationSession(
+            camera: unqCamera,
+            transport: transport,
+            timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero, controlReplyTimeout: .milliseconds(80))
+        )
+        await unqualified.connect(explicitHost: "192.168.8.241", allowBLEFallback: false)
+        transport.onFrameByHost["192.168.8.241"]?(makeRecordingStatusFrame(recording: false))
+        let unqHandle = try #require(transport.handlesByHost["192.168.8.241"])
+        unqHandle.sentFrames.removeAll()
+        #expect(unqualified.resolvedModel.name == "Osmo Pocket 2")
         let unqOutcome = await unqualified.controls.setWindNoiseReduction(.on)
         if case .refused = unqOutcome {} else {
             Issue.record("Expected refusal on unqualified Osmo Pocket 2, got \(unqOutcome)")
@@ -1345,8 +1430,9 @@ struct DJICameraControlsTests {
         a6Handle.sentFrames.removeAll()
         #expect(await action6.controls.setWindNoiseReduction(.on) == .acceptedAwaitingReadback)
         #expect(a6Handle.sentFrames.map(\.frame.cmdId) == [0xA0, 0x9F])
-        #expect(a6Handle.sentFrames[1].frame.payload.count == 26)
-        #expect(a6Handle.sentFrames[1].frame.payload[25] == 0x7E)
+        let a6SetFrame = try #require(a6Handle.sentFrames.last?.frame)
+        #expect(a6SetFrame.payload.count == 26)
+        #expect(a6SetFrame.payload[25] == 0x7E)
 
         p4p.disconnect()
         unqualified.disconnect()
@@ -1355,7 +1441,7 @@ struct DJICameraControlsTests {
 
     @Test("Issue #103: moveGimbalTimed enforces Pocket 4 Pro -62..+218 pan bounds, cross-stop guard, and FPV block")
     @MainActor
-    func moveGimbalTimedPocket4ProBoundsAndCrossStopGuard() async {
+    func moveGimbalTimedPocket4ProBoundsAndCrossStopGuard() async throws {
         let transport = ControlsTestTransport()
         let (p4p, p4pHandle) = await makeConnectedSession(
             modelName: "Osmo Pocket 4 Pro", modelId: 0x0022, host: "192.168.8.243",
@@ -1368,8 +1454,8 @@ struct DJICameraControlsTests {
         )
         p4pHandle.sentFrames.removeAll()
         #expect(await p4p.controls.moveGimbalTimed(yawDeg: 225, nativePitchDeg: 180, durationSeconds: 0.6) == .sentNoAck)
-        #expect(p4pHandle.sentFrames.count == 1)
-        let clampPayload = p4pHandle.sentFrames[0].frame.payload
+        let clampFrame = try #require(p4pHandle.sentFrames.first?.frame)
+        let clampPayload = clampFrame.payload
         let clampedYawTenths = Int16(bitPattern: UInt16(clampPayload[0]) | (UInt16(clampPayload[1]) << 8))
         #expect(clampedYawTenths == 2180)
 
@@ -1379,8 +1465,8 @@ struct DJICameraControlsTests {
         )
         p4pHandle.sentFrames.removeAll()
         #expect(await p4p.controls.moveGimbalTimed(yawDeg: -60, nativePitchDeg: 180, durationSeconds: 0.6) == .sentNoAck)
-        #expect(p4pHandle.sentFrames.count == 1)
-        let negPayload = p4pHandle.sentFrames[0].frame.payload
+        let negFrame = try #require(p4pHandle.sentFrames.first?.frame)
+        let negPayload = negFrame.payload
         let negYawTenths = Int16(bitPattern: UInt16(negPayload[0]) | (UInt16(negPayload[1]) << 8))
         #expect(negYawTenths == -600)
 
@@ -1431,11 +1517,66 @@ struct DJICameraControlsTests {
         )
         p3Handle.sentFrames.removeAll()
         #expect(await p3.controls.moveGimbalTimed(yawDeg: 225, nativePitchDeg: 180, durationSeconds: 0.6) == .sentNoAck)
-        let p3Payload = p3Handle.sentFrames[0].frame.payload
+        let p3Frame = try #require(p3Handle.sentFrames.first?.frame)
+        let p3Payload = p3Frame.payload
         let p3YawTenths = Int16(bitPattern: UInt16(p3Payload[0]) | (UInt16(p3Payload[1]) << 8))
         #expect(p3YawTenths == 2250)
 
         p4p.disconnect()
         p3.disconnect()
+    }
+
+    @Test("Issue #103 Codex regressions: unrelated telemetry never falsely confirms controls and partial pushes preserve pending requests")
+    @MainActor
+    func unrelatedAndPartialTelemetryNeverFalseConfirmControls() async {
+        let transport = ControlsTestTransport()
+        let (session, _) = await makeConnectedSession(
+            modelName: "Osmo Pocket 4 Pro", modelId: 0x0022, host: "192.168.8.245",
+            transport: transport, recording: false
+        )
+
+        // Seed ISO 400 from camera telemetry.
+        transport.onFrameByHost["192.168.8.245"]?(makeExpoParamPushFrame(expoMode: .manual, isoIndex: .iso400, isoValue: 400))
+        #expect(session.controlState.isoIndex == .iso400)
+
+        // Inject an unrelated battery frame (0x0D/0x02) during the ISO 400 ACK wait:
+        // must STILL return .acceptedAwaitingReadback (NOT .confirmed!) because no cam_expo_param arrived!
+        transport.customResponder = { seq, frame, onFrame in
+            guard frame.cmdSet == 0x02, frame.cmdId == 0x2A else { return }
+            var batt = [UInt8](repeating: 0, count: 36)
+            batt[20] = 75
+            Task { @MainActor in
+                onFrame(Duml.Frame(
+                    sender: Duml.rxCamera, receiver: Duml.senderApp, seq: 88, flags: 0x40,
+                    cmdSet: 0x0D, cmdId: 0x02, payload: batt
+                ))
+                onFrame(Duml.Frame(
+                    sender: Duml.rxCamera, receiver: Duml.senderApp, seq: seq, flags: Duml.flagResponse,
+                    cmdSet: 0x02, cmdId: 0x2A, payload: [0x00]
+                ))
+            }
+        }
+        let isoOutcome = await session.controls.setISO(.iso400)
+        #expect(isoOutcome == .acceptedAwaitingReadback)
+        #expect(session.requestedControlState.isoIndex == .iso400)
+        #expect(session.telemetry.batteryPercent == 75)
+
+        // Request WB 4500K, then inject a partial 3-byte cam_image_effect (color only, no WB bytes @4..8):
+        // pending requestedControlState.whiteBalance MUST survive the partial color-only push!
+        transport.customResponder = nil
+        #expect(await session.controls.setWhiteBalance(.custom(kelvin: 4500, tint: 0)) == .acceptedAwaitingReadback)
+        #expect(session.requestedControlState.whiteBalance == .custom(kelvin: 4500, tint: 0))
+        transport.onFrameByHost["192.168.8.245"]?(makeSubscribePushFrame(
+            key: "cam_image_effect",
+            value: [0x00, 0x00, ColorMode.normal.wireByte(for: session.resolvedModel)]
+        ))
+        #expect(session.requestedControlState.whiteBalance == .custom(kelvin: 4500, tint: 0))
+
+        // Full 9-byte cam_image_effect carrying WB clears requestedControlState.whiteBalance!
+        transport.onFrameByHost["192.168.8.245"]?(makeImageEffectWBPushFrame(.custom(kelvin: 4500, tint: 0)))
+        #expect(session.requestedControlState.whiteBalance == nil)
+        #expect(session.controlState.whiteBalance == .custom(kelvin: 4500, tint: 0))
+
+        session.disconnect()
     }
 }

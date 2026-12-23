@@ -82,6 +82,7 @@ public protocol GroupRecordableSession: CameraSessionController {
     var multicamSessionID: CameraSessionID { get }
     var isTestingCapabilities: Bool { get }
     var hasUnresolvedFormatPoke: Bool { get }
+    var isFormatPokeInFlight: Bool { get }
     var connectionGeneration: UInt64 { get }
     var recordingEpoch: UInt64 { get }
     var admissionRevision: UInt64 { get }
@@ -91,6 +92,7 @@ public protocol GroupRecordableSession: CameraSessionController {
 
 public extension GroupRecordableSession {
     var hasUnresolvedFormatPoke: Bool { false }
+    var isFormatPokeInFlight: Bool { false }
 }
 
 extension DJIStationSession: GroupRecordableSession {
@@ -214,8 +216,12 @@ public enum GroupRecordCoordinator {
         busyCameraIDs: Set<UUID> = [],
         now: MonotonicInstant = .now()
     ) async -> GroupRecordResult {
-        let unresolvedPokeIDs = Set(sessions.filter(\.hasUnresolvedFormatPoke).map(\.cameraID))
-        let effectiveBusyIDs = busyCameraIDs.union(unresolvedPokeIDs)
+        let formatRecoveryIDs = Set(
+            sessions
+                .filter { $0.hasUnresolvedFormatPoke || $0.isFormatPokeInFlight }
+                .map(\.cameraID)
+        )
+        let effectiveBusyIDs = busyCameraIDs.union(formatRecoveryIDs)
         let context = buildContext(sessions: sessions, busyCameraIDs: effectiveBusyIDs, now: now)
         let plan = makePlan(.start, context: context)
         let startTokens = Dictionary(
@@ -436,7 +442,9 @@ public enum GroupRecordCoordinator {
         let planExclusions: [GroupExclusion] = plan.exclusions.compactMap { ex in
             guard let session = context.sessionByEntryID[ex.entry] else { return nil }
             let reason: String
-            if plan.direction == .start, ex.reason == .busy, session.hasUnresolvedFormatPoke {
+            if plan.direction == .start, ex.reason == .busy,
+               session.hasUnresolvedFormatPoke || session.isFormatPokeInFlight
+            {
                 reason = "Preview format recovery awaiting telemetry confirmation"
             } else {
                 reason = describe(ex.reason)

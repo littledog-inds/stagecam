@@ -395,6 +395,16 @@ struct PreferencesAndPresetsTests {
         await nanoSession.connect(explicitHost: "192.168.8.102", allowBLEFallback: false)
         transport.onFrameByHost["192.168.8.101"]?(makeRecordingStatusFrame(recording: false))
         transport.onFrameByHost["192.168.8.102"]?(makeRecordingStatusFrame(recording: false))
+        let capBody: [UInt8] = [0x01, VideoResolution.p4K.rawValue, VideoFrameRate.fps30.rawValue, 0x00]
+        let capLen = UInt16(capBody.count)
+        let capValue: [UInt8] = [0x01, UInt8(capLen & 0xFF), UInt8(capLen >> 8)] + capBody
+        let camcapFrame = Duml.Frame(
+            sender: Duml.rxCamera, receiver: Duml.senderApp,
+            seq: 202, flags: 0x00, cmdSet: 0x00, cmdId: 0x99,
+            payload: SubscribePush.pack(name: CamCapVideoFormat.subscribeKey, value: capValue)
+        )
+        transport.onFrameByHost["192.168.8.101"]?(camcapFrame)
+        transport.onFrameByHost["192.168.8.102"]?(camcapFrame)
 
         let pocket3Handle = try #require(transport.handlesByHost["192.168.8.101"])
         let sentBefore = pocket3Handle.sentFrames.filter { $0.frame.cmdSet == 0x02 }.count

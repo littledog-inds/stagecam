@@ -249,9 +249,12 @@ public enum DJIAudioDspBlobCodec {
     }
 
     /// Applies a decoded length-preserving Audio DSP blob to OpenCine's `CameraStatus` without
-    /// truncating the stored `audioDspBlob`.
+    /// truncating the stored `audioDspBlob`. Assigns both optional Wind NR and Directional Mic
+    /// fields directly so wind-off (`0x18`) or unknown `@2` readbacks clear stale values.
     public static func apply(_ blob: DJIAudioDspBlob, to status: inout CameraStatus) {
         status.audioDspBlob = blob.bytes
-        AudioDspBlob.applyByte2(blob.byte2, to: &status)
+        status.audioDspAt2 = blob.at2
+        status.windNR = blob.windNoiseReduction
+        status.directionalAudio = blob.directionalAudio
     }
 }

@@ -460,6 +460,9 @@ public struct DJICameraControls {
         if caps.supportsFocusMode {
             probes.append(Commands.getFocusTrack())
         }
+        if caps.supportsFOV {
+            probes.append(Commands.paramGet(.fov))
+        }
         if caps.supportsAudioChannel {
             probes.append(Commands.getAudioChannel())
         }
@@ -505,6 +508,7 @@ public struct DJICameraControls {
             unsupportedReason: "\(session.camera.nickname) does not support remote exposure mode.",
             safety: .preRollOnly,
             frame: Commands.setExpoMode(mode),
+            readbackRevision: { session.readbackRevisions.expoMode },
             recordRequest: { $0.expoMode = mode },
             clearRequest: { $0.expoMode = nil },
             isConfirmedByReadback: { session.controlState.expoMode == mode }
@@ -535,6 +539,7 @@ public struct DJICameraControls {
             unsupportedReason: "",
             safety: .preRollOnly,
             frame: Commands.setShutter(denom: denom),
+            readbackRevision: { session.readbackRevisions.shutter },
             recordRequest: { $0.shutterDenom = denom },
             clearRequest: { $0.shutterDenom = nil },
             isConfirmedByReadback: { session.controlState.shutterDenom == denom }
@@ -561,6 +566,7 @@ public struct DJICameraControls {
             unsupportedReason: "",
             safety: .preRollOnly,
             frame: Commands.setIsoIndex(index),
+            readbackRevision: { session.readbackRevisions.iso },
             recordRequest: { $0.isoIndex = index },
             clearRequest: { $0.isoIndex = nil },
             isConfirmedByReadback: { session.controlState.isoIndex == index }
@@ -588,6 +594,7 @@ public struct DJICameraControls {
             unsupportedReason: "",
             safety: .preRollOnly,
             frame: Commands.setIsoLimit(limit),
+            readbackRevision: { session.readbackRevisions.isoLimit },
             recordRequest: { $0.isoLimit = limit },
             clearRequest: { $0.isoLimit = nil },
             isConfirmedByReadback: { session.controlState.isoLimit == limit }
@@ -604,6 +611,7 @@ public struct DJICameraControls {
             unsupportedReason: "\(session.camera.nickname) does not support EV compensation.",
             safety: .liveSafe,
             frame: Commands.setEv(ev),
+            readbackRevision: { session.readbackRevisions.evComp },
             recordRequest: { $0.evComp = ev },
             clearRequest: { $0.evComp = nil },
             isConfirmedByReadback: { session.controlState.evComp == ev }
@@ -627,6 +635,7 @@ public struct DJICameraControls {
             unsupportedReason: "",
             safety: .preRollOnly,
             frame: strategy.setFrame,
+            readbackRevision: { session.readbackRevisions.apertureStrategy },
             recordRequest: { $0.apertureStrategy = strategy },
             clearRequest: { $0.apertureStrategy = nil },
             isConfirmedByReadback: { session.controlState.apertureStrategy == strategy }
@@ -658,6 +667,7 @@ public struct DJICameraControls {
             unsupportedReason: "",
             safety: .liveSafe,
             frame: Commands.setWhiteBalance(sanitized),
+            readbackRevision: { session.readbackRevisions.whiteBalance },
             recordRequest: { $0.whiteBalance = sanitized },
             clearRequest: { $0.whiteBalance = nil },
             isConfirmedByReadback: { session.controlState.whiteBalance == sanitized }
@@ -676,6 +686,7 @@ public struct DJICameraControls {
             unsupportedReason: "\(session.camera.nickname) does not support focus mode selection.",
             safety: .preRollOnly,
             frame: Commands.setFocusMode(mode),
+            readbackRevision: { session.readbackRevisions.focusMode },
             recordRequest: { $0.focusMode = mode },
             clearRequest: { $0.focusMode = nil },
             isConfirmedByReadback: { session.controlState.focusMode == mode }
@@ -692,6 +703,7 @@ public struct DJICameraControls {
             unsupportedReason: "\(session.camera.nickname) does not support AF-C focus tracking modes.",
             safety: .preRollOnly,
             frame: Commands.setFocusTrack(track),
+            readbackRevision: { session.readbackRevisions.focusTrack },
             recordRequest: { $0.focusTrack = track },
             clearRequest: { $0.focusTrack = nil },
             isConfirmedByReadback: { session.controlState.focusTrack == track }
@@ -710,7 +722,8 @@ public struct DJICameraControls {
         }
         let startGen = session.currentGeneration
         let startedAt = session.controlNow()
-        let readbackBefore = session.controlReadbackRevision
+        let focusModeRevBefore = session.readbackRevisions.focusMode
+        var trackRevBefore = session.readbackRevisions.focusTrack
         session.beginControlExecution(holdsRecordingLock: true)
         defer { session.endControlExecution(holdsRecordingLock: true) }
 
@@ -723,7 +736,7 @@ public struct DJICameraControls {
             guard session.currentGeneration == startGen else {
                 return fail(.notSent("Connection changed during focus mode update."), expectedGeneration: startGen)
             }
-            let modeConfirmed = session.controlReadbackRevision != readbackBefore
+            let modeConfirmed = session.readbackRevisions.focusMode != focusModeRevBefore
                 && session.controlState.focusMode == option.focusMode
             session.updateRequestedControlState {
                 $0.focusMode = modeConfirmed ? nil : option.focusMode
@@ -745,7 +758,7 @@ public struct DJICameraControls {
             else {
                 return fail(.notSent("Camera state changed before AF-C mode could be applied."), expectedGeneration: startGen)
             }
-            let trackReadbackBefore = session.controlReadbackRevision
+            trackRevBefore = session.readbackRevisions.focusTrack
             let trackOutcome = await session.sendControlFrameAndAwaitReply(
                 Commands.setFocusTrack(track),
                 expectedGeneration: startGen
@@ -755,7 +768,7 @@ public struct DJICameraControls {
                 guard session.currentGeneration == startGen else {
                     return fail(.notSent("Connection changed during AF-C tracking update."), expectedGeneration: startGen)
                 }
-                let trackConfirmed = session.controlReadbackRevision != trackReadbackBefore
+                let trackConfirmed = session.readbackRevisions.focusTrack != trackRevBefore
                     && session.controlState.focusTrack == track
                 session.updateRequestedControlState {
                     $0.focusTrack = trackConfirmed ? nil : track
@@ -771,9 +784,15 @@ public struct DJICameraControls {
             }
         }
 
-        let fullyConfirmed = session.controlReadbackRevision != readbackBefore
+        let modeConfirmed = session.readbackRevisions.focusMode != focusModeRevBefore
             && session.controlState.focusMode == option.focusMode
-            && (option.track == nil || session.controlState.focusTrack == option.track)
+        let trackConfirmed: Bool = if let track = option.track {
+            session.readbackRevisions.focusTrack != trackRevBefore
+                && session.controlState.focusTrack == track
+        } else {
+            true
+        }
+        let fullyConfirmed = modeConfirmed && trackConfirmed
         session.clearControlError()
         session.appendControlLog(
             command: "setFocusOption",
@@ -844,7 +863,7 @@ public struct DJICameraControls {
         guard session.currentGeneration == startGen, session.hasHealthyDatalinkForControls else {
             return fail(.notSent("Connection changed during tap focus."), expectedGeneration: startGen)
         }
-        let readbackBeforeCommit = session.controlReadbackRevision
+        let readbackBeforeCommit = session.readbackRevisions.focusPoint
         let commitReply = await session.sendControlFrameAndAwaitReply(
             Commands.tapFocusCommit(fx, fy),
             expectedGeneration: startGen
@@ -854,7 +873,7 @@ public struct DJICameraControls {
             guard session.currentGeneration == startGen else {
                 return fail(.notSent("Connection changed during tap focus."), expectedGeneration: startGen)
             }
-            let confirmedByReadback = session.controlReadbackRevision != readbackBeforeCommit
+            let confirmedByReadback = session.readbackRevisions.focusPoint != readbackBeforeCommit
                 && session.controlState.hasCameraFocusPoint
                 && abs(session.controlState.focusPoint.x - point.x) < 0.02
                 && abs(session.controlState.focusPoint.y - point.y) < 0.02
@@ -1048,6 +1067,7 @@ public struct DJICameraControls {
             unsupportedReason: "\(session.camera.nickname) does not support FOV selection.",
             safety: .preRollOnly,
             frame: Commands.setFov(fov),
+            readbackRevision: { session.readbackRevisions.fov },
             recordRequest: { $0.fov = fov },
             clearRequest: { $0.fov = nil },
             isConfirmedByReadback: { session.controlState.fov == fov }
@@ -1066,6 +1086,7 @@ public struct DJICameraControls {
             unsupportedReason: "\(session.camera.nickname) does not support audio channel selection.",
             safety: .preRollOnly,
             frame: Commands.setAudioChannel(channel),
+            readbackRevision: { session.readbackRevisions.audioChannel },
             recordRequest: { $0.audioChannel = channel },
             clearRequest: { $0.audioChannel = nil },
             isConfirmedByReadback: { session.controlState.audioChannel == channel }
@@ -1082,6 +1103,7 @@ public struct DJICameraControls {
             unsupportedReason: "\(session.camera.nickname) does not support Vocal Boost.",
             safety: .preRollOnly,
             frame: Commands.setVocalBoost(boost),
+            readbackRevision: { session.readbackRevisions.vocalBoost },
             recordRequest: { $0.vocalBoost = boost },
             clearRequest: { $0.vocalBoost = nil },
             isConfirmedByReadback: { session.controlState.vocalBoost == boost }
@@ -1184,7 +1206,8 @@ public struct DJICameraControls {
         let frames = GimbalControl.setModeFrames(mode)
         let startGen = session.currentGeneration
         let startedAt = session.controlNow()
-        let readbackBefore = session.controlReadbackRevision
+        let familyRevBefore = session.readbackRevisions.gimbalModeFamily
+        let paramsRevBefore = session.readbackRevisions.gimbalParams
         session.beginControlExecution(holdsRecordingLock: false)
         defer { session.endControlExecution(holdsRecordingLock: false) }
 
@@ -1210,8 +1233,14 @@ public struct DJICameraControls {
         guard session.currentGeneration == startGen else {
             return fail(.notSent("Connection changed during gimbal mode update."), expectedGeneration: startGen)
         }
-        let confirmedByReadback = session.controlReadbackRevision != readbackBefore
-            && session.controlState.gimbalMode == mode
+        let sawRelevantReadback: Bool = switch mode {
+        case .fpv, .directionLock:
+            session.readbackRevisions.gimbalModeFamily != familyRevBefore
+        case .follow, .tiltLocked:
+            session.readbackRevisions.gimbalModeFamily != familyRevBefore
+                && session.readbackRevisions.gimbalParams != paramsRevBefore
+        }
+        let confirmedByReadback = sawRelevantReadback && session.controlState.gimbalMode == mode
         session.updateRequestedControlState {
             $0.gimbalMode = confirmedByReadback ? nil : mode
         }
@@ -1236,6 +1265,7 @@ public struct DJICameraControls {
             unsupportedReason: "\(session.camera.nickname) does not have a gimbal.",
             safety: .liveSafe,
             frame: Commands.setGimbalSpeed(speed),
+            readbackRevision: { session.readbackRevisions.gimbalParams },
             recordRequest: { $0.gimbalSpeed = speed },
             clearRequest: { $0.gimbalSpeed = nil },
             isConfirmedByReadback: { session.controlState.gimbalSpeed == speed }
@@ -1449,7 +1479,8 @@ public struct DJICameraControls {
         guard !session.isCommandInFlight,
               !session.isTestingCapabilities,
               !session.isControlCommandInFlight,
-              !session.isMediaBrowseHoldingCamera
+              !session.isMediaBrowseHoldingCamera,
+              !(safety == .preRollOnly && session.isFormatPokeInFlight)
         else {
             if session.isMediaBrowseHoldingCamera {
                 return .blockedBusy("\(session.camera.nickname) is busy browsing clips.")
@@ -1521,6 +1552,7 @@ public struct DJICameraControls {
         unsupportedReason: String,
         safety: DJICameraControlSafetyClass,
         frame: Duml.Frame,
+        readbackRevision: () -> UInt64,
         recordRequest: (inout DJIRequestedControlState) -> Void,
         clearRequest: (inout DJIRequestedControlState) -> Void,
         isConfirmedByReadback: () -> Bool
@@ -1534,7 +1566,7 @@ public struct DJICameraControls {
 
         let startGen = session.currentGeneration
         let startedAt = session.controlNow()
-        let readbackBefore = session.controlReadbackRevision
+        let readbackBefore = readbackRevision()
         let holdsRecordingLock = (safety == .preRollOnly)
         session.beginControlExecution(holdsRecordingLock: holdsRecordingLock)
         defer { session.endControlExecution(holdsRecordingLock: holdsRecordingLock) }
@@ -1545,7 +1577,7 @@ public struct DJICameraControls {
             guard session.currentGeneration == startGen else {
                 return fail(.notSent("Connection changed before \(name) completed."), expectedGeneration: startGen)
             }
-            let confirmedByReadback = session.controlReadbackRevision != readbackBefore && isConfirmedByReadback()
+            let confirmedByReadback = readbackRevision() != readbackBefore && isConfirmedByReadback()
             session.updateRequestedControlState { requested in
                 if confirmedByReadback {
                     clearRequest(&requested)
@@ -1651,7 +1683,7 @@ public struct DJICameraControls {
             return fail(.refused(reason), expectedGeneration: startGen)
         }
 
-        let readbackBeforeSet = session.controlReadbackRevision
+        let readbackBeforeSet = session.readbackRevisions.audioDsp
         let setReply = await session.sendControlFrameAndAwaitReply(
             setFrame,
             expectedGeneration: startGen
@@ -1661,7 +1693,7 @@ public struct DJICameraControls {
             guard session.currentGeneration == startGen else {
                 return fail(.notSent("Connection changed during audio DSP write."), expectedGeneration: startGen)
             }
-            let confirmedByReadback = session.controlReadbackRevision != readbackBeforeSet && isConfirmedByReadback()
+            let confirmedByReadback = session.readbackRevisions.audioDsp != readbackBeforeSet && isConfirmedByReadback()
             session.updateRequestedControlState { requested in
                 if confirmedByReadback {
                     clearRequest(&requested)
