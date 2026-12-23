@@ -37,7 +37,8 @@ fi
 sim_log=$(mktemp "${TMPDIR:-/tmp}/stagecam-sim-test.XXXXXX")
 trap 'rm -f "$sim_log"' EXIT
 if ! xcodebuild -project StageCam.xcodeproj -scheme StageCam -destination "id=$udid" test >"$sim_log" 2>&1; then
-  tail -n 60 "$sim_log" >&2
+  grep -E '^(✘|↳)|Restarting after unexpected|Early unexpected|fatal error:|Assertion failed|Test run with|Failing tests:' "$sim_log" | head -n 80 >&2 || true
+  tail -n 80 "$sim_log" >&2
   exit 1
 fi
 grep -E '^(◇|✔|✘|↳|Test Suite)' "$sim_log" || true

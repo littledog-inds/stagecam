@@ -2049,11 +2049,70 @@ public final class StageControllerStore {
         })
 
         let saved: KitCamera
+        let replaceExistingSession: Bool
         if var existing = existingMatch {
-            if !cleanName.isEmpty { existing.nickname = cleanName }
-            if !cleanRole.isEmpty { existing.role = cleanRole }
-            existing.modelName = modelName
-            saved = existing
+            if existing.stationIdentity != nil {
+                // Hard safety rule: never disconnect or hijack a camera that is actively recording
+                // or connected with unknown recording state.
+                if let existingSession = sessions[existing.id],
+                   existingSession.telemetry.recording.isConfirmedRecording
+                       || (existingSession.linkStatus.isConnected && existingSession.telemetry.recording == .unknown)
+                {
+                    lastError = "Stop \(existing.nickname) before reassigning \(trimmedHost)."
+                    return nil
+                }
+                // N14: Disconnect the original BLE-paired session before releasing its stale DHCP
+                // lease so it releases its active host claim while preserving `stationIdentity`.
+                sessions[existing.id]?.disconnect()
+                if let oldIdx = kit.cameras.firstIndex(where: { $0.id == existing.id }) {
+                    var released = kit.cameras[oldIdx]
+                    released.lastKnownHost = nil
+                    kit.cameras[oldIdx] = released
+                    sessions[released.id]?.applyMetadataUpdate(released)
+                }
+                saved = KitCamera(
+                    nickname: cleanName.isEmpty ? modelName : cleanName,
+                    role: cleanRole,
+                    family: .djiStation,
+                    modelName: modelName,
+                    lastKnownHost: trimmedHost,
+                    capabilities: [:]
+                )
+                replaceExistingSession = false
+            } else {
+                let previousBLEIdentifier = existing.bleIdentifier
+                let modelChanged = existing.modelName != modelName
+                // N14: Verify gear-inventory invalidation persists BEFORE reusing the UUID so
+                // stale capability evidence cannot resurrect across an app restart.
+                if gearInventoryLoadError != nil {
+                    lastError = "Reload or reset Gear Inventory before replacing \(existing.nickname) at \(trimmedHost)."
+                    return nil
+                }
+                let previousInventory = gearInventory
+                guard clearGearInventoryVerification(
+                    cameraID: existing.id,
+                    bleIdentifier: previousBLEIdentifier,
+                    clearBLEIdentifier: true,
+                    resetCatalogModel: modelChanged,
+                    persistImmediately: true
+                ) else {
+                    gearInventory = previousInventory
+                    return nil
+                }
+                if !cleanName.isEmpty { existing.nickname = cleanName }
+                if !cleanRole.isEmpty { existing.role = cleanRole }
+                existing.modelName = modelName
+                // N14: Manual-IP reuse of a DHCP address does not verify hardware identity;
+                // clear stale capability evidence and prior unverified metadata before reconnecting.
+                existing.modelId = nil
+                existing.bleIdentifier = nil
+                existing.bleAdvertisedName = nil
+                existing.capabilities = [:]
+                existing.lastTestedAt = nil
+                existing.firmwareWhenTested = nil
+                saved = existing
+                replaceExistingSession = true
+            }
         } else {
             saved = KitCamera(
                 nickname: cleanName.isEmpty ? modelName : cleanName,
@@ -2063,8 +2122,9 @@ public final class StageControllerStore {
                 lastKnownHost: trimmedHost,
                 capabilities: [:]
             )
+            replaceExistingSession = false
         }
-        upsertCamera(saved, replaceSession: existingMatch != nil)
+        upsertCamera(saved, replaceSession: replaceExistingSession)
         if let session = sessions[saved.id] {
             await session.connect(explicitHost: trimmedHost, allowBLEFallback: false)
             let connected = session.linkStatus.isConnected
@@ -2232,11 +2292,72 @@ public final class StageControllerStore {
         })
 
         let saved: KitCamera
+        let replaceExistingSession: Bool
         if var existing = existingMatch {
-            if !cleanName.isEmpty { existing.nickname = cleanName }
-            if !cleanRole.isEmpty { existing.role = cleanRole }
-            existing.lastKnownPort = port
-            saved = existing
+            if existing.phoneNodeID != nil {
+                // Hard safety rule: never disconnect or hijack a phone node that is recording or
+                // connected in unknown recording state.
+                if let existingSession = phoneSessions[existing.id],
+                   existingSession.telemetry.recording.isConfirmedRecording
+                       || (existingSession.linkStatus.isConnected && existingSession.telemetry.recording == .unknown)
+                {
+                    lastError = "Stop \(existing.nickname) before reassigning \(trimmedHost)."
+                    return nil
+                }
+                // N14: Disconnect the original phone session BEFORE releasing its DHCP lease so
+                // any pending reconnect cannot transmit its Keychain token to a replacement phone.
+                phoneSessions[existing.id]?.disconnect()
+                if let oldIdx = kit.cameras.firstIndex(where: { $0.id == existing.id }) {
+                    var released = kit.cameras[oldIdx]
+                    released.lastKnownHost = nil
+                    kit.cameras[oldIdx] = released
+                    phoneSessions[released.id]?.applyMetadataUpdate(released)
+                }
+                saved = KitCamera(
+                    nickname: cleanName.isEmpty ? "iPhone Camera" : cleanName,
+                    role: cleanRole,
+                    family: .iPhoneCamera,
+                    modelName: "iPhone",
+                    lastKnownHost: trimmedHost,
+                    lastKnownPort: port,
+                    capabilities: [:]
+                )
+                replaceExistingSession = false
+            } else {
+                // N14: Verify Keychain credential cleanup and inventory invalidation BEFORE
+                // reusing an identity-free manual-IP UUID so a replacement phone never receives
+                // the previous phone's saved passcode or inherits stale Verified badges.
+                if gearInventoryLoadError != nil {
+                    lastError = "Reload or reset Gear Inventory before replacing \(existing.nickname) at \(trimmedHost)."
+                    return nil
+                }
+                do {
+                    try updatePhoneAuthTokenOrThrow(authToken, for: existing.id)
+                } catch {
+                    lastError = "Unable to update phone passcode before connecting: \(error.localizedDescription)"
+                    return nil
+                }
+                let previousInventory = gearInventory
+                guard clearGearInventoryVerification(
+                    cameraID: existing.id,
+                    bleIdentifier: existing.bleIdentifier,
+                    clearBLEIdentifier: false,
+                    resetCatalogModel: false,
+                    persistImmediately: true
+                ) else {
+                    gearInventory = previousInventory
+                    return nil
+                }
+                if !cleanName.isEmpty { existing.nickname = cleanName }
+                if !cleanRole.isEmpty { existing.role = cleanRole }
+                existing.lastKnownPort = port
+                existing.bonjourServiceName = nil
+                existing.capabilities = [:]
+                existing.lastTestedAt = nil
+                existing.firmwareWhenTested = nil
+                saved = existing
+                replaceExistingSession = true
+            }
         } else {
             saved = KitCamera(
                 nickname: cleanName.isEmpty ? "iPhone Camera" : cleanName,
@@ -2247,13 +2368,19 @@ public final class StageControllerStore {
                 lastKnownPort: port,
                 capabilities: [:]
             )
+            replaceExistingSession = false
         }
 
-        if let authToken {
-            savePhoneAuthToken(authToken, for: saved.id)
+        if !replaceExistingSession, let authToken {
+            do {
+                try updatePhoneAuthTokenOrThrow(authToken, for: saved.id)
+            } catch {
+                lastError = "Unable to save phone passcode before connecting: \(error.localizedDescription)"
+                return nil
+            }
         }
 
-        upsertCamera(saved, replaceSession: existingMatch != nil)
+        upsertCamera(saved, replaceSession: replaceExistingSession)
         if let session = phoneSessions[saved.id] {
             await session.connect(explicitHost: trimmedHost, explicitPort: port)
             let connected = session.linkStatus.isConnected
@@ -2261,9 +2388,64 @@ public final class StageControllerStore {
                 lastError = err
             }
             let finalCamera = kit.cameras.first(where: { $0.id == saved.id }) ?? saved
+            // N14 deduplication: if the newly connected manual-IP phone authenticated with the
+            // exact same durable `phoneNodeID` as an existing phone entry (e.g., operator re-added
+            // the same reachable phone manually), merge back into the original UUID so duplicate
+            // entries with identical `phoneNodeID` never accumulate.
+            if connected,
+               let authenticatedNodeID = finalCamera.phoneNodeID,
+               let existingIdx = kit.cameras.firstIndex(where: {
+                   $0.id != saved.id && $0.family == .iPhoneCamera && $0.phoneNodeID == authenticatedNodeID
+               })
+            {
+                let originalID = kit.cameras[existingIdx].id
+                session.disconnect()
+                phoneSessions.removeValue(forKey: saved.id)
+                kit.cameras.removeAll { $0.id == saved.id }
+                gearInventory.units.removeAll { $0.id == saved.id }
+                try? secrets.deleteSecret(account: Self.phoneAuthAccount(for: saved.id))
+
+                guard let refreshedIdx = kit.cameras.firstIndex(where: { $0.id == originalID }) else {
+                    return AddCameraOutcome(camera: finalCamera, connected: false)
+                }
+                var mergedOriginal = kit.cameras[refreshedIdx]
+                if !cleanName.isEmpty { mergedOriginal.nickname = cleanName }
+                if !cleanRole.isEmpty { mergedOriginal.role = cleanRole }
+                mergedOriginal.lastKnownHost = trimmedHost
+                mergedOriginal.lastKnownPort = port
+                mergedOriginal.modelName = finalCamera.modelName
+                kit.cameras[refreshedIdx] = mergedOriginal
+                if let authToken {
+                    try? updatePhoneAuthTokenOrThrow(authToken, for: originalID)
+                }
+                phoneSessions[originalID]?.applyMetadataUpdate(mergedOriginal)
+                persistKit()
+                _ = reconcileGearInventory()
+                virtualSwitcher?.reconcileCameras()
+                if let originalSession = phoneSessions[originalID] {
+                    await originalSession.connect(explicitHost: trimmedHost, explicitPort: port)
+                    let reconnected = originalSession.linkStatus.isConnected
+                    if !reconnected, let err = originalSession.lastError {
+                        lastError = err
+                    }
+                    let mergedFinal = kit.cameras.first(where: { $0.id == originalID }) ?? mergedOriginal
+                    return AddCameraOutcome(camera: mergedFinal, connected: reconnected)
+                }
+                return AddCameraOutcome(camera: mergedOriginal, connected: false)
+            }
             return AddCameraOutcome(camera: finalCamera, connected: connected)
         }
         return AddCameraOutcome(camera: saved, connected: false)
+    }
+
+    private func updatePhoneAuthTokenOrThrow(_ token: String?, for cameraID: UUID) throws {
+        let account = Self.phoneAuthAccount(for: cameraID)
+        let trimmed = token?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmed.isEmpty {
+            try secrets.deleteSecret(account: account)
+        } else {
+            try secrets.writeSecret(trimmed, account: account)
+        }
     }
 
     public func savePhoneAuthToken(_ token: String, for cameraID: UUID) {
@@ -2336,22 +2518,46 @@ public final class StageControllerStore {
         }
         sessions[id]?.applyMetadataUpdate(updated)
         phoneSessions[id]?.applyMetadataUpdate(updated)
-        if hostChangedWithoutIdentity,
-           let unitIdx = gearInventory.units.firstIndex(where: {
-               $0.id == id || (updated.bleIdentifier != nil && $0.bleIdentifier == updated.bleIdentifier)
-           })
-        {
-            gearInventory.units[unitIdx].verifiedCapabilities = [:]
-            gearInventory.units[unitIdx].verifiedAt = nil
-            gearInventory.units[unitIdx].verifiedFirmware = nil
-            gearInventory.units[unitIdx].lastSeenFirmware = nil
-            // Keep the in-memory invalidation even if saving inventory fails so an untested body
-            // is never presented as Verified, and surface the persistence error honestly.
-            if gearInventoryLoadError == nil, !persistGearInventory() {
+        if hostChangedWithoutIdentity {
+            if !clearGearInventoryVerification(
+                cameraID: id,
+                bleIdentifier: updated.bleIdentifier,
+                clearBLEIdentifier: false,
+                resetCatalogModel: false,
+                persistImmediately: true
+            ) {
                 return true
             }
         }
         lastError = nil
+        return true
+    }
+
+    @discardableResult
+    private func clearGearInventoryVerification(
+        cameraID: UUID,
+        bleIdentifier: UUID?,
+        clearBLEIdentifier: Bool,
+        resetCatalogModel: Bool,
+        persistImmediately: Bool
+    ) -> Bool {
+        guard let unitIdx = gearInventory.units.firstIndex(where: {
+            $0.id == cameraID || (bleIdentifier != nil && $0.bleIdentifier == bleIdentifier)
+        }) else { return true }
+        gearInventory.units[unitIdx].verifiedCapabilities = [:]
+        gearInventory.units[unitIdx].verifiedAt = nil
+        gearInventory.units[unitIdx].verifiedFirmware = nil
+        gearInventory.units[unitIdx].lastSeenFirmware = nil
+        if clearBLEIdentifier {
+            gearInventory.units[unitIdx].bleIdentifier = nil
+        }
+        if resetCatalogModel {
+            gearInventory.units[unitIdx].catalogModelID = ""
+            gearInventory.units[unitIdx].modelNameFallback = ""
+        }
+        if persistImmediately, gearInventoryLoadError == nil {
+            return persistGearInventory()
+        }
         return true
     }
 
@@ -3924,18 +4130,29 @@ public final class StageControllerStore {
         virtualSwitcher?.reconcileCameras()
     }
 
+    @MainActor
+    private final class WeakSessionRef<Session: AnyObject> {
+        weak var value: Session?
+    }
+
     private func makePhoneSession(for saved: KitCamera) -> PhoneCameraSession? {
         guard let phoneTransport else { return nil }
+        let ownerRef = WeakSessionRef<PhoneCameraSession>()
         let session = PhoneCameraSession(
             camera: saved,
             transport: phoneTransport,
             controllerID: controllerID,
             controllerName: "StageCam Controller",
             authTokenProvider: { [weak self] in
-                self?.loadPhoneAuthToken(for: saved.id)
+                guard let self, let owner = ownerRef.value, self.phoneSessions[saved.id] === owner else {
+                    return nil
+                }
+                return self.loadPhoneAuthToken(for: saved.id)
             },
             onCameraUpdated: { [weak self] updated in
-                guard let self else { return }
+                guard let self, let owner = ownerRef.value, self.phoneSessions[updated.id] === owner else {
+                    return
+                }
                 if let idx = self.kit.cameras.firstIndex(where: { $0.id == updated.id }) {
                     var merged = updated
                     merged.inlinePreviewPreferred = self.kit.cameras[idx].inlinePreviewPreferred
@@ -3946,6 +4163,7 @@ public final class StageControllerStore {
             timing: phoneTiming,
             logStore: activityLog
         )
+        ownerRef.value = session
         session.onRecordingWillStart = { [weak self] in
             guard let self else { return }
             self.activeRecordingPreparationCount += 1
@@ -3955,18 +4173,20 @@ public final class StageControllerStore {
             await self.mediaOffload.cancelAndDrainForRecording()
         }
         session.onRecordingStateChanged = { [weak self, weak session] nextState in
-            guard let self, let session else { return }
+            guard let self, let session, self.phoneSessions[saved.id] === session else { return }
             if nextState.isConfirmedRecording || (session.linkStatus.isConnected && nextState == .unknown) {
                 self.directSoftAP.cancelPendingEntryForRecording()
                 self.currentWiFiCommissioning.cancelForRecording()
                 self.mediaOffload.cancelActiveTransfersForRecording()
             }
         }
-        session.onLinkDropped = { [weak self] in
-            self?.handleSessionLinkDropped(for: saved.id)
+        session.onLinkDropped = { [weak self, weak session] in
+            guard let self, let session, self.phoneSessions[saved.id] === session else { return }
+            self.handleSessionLinkDropped(for: saved.id)
         }
-        session.onLinkConnected = { [weak self] in
-            self?.handleSessionLinkConnected(for: saved.id)
+        session.onLinkConnected = { [weak self, weak session] in
+            guard let self, let session, self.phoneSessions[saved.id] === session else { return }
+            self.handleSessionLinkConnected(for: saved.id)
         }
         let paneIndex = kit.cameras.firstIndex(where: { $0.id == saved.id }) ?? phoneSessions.count
         session.applyPreviewPolicy(
@@ -3979,6 +4199,7 @@ public final class StageControllerStore {
     }
 
     private func makeSession(for saved: KitCamera) -> DJIStationSession {
+        let ownerRef = WeakSessionRef<DJIStationSession>()
         let session = DJIStationSession(
             camera: saved,
             transport: transport,
@@ -3997,7 +4218,9 @@ public final class StageControllerStore {
                 return (ssid: ssid, password: password)
             },
             onCameraUpdated: { [weak self] updated in
-                guard let self else { return }
+                guard let self, let owner = ownerRef.value, self.sessions[updated.id] === owner else {
+                    return
+                }
                 if let idx = self.kit.cameras.firstIndex(where: { $0.id == updated.id }) {
                     var merged = updated
                     merged.inlinePreviewPreferred = self.kit.cameras[idx].inlinePreviewPreferred
@@ -4006,13 +4229,17 @@ public final class StageControllerStore {
                     _ = self.reconcileGearInventory()
                 }
             },
-            onFirmwareObserved: { [weak self] _, _ in
-                _ = self?.reconcileGearInventory()
+            onFirmwareObserved: { [weak self] cameraID, _ in
+                guard let self, let owner = ownerRef.value, self.sessions[cameraID] === owner else {
+                    return
+                }
+                _ = self.reconcileGearInventory()
             },
             timing: timing,
             logStore: activityLog,
             stealthWireProfileOverride: stealthWireProfileProvider?(saved)
         )
+        ownerRef.value = session
         session.onRecordingWillStart = { [weak self] in
             guard let self else { return }
             self.activeRecordingPreparationCount += 1
@@ -4022,7 +4249,7 @@ public final class StageControllerStore {
             await self.mediaOffload.cancelAndDrainForRecording()
         }
         session.onRecordingStateChanged = { [weak self, weak session] nextState in
-            guard let self, let session else { return }
+            guard let self, let session, self.sessions[saved.id] === session else { return }
             if nextState.isConfirmedRecording || (session.linkStatus.isConnected && nextState == .unknown) {
                 self.directSoftAP.cancelPendingEntryForRecording()
                 let isInitialConnectHandshake = session.status0280ObservationCount == 0
@@ -4033,11 +4260,13 @@ public final class StageControllerStore {
                 self.mediaOffload.cancelActiveTransfersForRecording()
             }
         }
-        session.onLinkDropped = { [weak self] in
-            self?.handleSessionLinkDropped(for: saved.id)
+        session.onLinkDropped = { [weak self, weak session] in
+            guard let self, let session, self.sessions[saved.id] === session else { return }
+            self.handleSessionLinkDropped(for: saved.id)
         }
-        session.onLinkConnected = { [weak self] in
-            self?.handleSessionLinkConnected(for: saved.id)
+        session.onLinkConnected = { [weak self, weak session] in
+            guard let self, let session, self.sessions[saved.id] === session else { return }
+            self.handleSessionLinkConnected(for: saved.id)
         }
         let paneIndex = kit.cameras.firstIndex(where: { $0.id == saved.id }) ?? sessions.count
         session.applyPreviewPolicy(

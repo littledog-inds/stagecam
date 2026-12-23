@@ -216,7 +216,20 @@ struct ControlsUIPolishTests {
         let blockedInDLog2 = await session.setZoom(factor: 3.0)
         #expect(!blockedInDLog2)
 
-        // An explicit cam_image_effect with an unrecognized color byte clears stale colorModeLabel.
+        // An explicit cam_image_effect with an unrecognized color byte clears stale colorModeLabel
+        // WITHOUT clearing an active D-Log2 zoom restriction until a known color profile refreshes it (N24).
+        transport.onFrame?(makeSubscribePush(key: "cam_image_effect", value: [0x00, 0x00, 0xFE, 0x00]))
+        #expect(session.telemetry.colorModeLabel == nil)
+        #expect(session.supportedZoomStops.isEmpty)
+        let blockedAfterUnknownColor = await session.setZoom(factor: 3.0)
+        #expect(!blockedAfterUnknownColor)
+
+        // Refreshing with a known unrestricted color profile lifts the prior D-Log2 zoom restriction,
+        // and a subsequent unknown color byte from an unrestricted mode clears colorModeLabel without
+        // imposing a false zoom restriction.
+        transport.onFrame?(makeSubscribePush(key: "cam_image_effect", value: [0x00, 0x00, dLogByte, 0x00]))
+        #expect(session.telemetry.colorModeLabel == "D-Log")
+        #expect(session.supportedZoomStops == [1.0, 3.0, 6.0, 12.0, 18.0])
         transport.onFrame?(makeSubscribePush(key: "cam_image_effect", value: [0x00, 0x00, 0xFE, 0x00]))
         #expect(session.telemetry.colorModeLabel == nil)
         #expect(session.supportedZoomStops == [1.0, 3.0, 6.0, 12.0, 18.0])
