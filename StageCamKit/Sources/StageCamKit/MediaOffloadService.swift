@@ -612,9 +612,11 @@ public enum TakeSidecarMatcher {
                 let overlapEnd = min(clipEnd, intervalEnd)
                 overlapSeconds = max(0, overlapEnd.timeIntervalSince(overlapStart))
                 boundaryGapSeconds = 0
-            } else if clipEnd < intervalStart {
+            } else if clipStart < intervalStart {
+                // Non-overlapping pre-take clip: measure from clipStart so a long independent
+                // earlier recording whose tail merely ends near take start never attaches to the take.
                 overlapSeconds = 0
-                boundaryGapSeconds = intervalStart.timeIntervalSince(clipEnd)
+                boundaryGapSeconds = intervalStart.timeIntervalSince(clipStart)
             } else {
                 overlapSeconds = 0
                 boundaryGapSeconds = clipStart.timeIntervalSince(intervalEnd)
@@ -897,6 +899,7 @@ public final class MediaOffloadCoordinator {
     public private(set) var completedMetadataByKey: [String: CompletedClipMetadata] = [:]
     public private(set) var confirmedTakeIDByClipID: [String: UUID] = [:]
     public private(set) var availableStorageBytes: UInt64?
+    public private(set) var lastTransferPausedByBackgroundExpiration: Bool = false
     public private(set) var lastNotice: String?
     public private(set) var lastError: String?
 
@@ -916,6 +919,7 @@ public final class MediaOffloadCoordinator {
     @ObservationIgnored private var recordingDrainDepth: Int = 0
     @ObservationIgnored private var activeDownloadTasks: [String: Task<URL?, Never>] = [:]
     @ObservationIgnored private var activeDownloadOperationIDs: [String: UUID] = [:]
+    @ObservationIgnored private var localRemuxingKeys: Set<String> = []
     @ObservationIgnored private var cancelReasons: [String: CancelDisposition] = [:]
     @ObservationIgnored private var resumeStateByKey: [String: SavedResumeState] = [:]
     @ObservationIgnored private var activeWrittenBytesByKey: [String: UInt64] = [:]
@@ -1280,6 +1284,7 @@ public final class MediaOffloadCoordinator {
         let key = transferKey(for: clip, quality: resolvedQuality)
         lastError = nil
         lastNotice = nil
+        lastTransferPausedByBackgroundExpiration = false
 
         if let existingTask = activeDownloadTasks[key] {
             return await existingTask.value
@@ -1656,6 +1661,8 @@ public final class MediaOffloadCoordinator {
                             let taggedName = clip.exportFileName(for: resolvedQuality, taggedAsQuickTime: true)
                             let taggedTempURL = FileManager.default.temporaryDirectory
                                 .appendingPathComponent("stagecam-tagged-\(UUID().uuidString)-\(taggedName)")
+                            self.localRemuxingKeys.insert(key)
+                            defer { self.localRemuxingKeys.remove(key) }
                             do {
                                 try await self.metadataInjector(activeURL, taggedTempURL, match.take, match.camera)
                                 if FileManager.default.fileExists(atPath: taggedTempURL.path) {
@@ -1978,7 +1985,9 @@ public final class MediaOffloadCoordinator {
         for (key, task) in activeDownloadTasks {
             if cancelReasons[key] != .userCancel {
                 cancelReasons[key] = .recordingStarted
-                if var record = transfers[key] {
+                // Preserve `.taggingMetadata` visually while local remux unwinds into the
+                // already-staged raw clip, rather than falsely showing `.paused`.
+                if !localRemuxingKeys.contains(key), var record = transfers[key] {
                     record.status = .paused(
                         resumeBytes: 0,
                         reason: "Paused automatically — recording started."
@@ -2028,7 +2037,9 @@ public final class MediaOffloadCoordinator {
         }
         for (key, task) in activeDownloadTasks {
             guard let record = transfers[key], record.clip.cameraID == cameraID else { continue }
-            // Never abort purely local post-download metadata tagging on camera disconnect.
+            // Never abort purely local post-download metadata tagging on camera disconnect,
+            // even if recording start is concurrently unwinding the remux.
+            if localRemuxingKeys.contains(key) { continue }
             if case .taggingMetadata = record.status { continue }
             cancelReasons[key] = .userCancel
             resumeStateByKey.removeValue(forKey: key)
@@ -2043,6 +2054,7 @@ public final class MediaOffloadCoordinator {
             let browseToDrain = (browsingCameraID == cameraID) ? browsingTask : nil
             let downloadsToDrain = activeDownloadTasks.compactMap { key, task -> Task<URL?, Never>? in
                 guard let record = transfers[key], record.clip.cameraID == cameraID else { return nil }
+                if localRemuxingKeys.contains(key) { return nil }
                 if case .taggingMetadata = record.status { return nil }
                 return task
             }
@@ -2116,6 +2128,7 @@ public final class MediaOffloadCoordinator {
     private func handleBackgroundExpiration(forKey key: String, operationID: UUID) {
         guard activeDownloadOperationIDs[key] == operationID else { return }
         guard let task = activeDownloadTasks[key] else { return }
+        lastTransferPausedByBackgroundExpiration = true
         // Preserve any pre-existing explicit user cancel, recording start, or storage failure disposition.
         if cancelReasons[key] == nil {
             cancelReasons[key] = .backgroundExpired
@@ -2240,19 +2253,48 @@ public final class MediaOffloadCoordinator {
         var truncatedNames: [String] = []
         var referencedReadyItems: Set<String> = []
         for entry in index.entries {
-            guard let url = resolvedStagedURL(for: entry.relativePath),
-                  fm.fileExists(atPath: url.path),
-                  let attrs = try? fm.attributesOfItem(atPath: url.path),
-                  let fileSize = (attrs[.size] as? NSNumber)?.uint64Value,
-                  fileSize > 0
-            else {
+            guard let url = resolvedStagedURL(for: entry.relativePath) else {
                 needsRewrite = true
+                continue
+            }
+
+            // Always protect any folder referenced by the index BEFORE attempting metadata reads
+            // so a transient read/access error can never cause orphan cleanup to delete a valid file.
+            let parentCanonical = url.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath().path
+            let fileCanonical = url.standardizedFileURL.resolvingSymlinksInPath().path
+
+            let attrs: [FileAttributeKey: Any]
+            do {
+                attrs = try fm.attributesOfItem(atPath: url.path)
+            } catch {
+                if Self.isConfirmedNotFoundError(error) {
+                    // Confirmed missing on disk (`ENOENT` / `NSFileReadNoSuchFileError`): prune from index.
+                    needsRewrite = true
+                } else {
+                    // Transient access/permission/I/O error: preserve both the index entry and its
+                    // folder on disk instead of deleting or pruning them!
+                    referencedReadyItems.insert(parentCanonical)
+                    referencedReadyItems.insert(fileCanonical)
+                    persistedEntriesByKey[entry.transferID] = entry
+                    logStore?.append(
+                        "offload",
+                        "could not verify staged clip \(entry.clip.fileName) on launch (\(error.localizedDescription)); preserved on disk",
+                        severity: .warning
+                    )
+                }
+                continue
+            }
+
+            guard let fileSize = (attrs[.size] as? NSNumber)?.uint64Value else {
+                referencedReadyItems.insert(parentCanonical)
+                referencedReadyItems.insert(fileCanonical)
+                persistedEntriesByKey[entry.transferID] = entry
                 continue
             }
 
             // Reject truncated or size-mismatched staged clips rather than silently accepting
             // an incomplete file for export.
-            if entry.fileSizeBytes == 0 || fileSize != entry.fileSizeBytes {
+            if entry.fileSizeBytes == 0 || fileSize == 0 || fileSize != entry.fileSizeBytes {
                 removeStagedFile(at: url)
                 truncatedNames.append(entry.clip.fileName)
                 needsRewrite = true
@@ -2270,8 +2312,8 @@ public final class MediaOffloadCoordinator {
             let meta = entry.completedMetadata
             persistedEntriesByKey[entry.transferID] = entry
             ownedTempFiles.insert(url)
-            referencedReadyItems.insert(url.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath().path)
-            referencedReadyItems.insert(url.standardizedFileURL.resolvingSymlinksInPath().path)
+            referencedReadyItems.insert(parentCanonical)
+            referencedReadyItems.insert(fileCanonical)
             completedMetadataByKey[entry.transferID] = meta
             previousCompletedByKey[entry.transferID] = CompletedTransferSnapshot(
                 localFileURL: url,
@@ -2312,6 +2354,24 @@ public final class MediaOffloadCoordinator {
         if needsRewrite {
             try? persistReadyIndex()
         }
+    }
+
+    private static func isConfirmedNotFoundError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain,
+           nsError.code == NSFileReadNoSuchFileError || nsError.code == NSFileNoSuchFileError
+        {
+            return true
+        }
+        if nsError.domain == NSPOSIXErrorDomain,
+           nsError.code == Int(ENOENT) || nsError.code == Int(ENOTDIR)
+        {
+            return true
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError {
+            return isConfirmedNotFoundError(underlying)
+        }
+        return false
     }
 
     private func persistReadyIndex() throws {

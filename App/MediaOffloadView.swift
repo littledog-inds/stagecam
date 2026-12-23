@@ -14,6 +14,7 @@ struct MediaOffloadView: View {
     var initialCameraID: UUID? = nil
     @Environment(\.dismiss) private var dismiss
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var selectedCameraID: UUID?
     @State private var showingDirectSoftAPSheet = false
@@ -41,10 +42,21 @@ struct MediaOffloadView: View {
     private var currentClips: [CameraMediaClip] {
         guard let id = selectedSession?.cameraID else { return [] }
         let listed = offload.clipsByCameraID[id] ?? []
-        let listedIDs = Set(listed.map(\.id))
-        let completedOffline = offload.transfers.values
-            .filter { $0.clip.cameraID == id && $0.status.completedFileURL != nil && !listedIDs.contains($0.clip.id) }
-            .map(\.clip)
+        var seenIDs = Set(listed.map(\.id))
+        var completedOffline: [CameraMediaClip] = []
+        let sortedRecords = offload.transfers.values.sorted { lhs, rhs in
+            if lhs.clip.createdAt != rhs.clip.createdAt {
+                return (lhs.clip.createdAt ?? .distantPast) > (rhs.clip.createdAt ?? .distantPast)
+            }
+            return lhs.id < rhs.id
+        }
+        for record in sortedRecords {
+            guard record.clip.cameraID == id,
+                  record.status.completedFileURL != nil,
+                  seenIDs.insert(record.clip.id).inserted
+            else { continue }
+            completedOffline.append(record.clip)
+        }
         return listed + completedOffline
     }
 
@@ -764,8 +776,14 @@ struct MediaOffloadView: View {
         defer { isBatchPullingProxies = false }
         let clipsToPull = pendingProxyClips
         for clip in clipsToPull {
-            guard selectedSession?.linkStatus.isConnected == true, blockReason == nil else { break }
+            guard selectedSession?.linkStatus.isConnected == true,
+                  blockReason == nil,
+                  scenePhase == .active
+            else { break }
             _ = await offload.downloadClip(clip, quality: .proxyLRF)
+            if offload.lastTransferPausedByBackgroundExpiration || scenePhase != .active {
+                break
+            }
         }
     }
 

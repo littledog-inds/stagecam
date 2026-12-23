@@ -853,6 +853,19 @@ struct BackgroundOffloadStorageTests {
         )
         #expect(perCamResolution.unambiguousCandidate?.take.id == subsequentTake.id)
 
+        // 2b. Unrelated long earlier clip ending 60s before Take 1 MUST NOT attach to Take 1!
+        let earlierUnrelatedClip = CameraMediaClip(
+            fileName: "DJI_EARLIER_UNRELATED.MP4",
+            remotePath: "DCIM/DJI_001/DJI_EARLIER_UNRELATED.MP4",
+            sizeBytes: 4_000_000_000,
+            createdAt: t0.addingTimeInterval(-1860),
+            durationSeconds: 1800, // ends at t0 - 60s, started 31 min before Take 1!
+            cameraID: cam.id,
+            cameraNickname: cam.nickname
+        )
+        #expect(TakeSidecarMatcher.resolve(clip: earlierUnrelatedClip, in: [longTake1]) == .none)
+        #expect(TakeSidecarMatcher.match(clip: earlierUnrelatedClip, in: [longTake1]) == nil)
+
         // 3. Ambiguous multi-take match (clip spans across both Take 1 and Take 2):
         // automatic match returns nil and skips GPS injection until operator confirms!
         let ambiguousClip = CameraMediaClip(
@@ -1291,5 +1304,67 @@ struct BackgroundOffloadStorageTests {
         } else {
             Issue.record("Expected indexed file preserved when rollback index write fails")
         }
+
+        // 8. Recording start during remux followed by camera disconnect preserves local remux ownership
+        // and keeps the validated raw clip!
+        let recRemuxEntered = AsyncStream<Void>.makeStream()
+        let recCoord = MediaOffloadCoordinator(
+            transport: mediaTransport,
+            sessionsProvider: { [session] },
+            takesProvider: { [takeA] },
+            availableStorageProvider: { 32_000_000_000 },
+            metadataInjector: { _, _, _, _ in
+                recRemuxEntered.continuation.yield()
+                try await hostSleep(for: .seconds(10))
+            },
+            stagingDirectory: stagingDir,
+            backgroundTaskDriver: driver,
+            logStore: nil
+        )
+        let recClip = CameraMediaClip(
+            fileName: "DJI_REC_THEN_DISC.MP4",
+            remotePath: "DCIM/DJI_001/DJI_REC_THEN_DISC.MP4",
+            proxyPath: "DCIM/DJI_001/DJI_REC_THEN_DISC.LRF",
+            sizeBytes: 2048,
+            proxySizeBytes: 512,
+            createdAt: t0.addingTimeInterval(35),
+            durationSeconds: 30,
+            cameraID: cam.id,
+            cameraNickname: cam.nickname
+        )
+        let recTask = Task { @MainActor in
+            await recCoord.downloadClip(recClip, quality: .proxyLRF)
+        }
+        var recIter = recRemuxEntered.stream.makeAsyncIterator()
+        _ = await recIter.next()
+
+        recCoord.cancelActiveTransfersForRecording()
+        recCoord.cancelActiveTransfers(for: cam.id)
+        let recPreservedURL = try #require(await recTask.value)
+        #expect(FileManager.default.fileExists(atPath: recPreservedURL.path))
+
+        // 9. Transient unreadable staged file (e.g. parent folder temporarily unreadable) MUST NOT
+        // be deleted or dropped from ready-index.json during launch reconciliation!
+        let protectedFolder = recPreservedURL.deletingLastPathComponent()
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: protectedFolder.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: protectedFolder.path) }
+
+        _ = MediaOffloadCoordinator(
+            transport: mediaTransport,
+            sessionsProvider: { [] },
+            availableStorageProvider: { 32_000_000_000 },
+            stagingDirectory: stagingDir,
+            logStore: nil
+        )
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: protectedFolder.path)
+        #expect(FileManager.default.fileExists(atPath: recPreservedURL.path))
+        let recoveredAfterTransient = MediaOffloadCoordinator(
+            transport: mediaTransport,
+            sessionsProvider: { [] },
+            availableStorageProvider: { 32_000_000_000 },
+            stagingDirectory: stagingDir,
+            logStore: nil
+        )
+        #expect(recoveredAfterTransient.transferRecord(for: recClip, quality: .proxyLRF)?.status.completedFileURL != nil)
     }
 }
