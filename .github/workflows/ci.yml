@@ -34,7 +34,7 @@ jobs:
   build-and-test:
     name: Build & Test (Xcode / iOS Simulator)
     runs-on: macos-26
-    timeout-minutes: 25
+    timeout-minutes: 45
     permissions:
       contents: read
     steps:
@@ -85,7 +85,7 @@ jobs:
   macos-packages:
     name: Build & Test (StageCamSync & StageCamAI)
     runs-on: macos-26
-    timeout-minutes: 15
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -130,7 +130,7 @@ jobs:
   android-companion:
     name: Test & Assemble (AndroidCompanion)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:

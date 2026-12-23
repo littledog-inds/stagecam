@@ -168,9 +168,10 @@ public enum StageCamTelemetry {
     }
 
     private static let ipv4RedactionRegex: NSRegularExpression? = {
-        // IPv4 octets 0..255 not adjacent to extra digits/dots (avoids firmware strings like 01.02.1149.1).
+        // IPv4 octets 0..255 not adjacent to extra digits or dotted digits (redacts `192.168.8.101.`
+        // at sentence boundaries while preserving firmware strings like `01.02.1149.1`).
         try? NSRegularExpression(
-            pattern: #"(?<![0-9.])(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(?![0-9.])"#
+            pattern: #"(?<![0-9])(?<![0-9]\.)(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(?![0-9]|\.[0-9])"#
         )
     }()
 
@@ -178,8 +179,8 @@ public enum StageCamTelemetry {
         let patterns = [
             // Full 8-group IPv6 addresses (optional %zone identifier).
             #"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}(?:%[A-Za-z0-9._-]+)?(?![0-9A-Fa-f:])"#,
-            // Compressed IPv6 addresses containing `::` (e.g. `fe80::1%en0`, `2001:db8::1`, `::1`).
-            #"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{1,4}:){1,6}:(?:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){0,5})?(?:%[A-Za-z0-9._-]+)?(?![0-9A-Fa-f:])"#,
+            // Compressed IPv6 addresses containing `::` (1..7 leading groups, e.g. `fe80::1%en0`, `2001:db8:1:2:3:4:5::`).
+            #"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{1,4}:){1,7}:(?:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){0,5})?(?:%[A-Za-z0-9._-]+)?(?![0-9A-Fa-f:])"#,
             #"(?<![0-9A-Fa-f:])::(?:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){0,6})?(?:%[A-Za-z0-9._-]+)?(?![0-9A-Fa-f:])"#,
         ]
         return patterns.compactMap { try? NSRegularExpression(pattern: $0) }
@@ -197,7 +198,7 @@ public struct StageCamMetricSummarySnapshot: Equatable, Sendable {
     public let abnormalExitCount: Int
     public let watchdogExitCount: Int
     public let memoryLimitExitCount: Int
-    public let hangBucketCount: Int
+    public let hangSampleCount: Int
     public let thermalSeriousSeconds: Double?
     public let thermalCriticalSeconds: Double?
 
@@ -208,7 +209,7 @@ public struct StageCamMetricSummarySnapshot: Equatable, Sendable {
         abnormalExitCount: Int = 0,
         watchdogExitCount: Int = 0,
         memoryLimitExitCount: Int = 0,
-        hangBucketCount: Int = 0,
+        hangSampleCount: Int = 0,
         thermalSeriousSeconds: Double? = nil,
         thermalCriticalSeconds: Double? = nil
     ) {
@@ -218,7 +219,7 @@ public struct StageCamMetricSummarySnapshot: Equatable, Sendable {
         self.abnormalExitCount = max(0, abnormalExitCount)
         self.watchdogExitCount = max(0, watchdogExitCount)
         self.memoryLimitExitCount = max(0, memoryLimitExitCount)
-        self.hangBucketCount = max(0, hangBucketCount)
+        self.hangSampleCount = max(0, hangSampleCount)
         self.thermalSeriousSeconds = thermalSeriousSeconds
         self.thermalCriticalSeconds = thermalCriticalSeconds
     }
@@ -278,8 +279,8 @@ public enum StageCamMetricDiagnostics {
         if snapshot.memoryLimitExitCount > 0 {
             parts.append("memoryLimitExits=\(snapshot.memoryLimitExitCount)")
         }
-        if snapshot.hangBucketCount > 0 {
-            parts.append("hangSamples=\(snapshot.hangBucketCount)")
+        if snapshot.hangSampleCount > 0 {
+            parts.append("hangSamples=\(snapshot.hangSampleCount)")
         }
         if let serious = snapshot.thermalSeriousSeconds, serious.isFinite, serious > 0 {
             parts.append("thermalSeriousSec=\(Int(serious.rounded()))")

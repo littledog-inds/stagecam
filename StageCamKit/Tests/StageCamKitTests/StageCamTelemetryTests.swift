@@ -38,16 +38,18 @@ struct StageCamTelemetryTests {
 
     @Test("Telemetry redaction strips passwords, tokens, GPS, IPv4, and IPv6 while keeping SMPTE timecodes and timestamps")
     func privacyRedactionStripsSecretsAndIPsWithoutCorruptingTimecodes() {
-        let input = "ts=2026-12-23T21:00:00.123Z tc=01:02:03:24 df=01:02:03;24 host=192.168.8.101 v6=fe80::1a2b:3c4d%en0 fullv6=2001:0db8:85a3:0000:0000:8a2e:0370:7334 password=ShowSecret! lat=37.7749 lon=-122.4194 fw=01.02.1149.1"
+        let input = "ts=2026-12-23T21:00:00.123Z tc=01:02:03:24 df=01:02:03;24 host=192.168.8.101. v6=fe80::1a2b:3c4d%en0 seven=2001:db8:1:2:3:4:5:: fullv6=2001:0db8:85a3:0000:0000:8a2e:0370:7334 password=ShowSecret! lat=37.7749 lon=-122.4194 fw=01.02.1149.1"
         let redacted = StageCamTelemetry.redactSensitiveAndNetworkValues(input)
 
         #expect(!redacted.contains("192.168.8.101"))
         #expect(!redacted.contains("fe80::1a2b:3c4d"))
+        #expect(!redacted.contains("2001:db8:1:2:3:4:5::"))
         #expect(!redacted.contains("2001:0db8:85a3"))
         #expect(!redacted.contains("ShowSecret!"))
         #expect(!redacted.contains("37.7749"))
         #expect(!redacted.contains("-122.4194"))
-        #expect(redacted.contains("[REDACTED-IP]"))
+        #expect(redacted.contains("host=[REDACTED-IP]."))
+        #expect(redacted.contains("seven=[REDACTED-IP]"))
         #expect(redacted.contains("[REDACTED]"))
 
         // Non-sensitive broadcast telemetry MUST stay intact.
@@ -77,7 +79,7 @@ struct StageCamTelemetryTests {
             windowStart: now.addingTimeInterval(-3600),
             windowEnd: now,
             peakMemoryMB: 142.4,
-            hangBucketCount: 0
+            hangSampleCount: 0
         )
         let healthyEntry = StageCamMetricDiagnostics.recordMetricSummary(healthyMetrics, to: logStore)
         #expect(healthyEntry?.severity == .info)
@@ -89,11 +91,13 @@ struct StageCamTelemetryTests {
             windowEnd: now,
             peakMemoryMB: 210.0,
             watchdogExitCount: 1,
+            hangSampleCount: 7,
             thermalCriticalSeconds: 18.2
         )
         let thermalEntry = StageCamMetricDiagnostics.recordMetricSummary(thermalMetrics, to: logStore)
         #expect(thermalEntry?.severity == .warning)
         #expect(thermalEntry?.message.contains("watchdogExits=1") == true)
+        #expect(thermalEntry?.message.contains("hangSamples=7") == true)
         #expect(thermalEntry?.message.contains("thermalCriticalSec=18") == true)
 
         let emptyDiag = StageCamDiagnosticSummarySnapshot(windowStart: now.addingTimeInterval(-3600), windowEnd: now)

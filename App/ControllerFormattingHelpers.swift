@@ -2,39 +2,8 @@ import Foundation
 import StageCamKit
 import SwiftUI
 
-/// Unified presentation route enum for Controller modal sheets, replacing scattered boolean flags
-/// for newly modularized sheets and providing deterministic sheet identity in App-layer tests.
-enum ControllerModalSheet: Identifiable, Equatable {
-    case showNetwork
-    case bringToCurrentWiFi
-    case preferences
-    case addCamera
-    case mediaOffload
-    case directSoftAP
-    case liveDirector
-    case preShowChecklist
-    case about
-    case activityLog
-    case editCamera(UUID)
-
-    var id: String {
-        switch self {
-        case .showNetwork: "showNetwork"
-        case .bringToCurrentWiFi: "bringToCurrentWiFi"
-        case .preferences: "preferences"
-        case .addCamera: "addCamera"
-        case .mediaOffload: "mediaOffload"
-        case .directSoftAP: "directSoftAP"
-        case .liveDirector: "liveDirector"
-        case .preShowChecklist: "preShowChecklist"
-        case .about: "about"
-        case .activityLog: "activityLog"
-        case .editCamera(let cameraID): "editCamera-\(cameraID.uuidString)"
-        }
-    }
-}
-
-/// Pure, unit-testable layout metric calculations shared by Controller and Mosaic surfaces.
+/// Pure, unit-testable layout and formatting helpers shared by `ControllerView` and
+/// `PhoneCameraRecorder`.
 enum ControllerLayoutMetrics {
     /// Computes the camera card column count for the main controller grid given viewport width,
     /// Dynamic Type accessibility sizing, compact size class, user layout preference, and camera count.

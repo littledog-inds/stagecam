@@ -78,13 +78,13 @@ struct ControllerView: View {
     }
 
     private var gridColumnCount: Int {
-        if dynamicTypeSize.isAccessibilitySize || isCompactWidth || store.kit.preferences.controlsLayout == .list {
-            return 1
-        }
-        if mosaicViewportSize.width > 1080 && store.allOrderedSessions.count >= 5 {
-            return 3
-        }
-        return 2
+        ControllerLayoutMetrics.gridColumnCount(
+            viewportWidth: mosaicViewportSize.width,
+            isCompactWidth: isCompactWidth,
+            isAccessibilitySize: dynamicTypeSize.isAccessibilitySize,
+            layoutPreference: store.kit.preferences.controlsLayout,
+            sessionCount: store.allOrderedSessions.count
+        )
     }
 
     private var gridColumns: [GridItem] {
@@ -92,10 +92,12 @@ struct ControllerView: View {
     }
 
     private var useAsymmetricMosaic: Bool {
-        store.kit.preferences.controlsLayout == .asymmetric
-            && !dynamicTypeSize.isAccessibilitySize
-            && !isCompactWidth
-            && store.allOrderedSessions.count >= 3
+        ControllerLayoutMetrics.shouldUseAsymmetricMosaic(
+            layoutPreference: store.kit.preferences.controlsLayout,
+            isAccessibilitySize: dynamicTypeSize.isAccessibilitySize,
+            isCompactWidth: isCompactWidth,
+            sessionCount: store.allOrderedSessions.count
+        )
     }
 
     private var isDimmed: Bool {
@@ -130,25 +132,19 @@ struct ControllerView: View {
     }
 
     private var criticalStorageBannerMessage: String? {
-        let urgent = lowStorageSessions.filter { $0.telemetry.storageAlertLevel >= .critical }
-        guard !urgent.isEmpty else { return nil }
-        let full = urgent.filter { $0.telemetry.storageAlertLevel == .full }
-        if !full.isEmpty {
-            let names = full.map(\.camera.nickname).joined(separator: ", ")
-            return "\(names): storage full — swap SD card or free space before recording."
-        }
-        let details = urgent.map { session in
-            if let summary = session.telemetry.formattedStorageCompact {
-                return "\(session.camera.nickname) (\(summary))"
+        ControllerLayoutMetrics.criticalStorageBannerMessage(
+            from: lowStorageSessions.map { session in
+                (
+                    nickname: session.camera.nickname,
+                    alertLevel: session.telemetry.storageAlertLevel,
+                    compactSummary: session.telemetry.formattedStorageCompact
+                )
             }
-            return session.camera.nickname
-        }.joined(separator: ", ")
-        return "Low camera storage: \(details)."
+        )
     }
 
     private var displayNetworkName: String {
-        let trimmed = store.kit.showNetworkSSID.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? "Set Show Wi-Fi" : trimmed
+        ControllerLayoutMetrics.displayNetworkName(rawSSID: store.kit.showNetworkSSID)
     }
 
     private var isStopAllDialogPresented: Binding<Bool> {

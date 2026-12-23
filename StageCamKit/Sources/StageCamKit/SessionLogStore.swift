@@ -703,18 +703,12 @@ public final class SessionLogStore: @unchecked Sendable {
     /// without re-enqueuing another disk write (preventing infinite recursion on full/read-only disks).
     private func reportDiskWriteFailureIfNeeded(_ error: any Error) {
         let nsError = error as NSError
-        let shouldSurfaceInMemory = !hasReportedDiskWriteFailure
+        let shouldReportEpisode = !hasReportedDiskWriteFailure
         hasReportedDiskWriteFailure = true
-
-        if mirrorToOSLog {
-            StageCamTelemetry.storage.error(
-                "session-log-write-failed domain=\(nsError.domain, privacy: .public) code=\(nsError.code, privacy: .public)"
-            )
-        }
 
         stateLock.lock()
         _diskWriteFailureCount += 1
-        guard shouldSurfaceInMemory else {
+        guard shouldReportEpisode else {
             stateLock.unlock()
             return
         }
@@ -734,6 +728,12 @@ public final class SessionLogStore: @unchecked Sendable {
         pendingMainDelivery.append((seq, entry))
         trimPendingDeliveryLocked()
         stateLock.unlock()
+
+        if mirrorToOSLog {
+            StageCamTelemetry.storage.error(
+                "session-log-write-failed domain=\(nsError.domain, privacy: .public) code=\(nsError.code, privacy: .public)"
+            )
+        }
 
         DispatchQueue.main.async { [weak self] in
             MainActor.assumeIsolated {

@@ -13,48 +13,43 @@ import MetricKit
 final class StageCamMetricKitSubscriber: NSObject, MXMetricManagerSubscriber, @unchecked Sendable {
     static let shared = StageCamMetricKitSubscriber()
 
-    private let lock = NSLock()
+    private let stateQueue = DispatchQueue(label: "com.littledoginds.stagecam.metrickit.subscriber")
     private var isSubscribed = false
     private var logStore: SessionLogStore = .shared
 
     var isActive: Bool {
-        lock.lock()
-        let active = isSubscribed
-        lock.unlock()
-        return active
+        stateQueue.sync { isSubscribed }
     }
 
-    /// Registers this subscriber with `MXMetricManager.shared` (idempotent).
+    /// Registers this subscriber with `MXMetricManager.shared` (idempotent and serialized).
     func start(logStore: SessionLogStore = .shared) {
-        lock.lock()
-        self.logStore = logStore
-        guard !isSubscribed else {
-            lock.unlock()
-            return
+        let didStart: Bool = stateQueue.sync {
+            self.logStore = logStore
+            guard !isSubscribed else { return false }
+            MXMetricManager.shared.add(self)
+            isSubscribed = true
+            return true
         }
-        isSubscribed = true
-        lock.unlock()
-
-        MXMetricManager.shared.add(self)
-        StageCamTelemetry.log(.app, severity: .info, event: "metrickit_subscriber_started")
+        if didStart {
+            StageCamTelemetry.log(.app, severity: .info, event: "metrickit_subscriber_started")
+        }
     }
 
-    /// Unregisters this subscriber from `MXMetricManager.shared` (idempotent).
+    /// Unregisters this subscriber from `MXMetricManager.shared` (idempotent and serialized).
     func stop() {
-        lock.lock()
-        guard isSubscribed else {
-            lock.unlock()
-            return
+        let didStop: Bool = stateQueue.sync {
+            guard isSubscribed else { return false }
+            MXMetricManager.shared.remove(self)
+            isSubscribed = false
+            return true
         }
-        isSubscribed = false
-        lock.unlock()
-
-        MXMetricManager.shared.remove(self)
-        StageCamTelemetry.log(.app, severity: .info, event: "metrickit_subscriber_stopped")
+        if didStop {
+            StageCamTelemetry.log(.app, severity: .info, event: "metrickit_subscriber_stopped")
+        }
     }
 
     func didReceive(_ payloads: [MXMetricPayload]) {
-        let store = activeLogStore()
+        let store = stateQueue.sync { logStore }
         for payload in payloads {
             let snapshot = Self.makeMetricSnapshot(from: payload)
             StageCamMetricDiagnostics.recordMetricSummary(snapshot, to: store)
@@ -62,18 +57,29 @@ final class StageCamMetricKitSubscriber: NSObject, MXMetricManagerSubscriber, @u
     }
 
     func didReceive(_ payloads: [MXDiagnosticPayload]) {
-        let store = activeLogStore()
+        let store = stateQueue.sync { logStore }
         for payload in payloads {
             let snapshot = Self.makeDiagnosticSnapshot(from: payload)
             StageCamMetricDiagnostics.recordDiagnosticSummary(snapshot, to: store)
         }
     }
 
-    private func activeLogStore() -> SessionLogStore {
-        lock.lock()
-        let store = logStore
-        lock.unlock()
-        return store
+    /// Sums individual `bucketCount` values across all buckets of a MetricKit histogram so
+    /// multiple hangs within the same duration bucket are counted accurately.
+    static func totalHistogramSampleCount<UnitType: Unit>(
+        _ histogram: MXHistogram<UnitType>?
+    ) -> Int {
+        guard let histogram else { return 0 }
+        var total = 0
+        for case let bucket as MXHistogramBucket<UnitType> in histogram.bucketEnumerator {
+            total += max(0, bucket.bucketCount)
+        }
+        return total
+    }
+
+    /// Pure sample-summation helper for unit testing multi-sample bucket aggregation.
+    static func totalSampleCount(bucketCounts: [Int]) -> Int {
+        bucketCounts.reduce(0) { $0 + max(0, $1) }
     }
 
     static func makeMetricSnapshot(from payload: MXMetricPayload) -> StageCamMetricSummarySnapshot {
@@ -90,9 +96,9 @@ final class StageCamMetricKitSubscriber: NSObject, MXMetricManagerSubscriber, @u
         let memoryLimitExits = (fgExits?.cumulativeMemoryResourceLimitExitCount ?? 0)
             + (bgExits?.cumulativeMemoryResourceLimitExitCount ?? 0)
 
-        let hangBucketCount = payload.applicationResponsivenessMetrics?
-            .histogrammedApplicationHangTime
-            .totalBucketCount ?? 0
+        let hangSampleCount = totalHistogramSampleCount(
+            payload.applicationResponsivenessMetrics?.histogrammedApplicationHangTime
+        )
 
         return StageCamMetricSummarySnapshot(
             windowStart: payload.timeStampBegin,
@@ -101,7 +107,7 @@ final class StageCamMetricKitSubscriber: NSObject, MXMetricManagerSubscriber, @u
             abnormalExitCount: abnormalExits,
             watchdogExitCount: watchdogExits,
             memoryLimitExitCount: memoryLimitExits,
-            hangBucketCount: hangBucketCount
+            hangSampleCount: hangSampleCount
         )
     }
 
@@ -144,5 +150,8 @@ final class StageCamMetricKitSubscriber: @unchecked Sendable {
     var isActive: Bool { false }
     func start(logStore: SessionLogStore = .shared) {}
     func stop() {}
+    static func totalSampleCount(bucketCounts: [Int]) -> Int {
+        bucketCounts.reduce(0) { $0 + max(0, $1) }
+    }
 }
 #endif

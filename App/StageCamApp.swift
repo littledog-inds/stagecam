@@ -8,6 +8,7 @@ struct StageCamApp: App {
     @State private var roleOverride: DeviceRoleOverride
     @State private var controllerStore: StageControllerStore?
     @State private var cameraNodeHost: PhoneCameraNodeHost?
+    private let isRunningHostedUnitTests: Bool
     #if DEBUG
     private let demoScene: ScreenshotDemoScene?
     private let demoPopulate: (@MainActor () async -> Void)?
@@ -29,6 +30,18 @@ struct StageCamApp: App {
         let savedOverride = DeviceRoleOverrideStore.load()
         _roleOverride = State(initialValue: savedOverride)
 
+        let runningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        self.isRunningHostedUnitTests = runningTests
+        if runningTests {
+            #if DEBUG
+            self.demoScene = nil
+            self.demoPopulate = nil
+            #endif
+            _controllerStore = State(initialValue: nil)
+            _cameraNodeHost = State(initialValue: nil)
+            return
+        }
+
         #if DEBUG
         if let scene = ScreenshotDemoScene.fromProcessArguments() {
             let (demoStore, populate) = ScreenshotDemoBootstrap.makeStore(scene: scene)
@@ -42,9 +55,7 @@ struct StageCamApp: App {
         self.demoPopulate = nil
         #endif
 
-        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
-            StageCamMetricKitSubscriber.shared.start()
-        }
+        StageCamMetricKitSubscriber.shared.start()
 
         let resolved = savedOverride.resolve(isPad: isPadDevice)
         if resolved == .controller {
@@ -62,6 +73,9 @@ struct StageCamApp: App {
 
     var body: some Scene {
         WindowGroup {
+            if isRunningHostedUnitTests {
+                Color.black.ignoresSafeArea()
+            } else {
             Group {
                 switch activeRole {
                 case .controller:
@@ -141,6 +155,7 @@ struct StageCamApp: App {
                     ensureCameraNodeHost()
                     Task { await cameraNodeHost?.startIfNeeded() }
                 }
+            }
             }
         }
     }

@@ -33,14 +33,23 @@ private final class AppTestInMemorySecretStore: SecretStore, @unchecked Sendable
     }
 }
 
+private func makeIsolatedDefaults() throws -> (suiteName: String, defaults: UserDefaults) {
+    let suiteName = "com.littledoginds.stagecam.apptests.\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: suiteName))
+    defaults.removePersistentDomain(forName: suiteName)
+    return (suiteName, defaults)
+}
+
 @Suite("StageCam App Target Unit Tests", .serialized)
 struct StageCamAppTests {
     @Test("PhoneCameraRecorder passcode storage trims, deletes on blank, and fails closed on Keychain error")
     @MainActor
     func phoneCameraRecorderPasscodeLifecycleAndFailClosed() throws {
+        let (suiteName, defaults) = try makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
         let memoryStore = AppTestInMemorySecretStore()
-        let recorder = PhoneCameraRecorder(secretStore: memoryStore)
-        defer { try? recorder.eraseLocalNodeData() }
+        let recorder = PhoneCameraRecorder(secretStore: memoryStore, userDefaults: defaults)
 
         // Empty Keychain returns `.success(nil)`.
         let emptyResult = recorder.loadPasscodeResult()
@@ -70,7 +79,7 @@ struct StageCamAppTests {
         }
 
         // Keychain failure MUST propagate `.failure` so PhoneCameraServer fails closed.
-        let failingRecorder = PhoneCameraRecorder(secretStore: FailingSecretStore())
+        let failingRecorder = PhoneCameraRecorder(secretStore: FailingSecretStore(), userDefaults: defaults)
         switch failingRecorder.loadPasscodeResult() {
         case .success(let value):
             Issue.record("Expected failure on Keychain read error, got success(\(String(describing: value)))")
@@ -79,22 +88,24 @@ struct StageCamAppTests {
         }
     }
 
-    @Test("PhoneCameraRecorder clamps movieFragmentInterval, keeps storage telemetry opt-in, and erases idle data cleanly")
+    @Test("PhoneCameraRecorder clamps movieFragmentInterval, keeps storage telemetry opt-in, and erases isolated defaults cleanly")
     @MainActor
     func phoneCameraRecorderPreferencesStorageOptInAndErase() throws {
-        let memoryStore = AppTestInMemorySecretStore()
-        let recorder = PhoneCameraRecorder(secretStore: memoryStore)
-        defer { try? recorder.eraseLocalNodeData() }
+        let (suiteName, defaults) = try makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        // Reset clean baseline.
-        try recorder.eraseLocalNodeData()
+        let memoryStore = AppTestInMemorySecretStore()
+        let recorder = PhoneCameraRecorder(secretStore: memoryStore, userDefaults: defaults)
+
         #expect(!recorder.shareStorageWithController)
 
-        // Fragment interval clamps cleanly to [1.0, 30.0] seconds.
+        // Fragment interval clamps cleanly to [1.0, 30.0] seconds and guards non-finite values.
         recorder.setMovieFragmentInterval(seconds: 0.25)
         #expect(recorder.movieFragmentIntervalSeconds == 1.0)
         recorder.setMovieFragmentInterval(seconds: 90.0)
         #expect(recorder.movieFragmentIntervalSeconds == 30.0)
+        recorder.setMovieFragmentInterval(seconds: .nan)
+        #expect(recorder.movieFragmentIntervalSeconds == PhoneCameraProtocol.defaultFragmentIntervalSeconds)
         recorder.setMovieFragmentInterval(seconds: 4.0)
         #expect(recorder.movieFragmentIntervalSeconds == 4.0)
 
@@ -199,28 +210,12 @@ struct StageCamAppTests {
         #expect(ControllerLayoutMetrics.clampedFragmentInterval(seconds: 45.0) == 30.0)
     }
 
-    @Test("ControllerModalSheet produces distinct stable identifiers")
-    func controllerModalSheetIdentifiersAreDistinct() {
-        let camID = UUID()
-        let routes: [ControllerModalSheet] = [
-            .showNetwork,
-            .bringToCurrentWiFi,
-            .preferences,
-            .addCamera,
-            .mediaOffload,
-            .directSoftAP,
-            .liveDirector,
-            .preShowChecklist,
-            .about,
-            .activityLog,
-            .editCamera(camID),
-        ]
-        let ids = Set(routes.map(\.id))
-        #expect(ids.count == routes.count)
-    }
+    @Test("StageCamMetricKitSubscriber sums multi-sample histogram buckets and serializes start/stop")
+    func metricKitSubscriberHistogramSummationAndLifecycle() {
+        #expect(StageCamMetricKitSubscriber.totalSampleCount(bucketCounts: []) == 0)
+        #expect(StageCamMetricKitSubscriber.totalSampleCount(bucketCounts: [4]) == 4)
+        #expect(StageCamMetricKitSubscriber.totalSampleCount(bucketCounts: [3, 5, 0, -2, 2]) == 10)
 
-    @Test("StageCamMetricKitSubscriber start and stop lifecycle is idempotent")
-    func metricKitSubscriberStartStopIsIdempotent() {
         let subscriber = StageCamMetricKitSubscriber()
         #expect(!subscriber.isActive)
 
