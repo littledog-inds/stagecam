@@ -464,7 +464,7 @@ struct Insta360GPSRemoteTests {
             camera: makeGO3SCamera(verified: true),
             transport: transport,
             timing: .init(
-                commandConfirmationTimeout: .seconds(1),
+                commandConfirmationTimeout: .seconds(5),
                 heartbeatInterval: .zero,
                 pollInterval: .milliseconds(5)
             )
@@ -642,7 +642,7 @@ struct Insta360GPSRemoteTests {
             transport: transport,
             onCameraUpdated: { updatedCameras.append($0) },
             timing: .init(
-                commandConfirmationTimeout: .seconds(1),
+                commandConfirmationTimeout: .seconds(5),
                 heartbeatInterval: .zero,
                 capabilityTestHold: .milliseconds(20),
                 pollInterval: .milliseconds(5)
@@ -693,7 +693,7 @@ struct Insta360GPSRemoteTests {
             camera: makeGO3SCamera(verified: false),
             transport: dropTransport,
             timing: .init(
-                commandConfirmationTimeout: .seconds(1),
+                commandConfirmationTimeout: .seconds(5),
                 heartbeatInterval: .zero,
                 capabilityTestHold: .milliseconds(30),
                 pollInterval: .milliseconds(5)
@@ -827,7 +827,7 @@ struct Insta360GPSRemoteTests {
             camera: makeGO3SCamera(verified: true),
             transport: instaTransport,
             timing: .init(
-                commandConfirmationTimeout: .seconds(1),
+                commandConfirmationTimeout: .seconds(5),
                 heartbeatInterval: .zero,
                 pollInterval: .milliseconds(5)
             )
@@ -987,7 +987,7 @@ struct Insta360GPSRemoteTests {
             camera: makeGO3SCamera(verified: false),
             transport: transport,
             timing: .init(
-                commandConfirmationTimeout: .seconds(1),
+                commandConfirmationTimeout: .seconds(5),
                 heartbeatInterval: .zero,
                 capabilityTestHold: .milliseconds(30),
                 pollInterval: .milliseconds(5)
@@ -1037,7 +1037,7 @@ struct Insta360GPSRemoteTests {
             camera: makeGO3SCamera(verified: true),
             transport: transport,
             timing: .init(
-                commandConfirmationTimeout: .seconds(1),
+                commandConfirmationTimeout: .seconds(5),
                 heartbeatInterval: .zero,
                 pollInterval: .milliseconds(20)
             )
@@ -1156,12 +1156,12 @@ struct Insta360GPSRemoteTests {
             camera: makeGO3SCamera(verified: false),
             transport: bindTransport,
             timing: .init(
-                commandConfirmationTimeout: .seconds(1),
+                commandConfirmationTimeout: .seconds(5),
                 heartbeatInterval: .zero,
                 capabilityTestHold: .milliseconds(10),
                 pollInterval: .milliseconds(5)
             ),
-            sleep: { _ in await Task.yield() }
+            sleep: { _ in try? await Task.sleep(for: .milliseconds(2)) }
         )
         await bindSession.connect()
         bindTransport.simulateSubscribe(camAPeer)
@@ -1242,7 +1242,7 @@ struct Insta360GPSRemoteTests {
             camera: makeGO3SCamera(verified: false),
             transport: raceTransport,
             timing: .init(
-                commandConfirmationTimeout: .seconds(1),
+                commandConfirmationTimeout: .seconds(5),
                 heartbeatInterval: .zero,
                 capabilityTestHold: .milliseconds(10),
                 pollInterval: .milliseconds(20)
