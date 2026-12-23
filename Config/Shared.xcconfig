@@ -39,18 +39,19 @@ CODE_SIGN_STYLE = Automatic
 CODE_SIGN_ENTITLEMENTS = Config/StageCam.entitlements
 DEVELOPMENT_TEAM =
 
-// Info.plist, generated + minimal partial plist for array keys (NSBonjourServices)
+// Info.plist, generated + minimal partial plist for array/dict keys (NSBonjourServices, ATS, UILaunchScreen)
 GENERATE_INFOPLIST_FILE = YES
 INFOPLIST_FILE = Config/Info.plist
 INFOPLIST_KEY_CFBundleDisplayName = StageCam
+INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO
 INFOPLIST_KEY_LSApplicationCategoryType = public.app-category.photography
 INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES
-INFOPLIST_KEY_UILaunchScreen_Generation = YES
 INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES
+INFOPLIST_KEY_UIUserInterfaceStyle = Dark
 // Space-separated lists (a comma or colon list becomes one invalid value).
 INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
 INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
-INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription = StageCam uses Bluetooth to discover DJI and Insta360 cameras and connect or join them to your show Wi-Fi network.
+INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription = StageCam uses Bluetooth to discover DJI and Insta360 cameras and Zoom audio recorders, and connect or join cameras to your show Wi-Fi network.
 INFOPLIST_KEY_NSLocalNetworkUsageDescription = StageCam connects to your cameras and discovers iPhone Camera Nodes over your local show Wi-Fi network.
 INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = Optional: StageCam uses When-In-Use Location to detect your current Wi-Fi name when bringing cameras to your active Wi-Fi, and (only if enabled in Preferences) to record venue GPS coordinates in local take sidecars.
 INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = StageCam saves offloaded camera clips and proxies to your Photos library when you choose Save to Photos.

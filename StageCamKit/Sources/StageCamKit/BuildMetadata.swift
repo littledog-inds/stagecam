@@ -1,5 +1,146 @@
 import Foundation
 
+/// A single non-secret Git commit bundled into `BuildMetadata.json` for the in-app Change History screen.
+public struct BuildCommitEntry: Codable, Equatable, Identifiable, Sendable {
+    public let shortSHA: String
+    public let fullSHA: String
+    public let dateUTC: String
+    public let subject: String
+    public let prNumber: String?
+
+    public init(
+        shortSHA: String,
+        fullSHA: String,
+        dateUTC: String,
+        subject: String,
+        prNumber: String? = nil
+    ) {
+        self.shortSHA = shortSHA
+        self.fullSHA = fullSHA
+        self.dateUTC = dateUTC
+        self.subject = subject
+        self.prNumber = prNumber
+    }
+
+    public var id: String {
+        if let validFull = validatedFullSHA {
+            return validFull
+        }
+        return "\(validatedShortSHA)-\(dateUTC)-\(subject)"
+    }
+
+    /// Validated 40-character lowercase hex commit SHA, or `nil`.
+    public var validatedFullSHA: String? {
+        let trimmed = fullSHA.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard AppBuildMetadata.isValidFullCommitSHA(trimmed) else { return nil }
+        return trimmed.lowercased()
+    }
+
+    /// Validated short SHA (7–40 lowercase hex chars), falling back to the first 7 chars of `validatedFullSHA`.
+    public var validatedShortSHA: String {
+        let trimmed = shortSHA.trimmingCharacters(in: .whitespacesAndNewlines)
+        if AppBuildMetadata.isValidShortCommitSHA(trimmed) {
+            return trimmed.lowercased()
+        }
+        if let full = validatedFullSHA {
+            return String(full.prefix(7))
+        }
+        return "unknown"
+    }
+
+    /// Validated numeric PR number (1–10 ASCII digits), or `nil`.
+    public var validatedPRNumber: String? {
+        AppBuildMetadata.validatedDigits(prNumber, maxLength: 10)
+    }
+
+    /// Sanitized, IPv4-redacted commit subject safe for display.
+    public var displaySubject: String {
+        guard let cleaned = AppBuildMetadata.sanitizeDisplayText(subject) else {
+            return "Commit \(validatedShortSHA)"
+        }
+        return AppBuildMetadata.redactIPv4Addresses(in: cleaned)
+    }
+
+    /// Optional conventional-commit category prefix (e.g. `feat`, `fix`, `docs`, `polish`).
+    public var categoryTag: String? {
+        let text = displaySubject
+        guard let colonIdx = text.firstIndex(of: ":") else { return nil }
+        let rawPrefix = text[..<colonIdx]
+        let base = rawPrefix.split(separator: "(", maxSplits: 1).first.map(String.init) ?? String(rawPrefix)
+        let normalized = base.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty, normalized.count <= 12,
+              normalized.unicodeScalars.allSatisfy({ AppBuildMetadata.isASCIIAlphanumeric($0) })
+        else {
+            return nil
+        }
+        return normalized
+    }
+
+    /// Subject text with any leading conventional-commit prefix (`feat(ui): `) trimmed for cleaner scanning.
+    public var summaryWithoutPrefix: String {
+        let text = displaySubject
+        guard categoryTag != nil, let colonIdx = text.firstIndex(of: ":") else {
+            return text
+        }
+        let afterColon = text[text.index(after: colonIdx)...].trimmingCharacters(in: .whitespaces)
+        return afterColon.isEmpty ? text : afterColon
+    }
+}
+
+/// A categorized section (`Highlights`, `Added`, `Changed`, `Fixed`, `Security`, `Internal`)
+/// parsed from `CHANGELOG.md` and embedded at build time.
+public struct BuildChangelogSection: Codable, Equatable, Identifiable, Sendable {
+    public let title: String
+    public let items: [String]
+
+    public init(title: String, items: [String]) {
+        self.title = title
+        self.items = items
+    }
+
+    public var id: String { title }
+}
+
+/// A single release entry parsed from `CHANGELOG.md` (`[Unreleased]` or a versioned tag)
+/// and embedded in `BuildMetadata.json`.
+public struct BuildChangelogRelease: Codable, Equatable, Identifiable, Sendable {
+    public let version: String
+    public let date: String?
+    public let summary: String?
+    public let sections: [BuildChangelogSection]
+
+    public init(
+        version: String,
+        date: String? = nil,
+        summary: String? = nil,
+        sections: [BuildChangelogSection] = []
+    ) {
+        self.version = version
+        self.date = date
+        self.summary = summary
+        self.sections = sections
+    }
+
+    public var id: String { version }
+
+    public var isUnreleased: Bool {
+        version.trimmingCharacters(in: .whitespacesAndNewlines)
+            .caseInsensitiveCompare("Unreleased") == .orderedSame
+    }
+
+    public var displayTitle: String {
+        let cleaned = version.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isUnreleased {
+            return "Unreleased"
+        }
+        return cleaned.hasPrefix("v") ? cleaned : "v\(cleaned)"
+    }
+
+    public var totalItemCount: Int {
+        sections.reduce(0) { $0 + $1.items.count }
+    }
+}
+
 /// Non-secret Git and GitHub Actions build metadata embedded at build time in `BuildMetadata.json`.
 public struct AppBuildMetadata: Codable, Equatable, Sendable {
     public static let defaultResourceName = "BuildMetadata"
@@ -16,6 +157,9 @@ public struct AppBuildMetadata: Codable, Equatable, Sendable {
     public let githubRunID: String?
     public let githubWorkflow: String?
     public let buildSource: String
+    public let lastReleaseTag: String?
+    public let recentCommits: [BuildCommitEntry]
+    public let changelogReleases: [BuildChangelogRelease]
 
     private enum CodingKeys: String, CodingKey {
         case gitCommitShort
@@ -28,6 +172,9 @@ public struct AppBuildMetadata: Codable, Equatable, Sendable {
         case githubRunID
         case githubWorkflow
         case buildSource
+        case lastReleaseTag
+        case recentCommits
+        case changelogReleases
     }
 
     public init(
@@ -40,7 +187,10 @@ public struct AppBuildMetadata: Codable, Equatable, Sendable {
         githubRunNumber: String? = nil,
         githubRunID: String? = nil,
         githubWorkflow: String? = nil,
-        buildSource: String = "local"
+        buildSource: String = "local",
+        lastReleaseTag: String? = nil,
+        recentCommits: [BuildCommitEntry] = [],
+        changelogReleases: [BuildChangelogRelease] = []
     ) {
         self.gitCommitShort = gitCommitShort
         self.gitCommitFull = gitCommitFull
@@ -52,6 +202,9 @@ public struct AppBuildMetadata: Codable, Equatable, Sendable {
         self.githubRunID = githubRunID
         self.githubWorkflow = githubWorkflow
         self.buildSource = buildSource
+        self.lastReleaseTag = lastReleaseTag
+        self.recentCommits = recentCommits
+        self.changelogReleases = changelogReleases
     }
 
     public init(from decoder: Decoder) throws {
@@ -67,6 +220,9 @@ public struct AppBuildMetadata: Codable, Equatable, Sendable {
         self.githubRunID = try container.decodeIfPresent(String.self, forKey: .githubRunID)
         self.githubWorkflow = try container.decodeIfPresent(String.self, forKey: .githubWorkflow)
         self.buildSource = try container.decode(String.self, forKey: .buildSource)
+        self.lastReleaseTag = try container.decodeIfPresent(String.self, forKey: .lastReleaseTag)
+        self.recentCommits = try container.decodeIfPresent([BuildCommitEntry].self, forKey: .recentCommits) ?? []
+        self.changelogReleases = try container.decodeIfPresent([BuildChangelogRelease].self, forKey: .changelogReleases) ?? []
     }
 
     /// Decodes build metadata JSON bytes, returning `nil` when malformed.
@@ -206,15 +362,46 @@ public struct AppBuildMetadata: Codable, Equatable, Sendable {
     /// Safe GitHub commit URL (`https://github.com/<owner>/<repo>/commit/<40-hex-sha>`),
     /// returned only when both `gitCommitFull` and `githubRepository` pass strict validation.
     public var commitURL: URL? {
+        guard let fullSHA = validatedFullCommitSHA else { return nil }
+        return commitURL(for: fullSHA)
+    }
+
+    /// Safe GitHub commit URL for any validated 40-character commit SHA in `recentCommits`.
+    public func commitURL(for fullSHA: String) -> URL? {
+        let trimmed = fullSHA.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let repo = validatedRepository,
-              let fullSHA = validatedFullCommitSHA,
-              let url = URL(string: "https://github.com/\(repo)/commit/\(fullSHA)"),
+              Self.isValidFullCommitSHA(trimmed),
+              let url = URL(string: "https://github.com/\(repo)/commit/\(trimmed.lowercased())"),
               url.scheme == "https",
               url.host == "github.com"
         else {
             return nil
         }
         return url
+    }
+
+    /// Safe GitHub pull request URL (`https://github.com/<owner>/<repo>/pull/<digits>`),
+    /// returned only when `prNumber` is pure ASCII digits and `githubRepository` passes strict validation.
+    public func pullRequestURL(for prNumber: String) -> URL? {
+        guard let repo = validatedRepository,
+              let digits = Self.validatedDigits(prNumber, maxLength: 10),
+              let url = URL(string: "https://github.com/\(repo)/pull/\(digits)"),
+              url.scheme == "https",
+              url.host == "github.com"
+        else {
+            return nil
+        }
+        return url
+    }
+
+    /// Sanitized previous release tag used as the baseline for `recentCommits`, or `nil`.
+    public var validatedLastReleaseTag: String? {
+        Self.sanitizeDisplayText(lastReleaseTag)
+    }
+
+    /// True when either recent commit history or parsed changelog releases are embedded.
+    public var hasChangeHistory: Bool {
+        !recentCommits.isEmpty || !changelogReleases.isEmpty
     }
 
     /// Safe GitHub Actions workflow run URL (`https://github.com/<owner>/<repo>/actions/runs/<digits>`),
@@ -284,7 +471,7 @@ public struct AppBuildMetadata: Codable, Equatable, Sendable {
         (0x30...0x39).contains(scalar.value)
     }
 
-    private static func isASCIIAlphanumeric(_ scalar: UnicodeScalar) -> Bool {
+    static func isASCIIAlphanumeric(_ scalar: UnicodeScalar) -> Bool {
         (0x30...0x39).contains(scalar.value)
             || (0x41...0x5A).contains(scalar.value)
             || (0x61...0x7A).contains(scalar.value)
@@ -330,7 +517,7 @@ public struct AppBuildMetadata: Codable, Equatable, Sendable {
         return true
     }
 
-    private static func validatedDigits(_ value: String?, maxLength: Int) -> String? {
+    static func validatedDigits(_ value: String?, maxLength: Int) -> String? {
         guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
               !trimmed.isEmpty,
               trimmed.unicodeScalars.count <= maxLength,
@@ -341,7 +528,7 @@ public struct AppBuildMetadata: Codable, Equatable, Sendable {
         return trimmed
     }
 
-    private static func sanitizeDisplayText(_ value: String?) -> String? {
+    static func sanitizeDisplayText(_ value: String?) -> String? {
         guard let raw = value else { return nil }
         let scalars = raw.unicodeScalars.filter { $0.value >= 0x20 && $0.value != 0x7F }
         let cleaned = String(String.UnicodeScalarView(scalars))
@@ -349,7 +536,7 @@ public struct AppBuildMetadata: Codable, Equatable, Sendable {
         return cleaned.isEmpty ? nil : cleaned
     }
 
-    private static func redactIPv4Addresses(in text: String) -> String {
+    static func redactIPv4Addresses(in text: String) -> String {
         guard let regex = try? NSRegularExpression(
             pattern: #"(?<![0-9])(?<![0-9]\.)(?:(?:25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])(?![0-9])(?!\.[0-9])"#
         ) else {

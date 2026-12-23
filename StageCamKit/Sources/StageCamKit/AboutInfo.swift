@@ -128,6 +128,8 @@ public struct SafetyGuarantee: Sendable, Equatable, Identifiable {
 
 /// Brand-neutral, secret-free metadata presented in the About StageCam screen.
 public struct StageCamAboutInfo: Sendable, Equatable {
+    public static let defaultPrivacyPolicyURL = URL(string: "https://github.com/littledog-inds/stagecam/blob/main/PRIVACY.md")!
+
     public let appName: String
     public let tagline: String
     public let marketingVersion: String
@@ -140,6 +142,7 @@ public struct StageCamAboutInfo: Sendable, Equatable {
     public let licenseName: String
     public let stageCamLicenseText: String
     public let repositoryURL: URL
+    public let privacyPolicyURL: URL
     public let thirdPartyNotices: [ThirdPartyNotice]
     public let safetyGuarantees: [SafetyGuarantee]
     public let trademarkNotice: String
@@ -157,6 +160,7 @@ public struct StageCamAboutInfo: Sendable, Equatable {
         licenseName: String = "MIT License",
         stageCamLicenseText: String = BundledLicenses.stageCamMITLicense,
         repositoryURL: URL = URL(string: "https://github.com/littledog-inds/stagecam")!,
+        privacyPolicyURL: URL = StageCamAboutInfo.defaultPrivacyPolicyURL,
         thirdPartyNotices: [ThirdPartyNotice] = StageCamAboutInfo.defaultThirdPartyNotices,
         safetyGuarantees: [SafetyGuarantee] = StageCamAboutInfo.defaultSafetyGuarantees,
         trademarkNotice: String = StageCamAboutInfo.defaultTrademarkNotice
@@ -176,6 +180,7 @@ public struct StageCamAboutInfo: Sendable, Equatable {
         self.licenseName = licenseName
         self.stageCamLicenseText = stageCamLicenseText
         self.repositoryURL = repositoryURL
+        self.privacyPolicyURL = privacyPolicyURL
         self.thirdPartyNotices = thirdPartyNotices
         self.safetyGuarantees = safetyGuarantees
         self.trademarkNotice = trademarkNotice

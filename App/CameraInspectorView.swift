@@ -7,6 +7,7 @@ struct CameraInspectorView: View {
     let store: StageControllerStore
     let session: DJIStationSession
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var draftCustomKelvin: Int = 5600
     @State private var draftTint: Int = 0
@@ -239,8 +240,7 @@ struct CameraInspectorView: View {
                             }
                         }
                     } label: {
-                        Text(state.isoLimit?.label(base: state.isoAutoBase) ?? "Select")
-                            .font(.subheadline.monospacedDigit())
+                        consolePickerPill(state.isoLimit?.label(base: state.isoAutoBase) ?? "Select", monospaced: true)
                     }
                     .disabled(!canPreRoll)
                 }
@@ -268,8 +268,7 @@ struct CameraInspectorView: View {
                                 }
                             }
                         } label: {
-                            Text(state.shutterDenom.map(DJICameraControls.shutterLabel) ?? "Select")
-                                .font(.subheadline.monospacedDigit())
+                            consolePickerPill(state.shutterDenom.map(DJICameraControls.shutterLabel) ?? "Select", monospaced: true)
                         }
                         .disabled(!canPreRoll)
                     }
@@ -294,8 +293,7 @@ struct CameraInspectorView: View {
                                 }
                             }
                         } label: {
-                            Text(state.isoIndex?.label ?? state.liveISO.map(String.init) ?? "Select")
-                                .font(.subheadline.monospacedDigit())
+                            consolePickerPill(state.isoIndex?.label ?? state.liveISO.map(String.init) ?? "Select", monospaced: true)
                         }
                         .disabled(!canPreRoll)
                     }
@@ -347,7 +345,7 @@ struct CameraInspectorView: View {
                     runControl("EV \(next.label)") { await controls.setEVCompensation(next) }
                 } label: {
                     Image(systemName: "minus")
-                        .frame(minWidth: 44, minHeight: 34)
+                        .frame(minWidth: 44, minHeight: 42)
                 }
                 .buttonStyle(.bordered)
                 .disabled(!canLiveSafe || currentThirds <= -9)
@@ -358,7 +356,8 @@ struct CameraInspectorView: View {
                 } label: {
                     Text(displayLabel)
                         .font(.subheadline.weight(.semibold).monospacedDigit())
-                        .frame(maxWidth: .infinity, minHeight: 34)
+                        .contentTransition(.numericText())
+                        .frame(maxWidth: .infinity, minHeight: 42)
                 }
                 .buttonStyle(.bordered)
                 .disabled(!canLiveSafe)
@@ -369,7 +368,7 @@ struct CameraInspectorView: View {
                     runControl("EV \(next.label)") { await controls.setEVCompensation(next) }
                 } label: {
                     Image(systemName: "plus")
-                        .frame(minWidth: 44, minHeight: 34)
+                        .frame(minWidth: 44, minHeight: 42)
                 }
                 .buttonStyle(.bordered)
                 .disabled(!canLiveSafe || currentThirds >= 9)
@@ -427,12 +426,14 @@ struct CameraInspectorView: View {
                     }
                 }
 
+                let isKelvinDirty = confirmedKelvin != draftCustomKelvin
                 HStack {
                     Text("Kelvin: \(draftCustomKelvin)K")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                        .font(.caption.monospacedDigit().weight(isKelvinDirty ? .semibold : .regular))
+                        .foregroundStyle(isKelvinDirty ? ConsolePalette.amberText : .secondary)
+                        .contentTransition(.numericText(value: Double(draftCustomKelvin)))
                     Spacer()
-                    Stepper("", value: $draftCustomKelvin, in: 2000...10000, step: 100)
+                    Stepper("Kelvin", value: $draftCustomKelvin, in: 2000...10000, step: 100)
                         .labelsHidden()
                         .disabled(!canLiveSafe)
                     Button("Set") {
@@ -448,18 +449,21 @@ struct CameraInspectorView: View {
                         }
                     }
                     .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(!canLiveSafe)
+                    .tint(isKelvinDirty ? ConsolePalette.amberWarning : ConsolePalette.elevatedSurface)
+                    .frame(minHeight: 40)
+                    .disabled(!canLiveSafe || !isKelvinDirty)
                 }
             }
 
             let canAdjustTint = canLiveSafe && (!session.resolvedModel.isPocket3 || state.whiteBalance != nil)
+            let isTintDirty = (state.whiteBalance?.tint ?? 0) != draftTint
             HStack {
                 Text("Tint: \(draftTint)")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                    .font(.caption.monospacedDigit().weight(isTintDirty ? .semibold : .regular))
+                    .foregroundStyle(isTintDirty ? ConsolePalette.amberText : .secondary)
+                    .contentTransition(.numericText(value: Double(draftTint)))
                 Spacer()
-                Stepper("", value: $draftTint, in: -100...100, step: 5)
+                Stepper("Tint", value: $draftTint, in: -100...100, step: 5)
                     .labelsHidden()
                     .disabled(!canAdjustTint)
                 Button("Apply") {
@@ -476,9 +480,10 @@ struct CameraInspectorView: View {
                         await controls.setWhiteBalance(wb)
                     }
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(!canAdjustTint)
+                .buttonStyle(.borderedProminent)
+                .tint(isTintDirty ? ConsolePalette.amberWarning : ConsolePalette.elevatedSurface)
+                .frame(minHeight: 40)
+                .disabled(!canAdjustTint || !isTintDirty)
             }
         }
     }
@@ -506,8 +511,7 @@ struct CameraInspectorView: View {
                             }
                         }
                     } label: {
-                        Text(state.resolvedFocusOption?.label ?? state.focusMode?.label ?? "Select")
-                            .font(.subheadline)
+                        consolePickerPill(state.resolvedFocusOption?.label ?? state.focusMode?.label ?? "Select", monospaced: false)
                     }
                     .disabled(!canPreRoll)
                 }
@@ -533,10 +537,10 @@ struct CameraInspectorView: View {
                         } label: {
                             Label("Track Center", systemImage: "viewfinder")
                                 .font(.caption.weight(.semibold))
-                                .frame(maxWidth: .infinity, minHeight: 36)
+                                .frame(maxWidth: .infinity, minHeight: 42)
                         }
                         .buttonStyle(.borderedProminent)
-                        .tint(.blue.opacity(0.85))
+                        .tint(ConsolePalette.steelInteractive)
                         .disabled(!canLiveSafe)
 
                         Button {
@@ -544,7 +548,7 @@ struct CameraInspectorView: View {
                         } label: {
                             Label("Clear", systemImage: "xmark.circle")
                                 .font(.caption.weight(.semibold))
-                                .frame(maxWidth: .infinity, minHeight: 36)
+                                .frame(maxWidth: .infinity, minHeight: 42)
                         }
                         .buttonStyle(.bordered)
                         .disabled(!canLiveSafe)
@@ -675,12 +679,17 @@ struct CameraInspectorView: View {
 
             GeometryReader { geo in
                 ZStack {
-                    RoundedRectangle(cornerRadius: 10)
-                        .fill(Color.black.opacity(0.85))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10)
-                                .strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.black.opacity(0.90))
+
+                    if session.liveVideo.state == .streaming {
+                        LiveSampleBufferVideoView(
+                            displayLayer: session.liveVideo.displayLayer,
+                            videoGravity: .resizeAspectFill
                         )
+                        .allowsHitTesting(false)
+                    }
+
                     // Rule-of-thirds guides
                     Path { path in
                         let w = geo.size.width
@@ -694,17 +703,23 @@ struct CameraInspectorView: View {
                         path.move(to: CGPoint(x: 0, y: 2 * h / 3))
                         path.addLine(to: CGPoint(x: w, y: 2 * h / 3))
                     }
-                    .stroke(Color.white.opacity(0.08), lineWidth: 1)
+                    .stroke(Color.white.opacity(session.liveVideo.state == .streaming ? 0.16 : 0.08), lineWidth: 1)
 
-                    // Current AF reticle
-                    Circle()
-                        .strokeBorder(Color.yellow, lineWidth: 2)
-                        .frame(width: 24, height: 24)
+                    // Display P3 focus reticle (Halide / Apple Camera convention)
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .strokeBorder(Color(.displayP3, red: 1.0, green: 0.85, blue: 0.0), lineWidth: 2)
+                        .frame(width: 30, height: 30)
                         .position(
                             x: pt.x * geo.size.width,
                             y: pt.y * geo.size.height
                         )
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: pt)
                 }
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(ConsolePalette.hudHairline, lineWidth: 1)
+                )
                 .contentShape(Rectangle())
                 .onTapGesture { location in
                     guard canLiveSafe, geo.size.width > 0, geo.size.height > 0 else { return }
@@ -714,8 +729,10 @@ struct CameraInspectorView: View {
                         await controls.tapToFocus(x: nx, y: ny)
                     }
                 }
+                .sensoryFeedback(.selection, trigger: pt)
+                .accessibilityAddTraits(.isButton)
             }
-            .frame(height: 112)
+            .frame(height: session.liveVideo.state == .streaming ? 156 : 112)
             .opacity(canLiveSafe ? 1.0 : 0.45)
             .accessibilityLabel("Tap-to-focus pad")
         }
@@ -879,10 +896,10 @@ struct CameraInspectorView: View {
                     systemImage: isVerifiedOff ? "checkmark.shield.fill" : "mic.slash.fill"
                 )
                 .font(.subheadline.weight(.semibold))
-                .frame(maxWidth: .infinity, minHeight: 38)
+                .frame(maxWidth: .infinity, minHeight: 42)
             }
             .buttonStyle(.borderedProminent)
-            .tint(isVerifiedOff ? Color.green.opacity(0.75) : Color.orange.opacity(0.85))
+            .tint(isVerifiedOff ? ConsolePalette.emeraldReady : ConsolePalette.amberWarning)
             .disabled(!canPreRoll)
             .accessibilityLabel("Disable Action 6 Voice Control on \(session.camera.nickname)")
 
@@ -891,7 +908,7 @@ struct CameraInspectorView: View {
             } label: {
                 Label("Check", systemImage: "magnifyingglass")
                     .font(.subheadline.weight(.semibold))
-                    .frame(minHeight: 38)
+                    .frame(minHeight: 42)
             }
             .buttonStyle(.bordered)
             .disabled(!canPreRoll)
@@ -1025,18 +1042,19 @@ struct CameraInspectorView: View {
                 return "Auditorium Stealth"
             }
         }()
-        Button {
-            runCameraStealthPreset()
-        } label: {
-            Label(
-                title,
-                systemImage: fullConfirmed ? "moon.stars.fill" : "moon.fill"
-            )
-            .font(.subheadline.weight(.semibold))
-            .frame(maxWidth: .infinity, minHeight: 38)
-        }
+            Button {
+                runCameraStealthPreset()
+            } label: {
+                Label(
+                    title,
+                    systemImage: fullConfirmed ? "moon.stars.fill" : "moon.fill"
+                )
+                .contentTransition(.symbolEffect(.replace))
+                .font(.subheadline.weight(.semibold))
+                .frame(maxWidth: .infinity, minHeight: 42)
+            }
         .buttonStyle(.borderedProminent)
-        .tint(fullConfirmed ? Color.green.opacity(0.75) : Color.indigo.opacity(0.85))
+        .tint(fullConfirmed ? ConsolePalette.emeraldReady : ConsolePalette.steelInteractive)
         .disabled(!canPreRoll)
         .accessibilityLabel("Apply Auditorium Stealth Mode to \(session.camera.nickname)")
     }
@@ -1066,6 +1084,24 @@ struct CameraInspectorView: View {
         }
     }
 
+    private func consolePickerPill(_ label: String, monospaced: Bool) -> some View {
+        HStack(spacing: 5) {
+            Text(label)
+                .font(monospaced ? .subheadline.monospacedDigit().weight(.medium) : .subheadline.weight(.medium))
+                .foregroundStyle(.white)
+            Image(systemName: "chevron.up.chevron.down")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 12)
+        .frame(minHeight: 38)
+        .background(ConsolePalette.elevatedSurface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(ConsolePalette.hairline, lineWidth: 1)
+        )
+    }
+
     private func choiceButton(
         _ title: String,
         selected: Bool,
@@ -1077,10 +1113,10 @@ struct CameraInspectorView: View {
                 .font(.caption.weight(selected ? .bold : .medium))
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
-                .frame(maxWidth: .infinity, minHeight: 34)
+                .frame(maxWidth: .infinity, minHeight: 42)
         }
         .buttonStyle(.borderedProminent)
-        .tint(selected ? Color.blue.opacity(0.85) : Color(white: 0.18))
+        .tint(selected ? ConsolePalette.steelInteractive : ConsolePalette.elevatedSurface)
         .disabled(disabled)
     }
 
