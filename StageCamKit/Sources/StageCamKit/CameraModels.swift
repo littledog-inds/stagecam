@@ -221,6 +221,9 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
     /// Optional opt-in setting (default `false`) to remember per-camera inline Controls preview
     /// toggles across reconnects/launches when thermal headroom is healthy (`.nominal`/`.fair`).
     public var rememberInlinePreviewPerCamera: Bool
+    /// How long non-critical (`.info`) notifications remain visible on Controls and Woodstock
+    /// before dismissing into the Activity Log (default `.fiveSeconds`).
+    public var notificationLifespan: NotificationLifespan
 
     /// Typed Controls screen layout style backed by `woodstockAsymmetricLayout` for backward compatibility.
     public var controlsLayout: ControlsLayoutStyle {
@@ -240,7 +243,8 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
         woodstockCornerRecTimerEnabled: Bool = false,
         deviceRoleOverride: DeviceRoleOverride = .auto,
         auditoriumDimModeEnabled: Bool = false,
-        rememberInlinePreviewPerCamera: Bool = false
+        rememberInlinePreviewPerCamera: Bool = false,
+        notificationLifespan: NotificationLifespan = .fiveSeconds
     ) {
         self.lowBatteryWarningPercent = lowBatteryWarningPercent
         self.lowBatteryCriticalPercent = lowBatteryCriticalPercent
@@ -254,6 +258,7 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
         self.deviceRoleOverride = deviceRoleOverride
         self.auditoriumDimModeEnabled = auditoriumDimModeEnabled
         self.rememberInlinePreviewPerCamera = rememberInlinePreviewPerCamera
+        self.notificationLifespan = notificationLifespan
         self.normalize()
     }
 
@@ -283,6 +288,7 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
         case deviceRoleOverride
         case auditoriumDimModeEnabled
         case rememberInlinePreviewPerCamera
+        case notificationLifespan
     }
 
     public init(from decoder: any Decoder) throws {
@@ -299,6 +305,7 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
         let roleOverride = try c.decodeIfPresent(DeviceRoleOverride.self, forKey: .deviceRoleOverride) ?? .auto
         let dimMode = try c.decodeIfPresent(Bool.self, forKey: .auditoriumDimModeEnabled) ?? false
         let rememberInline = try c.decodeIfPresent(Bool.self, forKey: .rememberInlinePreviewPerCamera) ?? false
+        let notificationLifespan = try c.decodeIfPresent(NotificationLifespan.self, forKey: .notificationLifespan) ?? .fiveSeconds
         self.init(
             lowBatteryWarningPercent: warn,
             lowBatteryCriticalPercent: crit,
@@ -311,7 +318,8 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
             woodstockCornerRecTimerEnabled: cornerRecTimer,
             deviceRoleOverride: roleOverride,
             auditoriumDimModeEnabled: dimMode,
-            rememberInlinePreviewPerCamera: rememberInline
+            rememberInlinePreviewPerCamera: rememberInline,
+            notificationLifespan: notificationLifespan
         )
     }
 }

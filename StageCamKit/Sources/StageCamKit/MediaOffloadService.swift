@@ -912,7 +912,7 @@ public final class MediaOffloadCoordinator {
             }
             clipsByCameraID[cameraID] = sorted
             let nickname = sessionsProvider().first(where: { $0.cameraID == cameraID })?.camera.nickname ?? "Camera"
-            logStore?.append("offload", "listed \(sorted.count) clip(s) from \(nickname)")
+            logStore?.append("offload", "listed \(sorted.count) clip(s) from \(nickname)", severity: .info)
             return sorted
         } catch is CancellationError {
             return clipsByCameraID[cameraID] ?? []

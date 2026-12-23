@@ -198,6 +198,8 @@ public final class StageControllerStore {
     public private(set) var timecodeJam: TimecodeJamService!
     public private(set) var liveDirector: LiveDirectorService!
     public private(set) var virtualSwitcher: VirtualLiveSwitcherService!
+    public let activityLog: SessionLogStore
+    public let notifications: ActivityNotificationController
 
     @ObservationIgnored private var lastDirectorCuePersisted: Bool = true
     @ObservationIgnored private var activeRecordingPreparationCount: Int = 0
@@ -239,7 +241,9 @@ public final class StageControllerStore {
         dateNow: @escaping @Sendable () -> Date = Date.init,
         timing: DJIStationSession.TimingPolicy = .init(),
         phoneTiming: PhoneCameraSession.TimingPolicy = .init(),
-        stealthWireProfileProvider: (@Sendable (KitCamera) -> DJIStealthWireProfile?)? = nil
+        stealthWireProfileProvider: (@Sendable (KitCamera) -> DJIStealthWireProfile?)? = nil,
+        activityLog: SessionLogStore = .shared,
+        notificationSleep: @escaping @Sendable (Duration) async throws -> Void = hostSleep(for:)
     ) {
         self.transport = transport
         #if canImport(Network)
@@ -273,13 +277,31 @@ public final class StageControllerStore {
         self.timing = timing
         self.phoneTiming = phoneTiming
         self.stealthWireProfileProvider = stealthWireProfileProvider
+        self.activityLog = activityLog
         self.localStationIP = transport.localStationAddress()
 
+        let loadedKit: ShowKit
+        let initialLoadError: String?
         do {
-            self.kit = try persistence.load()
+            loadedKit = try persistence.load()
+            initialLoadError = nil
         } catch {
-            self.kit = ShowKit()
-            self.lastError = "Could not load saved kit: \(error.localizedDescription)"
+            loadedKit = ShowKit()
+            initialLoadError = "Could not load saved kit: \(error.localizedDescription)"
+        }
+        self.kit = loadedKit
+        self.lastError = initialLoadError
+
+        self.notifications = ActivityNotificationController(
+            logStore: activityLog,
+            lifespan: loadedKit.preferences.notificationLifespan,
+            dateNow: dateNow,
+            sleep: notificationSleep
+        )
+        if let initialLoadError {
+            let initErrorID = UUID()
+            notifications.markEntryHandledByDedicatedBanner(initErrorID)
+            activityLog.append("system", initialLoadError, severity: .warning, id: initErrorID)
         }
 
         self.recentTakes = (try? takeSidecars.loadAll()) ?? []
@@ -296,7 +318,8 @@ public final class StageControllerStore {
                 }
                 return self.recentTakes
             },
-            availableStorageProvider: availableStorageProvider
+            availableStorageProvider: availableStorageProvider,
+            logStore: activityLog
         )
         let resolvedDirectSoftAPTransport: any DirectSoftAPTransport
         if let directSoftAPTransport {
@@ -840,6 +863,9 @@ public final class StageControllerStore {
             kit.preferences = previous
             return false
         }
+        if previous.notificationLifespan != next.notificationLifespan {
+            notifications.updateLifespan(next.notificationLifespan)
+        }
         if previous.locationTaggingEnabled != next.locationTaggingEnabled {
             locationEnabledAt = next.locationTaggingEnabled ? dateNow() : nil
             locationProvider.setEnabled(next.locationTaggingEnabled)
@@ -1084,10 +1110,31 @@ public final class StageControllerStore {
             sessions: allGroupSessions,
             busyCameraIDs: restoringCameraIDs
         )
-        SessionLogStore.shared.append("group", "startAll targets=\(result.targetCount) confirmed=\(result.confirmedCameraIDs.count) failed=\(result.failedCameraIDs.count) skipped=\(result.exclusions.count) summary=\(result.summaryText)")
+        let groupSeverity: ActivityLogSeverity = result.isFullSuccess
+            ? .info
+            : (result.failedCameraIDs.isEmpty ? .warning : .critical)
+        let entryID = UUID()
+        if !result.isFullSuccess {
+            notifications.markEntryHandledByDedicatedBanner(entryID)
+            notifications.dismissInfoToast()
+        }
+        activityLog.append(
+            "group",
+            "startAll targets=\(result.targetCount) confirmed=\(result.confirmedCameraIDs.count) failed=\(result.failedCameraIDs.count) skipped=\(result.exclusions.count) summary=\(result.summaryText)",
+            severity: groupSeverity,
+            id: entryID
+        )
         lastGroupSummary = result.summaryText
         lastGroupOutcomeSucceeded = result.isFullSuccess
         lastGroupExclusions = result.exclusions
+        if result.isFullSuccess {
+            notifications.post(
+                category: "group",
+                message: result.summaryText,
+                severity: .info,
+                logToStore: false
+            )
+        }
         if !result.confirmedCameraIDs.isEmpty {
             beginOrExtendTakeSidecar(
                 confirmedStartIDs: Set(result.confirmedCameraIDs),
@@ -1109,15 +1156,30 @@ public final class StageControllerStore {
         )
         pendingStopAllPlan = plan
         if plan == nil {
-            lastGroupSummary = "No verified cameras confirmed recording to stop."
+            let message = "No verified cameras confirmed recording to stop."
+            lastGroupSummary = message
             lastGroupOutcomeSucceeded = false
             lastGroupExclusions = []
+            notifications.dismissInfoToast()
+            let entryID = UUID()
+            notifications.markEntryHandledByDedicatedBanner(entryID)
+            activityLog.append("group", "prepareStopAll: \(message)", severity: .warning, id: entryID)
         }
         return plan
     }
 
     public func cancelStopAll() {
         pendingStopAllPlan = nil
+    }
+
+    public func dismissGroupSummary() {
+        lastGroupSummary = nil
+        lastGroupOutcomeSucceeded = true
+        lastGroupExclusions = []
+    }
+
+    public func dismissLastError() {
+        lastError = nil
     }
 
     /// Revalidates `approvedPlan` (or `pendingStopAllPlan` when omitted) via `RecordPlan.isCurrent`
@@ -1136,16 +1198,45 @@ public final class StageControllerStore {
             sessions: allGroupSessions,
             busyCameraIDs: restoringCameraIDs
         ) else {
-            SessionLogStore.shared.append("group", "stopAll stale targets=\(pending.targetNames.joined(separator: ","))")
+            notifications.dismissInfoToast()
+            let staleID = UUID()
+            notifications.markEntryHandledByDedicatedBanner(staleID)
+            activityLog.append(
+                "group",
+                "stopAll stale targets=\(pending.targetNames.joined(separator: ","))",
+                severity: .warning,
+                id: staleID
+            )
             lastGroupSummary = "Cameras changed — review tiles and tap Stop All again."
             lastGroupOutcomeSucceeded = false
             lastGroupExclusions = []
             return nil
         }
-        SessionLogStore.shared.append("group", "stopAll targets=\(result.targetCount) confirmed=\(result.confirmedCameraIDs.count) failed=\(result.failedCameraIDs.count) skipped=\(result.exclusions.count) summary=\(result.summaryText)")
+        let stopSeverity: ActivityLogSeverity = result.isFullSuccess
+            ? .info
+            : (result.failedCameraIDs.isEmpty ? .warning : .critical)
+        let stopEntryID = UUID()
+        if !result.isFullSuccess {
+            notifications.markEntryHandledByDedicatedBanner(stopEntryID)
+            notifications.dismissInfoToast()
+        }
+        activityLog.append(
+            "group",
+            "stopAll targets=\(result.targetCount) confirmed=\(result.confirmedCameraIDs.count) failed=\(result.failedCameraIDs.count) skipped=\(result.exclusions.count) summary=\(result.summaryText)",
+            severity: stopSeverity,
+            id: stopEntryID
+        )
         lastGroupSummary = result.summaryText
         lastGroupOutcomeSucceeded = result.isFullSuccess
         lastGroupExclusions = result.exclusions
+        if result.isFullSuccess {
+            notifications.post(
+                category: "group",
+                message: result.summaryText,
+                severity: .info,
+                logToStore: false
+            )
+        }
         if activeTake != nil {
             handleStopResultsForActiveTake(confirmedStopIDs: Set(result.confirmedCameraIDs))
         }
@@ -1253,20 +1344,39 @@ public final class StageControllerStore {
         take.markers.append(marker)
         activeTake = take
         let persisted = persistActiveTake()
+        let saveError = persisted ? nil : lastError
+        if !persisted {
+            // Present cue-sidecar write failures via one shared pinned alert across Controls and Woodstock
+            // (cleared automatically when a subsequent save succeeds) rather than duplicating `lastError`.
+            lastError = nil
+        }
         let rangeSuffix: String
         if let start = marker.rangeStartOffsetSeconds, let end = marker.rangeEndOffsetSeconds {
             rangeSuffix = String(format: " range=%.2fs..%.2fs", start, end)
         } else {
             rangeSuffix = ""
         }
-        SessionLogStore.shared.append(
+        let markerEntryID = UUID()
+        if !persisted {
+            notifications.markEntryHandledByDedicatedBanner(markerEntryID)
+        }
+        let markerEntry = activityLog.append(
             "marker",
-            "added type=\(resolvedType.rawValue) label=\(resolvedLabel) elapsed=\(String(format: "%.2fs", elapsed))\(rangeSuffix) persisted=\(persisted)"
+            "added type=\(resolvedType.rawValue) label=\(resolvedLabel) elapsed=\(String(format: "%.2fs", elapsed))\(rangeSuffix) persisted=\(persisted)",
+            severity: persisted ? .info : .warning,
+            id: markerEntryID
         )
+        if !persisted {
+            notifications.routeExistingEntry(
+                markerEntry,
+                detail: saveError ?? "Sidecar write failed",
+                dedupeKey: "marker-save-failure"
+            )
+        }
         return ShowCueAddResult(
             marker: marker,
             persisted: persisted,
-            errorMessage: persisted ? nil : lastError
+            errorMessage: saveError
         )
     }
 
@@ -1675,6 +1785,7 @@ public final class StageControllerStore {
             } else {
                 recentTakes.insert(take, at: 0)
             }
+            notifications.dismissPinnedAlerts(dedupeKey: "marker-save-failure")
             return true
         } catch {
             lastError = "Failed to save active take sidecar: \(error.localizedDescription)"
@@ -2430,7 +2541,7 @@ public final class StageControllerStore {
 
         isConnectingAll = true
         lastError = nil
-        SessionLogStore.shared.append("connectAll", "starting for \(totalCount) offline camera(s)")
+        activityLog.append("connectAll", "starting for \(totalCount) offline camera(s)", severity: .info)
 
         // Phase 1: parallel LAN fast-path across both DJI and iPhone Camera Nodes.
         let djiLanTasks: [Task<Void, Never>] = djiCandidates.map { session in
@@ -2463,7 +2574,24 @@ public final class StageControllerStore {
 
         let onlineNow = djiCandidates.filter { $0.linkStatus.isConnected }.count
             + phoneCandidates.filter { $0.linkStatus.isConnected }.count
-        SessionLogStore.shared.append("connectAll", "finished \(onlineNow)/\(totalCount) online")
+        if onlineNow == totalCount {
+            notifications.dismissPinnedAlerts(dedupeKey: "connectAll-partial")
+            notifications.post(
+                category: "connectAll",
+                message: "Connected \(onlineNow)/\(totalCount) camera\(totalCount == 1 ? "" : "s")",
+                severity: .info,
+                logToStore: true
+            )
+        } else {
+            let offlineCount = totalCount - onlineNow
+            notifications.post(
+                category: "connectAll",
+                message: "Connected \(onlineNow)/\(totalCount) cameras — \(offlineCount) still offline.",
+                severity: .warning,
+                dedupeKey: "connectAll-partial",
+                logToStore: true
+            )
+        }
         isConnectingAll = false
         restoreRememberedInlinePreviewsIfSafe()
     }
@@ -2768,7 +2896,13 @@ public final class StageControllerStore {
         }
         let sourceName = managedSession(for: sourceID)?.camera.nickname ?? sourceID.uuidString
         let targetName = managedSession(for: targetID)?.camera.nickname ?? targetID.uuidString
-        SessionLogStore.shared.append("woodstock", "swapped panes \(sourceName) <-> \(targetName)")
+        activityLog.append("woodstock", "swapped panes \(sourceName) <-> \(targetName)", severity: .info)
+        notifications.post(
+            category: "woodstock",
+            message: "Swapped \(sourceName) ↔ \(targetName)",
+            severity: .info,
+            logToStore: false
+        )
         lastError = nil
         return true
     }
@@ -2921,7 +3055,7 @@ public final class StageControllerStore {
             prefs.allowMixedFrameRates = allow
         }
         if ok {
-            SessionLogStore.shared.append("fps", "globalMixedFPSOverride=\(allow)")
+            activityLog.append("fps", "globalMixedFPSOverride=\(allow)", severity: .info)
         }
         return ok
     }
@@ -2940,7 +3074,7 @@ public final class StageControllerStore {
         }
         sessions[id]?.applyMetadataUpdate(updated)
         phoneSessions[id]?.applyMetadataUpdate(updated)
-        SessionLogStore.shared.append("fps", "cameraOverride \(updated.nickname)=\(allow)")
+        activityLog.append("fps", "cameraOverride \(updated.nickname)=\(allow)", severity: .info)
         return true
     }
 
@@ -2960,7 +3094,7 @@ public final class StageControllerStore {
             sessions[cam.id]?.applyMetadataUpdate(cam)
             phoneSessions[cam.id]?.applyMetadataUpdate(cam)
         }
-        SessionLogStore.shared.append("fps", "resetAllMixedFPSOverrides")
+        activityLog.append("fps", "resetAllMixedFPSOverrides", severity: .info)
         return true
     }
 
@@ -3025,7 +3159,25 @@ public final class StageControllerStore {
         )
         lastPresetSummary = result.summary
         lastPresetOutcomeSucceeded = result.skippedReasons.isEmpty && !result.appliedCameraNames.isEmpty
-        SessionLogStore.shared.append("fps", result.summary)
+        let alignEntryID = UUID()
+        if !lastPresetOutcomeSucceeded {
+            notifications.markEntryHandledByDedicatedBanner(alignEntryID)
+            notifications.dismissInfoToast()
+        }
+        activityLog.append(
+            "fps",
+            result.summary,
+            severity: lastPresetOutcomeSucceeded ? .info : .warning,
+            id: alignEntryID
+        )
+        if lastPresetOutcomeSucceeded {
+            notifications.post(
+                category: "fps",
+                message: result.summary,
+                severity: .info,
+                logToStore: false
+            )
+        }
         return result
     }
 
@@ -3082,7 +3234,25 @@ public final class StageControllerStore {
         )
         lastPresetSummary = result.summary
         lastPresetOutcomeSucceeded = result.skippedReasons.isEmpty && !result.appliedCameraNames.isEmpty
-        SessionLogStore.shared.append("preset", result.summary)
+        let presetEntryID = UUID()
+        if !lastPresetOutcomeSucceeded {
+            notifications.markEntryHandledByDedicatedBanner(presetEntryID)
+            notifications.dismissInfoToast()
+        }
+        activityLog.append(
+            "preset",
+            result.summary,
+            severity: lastPresetOutcomeSucceeded ? .info : .warning,
+            id: presetEntryID
+        )
+        if lastPresetOutcomeSucceeded {
+            notifications.post(
+                category: "preset",
+                message: result.summary,
+                severity: .info,
+                logToStore: false
+            )
+        }
         return result
     }
 
@@ -3194,7 +3364,25 @@ public final class StageControllerStore {
         }
         let summary = AuditoriumStealthSummary(results: orderedResults)
         lastStealthSummary = summary
-        SessionLogStore.shared.append("stealth", summary.summaryText)
+        let stealthEntryID = UUID()
+        if !summary.isFullSuccess {
+            notifications.markEntryHandledByDedicatedBanner(stealthEntryID)
+            notifications.dismissInfoToast()
+        }
+        activityLog.append(
+            "stealth",
+            summary.summaryText,
+            severity: summary.isFullSuccess ? .info : .warning,
+            id: stealthEntryID
+        )
+        if summary.isFullSuccess {
+            notifications.post(
+                category: "stealth",
+                message: summary.summaryText,
+                severity: .info,
+                logToStore: false
+            )
+        }
         return summary
     }
 
@@ -3491,7 +3679,13 @@ public final class StageControllerStore {
             sessions[cameraID]?.clearActiveShotPresetIfMatches(cleaned.id)
             phoneSessions[cameraID]?.clearActiveShotPresetIfMatches(cleaned.id)
         }
-        SessionLogStore.shared.append("shotRecall", "saved \(cleaned.name) for \(updated.nickname)")
+        activityLog.append("shotRecall", "saved \(cleaned.name) for \(updated.nickname)", severity: .info)
+        notifications.post(
+            category: "shotRecall",
+            message: "Saved shot \(cleaned.name) for \(updated.nickname)",
+            severity: .info,
+            logToStore: false
+        )
         lastError = nil
         return true
     }
@@ -3725,7 +3919,8 @@ public final class StageControllerStore {
                     self.persistKit()
                 }
             },
-            timing: phoneTiming
+            timing: phoneTiming,
+            logStore: activityLog
         )
         session.onRecordingWillStart = { [weak self] in
             guard let self else { return }
@@ -3791,6 +3986,7 @@ public final class StageControllerStore {
                 _ = self?.reconcileGearInventory()
             },
             timing: timing,
+            logStore: activityLog,
             stealthWireProfileOverride: stealthWireProfileProvider?(saved)
         )
         session.onRecordingWillStart = { [weak self] in

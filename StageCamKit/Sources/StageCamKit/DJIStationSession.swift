@@ -1971,13 +1971,18 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         guard !intentionallyDisconnected else { return }
         guard reconnectTask == nil else { return }
 
+        let wasRecording = telemetry.recording.isConfirmedRecording
         lastError = reason
         isInlinePreviewEnabled = false
         teardownDatalink(resetRecordingToUnknown: true)
         onLinkDropped?()
         controlPort.link = .recovering
         adapter.linkDidChange()
-        log("scheduleReconnect reason=\(reason)")
+        if wasRecording {
+            log("disconnected while recording: scheduleReconnect reason=\(reason)", severity: .critical)
+        } else {
+            log("scheduleReconnect reason=\(reason)", severity: .warning)
+        }
 
         let delays = timing.reconnectDelays
         var expectedGen = generation
@@ -5278,8 +5283,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         log("[\(ms)ms] \(command) -> \(stage) \(detail ?? "")")
     }
 
-    private func log(_ message: String) {
-        logStore?.append("cam:\(camera.nickname)", message)
+    private func log(_ message: String, severity: ActivityLogSeverity? = nil) {
+        logStore?.append("cam:\(camera.nickname)", message, severity: severity)
     }
 
     // MARK: - OpenCine DJIControlPort bridge

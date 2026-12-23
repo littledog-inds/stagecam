@@ -1365,12 +1365,20 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
         guard !intentionallyDisconnected else { return }
         guard reconnectTask == nil else { return }
 
+        let wasRecording = telemetry.recording.isConfirmedRecording
         lastError = reason
         isInlinePreviewEnabled = false
         teardownConnection(resetRecordingToUnknown: true)
         onLinkDropped?()
         admissionRevision &+= 1
-        log("scheduleReconnect reason=\(reason) (recording untouched on node)")
+        if wasRecording {
+            log(
+                "disconnected while recording: scheduleReconnect reason=\(reason) (recording untouched on node)",
+                severity: .critical
+            )
+        } else {
+            log("scheduleReconnect reason=\(reason) (recording untouched on node)", severity: .warning)
+        }
 
         let delays = timing.reconnectDelays
         guard !delays.isEmpty else {
@@ -1537,7 +1545,7 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
         log("\(command) -> \(stage) (\(max(0, ms))ms)\(detail.map { " \($0)" } ?? "")")
     }
 
-    private func log(_ message: String) {
-        logStore?.append("phone:\(camera.nickname)", message)
+    private func log(_ message: String, severity: ActivityLogSeverity? = nil) {
+        logStore?.append("phone:\(camera.nickname)", message, severity: severity)
     }
 }

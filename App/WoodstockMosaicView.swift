@@ -30,6 +30,7 @@ struct WoodstockMosaicView: View {
     @State private var suppressTapUntil: Date = .distantPast
     @State private var isDismissing = false
     @State private var focusedShotRecallCameraID: UUID?
+    @State private var showingActivityLogSheet = false
 
     // Drag-to-swap geometry and transient drag overlay state.
     @State private var paneFrames: [UUID: CGRect] = [:]
@@ -123,6 +124,31 @@ struct WoodstockMosaicView: View {
                 }
             } else {
                 VStack(spacing: 0) {
+                    if hudVisible, let infoToast = store.notifications.activeInfoToast {
+                        // Reserve dedicated top chrome outside `mosaicStageArea` so interactive `.info`
+                        // toasts never sit over live video panes or intercept pane gestures.
+                        HStack {
+                            Spacer(minLength: 0)
+                            ActivityToastPillView(
+                                notification: infoToast,
+                                isDimmed: store.isAuditoriumDimActive,
+                                onOpenLog: {
+                                    hudAutoHideTask?.cancel()
+                                    store.notifications.dismissInfoToast()
+                                    showingActivityLogSheet = true
+                                },
+                                onDismiss: {
+                                    store.notifications.dismissInfoToast()
+                                }
+                            )
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 6)
+                        .background(Color.black)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+
                     mosaicStageArea(
                         sessions: sessions,
                         shownSessions: shownSessions,
@@ -214,6 +240,16 @@ struct WoodstockMosaicView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)) { _ in
             store.applyThermalLevel(.current)
+        }
+        .sheet(
+            isPresented: $showingActivityLogSheet,
+            onDismiss: {
+                if hudVisible {
+                    scheduleHUDAutoHide()
+                }
+            }
+        ) {
+            ActivityLogSheetView(store: store)
         }
         .confirmationDialog(
             "Stop \(store.pendingStopAllPlan?.targetCameraIDs.count ?? 0) Recording Camera\(store.pendingStopAllPlan?.targetCameraIDs.count == 1 ? "" : "s")?",
@@ -351,7 +387,8 @@ struct WoodstockMosaicView: View {
             floatingHUD(sessions: sessions, shownSessions: shownSessions)
                 .transition(.opacity)
         } else if let alertBanner = persistentWarningBanner {
-            // Always surface partial Start/Stop All or preset failures even while HUD is hidden.
+            // Always surface partial Start/Stop All, preset failures, or pinned safety alerts even while HUD is hidden.
+            // Keep hidden-HUD full-bleed live video completely free of interactive `.info` toasts.
             VStack {
                 alertBanner
                     .padding(.horizontal, 16)
@@ -805,6 +842,24 @@ struct WoodstockMosaicView: View {
                 )
             )
         }
+        if let pinnedAlert = store.notifications.visiblePinnedAlerts.first {
+            let overflow = max(0, store.notifications.pinnedAlerts.count - 1)
+            return AnyView(
+                VStack(spacing: 6) {
+                    ActivityPinnedAlertBanner(
+                        alert: pinnedAlert,
+                        onOpenLog: { showingActivityLogSheet = true },
+                        onDismiss: { store.notifications.dismissPinnedAlert(id: pinnedAlert.id) }
+                    )
+                    if overflow > 0 {
+                        ActivityHiddenAlertsChip(
+                            hiddenCount: overflow,
+                            onOpenLog: { showingActivityLogSheet = true }
+                        )
+                    }
+                }
+            )
+        }
         return nil
     }
 
@@ -935,6 +990,21 @@ struct WoodstockMosaicView: View {
             .buttonStyle(.bordered)
             .tint(showSubtleLabels ? .blue : .white)
             .accessibilityLabel(showSubtleLabels ? "Hide camera labels" : "Show camera labels")
+
+            Button {
+                hudAutoHideTask?.cancel()
+                showingActivityLogSheet = true
+            } label: {
+                ActivityLogBadgeIcon(unreadCount: store.notifications.unreadAlertCount)
+                    .font(.subheadline)
+            }
+            .buttonStyle(.bordered)
+            .tint(store.notifications.unreadAlertCount > 0 ? .orange : .white)
+            .accessibilityLabel(
+                store.notifications.unreadAlertCount > 0
+                    ? "Activity Log, \(store.notifications.unreadAlertCount) unread warning\(store.notifications.unreadAlertCount == 1 ? "" : "s")"
+                    : "Activity Log"
+            )
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
@@ -945,7 +1015,73 @@ struct WoodstockMosaicView: View {
 
     @ViewBuilder
     private var hudStatusBanners: some View {
-        if let presetSummary = store.lastPresetSummary {
+        if let alertSummary = store.lastGroupSummary, !store.lastGroupOutcomeSucceeded {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(alertSummary)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                    if let firstExclusion = store.lastGroupExclusions.first {
+                        Text("\(firstExclusion.nickname): \(firstExclusion.reason)")
+                            .font(.caption2)
+                            .foregroundStyle(.white.opacity(0.8))
+                    }
+                }
+                Spacer()
+                Button("Controls") { dismiss() }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.bordered)
+                    .tint(.orange)
+                Button {
+                    store.dismissGroupSummary()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.bold))
+                        .frame(minWidth: 36, minHeight: 36)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.white.opacity(0.75))
+                .accessibilityLabel("Dismiss group recording warning")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(Color.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .strokeBorder(Color.orange.opacity(0.75), lineWidth: 1)
+            )
+            .padding(.horizontal, 16)
+        }
+
+        ForEach(store.notifications.visiblePinnedAlerts) { alert in
+            ActivityPinnedAlertBanner(
+                alert: alert,
+                onOpenLog: {
+                    hudAutoHideTask?.cancel()
+                    showingActivityLogSheet = true
+                },
+                onDismiss: {
+                    store.notifications.dismissPinnedAlert(id: alert.id)
+                }
+            )
+            .padding(.horizontal, 16)
+        }
+
+        if store.notifications.hiddenPinnedAlertCount > 0 {
+            ActivityHiddenAlertsChip(
+                hiddenCount: store.notifications.hiddenPinnedAlertCount,
+                onOpenLog: {
+                    hudAutoHideTask?.cancel()
+                    showingActivityLogSheet = true
+                }
+            )
+            .padding(.horizontal, 16)
+        }
+
+        if let presetSummary = store.lastPresetSummary, !store.lastPresetOutcomeSucceeded {
             HStack(spacing: 8) {
                 Image(systemName: store.lastPresetOutcomeSucceeded ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                     .foregroundStyle(store.lastPresetOutcomeSucceeded ? .green : .orange)
@@ -1106,6 +1242,7 @@ struct WoodstockMosaicView: View {
                 style: .woodstockHUD,
                 markerCount: store.activeTake?.markers.count ?? 0,
                 sloMoCameraSummary: store.sloMoCandidateCameraSummary,
+                notificationLifespan: store.kit.preferences.notificationLifespan,
                 onTapCue: { cueType in
                     let result = store.addCueMarkerWithOutcome(type: cueType)
                     scheduleHUDAutoHide()
