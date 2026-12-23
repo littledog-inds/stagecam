@@ -330,6 +330,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     @ObservationIgnored private var zoomFeedbackSequence: UInt64 = 0
     @ObservationIgnored private var lastLiveViewEnableAt: MonotonicInstant?
     @ObservationIgnored private var lastLiveViewPresentationAttachedAt: MonotonicInstant?
+    @ObservationIgnored private var lastManualLiveViewRefreshAt: MonotonicInstant?
     @ObservationIgnored private var liveViewRecoveryAttempts = 0
     @ObservationIgnored private var loggedFirstLiveAU = false
     @ObservationIgnored private var loggedLatchedParams = false
@@ -347,6 +348,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     /// Last monotonic instant when fresh remaining-record-time (`0x02/0x80 @17`) arrived.
     public var recordRemainingTimeObservedAt: MonotonicInstant? { lastRecordRemainingTimeAt }
     internal var currentWarmPrimeAttempts: Int { warmPrimeAttempts }
+    internal var currentLiveViewRecoveryAttempts: Int { liveViewRecoveryAttempts }
     @ObservationIgnored private var awaitingSettingKeys: Set<PendingSettingKey> = []
     @ObservationIgnored private var receivedSettingReplies: [PendingSettingKey: PendingSettingReply] = [:]
     @ObservationIgnored private var awaitingMediaReplyKeys: Set<PendingMediaReplyKey> = []
@@ -872,6 +874,55 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             return "\(camera.nickname) recording state is unknown; wait for confirmed stopped telemetry before restoring its Wi-Fi AP."
         }
         return nil
+    }
+
+    /// True when the operator can safely tap "Refresh Preview" to re-prime a stalled live preview
+    /// without interrupting recording, playback, or any in-flight command/format-poke.
+    public var canRefreshLivePreview: Bool {
+        hasHealthyDatalink
+            && isLivePreviewRequested
+            && liveVideo.policy.canPresentVideo
+            && canSendLiveViewCommand()
+            && !isFormatPokeInFlight
+            && !hasUnresolvedFormatPoke
+    }
+
+    /// Operator-initiated live preview refresh while confirmed stopped.
+    /// Never transmits any camera command while recording, unknown, transitioning, in playback,
+    /// thermally paused, or while any command/format-poke is in flight, and never drops the Wi-Fi
+    /// control link. Resets recovery counters, resets warm decode state, and immediately triggers
+    /// a fresh `09/A8` (or model-appropriate stall recovery) re-prime.
+    @discardableResult
+    public func refreshLivePreviewIfSafe() -> Bool {
+        guard canRefreshLivePreview,
+              let handle = datalink,
+              !handle.isClosed
+        else {
+            log("livePreview manual refresh suppressed (rec=\(telemetry.recording) connected=\(hasHealthyDatalink) inFlight=\(hasAnyCommandInFlight))")
+            return false
+        }
+        let currentNow = now()
+        if let lastManual = lastManualLiveViewRefreshAt, (currentNow - lastManual) < .seconds(2) {
+            return false
+        }
+        lastManualLiveViewRefreshAt = currentNow
+        liveViewRecoveryAttempts = 1
+        didFirstPictureFormatPoke = false
+        warmNeedsPrime = false
+        warmHealthyOutputStartedAt = nil
+        lastWarmHealthyOutputAt = nil
+        lastLiveViewEnableAt = currentNow
+        lastLiveViewPresentationAttachedAt = nil
+        liveVideo.prepareForStallRecovery(resetToWaitingAt: currentNow)
+        if usesContinuousWarmPreview {
+            handle.startLiveView(model: resolvedModel)
+            log("livePreview manual refresh sent receiver=0x41 (warmVT reset)")
+        } else {
+            isCameraLiveStreamEnabled = true
+            handle.recoverStalledLiveView(model: resolvedModel)
+            log("livePreview manual refresh sent receiver=0x\(String(resolvedModel.liveViewEnableReceiver, radix: 16))")
+        }
+        return true
     }
 
     /// Re-enables live preview after exiting playback mode if live preview was requested,
@@ -2452,6 +2503,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         guard let handle = datalink, !handle.isClosed else {
             // Keep offline cameras in `.idle` so Woodstock and Controls show "Offline" rather than a spinner.
             liveVideo.onFirstPictureRendered = nil
+            liveVideo.onStreamRecoveredFromStall = nil
             if usesContinuousWarmPreview {
                 liveVideo.stopWarmDecoding()
             } else {
@@ -2471,11 +2523,13 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                 return
             }
             lastLiveViewPresentationAttachedAt = nil
+            lastManualLiveViewRefreshAt = nil
             liveViewRecoveryAttempts = 0
             loggedFirstLiveAU = false
             loggedNoPictureDiagnostic = false
             didFirstPictureFormatPoke = false
             liveVideo.onFirstPictureRendered = nil
+            liveVideo.onStreamRecoveredFromStall = nil
             if usesContinuousWarmPreview {
                 // Presentation-only detach: keep Pocket 3's warm VT decoder and DPB reference
                 // chain intact across Woodstock/inline toggles with ZERO commands sent to the camera.
@@ -2578,6 +2632,11 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                 self.camera.capabilities[.livePreview] = .confirmed
                 self.onCameraUpdated(self.camera)
             }
+        }
+        liveVideo.onStreamRecoveredFromStall = { [weak self] in
+            guard let self, self.generation == myGen else { return }
+            self.liveViewRecoveryAttempts = 0
+            self.log("livePreview recovered from stall codec=\(self.liveVideo.codecLabel ?? "unknown")")
         }
         if usesContinuousWarmPreview {
             if !liveVideo.isWarmDecodingActive {
@@ -4282,12 +4341,15 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     ///   `original` after restoration (never cleared solely on `0x00` ACK).
     /// - Re-verifies fresh non-expired `.stopped` recording telemetry and healthy datalink before
     ///   EVERY format write; NEVER attempts restoration during active recording or unknown state.
-    internal func runPocket3FirstPicturePokeIfSafe(generation myGen: Int) async {
+    internal func runPocket3FirstPicturePokeIfSafe(
+        generation myGen: Int,
+        allowAfterRenderedPicture: Bool = false
+    ) async {
         guard resolvedModel.needsFirstPictureFormatPoke,
               !didFirstPictureFormatPoke,
               unresolvedFormatPoke == nil,
               !isFormatPokeInFlight,
-              !liveVideo.hasRenderedPicture,
+              (allowAfterRenderedPicture ? liveVideo.state == .stalled : !liveVideo.hasRenderedPicture),
               !isCommandInFlight,
               !isControlCommandInFlight,
               !isTestingCapabilities,
@@ -4471,6 +4533,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
               !isPlaybackExitUncertain,
               verifyFreshStoppedRecordingTelemetry()
         else { return }
+        lastLiveViewEnableAt = now()
         liveHandle.startLiveView(model: resolvedModel)
         log("livePreview Pocket 3 format restore ACKed (\(original.chipLabel)) + liveView re-enabled (resolved=\(unresolvedFormatPoke == nil))")
     }
@@ -4769,6 +4832,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                 self.maybeResetWarmPrimeBudgetIfSustained(at: currentNow)
                 if previewStalled,
                    self.canSendLiveViewCommand(),
+                   !self.isFormatPokeInFlight,
                    self.liveViewRecoveryAttempts < 2
                 {
                     let canRecoverAfterEnable = self.lastLiveViewEnableAt.map { (currentNow - $0) >= .seconds(8) } ?? true
@@ -4776,13 +4840,31 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                     if canRecoverAfterEnable && canRecoverAfterAttach {
                         self.liveViewRecoveryAttempts += 1
                         self.lastLiveViewEnableAt = currentNow
-                        if !self.usesContinuousWarmPreview {
+                        if self.usesContinuousWarmPreview {
+                            // Pocket 3 mid-session stall recovery while confirmed stopped:
+                            // reset/re-arm warm decode and send the verified 09/A8 (receiver=0x41)
+                            // re-prime. If attempt 1 does not restore frames, attempt 2 escalates
+                            // to the safe idle format poke even after a prior picture was rendered.
+                            self.warmNeedsPrime = false
+                            self.liveVideo.prepareForStallRecovery()
+                            handle.startLiveView(model: self.resolvedModel)
+                            self.log("livePreview stall recovery attempt \(self.liveViewRecoveryAttempts)/2 sent receiver=0x41 (warmVT reset)")
+                            let allowMidSessionPoke = self.liveViewRecoveryAttempts >= 2 && self.liveVideo.state == .stalled
+                            if self.resolvedModel.needsFirstPictureFormatPoke
+                                && (!self.liveVideo.hasRenderedPicture || allowMidSessionPoke)
+                            {
+                                await self.runPocket3FirstPicturePokeIfSafe(
+                                    generation: myGen,
+                                    allowAfterRenderedPicture: allowMidSessionPoke
+                                )
+                            }
+                        } else {
                             self.isCameraLiveStreamEnabled = true
-                        }
-                        handle.recoverStalledLiveView(model: self.resolvedModel)
-                        self.log("livePreview stall recovery attempt \(self.liveViewRecoveryAttempts)/2 sent")
-                        if self.resolvedModel.needsFirstPictureFormatPoke && !self.liveVideo.hasRenderedPicture {
-                            await self.runPocket3FirstPicturePokeIfSafe(generation: myGen)
+                            handle.recoverStalledLiveView(model: self.resolvedModel)
+                            self.log("livePreview stall recovery attempt \(self.liveViewRecoveryAttempts)/2 sent")
+                            if self.resolvedModel.needsFirstPictureFormatPoke && !self.liveVideo.hasRenderedPicture {
+                                await self.runPocket3FirstPicturePokeIfSafe(generation: myGen)
+                            }
                         }
                     }
                 }
@@ -4901,6 +4983,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         lastBatteryFrameAt = nil
         lastLiveViewEnableAt = nil
         lastLiveViewPresentationAttachedAt = nil
+        lastManualLiveViewRefreshAt = nil
         liveViewRecoveryAttempts = 0
         loggedFirstLiveAU = false
         loggedLatchedParams = false
@@ -4985,6 +5068,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         lastGimbalNativePitchWire = nil
         lastGimbalAttitudeAt = nil
         liveVideo.onFirstPictureRendered = nil
+        liveVideo.onStreamRecoveredFromStall = nil
         liveVideo.onWarmDecoderFirstOutput = nil
         liveVideo.onWarmDecoderOutput = nil
         liveVideo.onWarmDecoderFailure = nil
@@ -6120,7 +6204,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
 
     private func maybeResetWarmPrimeBudgetIfSustained(at currentNow: MonotonicInstant) {
         guard usesContinuousWarmPreview,
-              warmPrimeAttempts > 0,
+              (warmPrimeAttempts > 0 || (didFirstPictureFormatPoke && !hasUnresolvedFormatPoke)),
               liveVideo.hasWarmDecodedOutput,
               let healthyStart = warmHealthyOutputStartedAt,
               let lastFrame = liveVideo.lastFrameAt
@@ -6131,10 +6215,16 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         guard (lastFrame - healthyStart) >= requiredWindow,
               (currentNow - lastFrame) < .seconds(5)
         else { return }
+        let resetWarmAttempts = warmPrimeAttempts > 0
         warmPrimeAttempts = 0
+        if !hasUnresolvedFormatPoke {
+            didFirstPictureFormatPoke = false
+        }
         warmHealthyOutputStartedAt = currentNow
         lastWarmHealthyOutputAt = currentNow
-        log("livePreview warmVT prime budget reset after sustained healthy output")
+        if resetWarmAttempts {
+            log("livePreview warmVT prime budget reset after sustained healthy output")
+        }
     }
 
     /// True strictly when hardware BLE model ID confirms DJI Osmo Nano (`0x0019`, non-drone).

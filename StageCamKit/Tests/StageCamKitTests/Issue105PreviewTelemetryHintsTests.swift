@@ -254,6 +254,7 @@ private final class Issue105TestTransport: DJIStationTransport {
 
 private func makeIssue105Status0280(
     recording: Bool = false,
+    inPlayback: Bool = false,
     totalMB: UInt32 = 0,
     freeMB: UInt32 = 0,
     remainingSec: UInt32 = 0,
@@ -261,6 +262,9 @@ private func makeIssue105Status0280(
 ) -> Duml.Frame {
     var payload = [UInt8](repeating: 0, count: 58)
     payload[0] = recording ? 0x81 : 0x01
+    if inPlayback {
+        payload[3] = 0x40
+    }
     func putU32(_ offset: Int, _ value: UInt32) {
         payload[offset] = UInt8(value & 0xFF)
         payload[offset + 1] = UInt8((value >> 8) & 0xFF)
@@ -1332,6 +1336,250 @@ struct Issue105PreviewTelemetryHintsTests {
         #expect(session.telemetry.colorModeLabel == "Normal")
         #expect(session.opticalCaptureContext.colorProfile == .normal)
         #expect(session.supportedZoomStops == [1.0, 3.0, 6.0, 12.0, 18.0])
+
+        session.disconnect()
+    }
+
+    // MARK: - Issue #159: Pocket 3 mid-session stall recovery & safe manual refresh
+
+    @Test("Issue #159: Pocket 3 mid-session stall after rendered picture re-primes 09/A8 on attempt 1, escalates to safe format poke on attempt 2, and supports manual refresh without dropping link")
+    @MainActor
+    func pocket3MidSessionStallRecoversAndSupportsSafeManualRefresh() async throws {
+        let clock = Issue105TestClock()
+        let keepaliveGate = Issue105KeepaliveGate()
+        let transport = Issue105TestTransport()
+        let fakeDecoder = Issue105FakeWarmDecoder()
+        let host = "192.168.8.187"
+        let cam = KitCamera(
+            nickname: "Pocket 3",
+            family: .djiStation,
+            modelName: "Osmo Pocket 3",
+            modelId: 0x0020,
+            lastKnownHost: host
+        )
+        let session = DJIStationSession(
+            camera: cam,
+            transport: transport,
+            timing: .init(
+                retransmitDelay: .zero,
+                keepaliveInterval: .milliseconds(10),
+                staleLinkTimeout: .seconds(600),
+                firstPicturePokeSettleDuration: .milliseconds(1)
+            ),
+            now: { clock.now() },
+            sleep: { duration in
+                if duration == .milliseconds(10) {
+                    try await keepaliveGate.sleep(duration)
+                }
+            },
+            logStore: nil,
+            warmDecoderFactory: { fakeDecoder }
+        )
+
+        func makeVideoFormatPush(_ resolution: VideoResolution, _ fps: VideoFrameRate) -> Duml.Frame {
+            Duml.Frame(
+                sender: Duml.rxCamera,
+                receiver: Duml.senderApp,
+                seq: 20,
+                flags: 0x00,
+                cmdSet: 0x00,
+                cmdId: 0x99,
+                payload: SubscribePush.pack(
+                    name: "cam_video_param_v2",
+                    value: [resolution.rawValue, fps.rawValue]
+                )
+            )
+        }
+
+        func makeCamCapFormats(_ formats: [VideoFormat]) -> Duml.Frame {
+            var body: [UInt8] = [UInt8(formats.count)]
+            for format in formats {
+                body.append(format.resolution.rawValue)
+                body.append(format.frameRate.rawValue)
+                body.append(0x00)
+            }
+            let innerLen = UInt16(body.count)
+            let value: [UInt8] = [0x01, UInt8(innerLen & 0xFF), UInt8(innerLen >> 8)] + body
+            return Duml.Frame(
+                sender: Duml.rxCamera,
+                receiver: Duml.senderApp,
+                seq: 21,
+                flags: 0x00,
+                cmdSet: 0x00,
+                cmdId: 0x99,
+                payload: SubscribePush.pack(name: CamCapVideoFormat.subscribeKey, value: value)
+            )
+        }
+
+        await session.connect(explicitHost: host, allowBLEFallback: false)
+        let handle = try #require(transport.handlesByHost[host])
+        let push = try #require(transport.onFrameByHost[host])
+
+        session.setInlinePreviewEnabled(true)
+        push(makeIssue105Status0280(recording: false))
+        push(makeVideoFormatPush(.p4K, .fps30))
+        push(makeCamCapFormats([
+            VideoFormat(resolution: .p4K, frameRate: .fps30),
+            VideoFormat(resolution: .p1080, frameRate: .fps30),
+        ]))
+
+        // Initial warmVT prime -> firstPicture rendered (hasRenderedPicture == true).
+        await keepaliveGate.stepTicks(1, on: handle)
+        #expect(handle.startLiveViewCount == 1)
+        fakeDecoder.emitFirstOutput(usingHardware: true)
+        fakeDecoder.emitOutput(presented: true)
+        #expect(session.liveVideo.hasRenderedPicture == true)
+        #expect(session.liveVideo.state == .streaming)
+        #expect(fakeDecoder.resetCount == 0)
+
+        // Advance 10 s with no further frames -> mid-session stall!
+        // Attempt 1/2: resets warm VT and sends 09/A8 (receiver=0x41) via startLiveView, no format poke yet.
+        clock.advance(seconds: 10)
+        push(makeIssue105Status0280(recording: false))
+        handle.sentFrames.removeAll()
+        await keepaliveGate.stepTicks(1, on: handle)
+
+        #expect(session.liveVideo.state == .stalled)
+        #expect(session.currentLiveViewRecoveryAttempts == 1)
+        #expect(handle.startLiveViewCount == 2)
+        #expect(handle.recoverStalledCount == 0)
+        #expect(fakeDecoder.resetCount == 1)
+        let formatWritesAttempt1 = handle.sentFrames.filter { $0.frame.cmdSet == 0x02 && $0.frame.cmdId == 0x18 }
+        #expect(formatWritesAttempt1.isEmpty)
+
+        // Advance 9 s still stalled -> Attempt 2/2 escalates to safe idle format poke even after
+        // hasRenderedPicture == true, sending kick (1080p30) + restore (4K30) + post-restore 09/A8!
+        clock.advance(seconds: 9)
+        push(makeIssue105Status0280(recording: false))
+        await keepaliveGate.stepTicks(1, on: handle)
+
+        #expect(session.currentLiveViewRecoveryAttempts == 2)
+        #expect(fakeDecoder.resetCount == 2)
+        let formatWritesAttempt2 = handle.sentFrames.filter { $0.frame.cmdSet == 0x02 && $0.frame.cmdId == 0x18 }
+        #expect(formatWritesAttempt2.count == 2)
+        #expect(formatWritesAttempt2[0].frame.payload.prefix(2) == [VideoResolution.p1080.rawValue, VideoFrameRate.fps30.rawValue])
+        #expect(formatWritesAttempt2[1].frame.payload.prefix(2) == [VideoResolution.p4K.rawValue, VideoFrameRate.fps30.rawValue])
+        #expect(handle.startLiveViewCount == 4)
+        #expect(session.hasUnresolvedFormatPoke == true)
+        // Manual refresh stays blocked while format restoration readback is still unresolved.
+        #expect(session.canRefreshLivePreview == false)
+        #expect(session.refreshLivePreviewIfSafe() == false)
+
+        // Fresh cam_video_param_v2(4K30) resolves format poke -> manual refresh is safe again!
+        push(makeVideoFormatPush(.p4K, .fps30))
+        #expect(session.hasUnresolvedFormatPoke == false)
+        #expect(session.canRefreshLivePreview == true)
+
+        // Manual "Refresh Preview" resets recovery counters & warm VT, re-primes 09/A8, and keeps Wi-Fi link up!
+        let refreshed = session.refreshLivePreviewIfSafe()
+        #expect(refreshed == true)
+        #expect(session.linkStatus.isConnected == true)
+        #expect(handle.isClosed == false)
+        #expect(session.liveVideo.state == .waitingForKeyframe)
+        #expect(session.currentLiveViewRecoveryAttempts == 1)
+        #expect(handle.startLiveViewCount == 5)
+        #expect(fakeDecoder.resetCount == 3)
+
+        // Immediate rapid double-tap within 2 s debounce is ignored cleanly.
+        #expect(session.refreshLivePreviewIfSafe() == false)
+        #expect(handle.startLiveViewCount == 5)
+
+        // Once frames resume after refresh, state returns to .streaming and recovery counter resets to 0.
+        fakeDecoder.emitFirstOutput(usingHardware: true)
+        fakeDecoder.emitOutput(presented: true)
+        #expect(session.liveVideo.state == .streaming)
+        #expect(session.currentLiveViewRecoveryAttempts == 0)
+
+        session.disconnect()
+    }
+
+    @Test("Issue #159: Pocket 3 mid-session stall recovery and manual refresh send ZERO commands while recording, unknown, or in playback")
+    @MainActor
+    func pocket3StallRecoveryAndManualRefreshBlockedWhileRecordingUnknownOrPlayback() async throws {
+        let clock = Issue105TestClock()
+        let keepaliveGate = Issue105KeepaliveGate()
+        let transport = Issue105TestTransport()
+        let fakeDecoder = Issue105FakeWarmDecoder()
+        let host = "192.168.8.188"
+        let cam = KitCamera(
+            nickname: "Pocket 3 Safety",
+            family: .djiStation,
+            modelName: "Osmo Pocket 3",
+            modelId: 0x0020,
+            lastKnownHost: host
+        )
+        let session = DJIStationSession(
+            camera: cam,
+            transport: transport,
+            timing: .init(
+                retransmitDelay: .zero,
+                keepaliveInterval: .milliseconds(10),
+                staleLinkTimeout: .seconds(15)
+            ),
+            now: { clock.now() },
+            sleep: { duration in
+                if duration == .milliseconds(10) {
+                    try await keepaliveGate.sleep(duration)
+                }
+            },
+            logStore: nil,
+            warmDecoderFactory: { fakeDecoder }
+        )
+
+        await session.connect(explicitHost: host, allowBLEFallback: false)
+        let handle = try #require(transport.handlesByHost[host])
+        let push = try #require(transport.onFrameByHost[host])
+
+        session.setInlinePreviewEnabled(true)
+        push(makeIssue105Status0280(recording: false))
+        await keepaliveGate.stepTicks(1, on: handle)
+        #expect(handle.startLiveViewCount == 1)
+        fakeDecoder.emitFirstOutput(usingHardware: true)
+        fakeDecoder.emitOutput(presented: true)
+        #expect(session.liveVideo.state == .streaming)
+
+        // 1. Confirmed RECORDING: stall is detected honestly, yet ZERO recovery or manual refresh commands fire!
+        push(makeIssue105Status0280(recording: true))
+        #expect(session.telemetry.recording.isConfirmedRecording == true)
+        handle.sentFrames.removeAll()
+        let startCountBeforeRec = handle.startLiveViewCount
+        let resetCountBeforeRec = fakeDecoder.resetCount
+
+        clock.advance(seconds: 10)
+        push(makeIssue105Status0280(recording: true))
+        await keepaliveGate.stepTicks(2, on: handle)
+
+        #expect(session.liveVideo.state == .stalled)
+        #expect(session.canRefreshLivePreview == false)
+        #expect(session.refreshLivePreviewIfSafe() == false)
+        #expect(handle.startLiveViewCount == startCountBeforeRec)
+        #expect(handle.recoverStalledCount == 0)
+        #expect(fakeDecoder.resetCount == resetCountBeforeRec)
+        let formatWritesDuringRec = handle.sentFrames.filter { $0.frame.cmdSet == 0x02 && $0.frame.cmdId == 0x18 }
+        #expect(formatWritesDuringRec.isEmpty)
+
+        // 2. UNKNOWN recording telemetry (expired past staleLinkTimeout): ZERO commands & manual refresh blocked!
+        clock.advance(seconds: 20)
+        // Keep datalink alive with a battery frame so staleLinkTimeout expires 0x02/0x80 independently.
+        push(makeIssue105Battery0D02(percent: 85, dockByte: 0x00))
+        await keepaliveGate.stepTicks(2, on: handle)
+
+        #expect(session.telemetry.recording == .unknown)
+        #expect(session.canRefreshLivePreview == false)
+        #expect(session.refreshLivePreviewIfSafe() == false)
+        #expect(handle.startLiveViewCount == startCountBeforeRec)
+        #expect(handle.recoverStalledCount == 0)
+        #expect(fakeDecoder.resetCount == resetCountBeforeRec)
+
+        // 3. Playback mode while stopped: ZERO commands & manual refresh blocked!
+        push(makeIssue105Status0280(recording: false, inPlayback: true))
+        await keepaliveGate.stepTicks(2, on: handle)
+
+        #expect(session.isInPlaybackMode == true)
+        #expect(session.canRefreshLivePreview == false)
+        #expect(session.refreshLivePreviewIfSafe() == false)
+        #expect(handle.startLiveViewCount == startCountBeforeRec)
+        #expect(handle.recoverStalledCount == 0)
 
         session.disconnect()
     }
