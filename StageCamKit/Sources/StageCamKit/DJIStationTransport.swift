@@ -72,6 +72,9 @@ public protocol DJIDatalinkHandle: AnyObject {
         onAccessUnit: (@MainActor ([UInt8]) -> Void)?,
         onDiscontinuity: (@MainActor () -> Void)?
     )
+    /// Propagates exclusive media browse ownership to the underlying datalink so background
+    /// UDP polling (such as OpenCine's 1 Hz `0x02/0x8E` selfie-flip GET) pauses during playback.
+    func setMediaBrowsing(_ browsing: Bool)
     /// Returns any complete initial Annex-B access units (parameter sets + IDR + immediate
     /// reference frames) captured during datalink handshake / identity verification before
     /// `adoptDatalink` attached live video callbacks.
@@ -90,6 +93,7 @@ public extension DJIDatalinkHandle {
         onAccessUnit: (@MainActor ([UInt8]) -> Void)?,
         onDiscontinuity: (@MainActor () -> Void)?
     ) {}
+    func setMediaBrowsing(_ browsing: Bool) {}
     func consumeInitialAccessUnits() -> [[UInt8]] { [] }
     #if os(iOS)
     var mediaIngressSlot: DjiAppleMediaIngressSlot? { nil }

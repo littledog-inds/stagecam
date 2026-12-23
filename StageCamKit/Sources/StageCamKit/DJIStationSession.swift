@@ -262,12 +262,287 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     /// Stored as an observable property so lens/zoom views refresh immediately on playback transitions.
     public private(set) var isInPlaybackMode = false
 
-    /// True if a media browse's `exitPlayback` return loop exhausted without confirmation, until
-    /// a fresh `0x02/0x80` telemetry frame confirms playback mode has exited.
+    /// True after entering playback (or if playback exit failed to confirm) until a fresh
+    /// post-exit `0x02/0x80` telemetry frame confirms `inPlayback == false`.
     public private(set) var isPlaybackExitUncertain = false
+
+    /// Monotonic counter incremented on every decoded `0x02/0x80` status frame (`recordingReported`).
+    public private(set) var status0280ObservationCount: UInt64 = 0
+
+    @ObservationIgnored private var awaitingPostExitTelemetry = false
+    @ObservationIgnored private var playbackExitBaseline0280Count: UInt64?
+    @ObservationIgnored private var lastArmedExitBaseline0280Count: UInt64?
+    @ObservationIgnored private var lastNonPlayback0280At: MonotonicInstant?
+    @ObservationIgnored private var pendingExitPlaybackReplyKey: PendingMediaReplyKey?
+    @ObservationIgnored private var pendingPlaybackExitGeneration: UInt64?
+    @ObservationIgnored private var pendingPlaybackExitTask: Task<Void, Never>?
+
+    private struct MediaBrowseOwnership: Equatable {
+        let generation: UInt64
+        let ownerID: UUID
+    }
+
+    @ObservationIgnored private var mediaBrowseOwnership: MediaBrowseOwnership?
+    @ObservationIgnored private var mediaWireOwnership: MediaBrowseOwnership?
+    @ObservationIgnored private var mediaChunkHandlerToken: UUID?
+    #if os(iOS)
+    @ObservationIgnored private var mediaFrameHandlerToken: UUID?
+    #endif
+
+    /// True while a media browse or playback wire hold owns the camera on the active link
+    /// generation. Blocks background inspector GETs, tracking polls, preview recovery, and
+    /// Pocket 3 format pokes until playback cleanup completes or the link generation changes.
+    public var isMediaBrowseHoldingCamera: Bool {
+        guard hasOpenDatalink else { return false }
+        return mediaBrowseOwnership?.generation == connectionGeneration
+            || mediaWireOwnership?.generation == connectionGeneration
+    }
+
+    private func syncMediaBrowsingGate() {
+        datalink?.setMediaBrowsing(isMediaBrowseHoldingCamera)
+    }
+
+    /// Updates generation-bound media browse ownership (active from browse start through playback exit).
+    public func setMediaBrowseActive(
+        _ active: Bool,
+        ownerID: UUID? = nil,
+        expectedGeneration: UInt64? = nil
+    ) {
+        let targetGen = expectedGeneration ?? connectionGeneration
+        guard targetGen == connectionGeneration else { return }
+        if active {
+            mediaBrowseOwnership = MediaBrowseOwnership(
+                generation: targetGen,
+                ownerID: ownerID ?? UUID()
+            )
+        } else if let current = mediaBrowseOwnership,
+                  current.generation == targetGen,
+                  (ownerID == nil || current.ownerID == ownerID)
+        {
+            mediaBrowseOwnership = nil
+        }
+        syncMediaBrowsingGate()
+    }
+
+    /// Updates generation-bound media wire ownership while playback/manifest queries hold the wire.
+    public func setMediaWireHeld(
+        _ held: Bool,
+        ownerID: UUID? = nil,
+        expectedGeneration: UInt64? = nil
+    ) {
+        let targetGen = expectedGeneration ?? connectionGeneration
+        guard targetGen == connectionGeneration else { return }
+        if held {
+            mediaWireOwnership = MediaBrowseOwnership(
+                generation: targetGen,
+                ownerID: ownerID ?? UUID()
+            )
+        } else if let current = mediaWireOwnership,
+                  current.generation == targetGen,
+                  (ownerID == nil || current.ownerID == ownerID)
+        {
+            mediaWireOwnership = nil
+        }
+        syncMediaBrowsingGate()
+    }
+
+    /// Result of transmitting a `0x02/0x0C` exit-playback command.
+    public struct MediaExitPlaybackResult: Equatable, Sendable {
+        public let transmitted: Bool
+        public let replyAccepted: Bool
+        public let baseline0280: UInt64?
+        public let confirmedByTelemetry: Bool
+    }
+
+    /// Marks playback entry so Start Recording stays blocked until playback exit is actually
+    /// transmitted AND a strictly newer post-exit `0x02/0x80` confirms `inPlayback == false`.
+    public func noteMediaPlaybackEntered() {
+        isPlaybackExitUncertain = true
+        awaitingPostExitTelemetry = false
+        playbackExitBaseline0280Count = nil
+        lastArmedExitBaseline0280Count = nil
+        pendingPlaybackExitGeneration = connectionGeneration
+    }
+
+    /// Arms post-exit `0x02/0x80` verification at the current observation count (used for direct
+    /// test hooks and timeout fallback after transmission).
+    @discardableResult
+    public func noteMediaPlaybackExitRequested() -> UInt64 {
+        let baseline = status0280ObservationCount
+        isPlaybackExitUncertain = true
+        awaitingPostExitTelemetry = true
+        playbackExitBaseline0280Count = baseline
+        lastArmedExitBaseline0280Count = baseline
+        pendingPlaybackExitGeneration = nil
+        return baseline
+    }
+
+    /// True only when a `0x02/0x80` observation strictly newer than `baseline` has confirmed
+    /// `inPlayback == false` and cleared playback-exit uncertainty.
+    public func hasConfirmedPlaybackExited(since baseline: UInt64) -> Bool {
+        status0280ObservationCount > baseline && !isInPlaybackMode && !isPlaybackExitUncertain
+    }
 
     public func setPlaybackExitUncertain(_ uncertain: Bool) {
         isPlaybackExitUncertain = uncertain
+        if uncertain {
+            awaitingPostExitTelemetry = true
+            playbackExitBaseline0280Count = status0280ObservationCount
+            lastArmedExitBaseline0280Count = status0280ObservationCount
+        } else {
+            awaitingPostExitTelemetry = false
+            playbackExitBaseline0280Count = nil
+            pendingPlaybackExitGeneration = nil
+        }
+    }
+
+    /// Sends `Commands.exitPlayback(seq: 0)` and fences post-exit `0x02/0x80` verification strictly
+    /// after transmission + FIFO reply delivery (preventing queued pre-exit `statusHops` packets
+    /// from falsely clearing uncertainty). Permits exit during `runCapabilityTest()` browse drain.
+    public func requestMediaExitPlayback(
+        timeout: Duration = .milliseconds(900)
+    ) async -> MediaExitPlaybackResult {
+        let startGen = generation
+        guard hasHealthyDatalink,
+              telemetry.recording.isConfirmedStopped,
+              !isCommandInFlight
+        else {
+            return MediaExitPlaybackResult(
+                transmitted: false,
+                replyAccepted: false,
+                baseline0280: nil,
+                confirmedByTelemetry: false
+            )
+        }
+        let baselineAtSend = status0280ObservationCount
+        let sentAt = now()
+        let frame = Commands.exitPlayback(seq: 0)
+        guard let seq = datalink?.send(frame) else {
+            return MediaExitPlaybackResult(
+                transmitted: false,
+                replyAccepted: false,
+                baseline0280: nil,
+                confirmedByTelemetry: false
+            )
+        }
+        pendingPlaybackExitGeneration = nil
+
+        let key = PendingMediaReplyKey(cmdSet: frame.cmdSet, cmdId: frame.cmdId, seq: seq)
+        awaitingMediaReplyKeys.insert(key)
+        pendingExitPlaybackReplyKey = key
+        defer {
+            awaitingMediaReplyKeys.remove(key)
+            receivedMediaReplies.removeValue(forKey: key)
+            if pendingExitPlaybackReplyKey == key {
+                pendingExitPlaybackReplyKey = nil
+            }
+        }
+
+        let deadline = sentAt + timeout
+        while !Task.isCancelled {
+            guard generation == startGen, hasOpenDatalink, telemetry.recording.isConfirmedStopped else {
+                return MediaExitPlaybackResult(
+                    transmitted: true,
+                    replyAccepted: false,
+                    baseline0280: lastArmedExitBaseline0280Count,
+                    confirmedByTelemetry: false
+                )
+            }
+            if let reply = receivedMediaReplies.removeValue(forKey: key) {
+                let accepted = CameraReply.parse(reply.payload).isSuccess
+                let baseline = lastArmedExitBaseline0280Count ?? baselineAtSend
+                let confirmed = hasConfirmedPlaybackExited(since: baseline)
+                return MediaExitPlaybackResult(
+                    transmitted: true,
+                    replyAccepted: accepted,
+                    baseline0280: baseline,
+                    confirmedByTelemetry: confirmed
+                )
+            }
+            if now() >= deadline {
+                // ACK was lost on UDP: check if a fresh non-playback 0x02/0x80 arrived well after
+                // pre-exit statusHops drain, otherwise arm baseline now for the next 0x02/0x80.
+                if !isInPlaybackMode,
+                   status0280ObservationCount > baselineAtSend,
+                   let lastNonPlayback = lastNonPlayback0280At,
+                   (lastNonPlayback - sentAt) >= .milliseconds(100)
+                {
+                    isPlaybackExitUncertain = false
+                    awaitingPostExitTelemetry = false
+                    playbackExitBaseline0280Count = nil
+                    return MediaExitPlaybackResult(
+                        transmitted: true,
+                        replyAccepted: false,
+                        baseline0280: baselineAtSend,
+                        confirmedByTelemetry: true
+                    )
+                }
+                if isPlaybackExitUncertain && !awaitingPostExitTelemetry {
+                    awaitingPostExitTelemetry = true
+                    playbackExitBaseline0280Count = status0280ObservationCount
+                    lastArmedExitBaseline0280Count = status0280ObservationCount
+                }
+                let baseline = lastArmedExitBaseline0280Count ?? status0280ObservationCount
+                return MediaExitPlaybackResult(
+                    transmitted: true,
+                    replyAccepted: false,
+                    baseline0280: baseline,
+                    confirmedByTelemetry: hasConfirmedPlaybackExited(since: baseline)
+                )
+            }
+            do {
+                try await sleep(.milliseconds(10))
+            } catch {
+                break
+            }
+        }
+        return MediaExitPlaybackResult(
+            transmitted: true,
+            replyAccepted: false,
+            baseline0280: lastArmedExitBaseline0280Count,
+            confirmedByTelemetry: false
+        )
+    }
+
+    private func schedulePendingPlaybackExitRecoveryIfNeeded() {
+        guard isPlaybackExitUncertain,
+              pendingPlaybackExitGeneration == connectionGeneration,
+              !isMediaBrowseHoldingCamera,
+              hasHealthyDatalink,
+              telemetry.recording.isConfirmedStopped,
+              !isCommandInFlight,
+              !isTestingCapabilities,
+              !isControlCommandInFlight,
+              !hasActiveGimbalNudge,
+              pendingPlaybackExitTask == nil
+        else { return }
+        let expectedConnGen = connectionGeneration
+        pendingPlaybackExitTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.pendingPlaybackExitTask = nil }
+            guard self.connectionGeneration == expectedConnGen,
+                  self.isPlaybackExitUncertain,
+                  !self.isMediaBrowseHoldingCamera
+            else { return }
+            _ = await self.requestMediaExitPlayback(timeout: .milliseconds(900))
+        }
+    }
+
+    /// Installs a token-guarded `0x00/0x27` media chunk handler so a retiring browse cannot
+    /// clear a newer browse's handler.
+    public func installMediaChunkFrameHandler(
+        ownerID: UUID,
+        _ handler: @escaping @MainActor (Duml.Frame) -> Void
+    ) {
+        mediaChunkHandlerToken = ownerID
+        onMediaChunkFrame = handler
+    }
+
+    /// Clears `onMediaChunkFrame` only when `ownerID` still owns the active handler.
+    public func clearMediaChunkFrameHandler(ownerID: UUID) {
+        guard mediaChunkHandlerToken == ownerID else { return }
+        mediaChunkHandlerToken = nil
+        onMediaChunkFrame = nil
     }
 
     /// Whether this body only exposes a single microSD mount (`storage=0`, e.g., Osmo Pocket 3).
@@ -287,13 +562,15 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         guard hasHealthyDatalink,
               telemetry.recording.isConfirmedStopped,
               !isCommandInFlight,
+              !isControlCommandInFlight,
+              !hasActiveGimbalNudge,
               !isTestingCapabilities
         else { return nil }
         return datalink?.send(frame)
     }
 
     /// Sends a playback mode frame (`0x02/0x0C`) and awaits its DUML command reply.
-    /// Strictly blocked whenever the camera is recording or in an unknown recording state.
+    /// Strictly blocked whenever the camera is recording, unknown, or running an active control/nudge.
     public func requestMediaPlaybackFrame(
         _ frame: Duml.Frame,
         timeout: Duration = .milliseconds(900)
@@ -302,6 +579,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         guard hasHealthyDatalink,
               telemetry.recording.isConfirmedStopped,
               !isCommandInFlight,
+              !isControlCommandInFlight,
+              !hasActiveGimbalNudge,
               !isTestingCapabilities,
               let seq = datalink?.send(frame)
         else {
@@ -352,7 +631,25 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
 
     /// Installs or clears the queue-admitted `0x00/0x27` media frame handler on the active datalink.
     public func setMediaFrameHandler(_ handler: (@MainActor (Duml.Frame, DjiAppleMediaIngress?) -> Void)?) {
+        mediaFrameHandlerToken = handler == nil ? nil : UUID()
         datalink?.setMediaFrameHandler(handler)
+    }
+
+    /// Installs a token-guarded `0x00/0x27` media frame handler on the active datalink so an
+    /// older retiring browse cannot clear a newer browse's handler.
+    public func installMediaFrameHandler(
+        ownerID: UUID,
+        _ handler: @escaping @MainActor (Duml.Frame, DjiAppleMediaIngress?) -> Void
+    ) {
+        mediaFrameHandlerToken = ownerID
+        datalink?.setMediaFrameHandler(handler)
+    }
+
+    /// Clears the datalink media frame handler only when `ownerID` still matches the active installer.
+    public func clearMediaFrameHandler(ownerID: UUID) {
+        guard mediaFrameHandlerToken == ownerID else { return }
+        mediaFrameHandlerToken = nil
+        datalink?.setMediaFrameHandler(nil)
     }
     #endif
 
@@ -550,7 +847,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             )
         }
 
-        guard !isInPlaybackMode, !isPlaybackExitUncertain else {
+        guard !isInPlaybackMode, !isPlaybackExitUncertain, !isMediaBrowseHoldingCamera else {
             let reason = "\(camera.nickname) cannot recall shots while in playback mode."
             return finish(
                 outcome: .blockedInPlayback(reason),
@@ -1811,6 +2108,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                     && !isCommandInFlight
                     && activeRecordAttempt == nil
                     && !isTestingCapabilities
+                    && !isMediaBrowseHoldingCamera
                     && !liveVideo.hasWarmDecodedOutput
                     && warmPrimeAttempts < 3
                     && !withinCooldown
@@ -1828,7 +2126,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
 
         liveVideo.activate()
         attachVideoCallbacks(on: handle, generation: myGen)
-        if liveVideo.policy.canPresentVideo {
+        if liveVideo.policy.canPresentVideo && !isMediaBrowseHoldingCamera {
             lastLiveViewEnableAt = now()
             handle.startLiveView(model: resolvedModel)
             log("livePreview started receiver=0x\(String(resolvedModel.liveViewEnableReceiver, radix: 16))")
@@ -1846,7 +2144,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             lastError = "\(camera.nickname) is not connected."
             return false
         }
-        guard !isCommandInFlight, !isControlCommandInFlight, !isTestingCapabilities else {
+        guard !isCommandInFlight, !isControlCommandInFlight, !isTestingCapabilities, !isMediaBrowseHoldingCamera else {
             lastError = "\(camera.nickname) is busy with another command."
             return false
         }
@@ -1942,7 +2240,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             lastError = "\(camera.nickname) is not connected."
             return false
         }
-        guard !isCommandInFlight, !isControlCommandInFlight, !isTestingCapabilities else {
+        guard !isCommandInFlight, !isControlCommandInFlight, !isTestingCapabilities, !isMediaBrowseHoldingCamera else {
             lastError = "\(camera.nickname) is busy with another command."
             return false
         }
@@ -2065,7 +2363,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             appendLog(command: "selectOpticalLens", stage: "notSent", startedAt: startedAt, detail: "not connected")
             return false
         }
-        guard !isInPlaybackMode, !isPlaybackExitUncertain else {
+        guard !isInPlaybackMode, !isPlaybackExitUncertain, !isMediaBrowseHoldingCamera else {
             lastError = "\(camera.nickname) cannot switch lenses while in playback mode."
             appendLog(command: "selectOpticalLens", stage: "rejected", startedAt: startedAt, detail: "in playback")
             return false
@@ -2144,7 +2442,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             lastError = "\(camera.nickname) is not connected."
             return false
         }
-        guard !isInPlaybackMode, !isPlaybackExitUncertain else {
+        guard !isInPlaybackMode, !isPlaybackExitUncertain, !isMediaBrowseHoldingCamera else {
             lastError = "\(camera.nickname) cannot zoom while in playback mode."
             return false
         }
@@ -2427,8 +2725,14 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         }
     }
 
-    internal func sendControlFrameNoAck(_ frame: Duml.Frame, expectedGeneration: Int) -> UInt16? {
-        guard generation == expectedGeneration else { return nil }
+    internal func sendControlFrameNoAck(
+        _ frame: Duml.Frame,
+        expectedGeneration: Int,
+        allowDuringMediaBrowse: Bool = false
+    ) -> UInt16? {
+        guard generation == expectedGeneration,
+              allowDuringMediaBrowse || !isMediaBrowseHoldingCamera
+        else { return nil }
         return datalink?.send(frame)
     }
 
@@ -2641,7 +2945,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         guard linkStatus.isConnected, hasHealthyDatalinkForControls else {
             return .skippedDisconnected("\(camera.nickname) is not connected.")
         }
-        guard !isCommandInFlight, !isControlCommandInFlight, !isTestingCapabilities else {
+        guard !isCommandInFlight, !isControlCommandInFlight, !isTestingCapabilities, !isMediaBrowseHoldingCamera else {
             return .skippedBusy("\(camera.nickname) is busy with another command.")
         }
         switch telemetry.recording {
@@ -3113,6 +3417,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     ) async -> SettingReplyOutcome {
         let resolvedTimeout = timeout ?? timing.controlReplyTimeout
         guard generation == expectedGeneration,
+              !isMediaBrowseHoldingCamera,
               let seq = datalink?.send(frame)
         else { return .notSent }
 
@@ -3165,6 +3470,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
               telemetry.recording.isConfirmedStopped,
               !isCommandInFlight,
               !isTestingCapabilities,
+              !isMediaBrowseHoldingCamera,
+              !isInPlaybackMode,
+              !isPlaybackExitUncertain,
               generation == myGen,
               hasOpenDatalink
         else { return }
@@ -3360,7 +3668,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                 self.expireStaleTrackingIfNeeded()
                 self.pruneExpiredTrackingPolls(at: currentNow)
                 if self.controlState.trackingActive || self.controlState.trackingSearching,
-                   self.hasHealthyDatalink
+                   self.hasHealthyDatalink,
+                   !self.isMediaBrowseHoldingCamera
                 {
                     if let seq = handle.send(Commands.pollTracking()) {
                         let pollTTL = min(self.timing.controlReplyTimeout, .seconds(2))
@@ -3389,7 +3698,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                    self.telemetry.recording.isConfirmedStopped,
                    self.activeRecordAttempt == nil,
                    !self.isCommandInFlight,
-                   !self.isTestingCapabilities
+                   !self.isTestingCapabilities,
+                   !self.isMediaBrowseHoldingCamera
                 {
                     let canPrime = self.lastLiveViewEnableAt.map { (currentNow - $0) >= .seconds(8) } ?? true
                     if canPrime {
@@ -3408,6 +3718,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                    self.activeRecordAttempt == nil,
                    !self.isCommandInFlight,
                    !self.isTestingCapabilities,
+                   !self.isMediaBrowseHoldingCamera,
                    self.telemetry.recording.isConfirmedStopped,
                    self.liveViewRecoveryAttempts < 2
                 {
@@ -3515,6 +3826,22 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         awaitingMediaReplyKeys.removeAll()
         receivedMediaReplies.removeAll()
         isPlaybackExitUncertain = false
+        awaitingPostExitTelemetry = false
+        playbackExitBaseline0280Count = nil
+        lastArmedExitBaseline0280Count = nil
+        lastNonPlayback0280At = nil
+        pendingExitPlaybackReplyKey = nil
+        pendingPlaybackExitGeneration = nil
+        pendingPlaybackExitTask?.cancel()
+        pendingPlaybackExitTask = nil
+        status0280ObservationCount = 0
+        mediaBrowseOwnership = nil
+        mediaWireOwnership = nil
+        mediaChunkHandlerToken = nil
+        onMediaChunkFrame = nil
+        #if os(iOS)
+        mediaFrameHandlerToken = nil
+        #endif
         if isInPlaybackMode {
             isInPlaybackMode = false
         }
@@ -3552,6 +3879,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             }
             hasActiveGimbalNudge = false
             datalink = nil
+            handle.setMediaBrowsing(false)
             handle.setVideoCallbacks(onAccessUnit: nil, onDiscontinuity: nil)
             #if os(iOS)
             handle.setMediaFrameHandler(nil)
@@ -3850,6 +4178,17 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             if awaitingMediaReplyKeys.contains(mediaKey) {
                 receivedMediaReplies[mediaKey] = frame
             }
+            if mediaKey == pendingExitPlaybackReplyKey {
+                pendingExitPlaybackReplyKey = nil
+                // Because `0x02/0x0C` replies and `0x02/0x80` status frames share the same FIFO
+                // ingress queue, arming the baseline right here fences every pre-exit `0x02/0x80`
+                // while immediately accepting any post-exit `0x02/0x80` that follows in the batch.
+                if isPlaybackExitUncertain && !awaitingPostExitTelemetry {
+                    awaitingPostExitTelemetry = true
+                    playbackExitBaseline0280Count = status0280ObservationCount
+                    lastArmedExitBaseline0280Count = status0280ObservationCount
+                }
+            }
         }
 
         // Capture camera and gimbal ACK replies for pending setting and inspector commands
@@ -4023,9 +4362,21 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         let statusApplied = allowStatusDecode && CameraStatusDecoder.apply(frame, to: &controlPort.rawStatus, model: resolvedModel)
         if statusApplied || clearedStaleSubscribeField {
             if frame.cmdSet == 0x02 && frame.cmdId == 0x80 && controlPort.rawStatus.recordingReported {
+                status0280ObservationCount &+= 1
                 lastRecordingStatusAt = currentNow
-                if !controlPort.rawStatus.inPlayback && isPlaybackExitUncertain {
+                if !controlPort.rawStatus.inPlayback {
+                    lastNonPlayback0280At = currentNow
+                }
+                if isPlaybackExitUncertain,
+                   awaitingPostExitTelemetry,
+                   let baseline = playbackExitBaseline0280Count,
+                   status0280ObservationCount > baseline,
+                   !controlPort.rawStatus.inPlayback
+                {
                     isPlaybackExitUncertain = false
+                    awaitingPostExitTelemetry = false
+                    playbackExitBaseline0280Count = nil
+                    pendingPlaybackExitGeneration = nil
                 }
                 if commandStatusMessage?.hasPrefix("Recording status stale") == true
                     || commandStatusMessage?.hasPrefix("UNKNOWN") == true
@@ -4073,6 +4424,13 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                     at: currentNow
                 )
                 syncControlStateFromRawStatus()
+                if frame.cmdSet == 0x02 && frame.cmdId == 0x80,
+                   controlPort.rawStatus.recordingReported,
+                   !controlPort.rawStatus.isRecording,
+                   pendingPlaybackExitGeneration == connectionGeneration
+                {
+                    schedulePendingPlaybackExitRecoveryIfNeeded()
+                }
             }
             if let attempt = activeRecordAttempt,
                 controlPort.rawStatus.recordingReported,

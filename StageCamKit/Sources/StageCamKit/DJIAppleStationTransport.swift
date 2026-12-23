@@ -76,6 +76,7 @@ private final class DJIAppleDatalinkHandle: DJIDatalinkHandle {
 
     func close() {
         // Hard rule: never send stop-record on disconnect/close.
+        datalink.setMediaBrowsing(false)
         datalink.onAccessUnit = nil
         datalink.onVideoDiscontinuity = nil
         datalink.onMediaFrame = nil
@@ -146,6 +147,10 @@ private final class DJIAppleDatalinkHandle: DJIDatalinkHandle {
     ) {
         datalink.onAccessUnit = onAccessUnit
         datalink.onVideoDiscontinuity = onDiscontinuity
+    }
+
+    func setMediaBrowsing(_ browsing: Bool) {
+        datalink.setMediaBrowsing(browsing)
     }
 
     var mediaIngressSlot: DjiAppleMediaIngressSlot? {

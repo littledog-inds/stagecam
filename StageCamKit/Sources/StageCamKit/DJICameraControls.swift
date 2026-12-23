@@ -355,7 +355,10 @@ public struct DJICameraControls {
     }
 
     public var isBusy: Bool {
-        session.isControlCommandInFlight || session.isCommandInFlight || session.isTestingCapabilities
+        session.isControlCommandInFlight
+            || session.isCommandInFlight
+            || session.isTestingCapabilities
+            || session.isMediaBrowseHoldingCamera
     }
 
     /// True when a control with the given safety class is currently permitted to run.
@@ -363,7 +366,11 @@ public struct DJICameraControls {
         guard session.linkStatus.isConnected, session.hasHealthyDatalinkForControls else {
             return false
         }
-        guard !session.isTestingCapabilities, !session.isCommandInFlight, !session.isControlCommandInFlight else {
+        guard !session.isTestingCapabilities,
+              !session.isCommandInFlight,
+              !session.isControlCommandInFlight,
+              !session.isMediaBrowseHoldingCamera
+        else {
             return false
         }
         switch safety {
@@ -380,7 +387,11 @@ public struct DJICameraControls {
     /// Vocal Boost, audio DSP blob, gimbal params, tracking status) using read-only GET frames.
     public func refreshState() async {
         guard session.linkStatus.isConnected, session.hasHealthyDatalinkForControls else { return }
-        guard !session.isTestingCapabilities, !session.isCommandInFlight, !session.isControlCommandInFlight else {
+        guard !session.isTestingCapabilities,
+              !session.isCommandInFlight,
+              !session.isControlCommandInFlight,
+              !session.isMediaBrowseHoldingCamera
+        else {
             return
         }
         let caps = capabilities
@@ -417,7 +428,8 @@ public struct DJICameraControls {
         for frame in probes {
             guard !Task.isCancelled,
                   session.currentGeneration == startGen,
-                  session.hasHealthyDatalinkForControls
+                  session.hasHealthyDatalinkForControls,
+                  !session.isMediaBrowseHoldingCamera
             else { break }
             _ = await session.sendControlFrameAndAwaitReply(
                 frame,
@@ -1172,7 +1184,8 @@ public struct DJICameraControls {
                 if session.currentGeneration == startGen, session.hasOpenDatalinkForControls {
                     _ = session.sendControlFrameNoAck(
                         Commands.gimbalStick(axis0: GimbalStick.center, axis1: GimbalStick.center),
-                        expectedGeneration: startGen
+                        expectedGeneration: startGen,
+                        allowDuringMediaBrowse: true
                     )
                 }
                 session.hasActiveGimbalNudge = false
@@ -1187,7 +1200,8 @@ public struct DJICameraControls {
         if session.currentGeneration == startGen, session.hasOpenDatalinkForControls {
             restSent = session.sendControlFrameNoAck(
                 Commands.gimbalStick(axis0: GimbalStick.center, axis1: GimbalStick.center),
-                expectedGeneration: startGen
+                expectedGeneration: startGen,
+                allowDuringMediaBrowse: true
             ) != nil
         } else {
             restSent = false
@@ -1295,7 +1309,14 @@ public struct DJICameraControls {
         guard session.linkStatus.isConnected, session.hasHealthyDatalinkForControls else {
             return .blockedDisconnected("\(session.camera.nickname) is not connected.")
         }
-        guard !session.isCommandInFlight, !session.isTestingCapabilities, !session.isControlCommandInFlight else {
+        guard !session.isCommandInFlight,
+              !session.isTestingCapabilities,
+              !session.isControlCommandInFlight,
+              !session.isMediaBrowseHoldingCamera
+        else {
+            if session.isMediaBrowseHoldingCamera {
+                return .blockedBusy("\(session.camera.nickname) is busy browsing clips.")
+            }
             return .blockedBusy("\(session.camera.nickname) is busy with another command.")
         }
         if safety == .preRollOnly {
