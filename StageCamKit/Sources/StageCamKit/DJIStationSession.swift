@@ -308,6 +308,17 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     @ObservationIgnored private var audioMeterDecoder = DJIAudioMeterDecoder.StreamDecoder()
     @ObservationIgnored private var audioMeterBallistics = AudioMeterBallisticsFilter()
     @ObservationIgnored private var lastFallbackAudioMeters: AudioMeterLevels?
+    @ObservationIgnored private var lastAudioLevelAt: MonotonicInstant?
+    @ObservationIgnored private var audioDiagLoggedFrames = 0
+    @ObservationIgnored private var lastAudioDiagPayload: [UInt8]?
+    @ObservationIgnored private var lastAudioDiagLoggedAt: MonotonicInstant?
+
+    internal static let audioMeterDecayHoldDuration: Duration = .milliseconds(1500)
+    internal static let audioMeterStaleTimeout: Duration = .seconds(4)
+    internal static let audioDiagInitialBurstLimit = 5
+    internal static let audioDiagMaxPerConnection = 20
+    internal static let audioDiagChangeThrottleInterval: Duration = .seconds(2)
+    internal static let audioDiagMaxHexBytes = 128
     @ObservationIgnored private var lastBatteryFrameAt: MonotonicInstant?
     @ObservationIgnored private var observedNanoDockState: Bool?
     @ObservationIgnored private var lastAggregateStorageAt: MonotonicInstant?
@@ -2296,6 +2307,10 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         audioMeterDecoder.reset()
         audioMeterBallistics.reset()
         lastFallbackAudioMeters = nil
+        lastAudioLevelAt = nil
+        audioDiagLoggedFrames = 0
+        lastAudioDiagPayload = nil
+        lastAudioDiagLoggedAt = nil
         lastError = nil
         commandStatusMessage = nil
         linkStatus = .connected(host: host)
@@ -4693,6 +4708,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                 }
                 self.sampleLinkMetrics(handle: handle)
                 self.expireStaleStorageTelemetryIfNeeded(at: currentNow)
+                self.tickAudioMeterDecay(now: currentNow)
                 self.expirePendingPocket3TintCheckIfNeeded(at: currentNow)
                 // Detect silent stalls of a hidden (or presentation-paused) warm decoder so
                 // Pocket 3 re-primes safely before recording starts.
@@ -4862,6 +4878,10 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         audioMeterDecoder.reset()
         audioMeterBallistics.reset()
         lastFallbackAudioMeters = nil
+        lastAudioLevelAt = nil
+        audioDiagLoggedFrames = 0
+        lastAudioDiagPayload = nil
+        lastAudioDiagLoggedAt = nil
         lastBatteryFrameAt = nil
         lastLiveViewEnableAt = nil
         lastLiveViewPresentationAttachedAt = nil
@@ -6353,24 +6373,68 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         let storageTotal = computedStorage.totalMB
         let remainSec = computedStorage.remainingSeconds
 
+        if status.inPlayback != isInPlaybackMode {
+            isInPlaybackMode = status.inPlayback
+            if status.inPlayback {
+                isCameraLiveStreamEnabled = false
+                needsDiscontinuityResetAfterPlayback = true
+                audioMeterBallistics.reset()
+                lastAudioLevelAt = nil
+                if audioLevels != nil {
+                    audioLevels = nil
+                }
+            } else if needsDiscontinuityResetAfterPlayback {
+                needsDiscontinuityResetAfterPlayback = false
+                liveVideo.noteDiscontinuity()
+            }
+        }
+
         if isAudioUpdate {
             if let raw = status.audioStatusRaw {
                 lastFallbackAudioMeters = nil
-                if let decoded = audioMeterDecoder.decode(raw: raw) {
+                if status.inPlayback {
+                    maybeLogAudioStatusDiagnostic(raw: raw, decoded: nil, at: currentNow)
+                    audioMeterBallistics.reset()
+                    lastAudioLevelAt = nil
+                    if audioLevels != nil {
+                        audioLevels = nil
+                    }
+                } else if let decoded = audioMeterDecoder.decode(raw: raw) {
+                    maybeLogAudioStatusDiagnostic(raw: raw, decoded: decoded, at: currentNow)
+                    if let previousAudioAt = lastAudioLevelAt,
+                       (currentNow - previousAudioAt) >= Self.audioMeterStaleTimeout
+                    {
+                        audioMeterBallistics.reset()
+                    }
+                    lastAudioLevelAt = currentNow
                     let smoothed = audioMeterBallistics.process(decoded, at: currentNow)
                     if smoothed != audioLevels {
                         audioLevels = smoothed
                     }
                 } else {
+                    maybeLogAudioStatusDiagnostic(raw: raw, decoded: nil, at: currentNow)
                     // Clear visible levels and ballistics on malformed/unknown payloads, while
                     // retaining any connection-scoped signed scale until disconnect/reconnect.
                     audioMeterBallistics.reset()
+                    lastAudioLevelAt = nil
                     if audioLevels != nil {
                         audioLevels = nil
                     }
                 }
+            } else if status.inPlayback {
+                audioMeterBallistics.reset()
+                lastAudioLevelAt = nil
+                if audioLevels != nil {
+                    audioLevels = nil
+                }
             } else if let fallback = status.audioMeters {
                 lastFallbackAudioMeters = fallback
+                if let previousAudioAt = lastAudioLevelAt,
+                   (currentNow - previousAudioAt) >= Self.audioMeterStaleTimeout
+                {
+                    audioMeterBallistics.reset()
+                }
+                lastAudioLevelAt = currentNow
                 let incoming = AudioChannelLevel(
                     leftDBFS: fallback.left.levelDB,
                     rightDBFS: fallback.right.levelDB,
@@ -6384,15 +6448,23 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             } else {
                 audioMeterBallistics.reset()
                 lastFallbackAudioMeters = nil
+                lastAudioLevelAt = nil
                 if audioLevels != nil {
                     audioLevels = nil
                 }
             }
-        } else if status.audioStatusRaw == nil,
+        } else if !status.inPlayback,
+                  status.audioStatusRaw == nil,
                   let fallback = status.audioMeters,
                   fallback != lastFallbackAudioMeters
         {
             lastFallbackAudioMeters = fallback
+            if let previousAudioAt = lastAudioLevelAt,
+               (currentNow - previousAudioAt) >= Self.audioMeterStaleTimeout
+            {
+                audioMeterBallistics.reset()
+            }
+            lastAudioLevelAt = currentNow
             let incoming = AudioChannelLevel(
                 leftDBFS: fallback.left.levelDB,
                 rightDBFS: fallback.right.levelDB,
@@ -6403,6 +6475,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             if smoothed != audioLevels {
                 audioLevels = smoothed
             }
+        } else {
+            tickAudioMeterDecay(now: currentNow)
         }
 
         let formattedTimecode: String? = status.timecodeValue.map { tc in
@@ -6411,17 +6485,6 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         }
         if formattedTimecode != timecode {
             timecode = formattedTimecode
-        }
-
-        if status.inPlayback != isInPlaybackMode {
-            isInPlaybackMode = status.inPlayback
-            if status.inPlayback {
-                isCameraLiveStreamEnabled = false
-                needsDiscontinuityResetAfterPlayback = true
-            } else if needsDiscontinuityResetAfterPlayback {
-                needsDiscontinuityResetAfterPlayback = false
-                liveVideo.noteDiscontinuity()
-            }
         }
 
         // N24: Do NOT clear an active color-based zoom restriction when color profile becomes
@@ -6753,6 +6816,86 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             commandLog.removeLast(commandLog.count - 40)
         }
         log("[\(ms)ms] \(command) -> \(stage) \(detail ?? "")")
+    }
+
+    /// Steps stale audio meter ballistics toward floor when `cam_audio_status_v2` pushes pause,
+    /// and clears `audioLevels` once the last fresh audio frame ages past `audioMeterStaleTimeout`.
+    internal func tickAudioMeterDecay(now currentNow: MonotonicInstant? = nil) {
+        let timestamp = currentNow ?? now()
+        if isInPlaybackMode {
+            audioMeterBallistics.reset()
+            lastAudioLevelAt = nil
+            if audioLevels != nil {
+                audioLevels = nil
+            }
+            return
+        }
+        guard let currentLevels = audioLevels, let lastAudioAt = lastAudioLevelAt else {
+            return
+        }
+        let age = timestamp - lastAudioAt
+        guard age > Self.audioMeterDecayHoldDuration else {
+            return
+        }
+        if age >= Self.audioMeterStaleTimeout {
+            audioMeterBallistics.reset()
+            lastAudioLevelAt = nil
+            audioLevels = nil
+            return
+        }
+        let floorSample = AudioChannelLevel(
+            leftDBFS: currentLevels.leftDBFS != nil ? DJIAudioMeterDecoder.floorDB : nil,
+            rightDBFS: currentLevels.rightDBFS != nil ? DJIAudioMeterDecoder.floorDB : nil,
+            leftPeakDBFS: currentLevels.leftDBFS != nil ? DJIAudioMeterDecoder.floorDB : nil,
+            rightPeakDBFS: currentLevels.rightDBFS != nil ? DJIAudioMeterDecoder.floorDB : nil
+        )
+        let decayed = audioMeterBallistics.process(floorSample, at: timestamp)
+        if decayed != audioLevels {
+            audioLevels = decayed
+        }
+    }
+
+    private func maybeLogAudioStatusDiagnostic(
+        raw: [UInt8],
+        decoded: AudioChannelLevel?,
+        at currentNow: MonotonicInstant
+    ) {
+        guard let logStore else { return }
+        guard audioDiagLoggedFrames < Self.audioDiagMaxPerConnection else { return }
+        let shouldLog: Bool
+        if audioDiagLoggedFrames < Self.audioDiagInitialBurstLimit {
+            shouldLog = true
+        } else if raw != lastAudioDiagPayload {
+            if let lastLoggedAt = lastAudioDiagLoggedAt {
+                shouldLog = (currentNow - lastLoggedAt) >= Self.audioDiagChangeThrottleInterval
+            } else {
+                shouldLog = true
+            }
+        } else {
+            shouldLog = false
+        }
+        guard shouldLog else { return }
+
+        audioDiagLoggedFrames += 1
+        lastAudioDiagPayload = raw
+        lastAudioDiagLoggedAt = currentNow
+
+        let prefix = raw.prefix(Self.audioDiagMaxHexBytes)
+        let hexBody = prefix.map { String(format: "%02X", $0) }.joined(separator: " ")
+        let hex = raw.count > Self.audioDiagMaxHexBytes ? "\(hexBody)..." : hexBody
+        let decodedSummary: String
+        if let decoded {
+            let leftText = decoded.leftDBFS.map { String(format: "%.1f", $0) } ?? "nil"
+            let rightText = decoded.rightDBFS.map { String(format: "%.1f", $0) } ?? "nil"
+            decodedSummary = "L:\(leftText) R:\(rightText)"
+        } else {
+            decodedSummary = "nil"
+        }
+        logStore.append(
+            "audio",
+            "cam=\(camera.nickname) cam_audio_status_v2 len=\(raw.count) decoded=\(decodedSummary) hex=\(hex)",
+            severity: .info
+        )
     }
 
     private func log(_ message: String, severity: ActivityLogSeverity? = nil) {
