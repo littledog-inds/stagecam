@@ -23,8 +23,13 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
     static let nodeIDDefaultsKey = "com.littledoginds.stagecam.phoneNodeID"
     static let nodeNameDefaultsKey = "com.littledoginds.stagecam.phoneNodeName"
     static let fragmentIntervalDefaultsKey = "com.littledoginds.stagecam.phoneFragmentInterval"
+    static let resolutionDefaultsKey = "com.littledoginds.stagecam.phoneResolution"
+    static let frameRateDefaultsKey = "com.littledoginds.stagecam.phoneFrameRate"
     static let shareStorageDefaultsKey = "com.littledoginds.stagecam.phoneShareStorageTelemetry"
     static let passcodeKeychainAccount = "phone-node-local-passcode"
+    /// Reserve at least 512 MB on-device so fragmented recording stops cleanly before iOS storage exhaustion.
+    nonisolated static let minimumFreeDiskSpaceBytes: Int64 = 512 * 1024 * 1024
+    static let recordingTransitionTimeoutSeconds: Double = 10.0
 
     @ObservationIgnored let captureSession = AVCaptureSession()
 
@@ -32,7 +37,12 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
     private(set) var isSessionRunning = false
     private(set) var isRecording = false
     private(set) var isRecordingTransitionInFlight = false
+    private(set) var isConfiguringCapture = false
     var isRecordingOrTransitioning: Bool { isRecording || isRecordingTransitionInFlight }
+    private(set) var isAudioAvailable = true
+    private(set) var isCaptureInterrupted = false
+    private(set) var unexpectedRecordingAlert: String?
+    private(set) var systemPressureBanner: String?
     private(set) var recordingElapsedSeconds: Int = 0
     private(set) var activeTakeID: UUID?
     private(set) var activeLens: PhoneCameraLens = .wide
@@ -87,12 +97,20 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
     @ObservationIgnored private var currentVideoInput: AVCaptureDeviceInput?
     @ObservationIgnored private var currentAudioInput: AVCaptureDeviceInput?
     @ObservationIgnored private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
+    @ObservationIgnored private weak var attachedPreviewLayer: AVCaptureVideoPreviewLayer?
+    @ObservationIgnored nonisolated(unsafe) private var systemPressureObservation: NSKeyValueObservation?
     @ObservationIgnored private var discoveredDevices: [PhoneCameraLens: AVCaptureDevice] = [:]
+    @ObservationIgnored private var sensorThermalState: PhoneThermalState = .nominal
     @ObservationIgnored private var recordingStartedAt: Date?
     @ObservationIgnored private var pendingTakeID: UUID?
+    @ObservationIgnored private var pendingStartOutputURL: URL?
+    @ObservationIgnored private var activeRecordingOutputURL: URL?
+    @ObservationIgnored private var didRequestStopForActiveTake = false
     @ObservationIgnored private var requestedPreview: (enabled: Bool, maxFPS: Int, maxWidth: Int, jpegQuality: Double) = (false, 5, 640, 0.45)
     @ObservationIgnored private var startRecordingWaiter: CheckedContinuation<Result<Void, PhoneCameraBackendError>, Never>?
     @ObservationIgnored private var stopRecordingWaiter: CheckedContinuation<Result<Void, PhoneCameraBackendError>, Never>?
+    @ObservationIgnored private var startTimeoutTask: Task<Void, Never>?
+    @ObservationIgnored private var stopTimeoutTask: Task<Void, Never>?
     @ObservationIgnored private var telemetryTask: Task<Void, Never>?
     @ObservationIgnored nonisolated(unsafe) private var notificationTokens: [NSObjectProtocol] = []
 
@@ -117,6 +135,15 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
         self.movieFragmentIntervalSeconds = savedFragment >= 1.0
             ? min(savedFragment, 30.0)
             : PhoneCameraProtocol.defaultFragmentIntervalSeconds
+        if let savedResRaw = UserDefaults.standard.string(forKey: Self.resolutionDefaultsKey),
+           let savedRes = PresetResolution(rawValue: savedResRaw)
+        {
+            self.resolution = savedRes
+        }
+        let savedFPS = UserDefaults.standard.integer(forKey: Self.frameRateDefaultsKey)
+        if [24, 25, 30, 50, 60].contains(savedFPS) {
+            self.frameRate = savedFPS
+        }
         self.shareStorageWithController = UserDefaults.standard.bool(forKey: Self.shareStorageDefaultsKey)
 
         self.modelName = Self.hardwareModelDisplayName()
@@ -136,6 +163,7 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
     }
 
     deinit {
+        systemPressureObservation?.invalidate()
         for token in notificationTokens {
             NotificationCenter.default.removeObserver(token)
         }
@@ -143,16 +171,52 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
 
     // MARK: - Passcode (Keychain-only)
 
-    func loadPasscode() -> String? {
-        try? secretStore.readSecret(account: Self.passcodeKeychainAccount)
+    /// Returns `.success(nil)` only when no passcode is stored, and `.failure(error)` when the
+    /// Keychain itself fails so `PhoneCameraServer` fails closed instead of accepting any client.
+    func loadPasscodeResult() -> Result<String?, any Error> {
+        do {
+            return .success(try secretStore.readSecret(account: Self.passcodeKeychainAccount))
+        } catch {
+            return .failure(error)
+        }
     }
 
-    func savePasscode(_ passcode: String) {
+    func savePasscode(_ passcode: String) throws {
         let trimmed = passcode.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
-            try? secretStore.deleteSecret(account: Self.passcodeKeychainAccount)
+            try secretStore.deleteSecret(account: Self.passcodeKeychainAccount)
         } else {
-            try? secretStore.writeSecret(trimmed, account: Self.passcodeKeychainAccount)
+            try secretStore.writeSecret(trimmed, account: Self.passcodeKeychainAccount)
+        }
+    }
+
+    func dismissRecordingAlert() {
+        guard let existing = unexpectedRecordingAlert else { return }
+        unexpectedRecordingAlert = nil
+        if lastError == existing {
+            lastError = nil
+        }
+        onStatusChanged?(currentStatus(serverPort: PhoneCameraProtocol.defaultPort))
+    }
+
+    func attachPreviewLayer(_ layer: AVCaptureVideoPreviewLayer) {
+        attachedPreviewLayer = layer
+        if let device = currentVideoInput?.device ?? discoveredDevices[activeLens] {
+            rotationCoordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: layer)
+        }
+        applyPreviewRotationIfNeeded()
+    }
+
+    /// Re-verifies camera permissions and restarts a stopped capture session when returning to
+    /// foreground without ever disturbing an active recording.
+    func ensureCaptureHealthyOnForeground() async {
+        refreshSystemTelemetry()
+        if !isConfigured {
+            await prepareAndStartCapture()
+            return
+        }
+        if !captureSession.isRunning {
+            startCaptureSessionIfNeeded()
         }
     }
 
@@ -176,10 +240,14 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
         try secretStore.deleteSecret(account: Self.passcodeKeychainAccount)
         UserDefaults.standard.removeObject(forKey: Self.nodeNameDefaultsKey)
         UserDefaults.standard.removeObject(forKey: Self.fragmentIntervalDefaultsKey)
+        UserDefaults.standard.removeObject(forKey: Self.resolutionDefaultsKey)
+        UserDefaults.standard.removeObject(forKey: Self.frameRateDefaultsKey)
         UserDefaults.standard.removeObject(forKey: Self.shareStorageDefaultsKey)
         shareStorageWithController = false
         nodeDisplayName = UIDevice.current.name
         movieFragmentIntervalSeconds = PhoneCameraProtocol.defaultFragmentIntervalSeconds
+        resolution = .p4K
+        frameRate = 30
     }
 
     // MARK: - Fragment Interval
@@ -229,7 +297,9 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
             micGranted = false
         }
         if !micGranted {
-            lastError = "Microphone access denied — video will record without audio."
+            isAudioAvailable = false
+            audioLeftDBFS = nil
+            audioRightDBFS = nil
         }
         permissionError = nil
 
@@ -287,10 +357,13 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
             recordRemainingSeconds: shareStorageWithController ? recordRemainingSeconds : nil,
             thermalState: thermalState,
             timecode: timecode,
-            audioLeftDBFS: audioLeftDBFS,
-            audioRightDBFS: audioRightDBFS,
+            audioLeftDBFS: isAudioAvailable ? audioLeftDBFS : nil,
+            audioRightDBFS: isAudioAvailable ? audioRightDBFS : nil,
             isPreviewStreaming: isPreviewStreaming,
-            serverPort: serverPort
+            serverPort: serverPort,
+            platform: .ios,
+            isAudioAvailable: isAudioAvailable,
+            recordingAlert: unexpectedRecordingAlert
         )
     }
 
@@ -298,14 +371,18 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
         if isRecording {
             return .success(currentStatus(serverPort: PhoneCameraProtocol.defaultPort))
         }
-        guard isConfigured, isSessionRunning else {
+        let runningNow = captureSession.isRunning
+        if runningNow != isSessionRunning {
+            isSessionRunning = runningNow
+        }
+        guard isConfigured, runningNow else {
             return .failure(PhoneCameraBackendError(
                 code: "camera_not_ready",
                 message: permissionError ?? "Camera session is not running."
             ))
         }
-        guard !isRecordingTransitionInFlight, startRecordingWaiter == nil, stopRecordingWaiter == nil else {
-            return .failure(PhoneCameraBackendError(code: "busy", message: "Recording transition already in progress."))
+        guard !isRecordingTransitionInFlight, !isConfiguringCapture, startRecordingWaiter == nil, stopRecordingWaiter == nil else {
+            return .failure(PhoneCameraBackendError(code: "busy", message: "Camera transition already in progress."))
         }
 
         let takeID = UUID()
@@ -318,13 +395,31 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
 
         isRecordingTransitionInFlight = true
         pendingTakeID = takeID
+        pendingStartOutputURL = outputURL
+        didRequestStopForActiveTake = false
         let fragmentTime = CMTime(seconds: movieFragmentIntervalSeconds, preferredTimescale: 600)
         let captureAngle = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture
         let output = movieOutput
         let delegate = self
 
+        var timedOutWaitingForStart = false
         let startResult: Result<Void, PhoneCameraBackendError> = await withCheckedContinuation { continuation in
             self.startRecordingWaiter = continuation
+            self.startTimeoutTask?.cancel()
+            self.startTimeoutTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(Self.recordingTransitionTimeoutSeconds))
+                guard let self, !Task.isCancelled else { return }
+                if let waiter = self.startRecordingWaiter {
+                    self.startRecordingWaiter = nil
+                    // Keep `isRecordingTransitionInFlight`, `pendingTakeID`, and `pendingStartOutputURL`
+                    // fenced until AVFoundation actually resolves the queued start/finish callback so a
+                    // second start, lens switch, or role change can never overlap the pending recording.
+                    waiter.resume(returning: .failure(PhoneCameraBackendError(
+                        code: "timeout",
+                        message: "Timed out waiting for iPhone camera to confirm recording start."
+                    )))
+                }
+            }
             self.sessionQueue.async {
                 output.movieFragmentInterval = fragmentTime
                 if let conn = output.connection(with: .video) {
@@ -338,26 +433,34 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
                 output.startRecording(to: outputURL, recordingDelegate: delegate)
             }
         }
+        startTimeoutTask?.cancel()
+        startTimeoutTask = nil
 
-        isRecordingTransitionInFlight = false
         switch startResult {
         case .success:
+            isRecordingTransitionInFlight = false
             lastError = nil
+            unexpectedRecordingAlert = nil
             let status = currentStatus(serverPort: PhoneCameraProtocol.defaultPort)
             onStatusChanged?(status)
             return .success(status)
         case .failure(let error):
-            pendingTakeID = nil
+            timedOutWaitingForStart = (error.code == "timeout")
+            if !timedOutWaitingForStart {
+                isRecordingTransitionInFlight = false
+                pendingTakeID = nil
+                pendingStartOutputURL = nil
+            }
             lastError = error.message
             return .failure(error)
         }
     }
 
     func stopRecording() async -> Result<PhoneCameraStatus, PhoneCameraBackendError> {
-        if startRecordingWaiter != nil || (isRecordingTransitionInFlight && !isRecording) {
+        if startRecordingWaiter != nil || (isRecordingTransitionInFlight && !isRecording) || isConfiguringCapture {
             return .failure(PhoneCameraBackendError(
                 code: "busy",
-                message: "Recording is currently starting; wait for confirmation before stopping."
+                message: "Camera transition is currently in progress; wait before stopping."
             ))
         }
         if !isRecording {
@@ -368,33 +471,54 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
         }
 
         isRecordingTransitionInFlight = true
+        didRequestStopForActiveTake = true
         let output = movieOutput
         let stopResult: Result<Void, PhoneCameraBackendError> = await withCheckedContinuation { continuation in
             self.stopRecordingWaiter = continuation
+            self.stopTimeoutTask?.cancel()
+            self.stopTimeoutTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(Self.recordingTransitionTimeoutSeconds))
+                guard let self, !Task.isCancelled else { return }
+                if let waiter = self.stopRecordingWaiter {
+                    self.stopRecordingWaiter = nil
+                    // Keep transition fenced until AVFoundation completes movie finalization.
+                    waiter.resume(returning: .failure(PhoneCameraBackendError(
+                        code: "timeout",
+                        message: "Timed out waiting for iPhone movie file to finalize."
+                    )))
+                }
+            }
             self.sessionQueue.async {
                 output.stopRecording()
             }
         }
+        stopTimeoutTask?.cancel()
+        stopTimeoutTask = nil
 
-        isRecordingTransitionInFlight = false
         switch stopResult {
         case .success:
+            isRecordingTransitionInFlight = false
             refreshRecentClips()
             lastError = nil
             let status = currentStatus(serverPort: PhoneCameraProtocol.defaultPort)
             onStatusChanged?(status)
             return .success(status)
         case .failure(let error):
+            if error.code != "timeout" {
+                isRecordingTransitionInFlight = false
+            }
             lastError = error.message
             return .failure(error)
         }
     }
 
     func selectLens(_ lens: PhoneCameraLens) async -> Result<PhoneCameraStatus, PhoneCameraBackendError> {
-        guard !isRecordingOrTransitioning else {
+        guard !isRecordingOrTransitioning, !isConfiguringCapture else {
             return .failure(PhoneCameraBackendError(
-                code: "recording_active",
-                message: "Stop recording before switching physical lenses."
+                code: isRecordingOrTransitioning ? "recording_active" : "busy",
+                message: isRecordingOrTransitioning
+                    ? "Stop recording before switching physical lenses."
+                    : "Another camera configuration change is in progress."
             ))
         }
         guard let targetDevice = discoveredDevices[lens] else {
@@ -403,6 +527,9 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
                 message: "\(lens.displayName) lens is not available on this iPhone."
             ))
         }
+
+        isConfiguringCapture = true
+        defer { isConfiguringCapture = false }
 
         let session = captureSession
         let oldInput = currentVideoInput
@@ -444,7 +571,8 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
         switch switchResult {
         case .success(let (newInput, applied)):
             currentVideoInput = newInput
-            rotationCoordinator = AVCaptureDevice.RotationCoordinator(device: targetDevice, previewLayer: nil)
+            rotationCoordinator = AVCaptureDevice.RotationCoordinator(device: targetDevice, previewLayer: attachedPreviewLayer)
+            observeSystemPressure(for: targetDevice)
             applyPreviewRotationIfNeeded()
             activeLens = lens
             resolution = applied.resolution
@@ -460,10 +588,12 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
     }
 
     func setFormat(resolution newRes: PresetResolution, frameRate newFPS: Int) async -> Result<PhoneCameraStatus, PhoneCameraBackendError> {
-        guard !isRecordingOrTransitioning else {
+        guard !isRecordingOrTransitioning, !isConfiguringCapture else {
             return .failure(PhoneCameraBackendError(
-                code: "recording_active",
-                message: "Stop recording before changing video format."
+                code: isRecordingOrTransitioning ? "recording_active" : "busy",
+                message: isRecordingOrTransitioning
+                    ? "Stop recording before changing video format."
+                    : "Another camera configuration change is in progress."
             ))
         }
         guard [24, 25, 30, 50, 60].contains(newFPS) else {
@@ -479,6 +609,9 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
             ))
         }
 
+        isConfiguringCapture = true
+        defer { isConfiguringCapture = false }
+
         let session = captureSession
         let applied: AppliedVideoFormat = await withCheckedContinuation { continuation in
             sessionQueue.async {
@@ -491,6 +624,8 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
 
         self.resolution = applied.resolution
         self.frameRate = applied.frameRate
+        UserDefaults.standard.set(applied.resolution.rawValue, forKey: Self.resolutionDefaultsKey)
+        UserDefaults.standard.set(applied.frameRate, forKey: Self.frameRateDefaultsKey)
         refreshSystemTelemetry()
         let status = currentStatus(serverPort: PhoneCameraProtocol.defaultPort)
         onStatusChanged?(status)
@@ -510,7 +645,10 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
     }
 
     private func applyEffectivePreviewSettings() {
-        let effectiveEnabled = requestedPreview.enabled && thermalState < .critical
+        let effectiveEnabled = requestedPreview.enabled
+            && thermalState < .critical
+            && !isCaptureInterrupted
+            && captureSession.isRunning
         let effectiveFPS = thermalState == .serious
             ? min(requestedPreview.maxFPS, 2)
             : requestedPreview.maxFPS
@@ -605,6 +743,10 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
                     }
 
                     movieOut.movieFragmentInterval = fragmentInterval
+                    movieOut.minFreeDiskSpaceLimit = Self.minimumFreeDiskSpaceBytes
+                    if session.isMultitaskingCameraAccessSupported {
+                        session.isMultitaskingCameraAccessEnabled = true
+                    }
                     guard session.canAddOutput(movieOut) else {
                         throw PhoneCameraBackendError(
                             code: "movie_output_unavailable",
@@ -639,7 +781,13 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
         case .success(let (vIn, aIn, applied)):
             currentVideoInput = vIn
             currentAudioInput = aIn
-            rotationCoordinator = AVCaptureDevice.RotationCoordinator(device: initialDevice, previewLayer: nil)
+            isAudioAvailable = (aIn != nil)
+            if !isAudioAvailable {
+                audioLeftDBFS = nil
+                audioRightDBFS = nil
+            }
+            rotationCoordinator = AVCaptureDevice.RotationCoordinator(device: initialDevice, previewLayer: attachedPreviewLayer)
+            observeSystemPressure(for: initialDevice)
             applyPreviewRotationIfNeeded()
             resolution = applied.resolution
             frameRate = applied.frameRate
@@ -649,25 +797,71 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
         }
     }
 
+    private func observeSystemPressure(for device: AVCaptureDevice) {
+        systemPressureObservation?.invalidate()
+        systemPressureObservation = device.observe(\.systemPressureState, options: [.initial, .new]) { [weak self] dev, _ in
+            let level = dev.systemPressureState.level
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                switch level {
+                case .shutdown:
+                    self.systemPressureBanner = "Camera hardware thermal shutdown — allow device to cool."
+                    self.sensorThermalState = .critical
+                case .critical:
+                    self.systemPressureBanner = "Camera sensor thermal pressure critical — preview paused."
+                    self.sensorThermalState = .critical
+                case .serious:
+                    self.systemPressureBanner = "Camera sensor warm — preview frame rate throttled."
+                    self.sensorThermalState = .serious
+                case .fair:
+                    self.systemPressureBanner = nil
+                    self.sensorThermalState = .fair
+                default:
+                    self.systemPressureBanner = nil
+                    self.sensorThermalState = .nominal
+                }
+                self.recomputeEffectiveThermalState()
+            }
+        }
+    }
+
+    private func recomputeEffectiveThermalState() {
+        let effective = max(PhoneThermalState.current, sensorThermalState)
+        if effective != thermalState {
+            thermalState = effective
+        }
+        applyEffectivePreviewSettings()
+    }
+
     private func applyPreviewRotationIfNeeded() {
-        guard let angle = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture else { return }
+        guard let coordinator = rotationCoordinator else { return }
+        let captureAngle = coordinator.videoRotationAngleForHorizonLevelCapture
+        let previewAngle = coordinator.videoRotationAngleForHorizonLevelPreview
+        if let previewConn = attachedPreviewLayer?.connection,
+           previewConn.isVideoRotationAngleSupported(previewAngle)
+        {
+            previewConn.videoRotationAngle = previewAngle
+        }
         let previewOut = previewOutput
         sessionQueue.async {
-            if let conn = previewOut.connection(with: .video), conn.isVideoRotationAngleSupported(angle) {
-                conn.videoRotationAngle = angle
+            if let conn = previewOut.connection(with: .video), conn.isVideoRotationAngleSupported(captureAngle) {
+                conn.videoRotationAngle = captureAngle
             }
         }
     }
 
     private func startCaptureSessionIfNeeded() {
-        guard isConfigured, !isSessionRunning else { return }
+        guard isConfigured else { return }
         let session = captureSession
         sessionQueue.async { [weak self] in
             if !session.isRunning {
                 session.startRunning()
             }
+            let running = session.isRunning
             Task { @MainActor [weak self] in
-                self?.isSessionRunning = session.isRunning
+                guard let self else { return }
+                self.isSessionRunning = running
+                self.applyEffectivePreviewSettings()
             }
         }
     }
@@ -773,16 +967,20 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
             if let avail = values.volumeAvailableCapacityForImportantUsage {
                 let freeMB = Int(avail / (1024 * 1024))
                 storageFreeMB = freeMB
+                // Subtract the configured minFreeDiskSpaceLimit reserve so remaining time reflects
+                // actual recordable capacity before AVFoundation halts capture.
+                let reserveMB = Int(Self.minimumFreeDiskSpaceBytes / (1024 * 1024))
+                let usableMB = max(0, freeMB - reserveMB)
                 // Conservative bitrate estimate: ~6 MB/s for 4K30 (12 MB/s 4K60), ~2.5 MB/s for 1080p30.
                 let mbPerSec: Double = (resolution == .p4K ? 6.0 : 2.5) * (Double(frameRate) / 30.0)
-                recordRemainingSeconds = mbPerSec > 0 ? max(0, Int(Double(freeMB) / mbPerSec)) : nil
+                recordRemainingSeconds = mbPerSec > 0 ? max(0, Int(Double(usableMB) / mbPerSec)) : nil
             }
             if let total = values.volumeTotalCapacity {
                 storageTotalMB = Int(total / (1024 * 1024))
             }
         }
 
-        let nextThermal = PhoneThermalState.current
+        let nextThermal = max(PhoneThermalState.current, sensorThermalState)
         if nextThermal != thermalState {
             thermalState = nextThermal
             // Recompute effective preview demand on every thermal transition (throttle at .serious,
@@ -804,13 +1002,20 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
             applyPreviewRotationIfNeeded()
         }
 
-        if let audioConn = movieOutput.connection(with: .audio), !audioConn.audioChannels.isEmpty {
+        if isAudioAvailable,
+           let audioConn = movieOutput.connection(with: .audio),
+           audioConn.isEnabled,
+           !audioConn.audioChannels.isEmpty
+        {
             let left = Double(audioConn.audioChannels[0].averagePowerLevel)
             let right = audioConn.audioChannels.count > 1
                 ? Double(audioConn.audioChannels[1].averagePowerLevel)
                 : left
             if left.isFinite { audioLeftDBFS = left }
             if right.isFinite { audioRightDBFS = right }
+        } else {
+            audioLeftDBFS = nil
+            audioRightDBFS = nil
         }
     }
 
@@ -833,6 +1038,7 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
             let reasonRaw = (note.userInfo?[AVCaptureSessionInterruptionReasonKey] as? Int)
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                self.isCaptureInterrupted = true
                 let reason = reasonRaw.flatMap(AVCaptureSession.InterruptionReason.init(rawValue:))
                 self.interruptionBanner = switch reason {
                 case .audioDeviceInUseByAnotherClient: "Audio interrupted by another app."
@@ -840,6 +1046,7 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
                 case .videoDeviceNotAvailableDueToSystemPressure: "System thermal pressure interrupted capture."
                 default: "Capture session interrupted by iOS."
                 }
+                self.applyEffectivePreviewSettings()
             }
         }
         let resumeToken = center.addObserver(
@@ -848,10 +1055,32 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.interruptionBanner = nil
+                guard let self else { return }
+                self.isCaptureInterrupted = false
+                self.interruptionBanner = nil
+                self.startCaptureSessionIfNeeded()
+                self.applyEffectivePreviewSettings()
             }
         }
-        notificationTokens = [thermalToken, interruptToken, resumeToken]
+        let runtimeErrorToken = center.addObserver(
+            forName: AVCaptureSession.runtimeErrorNotification,
+            object: captureSession,
+            queue: .main
+        ) { [weak self] note in
+            let err = note.userInfo?[AVCaptureSessionErrorKey] as? NSError
+            let errorMessage = err?.localizedDescription ?? "AVCaptureSession runtime error."
+            let mediaReset = (err?.domain == AVFoundationErrorDomain && err?.code == AVError.mediaServicesWereReset.rawValue)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isSessionRunning = self.captureSession.isRunning
+                self.lastError = "Camera runtime error: \(errorMessage)"
+                self.applyEffectivePreviewSettings()
+                if mediaReset || (!self.captureSession.isRunning && !self.isRecordingOrTransitioning) {
+                    self.startCaptureSessionIfNeeded()
+                }
+            }
+        }
+        notificationTokens = [thermalToken, interruptToken, resumeToken, runtimeErrorToken]
     }
 
     // MARK: - Recordings Directory
@@ -960,12 +1189,18 @@ extension PhoneCameraRecorder: AVCaptureFileOutputRecordingDelegate {
     ) {
         Task { @MainActor [weak self] in
             guard let self else { return }
+            let matchesPending = (self.pendingStartOutputURL == nil || self.pendingStartOutputURL == fileURL)
             self.isRecording = true
             self.isRecordingTransitionInFlight = false
             self.recordingStartedAt = Date()
             self.recordingElapsedSeconds = 0
-            self.activeTakeID = self.pendingTakeID ?? UUID()
+            self.activeRecordingOutputURL = fileURL
+            self.activeTakeID = (matchesPending ? self.pendingTakeID : nil) ?? UUID()
             self.pendingTakeID = nil
+            self.pendingStartOutputURL = nil
+            self.didRequestStopForActiveTake = false
+            self.startTimeoutTask?.cancel()
+            self.startTimeoutTask = nil
             if let waiter = self.startRecordingWaiter {
                 self.startRecordingWaiter = nil
                 waiter.resume(returning: .success(()))
@@ -986,15 +1221,22 @@ extension PhoneCameraRecorder: AVCaptureFileOutputRecordingDelegate {
 
         Task { @MainActor [weak self] in
             guard let self else { return }
+            let wasEstablishedTake = self.isRecording || (self.activeRecordingOutputURL == outputFileURL)
+            let wasOperatorRequestedStop = self.didRequestStopForActiveTake
             self.isRecording = false
             self.isRecordingTransitionInFlight = false
             self.recordingStartedAt = nil
             self.recordingElapsedSeconds = 0
             self.activeTakeID = nil
             self.pendingTakeID = nil
+            self.pendingStartOutputURL = nil
+            self.activeRecordingOutputURL = nil
+            self.didRequestStopForActiveTake = false
             self.refreshRecentClips()
 
             if let startWaiter = self.startRecordingWaiter {
+                self.startTimeoutTask?.cancel()
+                self.startTimeoutTask = nil
                 self.startRecordingWaiter = nil
                 startWaiter.resume(returning: .failure(PhoneCameraBackendError(
                     code: "record_start_failed",
@@ -1002,7 +1244,16 @@ extension PhoneCameraRecorder: AVCaptureFileOutputRecordingDelegate {
                 )))
             }
             if let stopWaiter = self.stopRecordingWaiter {
+                self.stopTimeoutTask?.cancel()
+                self.stopTimeoutTask = nil
                 self.stopRecordingWaiter = nil
+                if let errorMessage {
+                    // Distinguish a saved partial file from a clean stop whenever AVFoundation reports an error.
+                    let savedNote = recordedSuccessfully
+                        ? "Partial file saved cleanly."
+                        : "Fragments saved up to last \(Int(self.movieFragmentIntervalSeconds))s interval."
+                    self.unexpectedRecordingAlert = "Recording ended with warning (\(errorMessage)). \(savedNote)"
+                }
                 if recordedSuccessfully {
                     stopWaiter.resume(returning: .success(()))
                 } else {
@@ -1011,8 +1262,22 @@ extension PhoneCameraRecorder: AVCaptureFileOutputRecordingDelegate {
                         message: errorMessage ?? "Recording ended with an error; fragments saved up to last interval."
                     )))
                 }
-            } else if let errorMessage, !recordedSuccessfully {
-                self.lastError = "Recording interrupted (\(errorMessage)). Footage preserved up to last \(Int(self.movieFragmentIntervalSeconds))s fragment."
+            } else if wasEstablishedTake {
+                if wasOperatorRequestedStop && errorMessage == nil && recordedSuccessfully {
+                    // Late finalization after a requested Stop timed out waiting: clean finish, clear timeout error.
+                    self.lastError = nil
+                } else {
+                    // Unexpected stop (or error during late finalization): ALWAYS raise a persistent alert,
+                    // even when `AVErrorRecordingSuccessfullyFinishedKey == true` (e.g. disk limit reached
+                    // with a valid partial file), and mirror it to the controller and blackout overlay.
+                    let reason = errorMessage ?? "iOS ended capture unexpectedly"
+                    let fileStatus = recordedSuccessfully
+                        ? "Partial file saved cleanly."
+                        : "Footage preserved up to last \(Int(self.movieFragmentIntervalSeconds))s fragment."
+                    let alert = "Recording stopped early (\(reason)). \(fileStatus)"
+                    self.unexpectedRecordingAlert = alert
+                    self.lastError = alert
+                }
             }
 
             let status = self.currentStatus(serverPort: PhoneCameraProtocol.defaultPort)

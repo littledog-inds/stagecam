@@ -293,6 +293,10 @@ public struct PhoneCameraStatus: Codable, Equatable, Hashable, Sendable {
     public let containerFormat: String?
     /// Optional hardware video codec descriptor (e.g. `"hevc"`, `"h264"`).
     public let videoCodec: String?
+    /// Optional microphone availability flag (`false` when recording/standing by without audio input).
+    public let isAudioAvailable: Bool?
+    /// Optional persistent operator alert (e.g. unexpected early recording stop with partial file saved).
+    public let recordingAlert: String?
 
     public init(
         nodeID: UUID,
@@ -322,7 +326,9 @@ public struct PhoneCameraStatus: Codable, Equatable, Hashable, Sendable {
         clockOffsetMs: Double? = nil,
         clockUncertaintyMs: Double? = nil,
         containerFormat: String? = nil,
-        videoCodec: String? = nil
+        videoCodec: String? = nil,
+        isAudioAvailable: Bool? = nil,
+        recordingAlert: String? = nil
     ) {
         self.nodeID = nodeID
         self.deviceName = deviceName
@@ -352,12 +358,15 @@ public struct PhoneCameraStatus: Codable, Equatable, Hashable, Sendable {
         self.clockUncertaintyMs = clockUncertaintyMs
         self.containerFormat = containerFormat
         self.videoCodec = videoCodec
+        self.isAudioAvailable = isAudioAvailable
+        self.recordingAlert = recordingAlert
     }
 }
 
 /// Controller -> iPhone Camera Node commands.
 /// `startRecording` and `stopRecording` are strictly separate commands — never a toggle.
 public enum PhoneCameraCommand: Codable, Equatable, Hashable, Sendable {
+    case probeIdentity(requestID: UUID)
     case hello(protocolVersion: Int, controllerID: UUID, controllerName: String, authToken: String?)
     case identifyStatus(requestID: UUID)
     case startRecording(requestID: UUID, requireStopped: Bool = false)
@@ -370,6 +379,7 @@ public enum PhoneCameraCommand: Codable, Equatable, Hashable, Sendable {
 
     public var commandName: String {
         switch self {
+        case .probeIdentity: "probeIdentity"
         case .hello: "hello"
         case .identifyStatus: "identifyStatus"
         case .startRecording: "startRecording"
@@ -404,6 +414,8 @@ public enum PhoneCameraCommand: Codable, Equatable, Hashable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let type = try c.decode(String.self, forKey: .type)
         switch type {
+        case "probeIdentity":
+            self = .probeIdentity(requestID: try c.decode(UUID.self, forKey: .requestID))
         case "hello":
             self = .hello(
                 protocolVersion: try c.decode(Int.self, forKey: .protocolVersion),
@@ -458,6 +470,8 @@ public enum PhoneCameraCommand: Codable, Equatable, Hashable, Sendable {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(commandName, forKey: .type)
         switch self {
+        case let .probeIdentity(requestID):
+            try c.encode(requestID, forKey: .requestID)
         case let .hello(protocolVersion, controllerID, controllerName, authToken):
             try c.encode(protocolVersion, forKey: .protocolVersion)
             try c.encode(controllerID, forKey: .controllerID)
@@ -495,6 +509,7 @@ public enum PhoneCameraCommand: Codable, Equatable, Hashable, Sendable {
 
 /// Camera Node -> Controller events.
 public enum PhoneCameraEvent: Codable, Equatable, Hashable, Sendable {
+    case identity(requestID: UUID, nodeID: UUID, deviceName: String, protocolVersion: Int)
     case welcome(protocolVersion: Int, status: PhoneCameraStatus)
     case status(PhoneCameraStatus)
     case commandReply(
@@ -517,6 +532,8 @@ public enum PhoneCameraEvent: Codable, Equatable, Hashable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case type
         case protocolVersion
+        case nodeID
+        case deviceName
         case status
         case requestID
         case command
@@ -533,6 +550,13 @@ public enum PhoneCameraEvent: Codable, Equatable, Hashable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let type = try c.decode(String.self, forKey: .type)
         switch type {
+        case "identity":
+            self = .identity(
+                requestID: try c.decode(UUID.self, forKey: .requestID),
+                nodeID: try c.decode(UUID.self, forKey: .nodeID),
+                deviceName: try c.decode(String.self, forKey: .deviceName),
+                protocolVersion: try c.decode(Int.self, forKey: .protocolVersion)
+            )
         case "welcome":
             self = .welcome(
                 protocolVersion: try c.decode(Int.self, forKey: .protocolVersion),
@@ -572,6 +596,12 @@ public enum PhoneCameraEvent: Codable, Equatable, Hashable, Sendable {
     public func encode(to encoder: any Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         switch self {
+        case let .identity(requestID, nodeID, deviceName, protocolVersion):
+            try c.encode("identity", forKey: .type)
+            try c.encode(requestID, forKey: .requestID)
+            try c.encode(nodeID, forKey: .nodeID)
+            try c.encode(deviceName, forKey: .deviceName)
+            try c.encode(protocolVersion, forKey: .protocolVersion)
         case let .welcome(protocolVersion, status):
             try c.encode("welcome", forKey: .type)
             try c.encode(protocolVersion, forKey: .protocolVersion)

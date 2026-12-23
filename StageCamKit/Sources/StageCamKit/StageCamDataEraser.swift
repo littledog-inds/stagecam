@@ -37,6 +37,8 @@ public enum StageCamDataEraser {
         "com.littledoginds.stagecam.phoneNodeID",
         "com.littledoginds.stagecam.phoneNodeName",
         "com.littledoginds.stagecam.phoneFragmentInterval",
+        "com.littledoginds.stagecam.phoneResolution",
+        "com.littledoginds.stagecam.phoneFrameRate",
         "com.littledoginds.stagecam.phoneShareStorageTelemetry",
     ]
 

@@ -154,6 +154,14 @@ sealed interface StageCamCommand {
     val commandName: String
 
     @Serializable
+    @SerialName("probeIdentity")
+    data class ProbeIdentity(
+        val requestID: String,
+    ) : StageCamCommand {
+        override val commandName: String get() = "probeIdentity"
+    }
+
+    @Serializable
     @SerialName("hello")
     data class Hello(
         val protocolVersion: Int,
@@ -244,6 +252,15 @@ sealed interface StageCamCommand {
 @Serializable
 @JsonClassDiscriminator("type")
 sealed interface StageCamEvent {
+    @Serializable
+    @SerialName("identity")
+    data class Identity(
+        val requestID: String,
+        val nodeID: String,
+        val deviceName: String,
+        val protocolVersion: Int,
+    ) : StageCamEvent
+
     @Serializable
     @SerialName("welcome")
     data class Welcome(

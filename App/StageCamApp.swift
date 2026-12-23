@@ -111,6 +111,11 @@ struct StageCamApp: App {
                         .task {
                             await host.startIfNeeded()
                         }
+                        .onChange(of: scenePhase) { _, nextPhase in
+                            if nextPhase == .active {
+                                Task { await host.ensureActiveAfterForeground() }
+                            }
+                        }
                         .onAppear {
                             UIApplication.shared.isIdleTimerDisabled = keepAwake
                         }
@@ -172,13 +177,19 @@ private final class PhoneCameraNodeHost {
     let recorder: PhoneCameraRecorder
     let server: PhoneCameraServer
     private var started = false
+    private var activePrepareTask: Task<Void, Never>?
 
     init() {
         let rec = PhoneCameraRecorder()
         let srv = PhoneCameraServer(
             transport: PhoneCameraAppleServerTransport(),
             backend: rec,
-            authTokenProvider: { [weak rec] in rec?.loadPasscode() }
+            authTokenResultProvider: { [weak rec] in
+                guard let rec else {
+                    return .failure(SecretStoreError.osStatus(errSecAuthFailed))
+                }
+                return rec.loadPasscodeResult()
+            }
         )
         rec.onPreviewFrame = { [weak srv] frame in
             srv?.broadcastPreviewFrame(frame)
@@ -191,16 +202,38 @@ private final class PhoneCameraNodeHost {
     }
 
     func startIfNeeded() async {
-        if !server.isRunning {
-            _ = server.start(
-                preferredPort: PhoneCameraProtocol.defaultPort,
-                serviceName: recorder.nodeDisplayName
-            )
+        _ = server.ensureListening(
+            preferredPort: PhoneCameraProtocol.defaultPort,
+            serviceName: recorder.nodeDisplayName
+        )
+        await runCoalescedPreparation(foregroundRecovery: false)
+    }
+
+    func ensureActiveAfterForeground() async {
+        _ = server.ensureListening(
+            preferredPort: PhoneCameraProtocol.defaultPort,
+            serviceName: recorder.nodeDisplayName
+        )
+        await runCoalescedPreparation(foregroundRecovery: true)
+    }
+
+    private func runCoalescedPreparation(foregroundRecovery: Bool) async {
+        if let existing = activePrepareTask {
+            await existing.value
+            return
         }
-        if !started {
-            started = true
-            await recorder.prepareAndStartCapture()
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.activePrepareTask = nil }
+            if foregroundRecovery && self.recorder.isConfigured {
+                await self.recorder.ensureCaptureHealthyOnForeground()
+            } else if !self.started || !self.recorder.isConfigured {
+                await self.recorder.prepareAndStartCapture()
+            }
+            self.started = self.recorder.isConfigured
         }
+        activePrepareTask = task
+        await task.value
     }
 
     func stopIfIdle() {
