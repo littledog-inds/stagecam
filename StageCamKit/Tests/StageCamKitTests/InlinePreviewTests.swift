@@ -477,11 +477,19 @@ struct InlinePreviewTests {
         #expect(await waitUntilCondition { phoneSession.previewState == .streaming })
         #expect(phoneSession.latestPreviewJPEG == jpeg)
 
-        // Toggle DJI OFF -> only DJI stops; Phone keeps streaming.
+        // Toggle DJI OFF -> detaches UI presentation cleanly without sending wire stop or resetting
+        // camera stream activation; Phone keeps streaming.
         #expect(store.toggleInlinePreview(for: djiCam.id) == true)
-        #expect(djiHandle.stopLiveViewCount == 1)
+        #expect(djiHandle.stopLiveViewCount == 0)
         #expect(djiSession.liveVideo.state == .idle)
         #expect(phoneSession.previewState == .streaming)
+
+        // Toggling DJI back ON re-attaches presentation without resending redundant `09/A8` (GOP safe).
+        #expect(store.toggleInlinePreview(for: djiCam.id) == true)
+        #expect(djiHandle.startLiveViewCount == 1)
+        #expect(djiSession.liveVideo.state == .waitingForKeyframe)
+        #expect(store.toggleInlinePreview(for: djiCam.id) == true)
+        #expect(djiSession.liveVideo.state == .idle)
 
         // Toggle Phone OFF -> Phone stops streaming cleanly.
         #expect(store.toggleInlinePreview(for: phoneCam.id) == true)
@@ -623,11 +631,14 @@ struct InlinePreviewTests {
         #expect(store.isInlinePreviewEnabled(for: cam.id) == false)
         #expect(djiTransport.handlesByHost["192.168.8.101"]?.startLiveViewCount == 0)
 
-        // Disconnect and reconnect under .nominal thermal headroom safely restores remembered preview.
+        // Disconnect and reconnect under .nominal thermal headroom safely restores remembered preview;
+        // `09/A8` waits until fresh `0x02/0x80` confirms the camera is stopped (never sent while unknown).
         store.disconnectCamera(cam.id)
         store.applyThermalLevel(.nominal)
         await store.connectCamera(cam.id)
         #expect(store.isInlinePreviewEnabled(for: cam.id) == true)
+        #expect(djiTransport.handlesByHost["192.168.8.101"]?.startLiveViewCount == 0)
+        djiTransport.onFrameByHost["192.168.8.101"]?(makeInlineDJIStatusFrame(recording: false))
         #expect(djiTransport.handlesByHost["192.168.8.101"]?.startLiveViewCount == 1)
 
         // Disabling remembrance clears stored per-camera preference.
@@ -666,9 +677,9 @@ struct InlinePreviewTests {
         for cam in [camP4, camP3, camAction, camPhone] {
             await store.connectCamera(cam.id)
         }
-        djiTransport.onFrameByHost["192.168.8.101"]?(makeInlineDJIStatusFrame(recording: true))
+        djiTransport.onFrameByHost["192.168.8.101"]?(makeInlineDJIStatusFrame(recording: false))
         djiTransport.onFrameByHost["192.168.8.102"]?(makeInlineDJIStatusFrame(recording: true))
-        djiTransport.onFrameByHost["192.168.8.103"]?(makeInlineDJIStatusFrame(recording: true))
+        djiTransport.onFrameByHost["192.168.8.103"]?(makeInlineDJIStatusFrame(recording: false))
 
         let p4Handle = djiTransport.handlesByHost["192.168.8.101"]!
         let p3Handle = djiTransport.handlesByHost["192.168.8.102"]!
@@ -702,7 +713,8 @@ struct InlinePreviewTests {
         #expect(phoneBackend.previewStartCalls == 1)
 
         // Exit Woodstock: inline-enabled cameras MUST stay active with zero stop/restart churn;
-        // Action 6 stops cleanly.
+        // Action 6 detaches UI presentation without wire stop, and re-entering Woodstock sends
+        // zero redundant `09/A8` packets to either Pocket 4P or Action 6.
         store.setWoodstockPreviewActive(false)
         try? await Task.sleep(for: .milliseconds(30))
         #expect(p4Handle.stopLiveViewCount == 0)
@@ -712,8 +724,12 @@ struct InlinePreviewTests {
         #expect(p3Session.liveVideo.isPresentationActive == true)
         #expect(p3Handle.startLiveViewCount == 0)
         #expect(p3Handle.stopLiveViewCount == 0)
-        #expect(actionHandle.stopLiveViewCount == 1)
+        #expect(actionHandle.stopLiveViewCount == 0)
         #expect(actionSession.liveVideo.state == .idle)
+        store.setWoodstockPreviewActive(true)
+        #expect(p4Handle.startLiveViewCount == 1)
+        #expect(actionHandle.startLiveViewCount == 1)
+        store.setWoodstockPreviewActive(false)
         #expect(phoneSession.isInlinePreviewEnabled == true)
         #expect(phoneBackend.isPreviewStreaming == true)
         #expect(phoneBackend.previewStopCalls == phoneStopsBeforeWoodstock)
@@ -802,7 +818,10 @@ struct InlinePreviewTests {
         #expect(p3SentStop == false)
         #expect(p4Handle.recoverStalledCount == 0)
         #expect(p3Handle.recoverStalledCount == 0)
-        // Pocket 3 warm VT must send ZERO startLiveView / stopLiveView commands while recording.
+        // Both Pocket 4 Pro (N25) and Pocket 3 warm VT must send ZERO startLiveView / stopLiveView
+        // commands while recording.
+        #expect(p4Handle.startLiveViewCount == 0)
+        #expect(p4Handle.stopLiveViewCount == 0)
         #expect(p3Handle.startLiveViewCount == 0)
         #expect(p3Handle.stopLiveViewCount == 0)
         #expect(phoneBackend.stopRecordingCalls == 0)

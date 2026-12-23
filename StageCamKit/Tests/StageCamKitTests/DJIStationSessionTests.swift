@@ -727,11 +727,18 @@ struct DJIStationSessionTests {
         let rawJSON = try String(contentsOf: fileURL, encoding: .utf8)
         #expect(!rawJSON.contains("super-secret-passphrase"))
 
+        // Confirm stopped telemetry before attempting AP restore (N13 blocks AP restore while unknown).
+        transport.lastOnFrame?(makeStatus0280Frame(recording: false))
+
         // If Restore AP fails, Remove & Restore AP must retain the camera so BLE ID isn't lost.
         transport.restoreAPSucceeds = false
         let failedRemove = await store.removeCamera(saved.camera.id, restoreAccessPoint: true)
         #expect(!failedRemove)
         #expect(store.kit.cameras.count == 1)
+
+        // Reconnect and confirm stopped before retrying AP restore (failed attempt disconnected first).
+        await store.connectCamera(saved.camera.id)
+        transport.lastOnFrame?(makeStatus0280Frame(recording: false))
 
         // Once Restore AP succeeds, camera is removed and BLE advertised name was passed (not nickname).
         transport.restoreAPSucceeds = true
