@@ -14,7 +14,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Length-preserving 27-byte `DJIAudioDspBlobCodec`, logical-count `DJINamedPropertyCodec` (`0x00/0x99` `flags 0x40` ACK), and read-only `DJIExtendedTelemetry` decoders (`timecode_info`, Action 6 `0x02/0x8E` telemetry, `cam_auto_aperture_range`, R SDK `1D/02` thermal state) (#97).
 - Direct Camera Wi-Fi (SoftAP) mode (`DJIDirectSoftAP`, `DirectSoftAPSheet`, `Config/StageCam.entitlements`) supporting BLE Auto-Join (`HotspotConfiguration`) and manual-join (`192.168.2.1` / `192.168.42.1`) media offload and live preview with active-recording refusal and clean hotspot teardown (#114).
 - Bring All Cameras to Current Wi-Fi (`CurrentWiFiCommissioning`, `BringToCurrentWiFiSheet`) with `NEHotspotNetwork.fetchCurrent()` SSID detection, a per-SSID Keychain vault separate from saved `SHOW` credentials, warm-LAN skip, and serialized BLE commissioning (#116).
-- Scrollable in-app Activity Log (`ActivityLogView`, `SessionLogStore` structured ring buffer with secret/GPS redaction) and configurable toast lifespan (`Off`, `3s`, `5s`, `10s`, `Stay`) in Preferences (`ActivityNotificationController`) keeping warnings and critical alerts pinned (#109).
+- Scrollable in-app Activity Log (`ActivityLogView`, `SessionLogStore` structured ring buffer with secret/GPS redaction) pushed as its own full page, critical-only top banners, configurable toast lifespan (`Off (Log Only)` default, `3s`, `5s`, `10s`, `Stay`), direct `+` Add Camera toolbar button, and compact record buttons (#109, #123).
+- In-app **What's New & Change History** screen (`ChangeHistoryView`) in About StageCam bundling non-secret per-commit history since the last release tag and structured `CHANGELOG.md` release notes into `BuildMetadata.json` at build time (#130).
 - Structured LAN discovery diagnostics (`DJILANDiscovery`), coalesced shared subnet sweeps with lower-concurrency retry, non-`en0` iPad USB-C Ethernet route support, correlated `0x07/0x07` identity verification, and explicit Local Network denial propagation (#113).
 
 ### Changed
@@ -28,6 +29,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Enforced exclusive camera playback ownership during wireless clip offload, strongly retained `SessionDjiAppleMediaPort`, required fresh post-exit `0x02/0x80` confirmation before recording, and added HTTP `Content-Range` and exact-size transfer validation (#108).
 - Wired 27-byte `DJIAudioDspBlobCodec` and Pocket 4 Pro `-62` to `+218` degree pan bounds + cross-stop checks into active controls, separated requested controls from confirmed camera readback, validated `camcap_video_format` before preset `0x02/0x18` writes, hardened Pocket 3 format-poke recovery, and eliminated a wall-clock timing flake in `DJICameraControlsTests` (#115).
 - Reset Pocket 3 `warmPrimeAttempts` after sustained healthy video output, guarded stale-generation VideoToolbox callbacks and AVC/HEVC codec switches, gated `0x0D/0x02 @27` dock detection strictly to verified Osmo Nano (`0x0019`), tracked storage and remaining-time freshness independently, added Nano `0xD6` USB and manual-exposure `0xE3` Pro-mode hints, gated Pocket 3 WB tint on readback, cleared stale capability evidence on manual-IP DHCP reuse, and retained zoom restrictions on unknown color profiles (#117).
+- Fixed DJI Osmo Pocket 3 / Pocket V2 `cam_audio_status_v2` audio meter `0...14` segment scaling (eliminating `-51.6 dBFS` squash), added stale-audio decay and playback clear, fixed signed-Int16 `.tenthsDB` loud-first scale latching, and added bounded raw audio hex diagnostics (#127).
 - Resolved duplicate `DJIVoiceControlState` enum declaration after merging parallel PRs #97 and #98 (#111).
 
 ### Security
@@ -36,7 +38,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Internal
 
-- Expanded `StageCamKit` verification to 439 Swift tests across 43 suites (macOS host + iPad Simulator) and improved `scripts/test.sh` iOS Simulator failure logging (#97, #98, #99, #100, #106, #108, #109, #111, #112, #113, #114, #115, #116, #117).
+- Expanded `StageCamKit` verification to 444 Swift tests across 43 suites (macOS host + batched iPad Simulator runs in `scripts/test.sh` eliminating 3-core runner starvation) and fetched full git history in CI for embedded Change History provenance (#97, #98, #99, #100, #106, #108, #109, #111, #112, #113, #114, #115, #116, #117, #121, #127, #130).
 
 ## [0.5.0] - 2026-12-22
 

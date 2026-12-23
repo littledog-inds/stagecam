@@ -321,4 +321,253 @@ struct BuildMetadataTests {
         let semverTag = AppBuildMetadata(gitBranch: "v0.4.0")
         #expect(semverTag.diagnosticBranchDisplay == "v0.4.0")
     }
+
+    @Test("Decodes bundled recentCommits, lastReleaseTag, and changelogReleases while keeping legacy JSON compatible")
+    func decodesChangeHistoryAndLegacyFallback() {
+        let richJSON = """
+        {
+          "buildSource": "local",
+          "buildTimestampUTC": "2026-12-23T16:00:00Z",
+          "gitBranch": "main",
+          "gitCommitFull": "\(Self.sampleFullSHA)",
+          "gitCommitShort": "f0a0139",
+          "gitDirty": false,
+          "githubRepository": "littledog-inds/stagecam",
+          "lastReleaseTag": "v0.5.0",
+          "recentCommits": [
+            {
+              "dateUTC": "2026-12-23",
+              "fullSHA": "\(Self.sampleFullSHA)",
+              "prNumber": "123",
+              "shortSHA": "f0a0139",
+              "subject": "feat(ui): separate Activity Log page and compact record buttons"
+            },
+            {
+              "dateUTC": "2026-12-22",
+              "fullSHA": "1111111111111111111111111111111111111111",
+              "prNumber": null,
+              "shortSHA": "1111111",
+              "subject": "fix(dji): guard camera 192.168.8.108 reconnect\\u0007"
+            }
+          ],
+          "changelogReleases": [
+            {
+              "date": null,
+              "sections": [
+                {
+                  "items": ["Added in-app What's New page (#130)."],
+                  "title": "Added"
+                }
+              ],
+              "summary": null,
+              "version": "Unreleased"
+            },
+            {
+              "date": "2026-12-22",
+              "sections": [
+                {
+                  "items": ["Virtual Live Switcher (#80).", "Shot Recall Presets (#78)."],
+                  "title": "Highlights"
+                }
+              ],
+              "summary": "Broadcast Control Room workflows and multi-vendor drivers.",
+              "version": "0.5.0"
+            }
+          ]
+        }
+        """
+
+        let decoded = AppBuildMetadata.decode(from: Data(richJSON.utf8))
+        #expect(decoded != nil)
+        #expect(decoded?.hasChangeHistory == true)
+        #expect(decoded?.validatedLastReleaseTag == "v0.5.0")
+        #expect(decoded?.recentCommits.count == 2)
+
+        let first = decoded?.recentCommits.first
+        #expect(first?.validatedShortSHA == "f0a0139")
+        #expect(first?.validatedFullSHA == Self.sampleFullSHA)
+        #expect(first?.validatedPRNumber == "123")
+        #expect(first?.categoryTag == "feat")
+        #expect(first?.summaryWithoutPrefix == "separate Activity Log page and compact record buttons")
+
+        let second = decoded?.recentCommits.last
+        #expect(second?.categoryTag == "fix")
+        #expect(second?.displaySubject == "fix(dji): guard camera [redacted-ip] reconnect")
+        #expect(second?.summaryWithoutPrefix == "guard camera [redacted-ip] reconnect")
+
+        #expect(decoded?.changelogReleases.count == 2)
+        let unreleased = decoded?.changelogReleases.first
+        #expect(unreleased?.isUnreleased == true)
+        #expect(unreleased?.displayTitle == "Unreleased")
+        #expect(unreleased?.totalItemCount == 1)
+
+        let v050 = decoded?.changelogReleases.last
+        #expect(v050?.isUnreleased == false)
+        #expect(v050?.displayTitle == "v0.5.0")
+        #expect(v050?.date == "2026-12-22")
+        #expect(v050?.totalItemCount == 2)
+
+        // Legacy JSON without change-history keys must still decode cleanly.
+        let legacyJSON = """
+        {
+          "buildSource": "local",
+          "buildTimestampUTC": "2026-12-22T22:55:00Z",
+          "gitBranch": "main",
+          "gitCommitFull": "\(Self.sampleFullSHA)",
+          "gitCommitShort": "f0a0139",
+          "gitDirty": false
+        }
+        """
+        let legacy = AppBuildMetadata.decode(from: Data(legacyJSON.utf8))
+        #expect(legacy != nil)
+        #expect(legacy?.lastReleaseTag == nil)
+        #expect(legacy?.recentCommits.isEmpty == true)
+        #expect(legacy?.changelogReleases.isEmpty == true)
+        #expect(legacy?.hasChangeHistory == false)
+    }
+
+    @Test("Validates per-commit and pull-request GitHub URL builders strictly")
+    func commitAndPullRequestURLValidation() {
+        let meta = AppBuildMetadata(githubRepository: "littledog-inds/stagecam")
+        #expect(
+            meta.commitURL(for: Self.sampleFullSHA.uppercased())?.absoluteString
+                == "https://github.com/littledog-inds/stagecam/commit/\(Self.sampleFullSHA)"
+        )
+        #expect(meta.commitURL(for: "not-a-sha") == nil)
+        #expect(meta.commitURL(for: "\(Self.sampleFullSHA)/../evil") == nil)
+
+        #expect(
+            meta.pullRequestURL(for: "130")?.absoluteString
+                == "https://github.com/littledog-inds/stagecam/pull/130"
+        )
+        #expect(meta.pullRequestURL(for: "") == nil)
+        #expect(meta.pullRequestURL(for: "130/../evil") == nil)
+        #expect(meta.pullRequestURL(for: "abc") == nil)
+        #expect(meta.pullRequestURL(for: "12345678901") == nil)
+
+        let unsafeRepo = AppBuildMetadata(githubRepository: "../evil/repo")
+        #expect(unsafeRepo.commitURL(for: Self.sampleFullSHA) == nil)
+        #expect(unsafeRepo.pullRequestURL(for: "130") == nil)
+    }
+
+    #if os(macOS)
+    @Test("generate-build-metadata.sh emits valid change history JSON without leaking local paths")
+    func generatorScriptProducesValidChangeHistory() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let scriptURL = repoRoot.appendingPathComponent("scripts/generate-build-metadata.sh")
+        guard FileManager.default.fileExists(atPath: scriptURL.path) else {
+            return
+        }
+
+        let tempFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("StageCamGeneratedMetadata-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tempFile) }
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = ["bash", scriptURL.path, tempFile.path]
+        process.currentDirectoryURL = repoRoot
+        try process.run()
+        process.waitUntilExit()
+        #expect(process.terminationStatus == 0)
+
+        let data = try Data(contentsOf: tempFile)
+        let rawText = try #require(String(data: data, encoding: .utf8))
+        #expect(!rawText.contains("/Users/"))
+        #expect(!rawText.contains("/home/"))
+
+        let decoded = try #require(AppBuildMetadata.decode(from: data))
+        #expect(decoded.hasChangeHistory)
+        #expect(!decoded.changelogReleases.isEmpty)
+        let allReleasesHaveContent = decoded.changelogReleases.allSatisfy { release in
+            !release.version.isEmpty && (release.summary != nil || !release.sections.isEmpty)
+        }
+        #expect(allReleasesHaveContent)
+
+        // Verify v0.1.0 migration warning text is preserved when present in the bundled releases.
+        if let v010 = decoded.changelogReleases.first(where: { $0.version == "0.1.0" }) {
+            let summary = v010.summary ?? ""
+            #expect(summary.contains("Bundle ID cutover"))
+        }
+
+        // Verify synthetic privacy redaction (paths after `=`, credential assignments, IPv4) and alert preservation
+        // against an isolated temporary git repository + changelog fixture.
+        let fixtureDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("StageCamMetadataFixture-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: fixtureDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: fixtureDir) }
+
+        let fixtureScripts = fixtureDir.appendingPathComponent("scripts", isDirectory: true)
+        try FileManager.default.createDirectory(at: fixtureScripts, withIntermediateDirectories: true)
+        let copiedScript = fixtureScripts.appendingPathComponent("generate-build-metadata.sh")
+        try FileManager.default.copyItem(at: scriptURL, to: copiedScript)
+
+        let fixtureChangelog = """
+        # Changelog
+
+        ## [1.0.0] - 2026-12-23
+
+        Release summary.
+
+        > [!IMPORTANT]
+        > **Migration notice:** Preserve warning body for operators.
+
+        ### Added
+
+        - Long bullet verifying no 320-character truncation: \(String(repeating: "stagecam ", count: 45))END_MARKER (#42).
+        """
+        try Data(fixtureChangelog.utf8).write(to: fixtureDir.appendingPathComponent("CHANGELOG.md"))
+
+        func runGit(_ args: [String]) throws {
+            let git = Process()
+            git.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            git.arguments = ["git", "-C", fixtureDir.path] + args
+            git.environment = [
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+                "PATH": ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin",
+            ]
+            try git.run()
+            git.waitUntilExit()
+            #expect(git.terminationStatus == 0)
+        }
+
+        try runGit(["init", "-q"])
+        try runGit(["add", "CHANGELOG.md"])
+        try runGit(["commit", "-q", "-m", "fix(net): path=/Users/dev/test password=supersecret ip 192.168.8.108 (#99)"])
+
+        let fixtureOut = fixtureDir.appendingPathComponent("out.json")
+        let gen = Process()
+        gen.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        gen.arguments = ["bash", copiedScript.path, fixtureOut.path]
+        gen.currentDirectoryURL = fixtureDir
+        try gen.run()
+        gen.waitUntilExit()
+        #expect(gen.terminationStatus == 0)
+
+        let fixtureData = try Data(contentsOf: fixtureOut)
+        let fixtureRaw = try #require(String(data: fixtureData, encoding: .utf8))
+        #expect(!fixtureRaw.contains("/Users/dev/test"))
+        #expect(!fixtureRaw.contains("supersecret"))
+        #expect(!fixtureRaw.contains("192.168.8.108"))
+
+        let fixtureDecoded = try #require(AppBuildMetadata.decode(from: fixtureData))
+        let commit = try #require(fixtureDecoded.recentCommits.first)
+        #expect(commit.validatedPRNumber == "99")
+        #expect(commit.displaySubject.contains("[redacted-path]"))
+        #expect(commit.displaySubject.contains("password=[redacted]"))
+        #expect(commit.displaySubject.contains("[redacted-ip]"))
+
+        let release = try #require(fixtureDecoded.changelogReleases.first)
+        #expect(release.summary?.contains("Migration notice: Preserve warning body for operators.") == true)
+        let bullet = try #require(release.sections.first?.items.first)
+        #expect(bullet.contains("END_MARKER"))
+    }
+    #endif
 }
