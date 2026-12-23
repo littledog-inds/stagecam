@@ -81,11 +81,16 @@ public struct GroupRecordResult: Equatable, Sendable {
 public protocol GroupRecordableSession: CameraSessionController {
     var multicamSessionID: CameraSessionID { get }
     var isTestingCapabilities: Bool { get }
+    var hasUnresolvedFormatPoke: Bool { get }
     var connectionGeneration: UInt64 { get }
     var recordingEpoch: UInt64 { get }
     var admissionRevision: UInt64 { get }
 
     func multicamSnapshot(at now: MonotonicInstant) -> CameraSnapshot
+}
+
+public extension GroupRecordableSession {
+    var hasUnresolvedFormatPoke: Bool { false }
 }
 
 extension DJIStationSession: GroupRecordableSession {
@@ -209,7 +214,9 @@ public enum GroupRecordCoordinator {
         busyCameraIDs: Set<UUID> = [],
         now: MonotonicInstant = .now()
     ) async -> GroupRecordResult {
-        let context = buildContext(sessions: sessions, busyCameraIDs: busyCameraIDs, now: now)
+        let unresolvedPokeIDs = Set(sessions.filter(\.hasUnresolvedFormatPoke).map(\.cameraID))
+        let effectiveBusyIDs = busyCameraIDs.union(unresolvedPokeIDs)
+        let context = buildContext(sessions: sessions, busyCameraIDs: effectiveBusyIDs, now: now)
         let plan = makePlan(.start, context: context)
         let startTokens = Dictionary(
             uniqueKeysWithValues: plan.targets.compactMap { target -> (UUID, TargetTakeToken)? in
@@ -428,10 +435,16 @@ public enum GroupRecordCoordinator {
     ) -> [GroupExclusion] {
         let planExclusions: [GroupExclusion] = plan.exclusions.compactMap { ex in
             guard let session = context.sessionByEntryID[ex.entry] else { return nil }
+            let reason: String
+            if plan.direction == .start, ex.reason == .busy, session.hasUnresolvedFormatPoke {
+                reason = "Preview format recovery awaiting telemetry confirmation"
+            } else {
+                reason = describe(ex.reason)
+            }
             return GroupExclusion(
                 id: session.cameraID,
                 nickname: session.camera.nickname,
-                reason: describe(ex.reason)
+                reason: reason
             )
         }
         return context.unverifiedExclusions + planExclusions

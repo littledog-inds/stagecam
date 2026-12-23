@@ -47,11 +47,13 @@ private final class ControlsTestTransport: DJIStationTransport {
     var autoAck = true
     var trackingPollLocked = false
     var audioDspBlob: [UInt8] = {
-        var b = [UInt8](repeating: 0x00, count: 26)
+        // Default 27-byte Pocket 3 / Pocket 4 Pro Audio DSP blob with distinct trailing byte @26.
+        var b = [UInt8](repeating: 0x00, count: 27)
         b[0] = 0x11
         b[1] = 0x22
         b[2] = WindNoiseReduction.off.rawValue
         b[25] = 0x99
+        b[26] = 0xAA
         return b
     }()
 
@@ -153,7 +155,8 @@ private func makeRecordingStatusFrame(recording: Bool, shootingMode: UInt8 = 0x0
 private func makeGimbalAttitudeFrame(
     nativePitchTenthDeg: Int16,
     yawTenthDeg: Int16 = 0,
-    compact49Byte: Bool = false
+    compact49Byte: Bool = false,
+    modeFamily: GimbalModeFamily = .follow
 ) -> Duml.Frame {
     var payload = [UInt8](repeating: 0, count: compact49Byte ? 49 : 50)
     let pBits = UInt16(bitPattern: nativePitchTenthDeg)
@@ -162,6 +165,9 @@ private func makeGimbalAttitudeFrame(
     let yBits = UInt16(bitPattern: yawTenthDeg)
     payload[4] = UInt8(yBits & 0xFF)
     payload[5] = UInt8(yBits >> 8)
+    if !compact49Byte {
+        payload[6] = modeFamily.rawValue << 6
+    }
     return Duml.Frame(
         sender: 0x04,
         receiver: Duml.senderApp,
@@ -201,6 +207,72 @@ private func makeLiveTrackingPushFrame(centerX: Float, centerY: Float, width: Fl
         cmdId: 0x89,
         payload: payload
     )
+}
+
+private func makeSubscribePushFrame(key: String, value: [UInt8], seq: UInt16 = 20) -> Duml.Frame {
+    Duml.Frame(
+        sender: Duml.rxCamera,
+        receiver: Duml.senderApp,
+        seq: seq,
+        flags: 0x00,
+        cmdSet: 0x00,
+        cmdId: 0x99,
+        payload: SubscribePush.pack(name: key, value: value)
+    )
+}
+
+private func makeExpoParamPushFrame(
+    expoMode: ExpoMode,
+    shutterDenom: Int = 100,
+    isoIndex: IsoIndex = .iso400,
+    evComp: EvComp = .zero,
+    isoValue: Int = 400
+) -> Duml.Frame {
+    var value = [UInt8](repeating: 0, count: 24)
+    let shutterRaw = UInt16(shutterDenom) | 0x8000
+    value[2] = UInt8(shutterRaw & 0xFF)
+    value[3] = UInt8(shutterRaw >> 8)
+    value[5] = isoIndex.rawValue
+    value[6] = evComp.rawValue
+    value[7] = expoMode.rawValue
+    let iso16 = UInt16(isoValue)
+    value[16] = UInt8(iso16 & 0xFF)
+    value[17] = UInt8(iso16 >> 8)
+    if expoMode == .auto {
+        value[20] = UInt8(shutterRaw & 0xFF)
+        value[21] = UInt8(shutterRaw >> 8)
+        value[22] = 0x00
+    }
+    return makeSubscribePushFrame(key: "cam_expo_param", value: value)
+}
+
+private func makeImageEffectWBPushFrame(_ wb: WhiteBalance, colorMode: ColorMode = .normal, model: CameraModel? = nil) -> Duml.Frame {
+    var value = [UInt8](repeating: 0, count: 9)
+    value[2] = colorMode.wireByte(for: model)
+    value[4] = wb.mode.rawValue
+    if wb.mode == .custom {
+        let hundreds = UInt16(max(wb.kelvin, 0) / 100)
+        value[5] = UInt8(hundreds & 0xFF)
+        value[6] = UInt8(hundreds >> 8)
+    }
+    let tintBits = UInt16(bitPattern: Int16(clamping: wb.tint))
+    value[7] = UInt8(tintBits & 0xFF)
+    value[8] = UInt8(tintBits >> 8)
+    return makeSubscribePushFrame(key: "cam_image_effect", value: value)
+}
+
+private func makeLensStateFocusPushFrame(mode: OpenCineCameraVocabulary.FocusMode, x: Float = 0.5, y: Float = 0.5) -> Duml.Frame {
+    func f32LE(_ v: Float) -> [UInt8] {
+        var le = v.bitPattern.littleEndian
+        return withUnsafeBytes(of: &le) { Array($0) }
+    }
+    let modeByte: UInt8 = mode == .single ? 0x01 : 0x02
+    let value: [UInt8] = [modeByte] + f32LE(x) + f32LE(y)
+    return makeSubscribePushFrame(key: "cam_lens_state", value: value)
+}
+
+private func makeApertureStatePushFrame(_ strategy: ApertureStrategy) -> Duml.Frame {
+    makeSubscribePushFrame(key: ApertureStrategy.stateKey, value: [0x01, 0x00, 0x00, strategy.rawValue])
 }
 
 private final class MutableDateClock: @unchecked Sendable {
@@ -366,8 +438,13 @@ struct DJICameraControlsTests {
         #expect(actionHandle.sentFrames.isEmpty)
 
         let apertureOutcome = await action6.controls.setApertureStrategy(.f28)
-        #expect(apertureOutcome == .confirmed)
+        #expect(apertureOutcome == .acceptedAwaitingReadback)
+        #expect(action6.requestedControlState.apertureStrategy == .f28)
+        // 0x00 ACK alone must NOT overwrite camera-reported apertureStrategy before readback.
+        #expect(action6.controlState.apertureStrategy == nil)
+        transport.onFrameByHost["192.168.8.211"]?(makeApertureStatePushFrame(.f28))
         #expect(action6.controlState.apertureStrategy == .f28)
+        #expect(action6.requestedControlState.apertureStrategy == nil)
         #expect(actionHandle.sentFrames.count == 1)
         #expect(actionHandle.sentFrames[0].frame.cmdSet == 0x02)
         #expect(actionHandle.sentFrames[0].frame.cmdId == 0x8E)
@@ -421,16 +498,29 @@ struct DJICameraControlsTests {
         if case .blockedWhileRecording = await session.controls.setWindNoiseReduction(.on) {} else { Issue.record("Expected recording block") }
         #expect(handle.sentFrames.isEmpty)
 
-        // Live-safe controls during active take:
-        #expect(await session.controls.setEVCompensation(EvComp(thirds: 3)) == .confirmed)
+        // Live-safe controls during active take: ACK records pending request without overwriting
+        // camera-reported `controlState` until fresh readback telemetry arrives.
+        #expect(await session.controls.setEVCompensation(EvComp(thirds: 3)) == .acceptedAwaitingReadback)
+        #expect(session.requestedControlState.evComp == EvComp(thirds: 3))
+        #expect(session.controlState.evComp == nil)
+        transport.onFrameByHost["192.168.8.220"]?(makeExpoParamPushFrame(expoMode: .auto, evComp: EvComp(thirds: 3)))
         #expect(session.controlState.evComp == EvComp(thirds: 3))
+        #expect(session.requestedControlState.evComp == nil)
 
-        #expect(await session.controls.setWhiteBalance(.custom(kelvin: 4500, tint: -10)) == .confirmed)
+        #expect(await session.controls.setWhiteBalance(.custom(kelvin: 4500, tint: -10)) == .acceptedAwaitingReadback)
+        #expect(session.requestedControlState.whiteBalance == .custom(kelvin: 4500, tint: -10))
+        #expect(session.controlState.whiteBalance == nil)
+        transport.onFrameByHost["192.168.8.220"]?(makeImageEffectWBPushFrame(.custom(kelvin: 4500, tint: -10)))
         #expect(session.controlState.whiteBalance == .custom(kelvin: 4500, tint: -10))
+        #expect(session.requestedControlState.whiteBalance == nil)
 
-        #expect(await session.controls.tapToFocus(x: 0.35, y: 0.65) == .confirmed)
+        #expect(await session.controls.tapToFocus(x: 0.35, y: 0.65) == .acceptedAwaitingReadback)
+        #expect(session.requestedControlState.focusPoint == DJIFocusPoint(x: 0.35, y: 0.65))
+        #expect(!session.controlState.hasCameraFocusPoint)
+        transport.onFrameByHost["192.168.8.220"]?(makeLensStateFocusPushFrame(mode: .continuous, x: 0.35, y: 0.65))
         #expect(abs(session.controlState.focusPoint.x - 0.35) < 0.001)
         #expect(abs(session.controlState.focusPoint.y - 0.65) < 0.001)
+        #expect(session.requestedControlState.focusPoint == nil)
 
         transport.trackingPollLocked = true
         #expect(await session.controls.trackCenterSubject() == .confirmed)
@@ -442,10 +532,12 @@ struct DJICameraControlsTests {
 
         #expect(await session.controls.recenterGimbal() == .confirmed)
         #expect(await session.controls.flipGimbal() == .confirmed)
-        #expect(await session.controls.setGimbalMode(.tiltLocked) == .confirmed)
-        #expect(session.controlState.gimbalMode == .tiltLocked)
-        #expect(await session.controls.setGimbalSpeed(.slow) == .confirmed)
-        #expect(session.controlState.gimbalSpeed == .slow)
+        #expect(await session.controls.setGimbalMode(.tiltLocked) == .acceptedAwaitingReadback)
+        #expect(session.requestedControlState.gimbalMode == .tiltLocked)
+        #expect(session.controlState.gimbalMode == nil)
+        #expect(await session.controls.setGimbalSpeed(.slow) == .acceptedAwaitingReadback)
+        #expect(session.requestedControlState.gimbalSpeed == .slow)
+        #expect(session.controlState.gimbalSpeed == nil)
         #expect(await session.controls.nudgeGimbal(direction: .right) == .sentNoAck)
         #expect(session.camera.capabilities[.gimbalMoves] == .confirmed)
 
@@ -475,70 +567,120 @@ struct DJICameraControlsTests {
         #expect(handle.sentFrames.isEmpty)
 
         // Shutter in Auto mode is rejected locally before hitting the wire.
-        #expect(await session.controls.setExposureMode(.auto) == .confirmed)
+        #expect(await session.controls.setExposureMode(.auto) == .acceptedAwaitingReadback)
+        #expect(session.requestedControlState.expoMode == .auto)
+        #expect(session.controlState.expoMode == nil)
+        transport.onFrameByHost["192.168.8.221"]?(makeExpoParamPushFrame(expoMode: .auto))
         #expect(session.controlState.expoMode == .auto)
+        #expect(session.requestedControlState.expoMode == nil)
         if case .invalidParameter = await session.controls.setShutter(denom: 100) {} else {
             Issue.record("Expected shutter in Auto mode to be rejected")
         }
 
-        // Switch to Manual -> Shutter & ISO succeed.
-        #expect(await session.controls.setExposureMode(.manual) == .confirmed)
-        #expect(await session.controls.setShutter(denom: 100) == .confirmed)
+        // Switch to Manual -> ACK alone does NOT confirm Manual mode until cam_expo_param arrives!
+        #expect(await session.controls.setExposureMode(.manual) == .acceptedAwaitingReadback)
+        #expect(session.controlState.expoMode == .auto)
+        #expect(session.requestedControlState.expoMode == .manual)
+        if case .invalidParameter = await session.controls.setShutter(denom: 100) {} else {
+            Issue.record("Expected shutter before Manual readback confirmation to be rejected")
+        }
+        transport.onFrameByHost["192.168.8.221"]?(makeExpoParamPushFrame(expoMode: .manual, shutterDenom: 50, isoIndex: .iso200, isoValue: 200))
+        #expect(session.controlState.expoMode == .manual)
+        #expect(session.requestedControlState.expoMode == nil)
+
+        #expect(await session.controls.setShutter(denom: 100) == .acceptedAwaitingReadback)
+        #expect(session.requestedControlState.shutterDenom == 100)
+        #expect(session.controlState.shutterDenom == 50)
+        #expect(await session.controls.setISO(.iso400) == .acceptedAwaitingReadback)
+        #expect(session.requestedControlState.isoIndex == .iso400)
+        #expect(session.controlState.isoIndex == .iso200)
+        transport.onFrameByHost["192.168.8.221"]?(makeExpoParamPushFrame(expoMode: .manual, shutterDenom: 100, isoIndex: .iso400, isoValue: 400))
         #expect(session.controlState.shutterDenom == 100)
-        #expect(await session.controls.setISO(.iso400) == .confirmed)
         #expect(session.controlState.isoIndex == .iso400)
+        #expect(session.requestedControlState.shutterDenom == nil)
+        #expect(session.requestedControlState.isoIndex == nil)
 
-        // Switch back to Auto -> ISO ceiling succeeds.
-        #expect(await session.controls.setExposureMode(.auto) == .confirmed)
-        #expect(await session.controls.setISOCeiling(.max3200) == .confirmed)
-        #expect(session.controlState.isoLimit == .max3200)
+        // Switch back to Auto -> ISO ceiling succeeds (requested until GET readback confirms).
+        #expect(await session.controls.setExposureMode(.auto) == .acceptedAwaitingReadback)
+        transport.onFrameByHost["192.168.8.221"]?(makeExpoParamPushFrame(expoMode: .auto))
+        #expect(await session.controls.setISOCeiling(.max3200) == .acceptedAwaitingReadback)
+        #expect(session.requestedControlState.isoLimit == .max3200)
+        #expect(session.controlState.isoLimit == nil)
 
-        // Focus option (AF-C Product Showcase) sends 0x02/0x24 then 0x02/0x8E pid 0x003B.
+        // Focus option (AF-C Product Showcase) sends 0x02/0x24 then 0x02/0x8E pid 0x003B without
+        // overwriting camera-reported focus state before readback.
         handle.sentFrames.removeAll()
-        #expect(await session.controls.setFocusOption(.productShowcase) == .confirmed)
-        #expect(session.controlState.focusMode == .continuous)
-        #expect(session.controlState.focusTrack == .productShowcase)
-        #expect(session.controlState.resolvedFocusOption == .productShowcase)
+        #expect(await session.controls.setFocusOption(.productShowcase) == .acceptedAwaitingReadback)
+        #expect(session.requestedControlState.focusMode == .continuous)
+        #expect(session.requestedControlState.focusTrack == .productShowcase)
+        #expect(session.controlState.focusMode == nil)
+        #expect(session.controlState.focusTrack == nil)
         #expect(handle.sentFrames.count == 2)
         #expect(handle.sentFrames[0].frame.cmdId == 0x24)
         #expect(handle.sentFrames[0].frame.payload == [FocusMode.continuous.rawValue])
         #expect(handle.sentFrames[1].frame.cmdId == 0x8E)
         #expect(handle.sentFrames[1].frame.payload == [0x01, 0x01, 0x3B, 0x00, 0x02, 0x01, FocusTrackMode.productShowcase.rawValue])
 
-        // FOV, Audio Channel, Vocal Boost.
-        #expect(await session.controls.setFOV(.naturalWide) == .confirmed)
-        #expect(session.controlState.fov == .naturalWide)
-        #expect(await session.controls.setAudioChannel(.spatial) == .confirmed)
-        #expect(session.controlState.audioChannel == .spatial)
-        #expect(await session.controls.setVocalBoost(.on) == .confirmed)
-        #expect(session.controlState.vocalBoost == .on)
+        // FOV, Audio Channel, Vocal Boost: record requested values without mutating controlState on ACK.
+        #expect(await session.controls.setFOV(.naturalWide) == .acceptedAwaitingReadback)
+        #expect(session.requestedControlState.fov == .naturalWide)
+        #expect(session.controlState.fov == nil)
+        #expect(await session.controls.setAudioChannel(.spatial) == .acceptedAwaitingReadback)
+        #expect(session.requestedControlState.audioChannel == .spatial)
+        #expect(session.controlState.audioChannel == nil)
+        #expect(await session.controls.setVocalBoost(.on) == .acceptedAwaitingReadback)
+        #expect(session.requestedControlState.vocalBoost == .on)
+        #expect(session.controlState.vocalBoost == nil)
 
-        // Audio DSP: first write fetches 26-byte blob via 0x02/0xA0, patches @2 preserving all other bytes, then sends 0x02/0x9F.
+        // Audio DSP: fetches full 27-byte Pocket 3 blob via 0x02/0xA0, patches @2 preserving all
+        // other bytes INCLUDING trailing byte @26, and sends 27-byte 0x02/0x9F without mutating
+        // camera-reported controlState solely on 0x00 ACK!
         handle.sentFrames.removeAll()
-        #expect(await session.controls.setDirectionalAudio(.front) == .confirmed)
+        #expect(await session.controls.setDirectionalAudio(.front) == .acceptedAwaitingReadback)
         #expect(handle.sentFrames.count == 2)
         #expect(handle.sentFrames[0].frame.cmdSet == 0x02 && handle.sentFrames[0].frame.cmdId == 0xA0)
         #expect(handle.sentFrames[1].frame.cmdSet == 0x02 && handle.sentFrames[1].frame.cmdId == 0x9F)
         let setPayload = handle.sentFrames[1].frame.payload
-        #expect(setPayload.count == 26)
+        #expect(setPayload.count == 27)
         #expect(setPayload[0] == 0x11)
         #expect(setPayload[1] == 0x22)
         #expect(setPayload[2] == DirectionalAudio.front.rawValue)
         #expect(setPayload[25] == 0x99)
-        #expect(session.controlState.directionalAudio == .front)
-        #expect(session.controlState.windNoiseReduction == .on)
+        #expect(setPayload[26] == 0xAA)
+        #expect(session.rawCameraStatus.audioDspBlob?.count == 27)
+        #expect(session.rawCameraStatus.audioDspBlob?[26] == 0xAA)
+        // Before fresh 0x02/0xA0 readback, camera-reported state remains Wind Off (from the GET reply).
+        #expect(session.controlState.windNoiseReduction == .off)
+        #expect(session.controlState.directionalAudio == nil)
+        #expect(session.requestedControlState.directionalAudio == .front)
+        #expect(session.requestedControlState.windNoiseReduction == .on)
 
-        // Subsequent Wind NR Off MUST fetch a fresh 0x02/0xA0 blob before patching so on-camera
-        // changes to other bytes are never overwritten by stale cache data.
+        // Simulate camera committing the 27-byte blob + on-camera change to byte @10, then verify
+        // subsequent Wind NR Off fetches fresh 0x02/0xA0 (which confirms Front via readback) and
+        // sends a lossless 27-byte 0x02/0x9F preserving @10 and @26.
+        transport.audioDspBlob[2] = DirectionalAudio.front.rawValue
         transport.audioDspBlob[10] = 0x77
         handle.sentFrames.removeAll()
-        #expect(await session.controls.setWindNoiseReduction(.off) == .confirmed)
+        #expect(await session.controls.setWindNoiseReduction(.off) == .acceptedAwaitingReadback)
         #expect(handle.sentFrames.count == 2)
         #expect(handle.sentFrames[0].frame.cmdId == 0xA0)
         #expect(handle.sentFrames[1].frame.cmdId == 0x9F)
+        #expect(handle.sentFrames[1].frame.payload.count == 27)
         #expect(handle.sentFrames[1].frame.payload[2] == WindNoiseReduction.off.rawValue)
         #expect(handle.sentFrames[1].frame.payload[10] == 0x77)
+        #expect(handle.sentFrames[1].frame.payload[26] == 0xAA)
+        // Camera-reported state still reflects the pre-write 0xA0 readback (.on/.front) until next GET!
+        #expect(session.controlState.windNoiseReduction == .on)
+        #expect(session.controlState.directionalAudio == .front)
+        #expect(session.requestedControlState.windNoiseReduction == .off)
+
+        // Fresh 0x02/0xA0 readback via refreshState() confirms Wind NR Off and clears requested state.
+        transport.audioDspBlob[2] = WindNoiseReduction.off.rawValue
+        await session.controls.refreshState()
         #expect(session.controlState.windNoiseReduction == .off)
+        #expect(session.requestedControlState.windNoiseReduction == nil)
+        #expect(session.rawCameraStatus.audioDspBlob?.count == 27)
+        #expect(session.rawCameraStatus.audioDspBlob?[26] == 0xAA)
 
         session.disconnect()
     }
@@ -564,8 +706,11 @@ struct DJICameraControlsTests {
             }
         }
         let hintRefusedOutcome = await session.controls.tapToFocus(x: 0.25, y: 0.75)
-        #expect(hintRefusedOutcome == .confirmed)
+        #expect(hintRefusedOutcome == .acceptedAwaitingReadback)
         #expect(handle.sentFrames.map(\.frame.cmdId) == [0x22, 0x30, 0x68, 0x32])
+        #expect(session.requestedControlState.focusPoint == DJIFocusPoint(x: 0.25, y: 0.75))
+        #expect(!session.controlState.hasCameraFocusPoint)
+        transport.onFrameByHost["192.168.8.222"]?(makeLensStateFocusPushFrame(mode: .continuous, x: 0.25, y: 0.75))
         #expect(abs(session.controlState.focusPoint.x - 0.25) < 0.001)
 
         // Case 2: 0x02/0x30 point refused -> aborts before hint/commit and preserves prior focusPoint.
@@ -1050,10 +1195,14 @@ struct DJICameraControlsTests {
         try? await Task.sleep(for: .milliseconds(65))
         #expect(session.controlState.trackingActive)
 
-        // Confirm Spatial audio channel, then inject a stale unmatched 0x02/0x8E GET reply claiming Mono:
-        // must be rejected so displayed audioChannel remains Spatial!
-        #expect(await session.controls.setAudioChannel(.spatial) == .confirmed)
-        #expect(session.controlState.audioChannel == .spatial)
+        // Populate Stereo via refreshState() GET readback, then request Spatial (ACK only), then
+        // inject a stale unmatched 0x02/0x8E GET reply claiming Mono: must be rejected so displayed
+        // audioChannel remains Stereo!
+        await session.controls.refreshState()
+        #expect(session.controlState.audioChannel == .stereo)
+        #expect(await session.controls.setAudioChannel(.spatial) == .acceptedAwaitingReadback)
+        #expect(session.requestedControlState.audioChannel == .spatial)
+        #expect(session.controlState.audioChannel == .stereo)
         let pidLo = UInt8(CameraParam.audioChannel.rawValue & 0xFF)
         let pidHi = UInt8(CameraParam.audioChannel.rawValue >> 8)
         transport.onFrameByHost["192.168.8.232"]?(Duml.Frame(
@@ -1065,7 +1214,7 @@ struct DJICameraControlsTests {
             cmdId: 0x8E,
             payload: [0x00, 0x00, 0x01, pidLo, pidHi, 0x01, AudioChannel.mono.rawValue]
         ))
-        #expect(session.controlState.audioChannel == .spatial)
+        #expect(session.controlState.audioChannel == .stereo)
 
         session.disconnect()
     }
@@ -1093,13 +1242,200 @@ struct DJICameraControlsTests {
         }
         #expect(handle.sentFrames.isEmpty)
 
-        // Extreme Int.max / Int.min Kelvin values clamp cleanly to 10000 K / 2000 K without overflow.
-        #expect(await session.controls.setWhiteBalance(.custom(kelvin: Int.max, tint: 0)) == .confirmed)
+        // Extreme Int.max / Int.min Kelvin values clamp cleanly to 10000 K / 2000 K without overflow
+        // in the transmitted wire payload & requestedControlState, while controlState waits for readback.
+        handle.sentFrames.removeAll()
+        #expect(await session.controls.setWhiteBalance(.custom(kelvin: Int.max, tint: 0)) == .acceptedAwaitingReadback)
+        #expect(session.requestedControlState.whiteBalance?.kelvin == 10_000)
+        #expect(session.controlState.whiteBalance == nil)
+        #expect(handle.sentFrames.last?.frame.payload == WhiteBalance.custom(kelvin: 10_000, tint: 0).setPayload)
+        transport.onFrameByHost["192.168.8.230"]?(makeImageEffectWBPushFrame(.custom(kelvin: 10_000, tint: 0)))
         #expect(session.controlState.whiteBalance?.kelvin == 10_000)
 
-        #expect(await session.controls.setWhiteBalance(.custom(kelvin: Int.min, tint: 0)) == .confirmed)
+        #expect(await session.controls.setWhiteBalance(.custom(kelvin: Int.min, tint: 0)) == .acceptedAwaitingReadback)
+        #expect(session.requestedControlState.whiteBalance?.kelvin == 2_000)
+        #expect(session.controlState.whiteBalance?.kelvin == 10_000)
+        #expect(handle.sentFrames.last?.frame.payload == WhiteBalance.custom(kelvin: 2_000, tint: 0).setPayload)
+        transport.onFrameByHost["192.168.8.230"]?(makeImageEffectWBPushFrame(.custom(kelvin: 2_000, tint: 0)))
         #expect(session.controlState.whiteBalance?.kelvin == 2_000)
 
         session.disconnect()
+    }
+
+    @Test("Issue #103: DJIAudioDspBlobCodec preserves 27-byte Pocket 4 Pro/3 blobs and refuses truncated, unknown-encoding, and unqualified writes")
+    @MainActor
+    func audioDspBlobCodec27BytePreservationAndRefusals() async {
+        let transport = ControlsTestTransport()
+
+        // 1. Pocket 4 Pro with truncated 26-byte blob -> MUST refuse before sending 0x02/0x9F!
+        transport.audioDspBlob = [UInt8](repeating: 0x00, count: 26)
+        transport.audioDspBlob[2] = WindNoiseReduction.off.rawValue
+        let (p4p, p4pHandle) = await makeConnectedSession(
+            modelName: "Osmo Pocket 4 Pro", modelId: 0x0022, host: "192.168.8.240",
+            transport: transport, recording: false
+        )
+        let truncatedOutcome = await p4p.controls.setWindNoiseReduction(.on)
+        if case .refused(let reason) = truncatedOutcome {
+            #expect(reason.contains("27-byte"))
+        } else {
+            Issue.record("Expected refusal for truncated 26-byte blob on Pocket 4 Pro, got \(truncatedOutcome)")
+        }
+        #expect(p4pHandle.sentFrames.map(\.frame.cmdId) == [0xA0])
+
+        // 2. Pocket 4 Pro with unknown @2 byte (0xFF) -> MUST refuse before sending 0x02/0x9F!
+        var unknownAt2Blob = [UInt8](repeating: 0x00, count: 27)
+        unknownAt2Blob[2] = 0xFF
+        unknownAt2Blob[26] = 0x01
+        transport.audioDspBlob = unknownAt2Blob
+        p4pHandle.sentFrames.removeAll()
+        let unknownByteOutcome = await p4p.controls.setWindNoiseReduction(.on)
+        if case .refused = unknownByteOutcome {} else {
+            Issue.record("Expected refusal for unknown byte @2 on Pocket 4 Pro, got \(unknownByteOutcome)")
+        }
+        #expect(p4pHandle.sentFrames.map(\.frame.cmdId) == [0xA0])
+        // Even though mutation was refused, inbound 0x02/0xA0 stored the full 27-byte blob losslessly.
+        #expect(p4p.rawCameraStatus.audioDspBlob?.count == 27)
+        #expect(p4p.rawCameraStatus.audioDspBlob?[26] == 0x01)
+
+        // 3. Qualified 27-byte Pocket 4 Pro blob -> sends full 27-byte 0x02/0x9F preserving @26!
+        var valid27 = [UInt8](repeating: 0x00, count: 27)
+        valid27[0] = 0xC0
+        valid27[1] = 0x04
+        valid27[2] = WindNoiseReduction.off.rawValue
+        valid27[26] = 0x05
+        transport.audioDspBlob = valid27
+        p4pHandle.sentFrames.removeAll()
+        let ok27 = await p4p.controls.setWindNoiseReduction(.on)
+        #expect(ok27 == .acceptedAwaitingReadback)
+        #expect(p4pHandle.sentFrames.map(\.frame.cmdId) == [0xA0, 0x9F])
+        #expect(p4pHandle.sentFrames[1].frame.payload.count == 27)
+        #expect(p4pHandle.sentFrames[1].frame.payload[2] == WindNoiseReduction.on.rawValue)
+        #expect(p4pHandle.sentFrames[1].frame.payload[26] == 0x05)
+        // Camera-reported state remains .off until fresh 0x02/0xA0 readback arrives.
+        #expect(p4p.controlState.windNoiseReduction == .off)
+        #expect(p4p.requestedControlState.windNoiseReduction == .on)
+
+        // 4. Unqualified Osmo model ("Osmo Pocket 2") -> refuses cleanly with ZERO wire traffic!
+        let (unqualified, unqHandle) = await makeConnectedSession(
+            modelName: "Osmo Pocket 2", modelId: 0x0010, host: "192.168.8.241",
+            transport: transport, recording: false
+        )
+        let unqOutcome = await unqualified.controls.setWindNoiseReduction(.on)
+        if case .refused = unqOutcome {} else {
+            Issue.record("Expected refusal on unqualified Osmo Pocket 2, got \(unqOutcome)")
+        }
+        #expect(unqHandle.sentFrames.isEmpty)
+
+        // 5. Qualified 26-byte Action 6 blob -> sends 26-byte 0x02/0x9F for Wind NR, rejects 27-byte blob!
+        let (action6, a6Handle) = await makeConnectedSession(
+            modelName: "Osmo Action 6", modelId: 0x0018, host: "192.168.8.242",
+            transport: transport, recording: false
+        )
+        // Currently transport.audioDspBlob is 27 bytes -> Action 6 expects 26 bytes -> refused!
+        let a6WrongLen = await action6.controls.setWindNoiseReduction(.on)
+        if case .refused = a6WrongLen {} else {
+            Issue.record("Expected Action 6 to refuse 27-byte blob, got \(a6WrongLen)")
+        }
+        #expect(a6Handle.sentFrames.map(\.frame.cmdId) == [0xA0])
+
+        var valid26 = [UInt8](repeating: 0x00, count: 26)
+        valid26[2] = WindNoiseReduction.off.rawValue
+        valid26[25] = 0x7E
+        transport.audioDspBlob = valid26
+        a6Handle.sentFrames.removeAll()
+        #expect(await action6.controls.setWindNoiseReduction(.on) == .acceptedAwaitingReadback)
+        #expect(a6Handle.sentFrames.map(\.frame.cmdId) == [0xA0, 0x9F])
+        #expect(a6Handle.sentFrames[1].frame.payload.count == 26)
+        #expect(a6Handle.sentFrames[1].frame.payload[25] == 0x7E)
+
+        p4p.disconnect()
+        unqualified.disconnect()
+        action6.disconnect()
+    }
+
+    @Test("Issue #103: moveGimbalTimed enforces Pocket 4 Pro -62..+218 pan bounds, cross-stop guard, and FPV block")
+    @MainActor
+    func moveGimbalTimedPocket4ProBoundsAndCrossStopGuard() async {
+        let transport = ControlsTestTransport()
+        let (p4p, p4pHandle) = await makeConnectedSession(
+            modelName: "Osmo Pocket 4 Pro", modelId: 0x0022, host: "192.168.8.243",
+            transport: transport, recording: true
+        )
+
+        // 1. Live yaw +150°, target +225° -> clamped to Pocket 4 Pro max +218.0° (2180 tenths), NEVER +225°!
+        transport.onFrameByHost["192.168.8.243"]?(
+            makeGimbalAttitudeFrame(nativePitchTenthDeg: 1800, yawTenthDeg: 1500, compact49Byte: false)
+        )
+        p4pHandle.sentFrames.removeAll()
+        #expect(await p4p.controls.moveGimbalTimed(yawDeg: 225, nativePitchDeg: 180, durationSeconds: 0.6) == .sentNoAck)
+        #expect(p4pHandle.sentFrames.count == 1)
+        let clampPayload = p4pHandle.sentFrames[0].frame.payload
+        let clampedYawTenths = Int16(bitPattern: UInt16(clampPayload[0]) | (UInt16(clampPayload[1]) << 8))
+        #expect(clampedYawTenths == 2180)
+
+        // 2. Live yaw 0°, target -60° (valid inside Pocket 4 Pro -62°...+218°) -> sends -600 tenths!
+        transport.onFrameByHost["192.168.8.243"]?(
+            makeGimbalAttitudeFrame(nativePitchTenthDeg: 1800, yawTenthDeg: 0, compact49Byte: false)
+        )
+        p4pHandle.sentFrames.removeAll()
+        #expect(await p4p.controls.moveGimbalTimed(yawDeg: -60, nativePitchDeg: 180, durationSeconds: 0.6) == .sentNoAck)
+        #expect(p4pHandle.sentFrames.count == 1)
+        let negPayload = p4pHandle.sentFrames[0].frame.payload
+        let negYawTenths = Int16(bitPattern: UInt16(negPayload[0]) | (UInt16(negPayload[1]) << 8))
+        #expect(negYawTenths == -600)
+
+        // 3. Cross-stop guard: live yaw 0°, target +218° (218° delta >= 180°) MUST be rejected with ZERO wire traffic!
+        p4pHandle.sentFrames.removeAll()
+        if case .invalidParameter = await p4p.controls.moveGimbalTimed(yawDeg: 218, nativePitchDeg: 180, durationSeconds: 0.6) {} else {
+            Issue.record("Expected >=180° cross-stop move to be rejected")
+        }
+        #expect(p4pHandle.sentFrames.isEmpty)
+
+        // 4. Cross-stop guard from wrapped positive yaw: raw -160° (= +200° unwrapped) to -20° (220° delta) rejected!
+        transport.onFrameByHost["192.168.8.243"]?(
+            makeGimbalAttitudeFrame(nativePitchTenthDeg: 1800, yawTenthDeg: -1600, compact49Byte: false)
+        )
+        p4pHandle.sentFrames.removeAll()
+        if case .invalidParameter = await p4p.controls.moveGimbalTimed(yawDeg: -20, nativePitchDeg: 180, durationSeconds: 0.6) {} else {
+            Issue.record("Expected 220° cross-stop move from +200° to -20° to be rejected")
+        }
+        #expect(p4pHandle.sentFrames.isEmpty)
+
+        // 5. Out-of-range Pocket 4 Pro live yaw (-65° < -62°) fails closed with ZERO wire traffic!
+        transport.onFrameByHost["192.168.8.243"]?(
+            makeGimbalAttitudeFrame(nativePitchTenthDeg: 1800, yawTenthDeg: -650, compact49Byte: false)
+        )
+        p4pHandle.sentFrames.removeAll()
+        if case .invalidParameter = await p4p.controls.moveGimbalTimed(yawDeg: 0, nativePitchDeg: 180, durationSeconds: 0.6) {} else {
+            Issue.record("Expected out-of-range live yaw (-65°) to be rejected")
+        }
+        #expect(p4pHandle.sentFrames.isEmpty)
+
+        // 6. Direction Lock & FPV modes reject moveGimbalTimed with zero wire traffic!
+        transport.onFrameByHost["192.168.8.243"]?(
+            makeGimbalAttitudeFrame(nativePitchTenthDeg: 1800, yawTenthDeg: 0, compact49Byte: false, modeFamily: .fpv)
+        )
+        p4pHandle.sentFrames.removeAll()
+        if case .invalidParameter = await p4p.controls.moveGimbalTimed(yawDeg: 10, nativePitchDeg: 180, durationSeconds: 0.6) {} else {
+            Issue.record("Expected FPV mode to reject moveGimbalTimed")
+        }
+        #expect(p4pHandle.sentFrames.isEmpty)
+
+        // 7. Pocket 3 keeps -48°...+225° reach: clamps -60° -> -48.0° and allows +225° from +100°!
+        let (p3, p3Handle) = await makeConnectedSession(
+            modelName: "Osmo Pocket 3", modelId: 0x0020, host: "192.168.8.244",
+            transport: transport, recording: true
+        )
+        transport.onFrameByHost["192.168.8.244"]?(
+            makeGimbalAttitudeFrame(nativePitchTenthDeg: 1800, yawTenthDeg: 1000, compact49Byte: true)
+        )
+        p3Handle.sentFrames.removeAll()
+        #expect(await p3.controls.moveGimbalTimed(yawDeg: 225, nativePitchDeg: 180, durationSeconds: 0.6) == .sentNoAck)
+        let p3Payload = p3Handle.sentFrames[0].frame.payload
+        let p3YawTenths = Int16(bitPattern: UInt16(p3Payload[0]) | (UInt16(p3Payload[1]) << 8))
+        #expect(p3YawTenths == 2250)
+
+        p4p.disconnect()
+        p3.disconnect()
     }
 }

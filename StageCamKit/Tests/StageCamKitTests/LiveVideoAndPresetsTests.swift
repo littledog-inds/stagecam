@@ -147,6 +147,54 @@ private func makeVideoFormatPushFrame(resolution: VideoResolution, frameRate: Vi
     )
 }
 
+private func makeCamCapVideoFormatFrame(formats: [VideoFormat]) -> Duml.Frame {
+    var body: [UInt8] = [UInt8(formats.count)]
+    for format in formats {
+        body.append(format.resolution.rawValue)
+        body.append(format.frameRate.rawValue)
+        body.append(0x00)
+    }
+    let innerLen = UInt16(body.count)
+    let value: [UInt8] = [0x01, UInt8(innerLen & 0xFF), UInt8(innerLen >> 8)] + body
+    return Duml.Frame(
+        sender: Duml.rxCamera,
+        receiver: Duml.senderApp,
+        seq: 3,
+        flags: 0x00,
+        cmdSet: 0x00,
+        cmdId: 0x99,
+        payload: SubscribePush.pack(name: CamCapVideoFormat.subscribeKey, value: value)
+    )
+}
+
+private func makeImageEffectColorPushFrame(_ color: ColorMode, model: CameraModel) -> Duml.Frame {
+    Duml.Frame(
+        sender: Duml.rxCamera,
+        receiver: Duml.senderApp,
+        seq: 4,
+        flags: 0x00,
+        cmdSet: 0x00,
+        cmdId: 0x99,
+        payload: SubscribePush.pack(name: "cam_image_effect", value: [0x00, 0x00, color.wireByte(for: model)])
+    )
+}
+
+private func makeZoomLensPushFrame(factor: Double) -> Duml.Frame {
+    let pos = CamFov.lensPosition(for: factor)
+    var value = [UInt8](repeating: 0, count: 16)
+    value[14] = UInt8(pos & 0xFF)
+    value[15] = UInt8(pos >> 8)
+    return Duml.Frame(
+        sender: Duml.rxCamera,
+        receiver: Duml.senderApp,
+        seq: 5,
+        flags: 0x00,
+        cmdSet: 0x00,
+        cmdId: 0x99,
+        payload: SubscribePush.pack(name: "cam_lens_state", value: value)
+    )
+}
+
 /// Minimal synthetic HEVC Annex-B NAL helpers (header byte = `(nalType << 1)`).
 private func annexBNAL(_ bytes: [UInt8]) -> [UInt8] { [0, 0, 0, 1] + bytes }
 private func hevcNAL(type: Int, payload: [UInt8] = [0xAA, 0xBB]) -> [UInt8] {
@@ -440,11 +488,16 @@ struct LiveVideoAndPresetsTests {
         #expect(!nanoZoom)
 
         // Pocket 3 at 4K caps zoom stops to [1, 2] per DJICaptureCapabilityProfile and clamps setZoom(4.0) to 2.0.
+        // 0x00 ACK alone keeps requestedZoomFactor separate from camera-reported currentZoomFactor until readback.
         transport.onFrameByHost["192.168.8.101"]?(makeVideoFormatPushFrame(resolution: .p4K, frameRate: .fps30))
         #expect(pocket3Session.supportedZoomStops == [1.0, 2.0])
         let pocket3Zoom = await pocket3Session.setZoom(factor: 4.0)
         #expect(pocket3Zoom)
-        #expect(pocket3Session.currentZoomFactor == 2.0)
+        #expect(pocket3Session.requestedControlState.zoomFactor == 2.0)
+        #expect(!pocket3Session.hasReportedZoomFactor)
+        transport.onFrameByHost["192.168.8.101"]?(makeZoomLensPushFrame(factor: 2.0))
+        #expect(abs(pocket3Session.currentZoomFactor - 2.0) < 0.05)
+        #expect(pocket3Session.requestedControlState.zoomFactor == nil)
 
         // Pocket 3 in SlowMo disables zoom completely (menus empty + setZoom rejected).
         transport.onFrameByHost["192.168.8.101"]?(makeVideoStatusFrame(recording: false, shootingMode: ShootingMode.slowMo.rawValue))
@@ -452,12 +505,16 @@ struct LiveVideoAndPresetsTests {
         let slowMoZoom = await pocket3Session.setZoom(factor: 2.0)
         #expect(!slowMoZoom)
 
-        // Zoom-capable body (Pocket 4 Pro) succeeds while rolling, confirms capability on 0x00 ACK,
-        // and clamps to model zoomMax.
+        // Zoom-capable body (Pocket 4 Pro) succeeds while rolling, clamps requested zoom to model zoomMax,
+        // and updates currentZoomFactor + confirms capability once fresh cam_lens_state readback arrives.
         #expect(!pocket4PSession.supportedZoomStops.isEmpty)
+        let maxZoom = CameraModel.resolve(modelId: nil, name: "Osmo Pocket 4 Pro").zoomMax
         let pocket4PZoom = await pocket4PSession.setZoom(factor: 99.0)
         #expect(pocket4PZoom)
-        #expect(pocket4PSession.currentZoomFactor == CameraModel.resolve(modelId: nil, name: "Osmo Pocket 4 Pro").zoomMax)
+        #expect(pocket4PSession.requestedControlState.zoomFactor == maxZoom)
+        #expect(!pocket4PSession.hasReportedZoomFactor)
+        transport.onFrameByHost["192.168.8.102"]?(makeZoomLensPushFrame(factor: maxZoom))
+        #expect(abs(pocket4PSession.currentZoomFactor - maxZoom) < 0.05)
         #expect(pocket4PSession.camera.capabilities[.switchLensOrZoom] == .confirmed)
 
         // Rejected zoom reply must not update currentZoomFactor.
@@ -518,5 +575,225 @@ struct LiveVideoAndPresetsTests {
 
         store.sessions[camLAN.id]?.disconnect()
         store.sessions[camNeedsBLE.id]?.disconnect()
+    }
+
+    @Test("Issue #103: applyPreset validates camcap_video_format before 0x02/0x18 and requires fresh readback before confirming")
+    @MainActor
+    func applyPresetValidatesCamCapVideoFormatAndRequiresReadback() async {
+        let transport = VideoTestTransport()
+        let cam = KitCamera(
+            nickname: "Pocket 4 Pro",
+            family: .djiStation,
+            modelName: "Osmo Pocket 4 Pro",
+            modelId: 0x0022,
+            lastKnownHost: "192.168.8.140"
+        )
+        let session = DJIStationSession(
+            camera: cam,
+            transport: transport,
+            timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
+        )
+        await session.connect(explicitHost: "192.168.8.140", allowBLEFallback: false)
+        transport.onFrameByHost["192.168.8.140"]?(makeVideoStatusFrame(recording: false))
+        transport.onFrameByHost["192.168.8.140"]?(makeVideoFormatPushFrame(resolution: .p1080, frameRate: .fps24))
+        transport.onFrameByHost["192.168.8.140"]?(makeImageEffectColorPushFrame(.normal, model: session.resolvedModel))
+        // Advertise only 1080p24 and 4K24 (no 4K30).
+        transport.onFrameByHost["192.168.8.140"]?(makeCamCapVideoFormatFrame(formats: [
+            VideoFormat(resolution: .p1080, frameRate: .fps24),
+            VideoFormat(resolution: .p4K, frameRate: .fps24),
+        ]))
+
+        let handle = transport.handlesByHost["192.168.8.140"]!
+        handle.sentFrames.removeAll()
+
+        // 1. Unadvertised 4K30 preset MUST be rejected with ZERO 0x02/0x18 or 0x02/0x42 traffic!
+        let unsupportedPreset = CameraPreset(name: "4K30 HDR", resolution: .p4K, frameRate: .fps30, colorMode: .hdr)
+        let rejected = await session.applyPreset(unsupportedPreset)
+        #expect(!rejected)
+        #expect(handle.sentFrames.isEmpty)
+        #expect(session.lastError?.contains("does not support") == true)
+
+        // 2. Advertised 4K24 preset sends 0x02/0x18 + 0x02/0x42, but ACK alone does NOT overwrite
+        // camera-reported telemetry or set lastAppliedPresetName until fresh readback arrives!
+        let validPreset = CameraPreset(name: "4K24 HDR", resolution: .p4K, frameRate: .fps24, colorMode: .hdr)
+        let accepted = await session.applyPreset(validPreset)
+        #expect(accepted)
+        let sentCmdIDs = handle.sentFrames.map(\.frame.cmdId)
+        #expect(sentCmdIDs == [0x18, 0x42])
+        #expect(session.lastAppliedPresetName == nil)
+        #expect(session.telemetry.videoResolutionLabel == "1080p")
+        #expect(session.telemetry.colorModeLabel == "Normal")
+        #expect(session.requestedControlState.presetName == "4K24 HDR")
+        #expect(session.requestedControlState.videoFormat == VideoFormat(resolution: .p4K, frameRate: .fps24))
+        #expect(session.requestedControlState.colorMode == .hdr)
+
+        // 3. Format readback alone updates videoResolutionLabel without prematurely confirming color/preset.
+        transport.onFrameByHost["192.168.8.140"]?(makeVideoFormatPushFrame(resolution: .p4K, frameRate: .fps24))
+        #expect(session.telemetry.videoResolutionLabel == "4K")
+        #expect(session.requestedControlState.videoFormat == nil)
+        #expect(session.lastAppliedPresetName == nil)
+
+        // 4. Matching color readback completes preset confirmation and clears requestedControlState.
+        transport.onFrameByHost["192.168.8.140"]?(makeImageEffectColorPushFrame(.hdr, model: session.resolvedModel))
+        #expect(session.telemetry.colorModeLabel == "HDR")
+        #expect(session.lastAppliedPresetName == "4K24 HDR")
+        #expect(session.requestedControlState.presetName == nil)
+        #expect(session.requestedControlState.colorMode == nil)
+
+        session.disconnect()
+    }
+
+    @Test("Issue #103: Pocket 3 first-picture format poke requires advertised alternative, tracks unresolved restoration, blocks Start, and never restores mid-recording")
+    @MainActor
+    func pocket3FirstPicturePokeHardening() async {
+        let transport = VideoTestTransport()
+        transport.replyStatusByCmdId[0x02] = 0x00
+
+        let cam = KitCamera(
+            nickname: "Pocket 3",
+            family: .djiStation,
+            modelName: "Osmo Pocket 3",
+            modelId: 0x0020,
+            lastKnownHost: "192.168.8.141",
+            capabilities: [.startStopRecording: .confirmed, .recordingState: .confirmed]
+        )
+        let store = StageControllerStore(
+            transport: transport,
+            persistence: InMemoryShowKitStore(initial: ShowKit(showNetworkSSID: "SHOW", cameras: [cam])),
+            secrets: InMemorySecretStore(),
+            takeSidecars: InMemoryShowTakeSidecarStore(),
+            locationProvider: NullLocationTaggingProvider(),
+            timing: .init(
+                retransmitDelay: .zero,
+                keepaliveInterval: .zero,
+                firstPicturePokeSettleDuration: .milliseconds(15)
+            )
+        )
+        let session = store.sessions[cam.id]!
+        await session.connect(explicitHost: "192.168.8.141", allowBLEFallback: false)
+        transport.onFrameByHost["192.168.8.141"]?(makeVideoStatusFrame(recording: false))
+        transport.onFrameByHost["192.168.8.141"]?(makeVideoFormatPushFrame(resolution: .p4K, frameRate: .fps30))
+
+        let handle = transport.handlesByHost["192.168.8.141"]!
+        handle.sentFrames.removeAll()
+
+        // 1. Without advertised `camcap_video_format`, hardcoded fallback MUST be disabled (zero 0x02/0x18).
+        await session.runPocket3FirstPicturePokeIfSafe(generation: session.currentGeneration)
+        #expect(handle.sentFrames.isEmpty)
+        #expect(!session.hasUnresolvedFormatPoke)
+
+        // 2. Advertising ONLY the current format `[4K30]` (no verified alternative) also sends zero 0x02/0x18.
+        transport.onFrameByHost["192.168.8.141"]?(makeCamCapVideoFormatFrame(formats: [
+            VideoFormat(resolution: .p4K, frameRate: .fps30),
+        ]))
+        await session.runPocket3FirstPicturePokeIfSafe(generation: session.currentGeneration)
+        #expect(handle.sentFrames.isEmpty)
+        #expect(!session.hasUnresolvedFormatPoke)
+
+        // 3. Advertising `[4K30, 1080p30]` permits kick -> restore, yet restoration stays UNRESOLVED
+        // after 0x00 ACK until fresh `cam_video_param_v2(4K30)` arrives, blocking Start Recording & Start All!
+        transport.onFrameByHost["192.168.8.141"]?(makeCamCapVideoFormatFrame(formats: [
+            VideoFormat(resolution: .p4K, frameRate: .fps30),
+            VideoFormat(resolution: .p1080, frameRate: .fps30),
+        ]))
+        await session.runPocket3FirstPicturePokeIfSafe(generation: session.currentGeneration)
+
+        let formatWrites = handle.sentFrames.filter { $0.frame.cmdSet == 0x02 && $0.frame.cmdId == 0x18 }
+        #expect(formatWrites.count == 2)
+        #expect(formatWrites[0].frame.payload.prefix(2) == [VideoResolution.p1080.rawValue, VideoFrameRate.fps30.rawValue])
+        #expect(formatWrites[1].frame.payload.prefix(2) == [VideoResolution.p4K.rawValue, VideoFrameRate.fps30.rawValue])
+
+        #expect(session.hasUnresolvedFormatPoke)
+        #expect(session.unresolvedFormatPoke?.restoreCommandAcknowledged == true)
+        #expect(store.eligibleStartCount == 0)
+
+        // Direct Start Recording MUST be blocked with ZERO 0x02/0x02 wire traffic while unresolved!
+        handle.sentFrames.removeAll()
+        let blockedStart = await session.startRecording()
+        if case .notSent = blockedStart {} else {
+            Issue.record("Expected startRecording to be blocked while format poke is unresolved, got \(blockedStart)")
+        }
+        #expect(handle.sentFrames.isEmpty)
+
+        // Start All MUST exclude the unresolved camera cleanly!
+        let groupBlocked = await GroupRecordCoordinator.startAll(sessions: [session])
+        #expect(groupBlocked.targetCount == 0)
+        #expect(groupBlocked.exclusions.count == 1)
+        #expect(handle.sentFrames.isEmpty)
+
+        // Wrong format telemetry (still 1080p30) MUST NOT clear unresolvedFormatPoke!
+        transport.onFrameByHost["192.168.8.141"]?(makeVideoFormatPushFrame(resolution: .p1080, frameRate: .fps30))
+        #expect(session.hasUnresolvedFormatPoke)
+        #expect(store.eligibleStartCount == 0)
+
+        // Fresh `cam_video_param_v2(4K30)` confirms restoration, clears unresolvedFormatPoke, and unblocks Start!
+        transport.onFrameByHost["192.168.8.141"]?(makeVideoFormatPushFrame(resolution: .p4K, frameRate: .fps30))
+        #expect(!session.hasUnresolvedFormatPoke)
+        #expect(store.eligibleStartCount == 1)
+        session.disconnect()
+
+        // 4. Mid-recording safety: if camera starts recording during poke settle, restoration MUST NEVER
+        // be sent during active recording, retry must no-op while recording/unknown, and Stop All stays unblocked!
+        let transport2 = VideoTestTransport()
+        let cam2 = KitCamera(
+            nickname: "Pocket 3 Live",
+            family: .djiStation,
+            modelName: "Osmo Pocket 3",
+            modelId: 0x0020,
+            lastKnownHost: "192.168.8.142",
+            capabilities: [.startStopRecording: .confirmed, .recordingState: .confirmed]
+        )
+        let session2 = DJIStationSession(
+            camera: cam2,
+            transport: transport2,
+            timing: .init(
+                retransmitDelay: .zero,
+                keepaliveInterval: .zero,
+                firstPicturePokeSettleDuration: .milliseconds(40)
+            )
+        )
+        await session2.connect(explicitHost: "192.168.8.142", allowBLEFallback: false)
+        transport2.onFrameByHost["192.168.8.142"]?(makeVideoStatusFrame(recording: false))
+        transport2.onFrameByHost["192.168.8.142"]?(makeVideoFormatPushFrame(resolution: .p4K, frameRate: .fps30))
+        transport2.onFrameByHost["192.168.8.142"]?(makeCamCapVideoFormatFrame(formats: [
+            VideoFormat(resolution: .p4K, frameRate: .fps30),
+            VideoFormat(resolution: .p1080, frameRate: .fps30),
+        ]))
+        let handle2 = transport2.handlesByHost["192.168.8.142"]!
+        handle2.sentFrames.removeAll()
+
+        // Start poke, then simulate physical REC button press on-body during settle before restore!
+        let pokeTask = Task { @MainActor in
+            await session2.runPocket3FirstPicturePokeIfSafe(generation: session2.currentGeneration)
+        }
+        try? await Task.sleep(for: .milliseconds(15))
+        transport2.onFrameByHost["192.168.8.142"]?(makeVideoStatusFrame(recording: true))
+        await pokeTask.value
+
+        // ONLY the initial kick 0x02/0x18 was sent — ZERO restore 0x02/0x18 during active recording!
+        let formatWritesDuringRec = handle2.sentFrames.filter { $0.frame.cmdSet == 0x02 && $0.frame.cmdId == 0x18 }
+        #expect(formatWritesDuringRec.count == 1)
+        #expect(session2.hasUnresolvedFormatPoke)
+        #expect(session2.unresolvedFormatPoke?.phase == .restoreFailed)
+
+        // Retrying restoration while recording MUST send zero wire frames!
+        await session2.retryPendingFormatPokeRestoreIfSafe()
+        #expect(handle2.sentFrames.filter { $0.frame.cmdSet == 0x02 && $0.frame.cmdId == 0x18 }.count == 1)
+
+        // Stop All MUST NOT be blocked by unresolvedFormatPoke while the camera is rolling!
+        let stopPlan = GroupRecordCoordinator.prepareStopAll(sessions: [session2])
+        #expect(stopPlan != nil)
+        #expect(stopPlan?.targetCameraIDs == [cam2.id])
+
+        // Once camera confirms stopped, retryPendingFormatPokeRestoreIfSafe restores 4K30 safely,
+        // and fresh cam_video_param_v2(4K30) clears unresolvedFormatPoke!
+        transport2.onFrameByHost["192.168.8.142"]?(makeVideoStatusFrame(recording: false))
+        await session2.retryPendingFormatPokeRestoreIfSafe()
+        #expect(handle2.sentFrames.filter { $0.frame.cmdSet == 0x02 && $0.frame.cmdId == 0x18 }.count == 2)
+        #expect(session2.hasUnresolvedFormatPoke)
+        transport2.onFrameByHost["192.168.8.142"]?(makeVideoFormatPushFrame(resolution: .p4K, frameRate: .fps30))
+        #expect(!session2.hasUnresolvedFormatPoke)
+
+        session2.disconnect()
     }
 }

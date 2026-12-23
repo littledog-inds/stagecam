@@ -821,18 +821,28 @@ public final class StageControllerStore {
     /// each session's observable `admissionRevision` so SwiftUI refreshes on mode/capability changes.
     public var groupEligibility: (startCount: Int, stopCount: Int) {
         let sessionsList = allGroupSessions
+        var unresolvedPokeIDs = Set<UUID>()
         for session in sessionsList {
             _ = session.admissionRevision
             _ = session.isCommandInFlight
             _ = session.isTestingCapabilities
             _ = session.linkStatus
+            if session.hasUnresolvedFormatPoke {
+                unresolvedPokeIDs.insert(session.cameraID)
+            }
         }
-        let context = GroupRecordCoordinator.buildContext(
+        let startContext = GroupRecordCoordinator.buildContext(
             sessions: sessionsList,
-            busyCameraIDs: restoringCameraIDs
+            busyCameraIDs: restoringCameraIDs.union(unresolvedPokeIDs)
         )
-        let startCount = GroupRecordCoordinator.makePlan(.start, context: context).targets.count
-        let stopCount = GroupRecordCoordinator.makePlan(.stop, context: context).targets.count
+        let stopContext = unresolvedPokeIDs.isEmpty
+            ? startContext
+            : GroupRecordCoordinator.buildContext(
+                sessions: sessionsList,
+                busyCameraIDs: restoringCameraIDs
+            )
+        let startCount = GroupRecordCoordinator.makePlan(.start, context: startContext).targets.count
+        let stopCount = GroupRecordCoordinator.makePlan(.stop, context: stopContext).targets.count
         return (startCount: startCount, stopCount: stopCount)
     }
 

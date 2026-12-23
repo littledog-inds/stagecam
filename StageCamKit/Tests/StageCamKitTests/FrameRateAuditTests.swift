@@ -335,9 +335,19 @@ struct FrameRateAuditTests {
         #expect(pocket3FormatWrites.first?.frame.payload.first == VideoResolution.p1080.rawValue)
         #expect(pocket3FormatWrites.first?.frame.payload.dropFirst().first == VideoFrameRate.fps30.rawValue)
         // Stale pre-alignment 24p is cleared immediately after ACK until camera reports fresh telemetry,
+        // requested frame rate is tracked separately, an unrelated battery frame never resurrects 24p,
         // and any prior error is cleared on success.
         #expect(store.sessions[camB.id]?.telemetry.frameRate == nil)
+        #expect(store.sessions[camB.id]?.requestedControlState.frameRate == .fps30)
         #expect(store.sessions[camB.id]?.lastError == nil)
+        var battPayload = [UInt8](repeating: 0, count: 36)
+        battPayload[20] = 88
+        transport.onFrameByHost["192.168.8.11"]?(Duml.Frame(
+            sender: Duml.rxCamera, receiver: Duml.senderApp, seq: 99, flags: 0x40,
+            cmdSet: 0x0D, cmdId: 0x02, payload: battPayload
+        ))
+        #expect(store.sessions[camB.id]?.telemetry.batteryPercent == 88)
+        #expect(store.sessions[camB.id]?.telemetry.frameRate == nil)
 
         // Unsupported SlowMo mode refuses 30p alignment cleanly without sending 0x02/0x18.
         transport.onFrameByHost["192.168.8.11"]?(makeFPSStatusFrame(recording: false, shootingMode: ShootingMode.slowMo.rawValue))

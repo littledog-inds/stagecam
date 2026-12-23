@@ -400,22 +400,26 @@ struct OpticalLensSelectorTests {
         let tele3x = session.availableOpticalLenses[1]
         let switchedTo3x = await session.selectOpticalLens(tele3x)
         #expect(switchedTo3x)
-        #expect(session.currentZoomFactor == 3.0)
-        #expect(session.activeOpticalLens?.displayLabel == "3x")
-        #expect(session.camera.capabilities[.switchLensOrZoom] == .confirmed)
+        // 0x00 ACK alone records requested lens without overwriting camera-reported zoom/lens telemetry.
+        #expect(session.requestedControlState.opticalLensID == tele3x.id)
+        #expect(session.currentZoomFactor == 1.0)
+        #expect(session.activeOpticalLens?.displayLabel == "1x")
         #expect(session.pendingOpticalLensID == nil)
         #expect(session.telemetry.recording.isConfirmedRecording)
 
-        // Unrelated status and battery frames after ACK must NOT revert currentZoomFactor back to cached 1x.
+        // Fresh cam_fov telemetry confirms 3x, clears requested lens, and confirms capability.
+        transport.onFrameByHost["192.168.8.101"]?(makeCamFovPushFrame(rawFov: CamFov.rawAt3x))
+        #expect(session.requestedControlState.opticalLensID == nil)
+        #expect(abs(session.currentZoomFactor - 3.0) < 0.05)
+        #expect(session.activeOpticalLens?.displayLabel == "3x")
+        #expect(session.camera.capabilities[.switchLensOrZoom] == .confirmed)
+
+        // Unrelated status and battery frames after confirmation preserve reported 3x lens.
         transport.onFrameByHost["192.168.8.101"]?(makeLensStatusFrame(recording: true))
         transport.onFrameByHost["192.168.8.101"]?(makeBatteryPushFrame(percent: 82))
-        #expect(session.currentZoomFactor == 3.0)
+        #expect(abs(session.currentZoomFactor - 3.0) < 0.05)
         #expect(session.activeOpticalLens?.displayLabel == "3x")
         #expect(session.telemetry.batteryPercent == 82)
-
-        // Fresh cam_fov telemetry with a genuinely new raw value updates active lens immediately.
-        transport.onFrameByHost["192.168.8.101"]?(makeCamFovPushFrame(rawFov: CamFov.rawAt3x))
-        #expect(session.activeOpticalLens?.displayLabel == "3x")
 
         let handle = transport.handlesByHost["192.168.8.101"]!
         let zoomFrames = handle.sentFrames.filter { $0.frame.cmdSet == 0x02 && $0.frame.cmdId == 0xB8 }
@@ -434,7 +438,7 @@ struct OpticalLensSelectorTests {
         let wide1x = session.availableOpticalLenses[0]
         let refused = await session.selectOpticalLens(wide1x)
         #expect(!refused)
-        #expect(session.currentZoomFactor == 3.0)
+        #expect(abs(session.currentZoomFactor - 3.0) < 0.05)
         #expect(session.activeOpticalLens?.displayLabel == "3x")
         #expect(session.telemetry.recording.isConfirmedRecording)
 
@@ -443,7 +447,7 @@ struct OpticalLensSelectorTests {
         let timedOut = await session.selectOpticalLens(wide1x)
         #expect(!timedOut)
         #expect(session.pendingOpticalLensID == nil)
-        #expect(session.currentZoomFactor == 3.0)
+        #expect(abs(session.currentZoomFactor - 3.0) < 0.05)
         #expect(session.telemetry.recording.isConfirmedRecording)
 
         // Confirm zero recordStop frames were ever transmitted during lens switching or failures.
@@ -505,6 +509,9 @@ struct OpticalLensSelectorTests {
         #expect(multiSession.opticalLensOptions.first { $0.id == tele3x.id }?.isAvailable == true)
         let allowedAt1080 = await multiSession.selectOpticalLens(tele3x)
         #expect(allowedAt1080)
+        #expect(multiSession.requestedControlState.opticalLensID == tele3x.id)
+        #expect(multiSession.activeOpticalLens == nil)
+        transport.onFrameByHost["192.168.8.105"]?(makeCamLensStatePushFrame(lensPosition: CamFov.lens3x))
         #expect(multiSession.activeOpticalLens?.displayLabel == "3x")
 
         // Enter SlowMo -> 3x is gated again and rejected without wire traffic.
@@ -610,6 +617,9 @@ struct OpticalLensSelectorTests {
         #expect(firstResult)
         #expect(session.pendingOpticalLensID == nil)
         #expect(!session.isZoomCommandInFlight)
+        #expect(session.requestedControlState.opticalLensID == tele3x.id)
+        #expect(session.activeOpticalLens == nil)
+        transport.onFrameByHost["192.168.8.120"]?(makeCamLensStatePushFrame(lensPosition: CamFov.lens3x))
         #expect(session.activeOpticalLens?.displayLabel == "3x")
 
         // Reverse direction: an in-flight setZoom also blocks concurrent selectOpticalLens.
@@ -637,7 +647,12 @@ struct OpticalLensSelectorTests {
         }
         #expect(await zoomTask.value)
         #expect(!session.isZoomCommandInFlight)
-        #expect(session.currentZoomFactor == 6.0)
+        // ACK alone keeps camera-reported 3x until fresh cam_lens_state reports 6x.
+        #expect(session.requestedControlState.zoomFactor == 6.0)
+        #expect(abs(session.currentZoomFactor - 3.0) < 0.05)
+        transport.onFrameByHost["192.168.8.120"]?(makeCamLensStatePushFrame(lensPosition: CamFov.lensPosition(for: 6.0)))
+        #expect(abs(session.currentZoomFactor - 6.0) < 0.05)
+        #expect(session.requestedControlState.zoomFactor == nil)
 
         session.disconnect()
     }
@@ -691,6 +706,9 @@ struct OpticalLensSelectorTests {
         #expect(session.opticalCaptureContext.colorProfile == .dLog)
         #expect(session.opticalLensOptions.first { $0.id == tele3x.id }?.isAvailable == true)
         #expect(await session.selectOpticalLens(tele3x))
+        #expect(session.requestedControlState.opticalLensID == tele3x.id)
+        #expect(session.activeOpticalLens?.displayLabel == "1x")
+        transport.onFrameByHost["192.168.8.125"]?(makeCamLensStatePushFrame(lensPosition: CamFov.lens3x))
         #expect(session.activeOpticalLens?.displayLabel == "3x")
 
         session.disconnect()
@@ -767,24 +785,31 @@ struct OpticalLensSelectorTests {
         #expect(session.activeOpticalLens?.displayLabel == "3x")
         #expect(session.currentZoomFactor == 3.0)
 
-        // 1b. After cached cam_lens_state at 1x, an ACKed switch to 3x must NOT revert on a subsequent cam_fov frame
-        // (because CamFov.hybridFactor prefers cached zoomLens over cam_fov).
+        // 1b. After cached cam_lens_state at 1x, an ACKed switch to 3x does NOT overwrite reported 1x
+        // until fresh cam_lens_state arrives, and an obsolete cam_fov frame does not override cached lens1x.
         transport.onFrameByHost["192.168.8.127"]?(makeCamLensStatePushFrame(lensPosition: CamFov.lens1x))
         #expect(session.activeOpticalLens?.displayLabel == "1x")
         #expect(await session.selectOpticalLens(session.availableOpticalLenses[1]))
-        #expect(session.activeOpticalLens?.displayLabel == "3x")
+        #expect(session.requestedControlState.opticalLensID == "tele-3x")
+        #expect(session.activeOpticalLens?.displayLabel == "1x")
         transport.onFrameByHost["192.168.8.127"]?(makeCamFovPushFrame(rawFov: CamFov.rawAt3x))
+        #expect(session.activeOpticalLens?.displayLabel == "1x")
+        transport.onFrameByHost["192.168.8.127"]?(makeCamLensStatePushFrame(lensPosition: CamFov.lens3x))
         #expect(session.currentZoomFactor == 3.0)
         #expect(session.activeOpticalLens?.displayLabel == "3x")
+        #expect(session.requestedControlState.opticalLensID == nil)
 
-        // 2. Older firmware clamped at 12x: camera reports 12x, ACKs 18x, then re-reports 12x with same raw bytes.
+        // 2. Older firmware clamped at 12x: camera reports 12x, ACKs 18x (must NOT overwrite 12x!),
+        // then re-reports 12x with same raw bytes confirming the clamp.
         transport.onFrameByHost["192.168.8.127"]?(makeCamLensStatePushFrame(lensPosition: CamFov.lens12x))
         #expect(session.currentZoomFactor == 12.0)
         #expect(await session.setZoom(factor: 18.0))
-        #expect(session.currentZoomFactor == 18.0)
-        // Fresh cam_lens_state still reporting lens12x must immediately reconcile readout back to 12.0.
+        #expect(session.requestedControlState.zoomFactor == 18.0)
+        #expect(session.currentZoomFactor == 12.0)
+        // Fresh cam_lens_state still reporting lens12x clears requested zoom and stays at 12.0.
         transport.onFrameByHost["192.168.8.127"]?(makeCamLensStatePushFrame(lensPosition: CamFov.lens12x))
         #expect(session.currentZoomFactor == 12.0)
+        #expect(session.requestedControlState.zoomFactor == nil)
 
         // 3. Retired connection during in-flight lens switch must NOT clobber scheduleReconnect's error.
         transport.autoReply = false

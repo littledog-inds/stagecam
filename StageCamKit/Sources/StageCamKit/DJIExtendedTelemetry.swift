@@ -670,6 +670,62 @@ public enum DJIGimbalPanPolicy {
         guard unwrappedDeg.isFinite else { return false }
         return usablePanRange(for: model).contains(unwrappedDeg)
     }
+
+    /// Clamps `deg` into `model`'s usable unwrapped pan bounds (`-62°...+218°` on Pocket 4 Pro;
+    /// `-48°...+225°` on Pocket 3 / default).
+    public static func clampPan(_ deg: Double, for model: CameraModel?) -> Double {
+        let range = usablePanRange(for: model)
+        return min(max(deg, range.lowerBound), range.upperBound)
+    }
+
+    /// Builds a model-aware `0x04/0x14` timed gimbal target frame enforcing `usablePanRange(for:)`.
+    /// Avoids OpenCine's Pocket-3-only `-48°...+225°` guard so Pocket 4 Pro can reach `-62°..<-48°`
+    /// while strictly rejecting any target past its verified `+218°` soft-hang boundary.
+    public static func makeTimedTargetFrame(
+        yawDeg: Double,
+        nativePitchDeg: Double,
+        duration: TimeInterval,
+        for model: CameraModel?,
+        seq: UInt16 = 0,
+        nativePitch wire: GimbalNativePitchWire = .wrapped
+    ) -> Duml.Frame? {
+        let panRange = usablePanRange(for: model)
+        guard yawDeg.isFinite, nativePitchDeg.isFinite, duration.isFinite,
+              panRange.contains(yawDeg),
+              wire.range.contains(nativePitchDeg),
+              duration >= 0.1, duration <= 25.5,
+              abs(duration * 10 - (duration * 10).rounded()) < 1e-6
+        else { return nil }
+        if let frame = Commands.gimbalTimedTarget(
+            yawDeg: yawDeg,
+            nativePitchDeg: nativePitchDeg,
+            duration: duration,
+            seq: seq,
+            nativePitch: wire
+        ) {
+            return frame
+        }
+        let yawTenths = Int16(clamping: Int((yawDeg * 10).rounded()))
+        let pitchTenths = Int16(clamping: Int((nativePitchDeg * 10).rounded()))
+        let yawBits = UInt16(bitPattern: yawTenths)
+        let pitchBits = UInt16(bitPattern: pitchTenths)
+        let payload: [UInt8] = [
+            UInt8(yawBits & 0xFF), UInt8(yawBits >> 8),
+            0x00, 0x00,
+            UInt8(pitchBits & 0xFF), UInt8(pitchBits >> 8),
+            0x05,
+            UInt8((duration * 10).rounded()),
+        ]
+        return Duml.Frame(
+            sender: Duml.senderApp,
+            receiver: 0x04,
+            seq: seq,
+            flags: Duml.flagNotify,
+            cmdSet: 0x04,
+            cmdId: 0x14,
+            payload: payload
+        )
+    }
 }
 
 /// Wire byte-offset guard for DJI `0x02/0xBF` media favorite (star) SET payloads.
