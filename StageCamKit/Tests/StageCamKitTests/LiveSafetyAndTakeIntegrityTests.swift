@@ -1368,11 +1368,15 @@ struct LiveSafetyAndTakeIntegrityTests {
         await session.connect(explicitHost: "192.168.8.101", allowBLEFallback: false)
         clock.now = baseDate.addingTimeInterval(120)
         djiTransport.onFrameByHost["192.168.8.101"]?(makeSafetyDJIStatusFrame(recording: true, elapsedSec: 5))
+        // Even if the new recording later climbs past 60s (to 65s) before any cue is tapped,
+        // the latched elapsed reset MUST still split into a new take.
+        clock.now = baseDate.addingTimeInterval(180)
+        djiTransport.onFrameByHost["192.168.8.101"]?(makeSafetyDJIStatusFrame(recording: true, elapsedSec: 65))
 
         let cue2 = try #require(store.addCueMarkerWithOutcome(type: .highlight, label: "New Take After Offline Reset"))
         #expect(cue2.persisted == true)
         #expect(store.activeTake?.id != take1ID)
-        #expect(abs(cue2.marker.elapsedSeconds - 5.0) < 0.01)
+        #expect(abs(cue2.marker.elapsedSeconds - 65.0) < 0.01)
         session.disconnect()
 
         // Part 2: Corrupt sibling gps-cleanup-blocked.json fails closed for GPS exports even after Reset Show Kit.
