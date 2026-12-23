@@ -4,8 +4,8 @@ import OpenCineCore
 
 /// Operator preference controlling how long non-critical (`.info`) notifications remain visible
 /// on the main Controls and Woodstock screens before dismissing into the Activity Log.
-/// Safety warnings (`.warning`) and critical errors (`.critical`) ALWAYS stay pinned regardless
-/// of this setting.
+/// Defaults to `.off` (Log Only) so routine info and warning logs stay on the Activity Log page;
+/// only `.critical` alerts stay pinned at the top of the screen regardless of this setting.
 public enum NotificationLifespan: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
     case off
     case threeSeconds = "3s"
@@ -59,7 +59,7 @@ public enum NotificationLifespanStore {
         guard let raw = defaults.string(forKey: defaultsKey),
               let parsed = NotificationLifespan(rawValue: raw)
         else {
-            return .fiveSeconds
+            return .off
         }
         return parsed
     }
@@ -102,11 +102,13 @@ public struct ActivityNotification: Identifiable, Equatable, Hashable, Sendable 
 }
 
 /// Deterministic `@MainActor` controller governing main-screen notification presentation:
-/// - `.info` notices obey `NotificationLifespan` (`.off` logs silently, `3s`/`5s`/`10s` auto-dismiss,
-///   `.stay` remains visible until manually dismissed) and always remain browsable in `SessionLogStore`.
-/// - `.warning` and `.critical` alerts ALWAYS stay pinned until acknowledged or resolved regardless
-///   of `NotificationLifespan`, never silently evicting unresolved alerts, and increment `unreadAlertCount`
-///   once per entry until the operator opens the Activity Log.
+/// - `.info` notices obey `NotificationLifespan` (default `.off` / Log Only; optional `3s`/`5s`/`10s`
+///   auto-dismiss or `.stay`) and always remain browsable on the dedicated Activity Log page.
+/// - `.warning` entries remain on the Activity Log page without pinning banners at the top of
+///   Controls or Woodstock, while still incrementing `unreadAlertCount` until the operator opens the log.
+/// - `.critical` alerts ALWAYS stay pinned at the top of the screen until acknowledged or resolved
+///   regardless of `NotificationLifespan`, never silently evicting unresolved critical alerts, and
+///   increment `unreadAlertCount` once per entry until the operator opens the Activity Log.
 @MainActor
 @Observable
 public final class ActivityNotificationController {
@@ -149,7 +151,7 @@ public final class ActivityNotificationController {
 
     public init(
         logStore: SessionLogStore = .shared,
-        lifespan: NotificationLifespan = .fiveSeconds,
+        lifespan: NotificationLifespan = .off,
         dateNow: @escaping @Sendable () -> Date = Date.init,
         // Named `hostSleep(for:)` avoids Swift 6.2 cross-module closure-literal async default bug.
         sleep: @escaping @Sendable (Duration) async throws -> Void = hostSleep(for:)
@@ -296,8 +298,8 @@ public final class ActivityNotificationController {
     }
 
     private func route(_ notification: ActivityNotification, countUnread: Bool) {
-        if notification.severity.isHighPriority {
-            // Clear any stale `.info` toast so an earlier success notice never contradicts a new alert.
+        if notification.severity == .critical {
+            // Clear any stale `.info` toast so an earlier success notice never contradicts a new critical alert.
             dismissInfoToast()
 
             if let entryID = notification.entryID {
@@ -320,7 +322,16 @@ public final class ActivityNotificationController {
             return
         }
 
-        // `.info` notification follows `NotificationLifespan`.
+        if notification.severity == .warning {
+            // Non-critical warnings stay on the Activity Log page instead of pinning banners at
+            // the top of Controls or Woodstock, while still incrementing the unread log badge.
+            if countUnread {
+                incrementUnreadIfNeeded(entryID: notification.entryID)
+            }
+            return
+        }
+
+        // `.info` notification follows `NotificationLifespan` (default `.off`, Log Only).
         infoDismissTask?.cancel()
         infoDismissTask = nil
         guard lifespan.showsInfoToastOnMainScreen else {
@@ -354,9 +365,13 @@ public final class ActivityNotificationController {
         guard entry.severity.isHighPriority else { return }
         incrementUnreadIfNeeded(entryID: entry.id)
 
+        // Only `.critical` entries auto-pin at the top of Controls and Woodstock.
+        // `.warning` entries remain browsable on the Activity Log page with the unread badge.
+        guard entry.severity == .critical else { return }
+
         // If the caller did not already present this entry via `post`, `routeExistingEntry`, or a
-        // dedicated safety banner, pin unhandled `.warning` and `.critical` subsystem entries
-        // automatically so safety alerts stay visible and clear stale success toasts.
+        // dedicated safety banner, pin unhandled `.critical` subsystem entries automatically so
+        // critical alerts stay visible and clear stale info toasts.
         if !handledPresentationEntryIDs.contains(entry.id) {
             markPresentationHandled(entry.id)
             let alert = ActivityNotification(

@@ -28,8 +28,9 @@ private enum ActivityLogPalette {
     static let dimmedInfoAccent = Color(white: 0.56)
 }
 
-/// Sheet wrapper presenting `ActivityLogView` from `ControllerView` or `WoodstockMosaicView`.
-struct ActivityLogSheetView: View {
+/// Full-screen page wrapper presenting `ActivityLogView` from full-screen `WoodstockMosaicView`.
+/// `ControllerView` and `PreferencesView` push `ActivityLogView` directly inside their `NavigationStack`.
+struct ActivityLogPageView: View {
     let store: StageControllerStore
     @Environment(\.dismiss) private var dismiss
 
@@ -37,8 +38,12 @@ struct ActivityLogSheetView: View {
         NavigationStack {
             ActivityLogView(store: store)
                 .toolbar {
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("Done") { dismiss() }
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button {
+                            dismiss()
+                        } label: {
+                            Label("Back", systemImage: "chevron.backward")
+                        }
                     }
                 }
         }
@@ -46,8 +51,8 @@ struct ActivityLogSheetView: View {
     }
 }
 
-/// Scrollable, searchable, filterable Activity Log backed by `SessionLogStore`.
-/// Can be pushed inside `PreferencesView` or presented in `ActivityLogSheetView`.
+/// Scrollable, searchable, filterable Activity Log page backed by `SessionLogStore`.
+/// Pushed directly in `ControllerView` / `PreferencesView` or shown full-screen via `ActivityLogPageView`.
 struct ActivityLogView: View {
     let store: StageControllerStore
 
@@ -582,7 +587,7 @@ struct ActivityToastPillView: View {
     }
 }
 
-/// Pinned high-priority warning/critical banner routed through `ActivityNotificationController`.
+/// Pinned critical alert banner routed through `ActivityNotificationController`.
 struct ActivityPinnedAlertBanner: View {
     let alert: ActivityNotification
     let onOpenLog: () -> Void
@@ -627,7 +632,7 @@ struct ActivityPinnedAlertBanner: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Dismiss safety alert")
+            .accessibilityLabel("Dismiss critical alert")
         }
         .padding(.leading, 10)
         .padding(.trailing, 4)
@@ -640,7 +645,7 @@ struct ActivityPinnedAlertBanner: View {
     }
 }
 
-/// Compact overflow indicator surfacing unresolved safety alerts retained beyond the visible banner cap.
+/// Compact overflow indicator surfacing unresolved critical alerts retained beyond the visible banner cap.
 struct ActivityHiddenAlertsChip: View {
     let hiddenCount: Int
     let onOpenLog: () -> Void
@@ -648,10 +653,10 @@ struct ActivityHiddenAlertsChip: View {
     var body: some View {
         Button(action: onOpenLog) {
             HStack(spacing: 6) {
-                Image(systemName: "exclamationmark.triangle.fill")
+                Image(systemName: "exclamationmark.octagon.fill")
                     .font(.caption2.weight(.semibold))
-                    .foregroundStyle(ActivityLogPalette.amberAccent)
-                Text("+\(hiddenCount) more safety alert\(hiddenCount == 1 ? "" : "s") — Open Activity Log")
+                    .foregroundStyle(ActivityLogPalette.crimsonAccent)
+                Text("+\(hiddenCount) more critical alert\(hiddenCount == 1 ? "" : "s") — Open Activity Log")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.white)
                 Spacer(minLength: 4)
@@ -661,15 +666,15 @@ struct ActivityHiddenAlertsChip: View {
             }
             .padding(.horizontal, 10)
             .frame(minHeight: 34)
-            .background(ActivityLogPalette.amberAccent.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+            .background(ActivityLogPalette.crimsonAccent.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
             .overlay(
                 RoundedRectangle(cornerRadius: 8)
-                    .strokeBorder(ActivityLogPalette.amberAccent.opacity(0.38), lineWidth: 0.75)
+                    .strokeBorder(ActivityLogPalette.crimsonAccent.opacity(0.42), lineWidth: 0.75)
             )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(hiddenCount) additional unresolved safety alerts. Open Activity Log.")
+        .accessibilityLabel("\(hiddenCount) additional unresolved critical alerts. Open Activity Log.")
     }
 }
 

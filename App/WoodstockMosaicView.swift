@@ -30,7 +30,7 @@ struct WoodstockMosaicView: View {
     @State private var suppressTapUntil: Date = .distantPast
     @State private var isDismissing = false
     @State private var focusedShotRecallCameraID: UUID?
-    @State private var showingActivityLogSheet = false
+    @State private var showingActivityLogPage = false
 
     // Drag-to-swap geometry and transient drag overlay state.
     @State private var paneFrames: [UUID: CGRect] = [:]
@@ -135,7 +135,7 @@ struct WoodstockMosaicView: View {
                                 onOpenLog: {
                                     hudAutoHideTask?.cancel()
                                     store.notifications.dismissInfoToast()
-                                    showingActivityLogSheet = true
+                                    showingActivityLogPage = true
                                 },
                                 onDismiss: {
                                     store.notifications.dismissInfoToast()
@@ -241,15 +241,15 @@ struct WoodstockMosaicView: View {
         .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)) { _ in
             store.applyThermalLevel(.current)
         }
-        .sheet(
-            isPresented: $showingActivityLogSheet,
+        .fullScreenCover(
+            isPresented: $showingActivityLogPage,
             onDismiss: {
                 if hudVisible {
                     scheduleHUDAutoHide()
                 }
             }
         ) {
-            ActivityLogSheetView(store: store)
+            ActivityLogPageView(store: store)
         }
         .confirmationDialog(
             "Stop \(store.pendingStopAllPlan?.targetCameraIDs.count ?? 0) Recording Camera\(store.pendingStopAllPlan?.targetCameraIDs.count == 1 ? "" : "s")?",
@@ -848,13 +848,13 @@ struct WoodstockMosaicView: View {
                 VStack(spacing: 6) {
                     ActivityPinnedAlertBanner(
                         alert: pinnedAlert,
-                        onOpenLog: { showingActivityLogSheet = true },
+                        onOpenLog: { showingActivityLogPage = true },
                         onDismiss: { store.notifications.dismissPinnedAlert(id: pinnedAlert.id) }
                     )
                     if overflow > 0 {
                         ActivityHiddenAlertsChip(
                             hiddenCount: overflow,
-                            onOpenLog: { showingActivityLogSheet = true }
+                            onOpenLog: { showingActivityLogPage = true }
                         )
                     }
                 }
@@ -993,7 +993,7 @@ struct WoodstockMosaicView: View {
 
             Button {
                 hudAutoHideTask?.cancel()
-                showingActivityLogSheet = true
+                showingActivityLogPage = true
             } label: {
                 ActivityLogBadgeIcon(unreadCount: store.notifications.unreadAlertCount)
                     .font(.subheadline)
@@ -1061,7 +1061,7 @@ struct WoodstockMosaicView: View {
                 alert: alert,
                 onOpenLog: {
                     hudAutoHideTask?.cancel()
-                    showingActivityLogSheet = true
+                    showingActivityLogPage = true
                 },
                 onDismiss: {
                     store.notifications.dismissPinnedAlert(id: alert.id)
@@ -1075,7 +1075,7 @@ struct WoodstockMosaicView: View {
                 hiddenCount: store.notifications.hiddenPinnedAlertCount,
                 onOpenLog: {
                     hudAutoHideTask?.cancel()
-                    showingActivityLogSheet = true
+                    showingActivityLogPage = true
                 }
             )
             .padding(.horizontal, 16)

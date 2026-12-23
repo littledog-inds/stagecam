@@ -222,7 +222,7 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
     /// toggles across reconnects/launches when thermal headroom is healthy (`.nominal`/`.fair`).
     public var rememberInlinePreviewPerCamera: Bool
     /// How long non-critical (`.info`) notifications remain visible on Controls and Woodstock
-    /// before dismissing into the Activity Log (default `.fiveSeconds`).
+    /// before dismissing into the Activity Log (default `.off`, Log Only).
     public var notificationLifespan: NotificationLifespan
 
     /// Typed Controls screen layout style backed by `woodstockAsymmetricLayout` for backward compatibility.
@@ -244,7 +244,7 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
         deviceRoleOverride: DeviceRoleOverride = .auto,
         auditoriumDimModeEnabled: Bool = false,
         rememberInlinePreviewPerCamera: Bool = false,
-        notificationLifespan: NotificationLifespan = .fiveSeconds
+        notificationLifespan: NotificationLifespan = .off
     ) {
         self.lowBatteryWarningPercent = lowBatteryWarningPercent
         self.lowBatteryCriticalPercent = lowBatteryCriticalPercent
@@ -305,7 +305,7 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
         let roleOverride = try c.decodeIfPresent(DeviceRoleOverride.self, forKey: .deviceRoleOverride) ?? .auto
         let dimMode = try c.decodeIfPresent(Bool.self, forKey: .auditoriumDimModeEnabled) ?? false
         let rememberInline = try c.decodeIfPresent(Bool.self, forKey: .rememberInlinePreviewPerCamera) ?? false
-        let notificationLifespan = try c.decodeIfPresent(NotificationLifespan.self, forKey: .notificationLifespan) ?? .fiveSeconds
+        let notificationLifespan = try c.decodeIfPresent(NotificationLifespan.self, forKey: .notificationLifespan) ?? .off
         self.init(
             lowBatteryWarningPercent: warn,
             lowBatteryCriticalPercent: crit,

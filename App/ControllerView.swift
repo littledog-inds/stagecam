@@ -47,7 +47,7 @@ struct ControllerView: View {
     @State private var showingDirectSoftAPSheet = false
     @State private var showingLiveDirectorSheet = false
     @State private var showingAboutSheet = false
-    @State private var showingActivityLogSheet = false
+    @State private var showingActivityLogPage = false
     @State private var editingCamera: KitCamera?
     @State private var inspectorSession: DJIStationSession?
     @State private var wireLogTarget: WireLogTarget?
@@ -199,14 +199,14 @@ struct ControllerView: View {
                     ForEach(store.notifications.visiblePinnedAlerts) { alert in
                         ActivityPinnedAlertBanner(
                             alert: alert,
-                            onOpenLog: { showingActivityLogSheet = true },
+                            onOpenLog: { showingActivityLogPage = true },
                             onDismiss: { store.notifications.dismissPinnedAlert(id: alert.id) }
                         )
                     }
                     if store.notifications.hiddenPinnedAlertCount > 0 {
                         ActivityHiddenAlertsChip(
                             hiddenCount: store.notifications.hiddenPinnedAlertCount,
-                            onOpenLog: { showingActivityLogSheet = true }
+                            onOpenLog: { showingActivityLogPage = true }
                         )
                     }
                     if let infoToast = store.notifications.activeInfoToast {
@@ -215,7 +215,7 @@ struct ControllerView: View {
                             isDimmed: isDimmed,
                             onOpenLog: {
                                 store.notifications.dismissInfoToast()
-                                showingActivityLogSheet = true
+                                showingActivityLogPage = true
                             },
                             onDismiss: {
                                 store.notifications.dismissInfoToast()
@@ -312,8 +312,8 @@ struct ControllerView: View {
                     )
                 )
             }
-            .sheet(isPresented: $showingActivityLogSheet) {
-                ActivityLogSheetView(store: store)
+            .navigationDestination(isPresented: $showingActivityLogPage) {
+                ActivityLogView(store: store)
             }
             .sheet(item: $editingCamera) { camera in
                 EditCameraSheet(store: store, camera: camera)
@@ -458,53 +458,55 @@ struct ControllerView: View {
 
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Menu {
-                    ForEach(store.kit.presets) { preset in
-                        Button {
-                            Task { _ = await store.applyPresetToAllIdle(preset) }
-                        } label: {
-                            Text("\(preset.name) (\(preset.summary))")
+                    Menu {
+                        ForEach(store.kit.presets) { preset in
+                            Button {
+                                Task { _ = await store.applyPresetToAllIdle(preset) }
+                            } label: {
+                                Text("\(preset.name) (\(preset.summary))")
+                            }
                         }
+                    } label: {
+                        Label("Pre-Roll Presets", systemImage: "slider.horizontal.3")
+                    }
+                    .disabled(store.allOrderedSessions.isEmpty || store.isGroupCommandInFlight)
+
+                    Button {
+                        Task { _ = await store.applyAuditoriumStealthMode() }
+                    } label: {
+                        Label("Auditorium Stealth Mode", systemImage: "moon.fill")
+                    }
+                    .disabled(store.orderedSessions.isEmpty || store.isApplyingStealthMode || store.isGroupCommandInFlight)
+
+                    Button {
+                        showingLiveDirectorSheet = true
+                    } label: {
+                        Label("Timecode Jam & Director", systemImage: "clock.arrow.2.circlepath")
+                    }
+                    .disabled(store.orderedSessions.isEmpty)
+
+                    Button {
+                        showingMediaOffloadSheet = true
+                    } label: {
+                        Label("Wireless Clips & Offload", systemImage: "tray.and.arrow.down")
+                    }
+                    .disabled(store.mediaOffloadSessions.isEmpty && !store.hasCompletedMediaDownloads)
+
+                    Divider()
+
+                    Button {
+                        showingAboutSheet = true
+                    } label: {
+                        Label("About StageCam", systemImage: "info.circle")
                     }
                 } label: {
-                    Label("Presets", systemImage: "slider.horizontal.3")
+                    Label("Show Tools", systemImage: "slider.horizontal.3")
                         .frame(minWidth: 44, minHeight: 44)
                 }
-                .disabled(store.allOrderedSessions.isEmpty || store.isGroupCommandInFlight)
-                .accessibilityLabel("Apply pre-roll camera preset")
+                .accessibilityLabel("Show tools: presets, stealth, director, clips, and about")
 
                 Button {
-                    Task { _ = await store.applyAuditoriumStealthMode() }
-                } label: {
-                    Label("Stealth", systemImage: "moon.fill")
-                        .frame(minWidth: 44, minHeight: 44)
-                }
-                .disabled(store.orderedSessions.isEmpty || store.isApplyingStealthMode || store.isGroupCommandInFlight)
-                .accessibilityLabel("Apply Auditorium Stealth Mode to all idle DJI cameras")
-
-                Button {
-                    showingLiveDirectorSheet = true
-                } label: {
-                    Label("Director", systemImage: "clock.arrow.2.circlepath")
-                        .frame(minWidth: 44, minHeight: 44)
-                }
-                .disabled(store.orderedSessions.isEmpty)
-                .accessibilityLabel("Open Pre-Roll Timecode Jam and Live Director")
-
-                Button {
-                    showingMediaOffloadSheet = true
-                } label: {
-                    Label("Clips", systemImage: "tray.and.arrow.down")
-                        .frame(minWidth: 44, minHeight: 44)
-                }
-                .disabled(store.mediaOffloadSessions.isEmpty && !store.hasCompletedMediaDownloads)
-                .accessibilityLabel("Wireless clip and proxy offload")
-            }
-
-            ToolbarSpacer(.fixed, placement: .topBarTrailing)
-
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                Button {
-                    showingActivityLogSheet = true
+                    showingActivityLogPage = true
                 } label: {
                     ActivityLogBadgeIcon(unreadCount: store.notifications.unreadAlertCount)
                         .frame(minWidth: 44, minHeight: 44)
@@ -518,19 +520,11 @@ struct ControllerView: View {
                         .frame(minWidth: 44, minHeight: 44)
                 }
                 .accessibilityLabel("Preferences")
-
-                Button {
-                    showingAboutSheet = true
-                } label: {
-                    Label("About StageCam", systemImage: "info.circle")
-                        .frame(minWidth: 44, minHeight: 44)
-                }
-                .accessibilityLabel("About StageCam")
             }
 
             ToolbarSpacer(.fixed, placement: .topBarTrailing)
 
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItem(placement: .primaryAction) {
                 Button {
                     showingAddCameraSheet = true
                 } label: {
@@ -713,7 +707,7 @@ struct ControllerView: View {
                 .accessibilityLabel("Open Direct Camera Wi-Fi SoftAP mode")
 
                 Button {
-                    showingActivityLogSheet = true
+                    showingActivityLogPage = true
                 } label: {
                     compactActivityLogChip
                 }
@@ -922,9 +916,10 @@ struct ControllerView: View {
                         systemImage: "record.circle.fill"
                     )
                     .font(.subheadline.weight(.bold))
-                    .frame(maxWidth: .infinity, minHeight: 48)
+                    .frame(maxWidth: .infinity, minHeight: 34)
                 }
                 .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.roundedRectangle(radius: 10))
                 .tint(isDimmed ? Color(red: 0.36, green: 0.10, blue: 0.10) : AuditoriumPalette.crimsonTransportTint)
                 .disabled(store.isGroupCommandInFlight || startCount == 0)
                 .accessibilityLabel("Start recording on \(startCount) eligible cameras")
@@ -934,16 +929,17 @@ struct ControllerView: View {
                 } label: {
                     Label("Stop All (\(stopCount))", systemImage: "stop.fill")
                         .font(.subheadline.weight(.bold))
-                        .frame(maxWidth: .infinity, minHeight: 48)
+                        .frame(maxWidth: .infinity, minHeight: 34)
                 }
                 .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.roundedRectangle(radius: 10))
                 .tint(Color(white: isDimmed ? 0.20 : 0.24))
                 .disabled(store.isGroupCommandInFlight || stopCount == 0)
                 .accessibilityLabel("Stop recording on \(stopCount) rolling cameras")
             }
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 8)
+        .padding(.vertical, 6)
         .background(Color(white: isDimmed ? 0.05 : 0.08), in: RoundedRectangle(cornerRadius: 12))
         .overlay(
             RoundedRectangle(cornerRadius: 12)
@@ -1843,9 +1839,10 @@ private struct WoodstockPhoneCameraTile: View {
                         systemImage: "stop.fill"
                     )
                     .font(.subheadline.weight(.semibold))
-                    .frame(maxWidth: .infinity, minHeight: 46)
+                    .frame(maxWidth: .infinity, minHeight: 32)
                 }
                 .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.roundedRectangle(radius: 10))
                 .tint(Color(white: isDimmed ? 0.20 : 0.24))
                 .disabled(isBusy)
             } else if isStopped {
@@ -1857,9 +1854,10 @@ private struct WoodstockPhoneCameraTile: View {
                         systemImage: "record.circle"
                     )
                     .font(.subheadline.weight(.semibold))
-                    .frame(maxWidth: .infinity, minHeight: 46)
+                    .frame(maxWidth: .infinity, minHeight: 32)
                 }
                 .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.roundedRectangle(radius: 10))
                 .tint(isDimmed ? Color(red: 0.36, green: 0.10, blue: 0.10) : AuditoriumPalette.crimsonTransportTint)
                 .disabled(isBusy)
             } else {
@@ -2750,9 +2748,10 @@ private struct WoodstockCameraTile: View {
                             systemImage: "stop.fill"
                         )
                         .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity, minHeight: 46)
+                        .frame(maxWidth: .infinity, minHeight: 32)
                     }
                     .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.roundedRectangle(radius: 10))
                     .tint(Color(white: isDimmed ? 0.20 : 0.24))
                     .disabled(session.isStopBlockedByCommandInFlight || session.isTestingCapabilities || isRestoring)
                     .accessibilityLabel("Stop recording on \(session.camera.nickname)")
@@ -2765,9 +2764,10 @@ private struct WoodstockCameraTile: View {
                             systemImage: "record.circle"
                         )
                         .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity, minHeight: 46)
+                        .frame(maxWidth: .infinity, minHeight: 32)
                     }
                     .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.roundedRectangle(radius: 10))
                     .tint(isDimmed ? Color(red: 0.36, green: 0.10, blue: 0.10) : AuditoriumPalette.crimsonTransportTint)
                     .disabled(isBusy)
                     .accessibilityLabel("Start recording on \(session.camera.nickname)")
