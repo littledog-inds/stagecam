@@ -338,6 +338,19 @@ class StageCamNodeServer(
         receiveMs: Long,
     ): Boolean {
         when (command) {
+            is StageCamCommand.ProbeIdentity -> {
+                val status = stateMachine.currentStatus()
+                sendEventOrdered(
+                    client,
+                    StageCamEvent.Identity(
+                        requestID = command.requestID,
+                        nodeID = status.nodeID,
+                        deviceName = status.deviceName,
+                        protocolVersion = StageCamProtocol.PROTOCOL_VERSION.toInt(),
+                    ),
+                )
+            }
+
             is StageCamCommand.Hello -> {
                 if (command.protocolVersion != StageCamProtocol.PROTOCOL_VERSION.toInt()) {
                     sendEventImmediate(

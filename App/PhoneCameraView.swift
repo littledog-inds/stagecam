@@ -104,6 +104,31 @@ struct PhoneCameraView: View {
                 Text(recorder.isRecording ? "REC \(formattedElapsed)" : "STANDBY")
                     .font(.headline.monospacedDigit())
                     .foregroundStyle(recorder.isRecording ? Color.red.opacity(0.65) : Color.white.opacity(0.28))
+                if !recorder.isAudioAvailable {
+                    Text("NO AUDIO")
+                        .font(.caption2.weight(.bold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(ConsolePalette.amberWarning.opacity(0.25), in: Capsule())
+                        .foregroundStyle(ConsolePalette.amberText)
+                }
+            }
+            if let alert = recorder.unexpectedRecordingAlert {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(ConsolePalette.crimsonBadge)
+                    Text(alert)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .multilineTextAlignment(.leading)
+                }
+                .padding(10)
+                .background(ConsolePalette.crimsonTally.opacity(0.32), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(ConsolePalette.crimsonBadge.opacity(0.75), lineWidth: 1)
+                )
+                .padding(.horizontal, 20)
             }
             Text("Double-tap anywhere to wake viewfinder · Screen stays awake")
                 .font(.caption2)
@@ -118,6 +143,9 @@ struct PhoneCameraView: View {
         }
         .accessibilityAddTraits(.isButton)
         .accessibilityLabel("Screen blacked out. Double-tap to wake viewfinder.")
+        .accessibilityAction {
+            isScreenDimmed = false
+        }
     }
 
     private var activeCameraNodeUI: some View {
@@ -258,13 +286,43 @@ struct PhoneCameraView: View {
 
     @ViewBuilder
     private var cameraNodeBanners: some View {
+        if let alert = recorder.unexpectedRecordingAlert {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.octagon.fill")
+                    .foregroundStyle(ConsolePalette.crimsonBadge)
+                Text(alert)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(3)
+                Spacer()
+                Button("Dismiss") {
+                    recorder.dismissRecordingAlert()
+                }
+                .font(.caption2.weight(.bold))
+                .buttonStyle(.bordered)
+                .tint(.white)
+            }
+            .padding(9)
+            .background(ConsolePalette.crimsonTally.opacity(0.26), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(ConsolePalette.crimsonBadge.opacity(0.75), lineWidth: 1)
+            )
+        }
+        if !recorder.isAudioAvailable {
+            warningBanner("NO AUDIO — Microphone unavailable or denied. Recording video only.", tint: ConsolePalette.amberWarning)
+        }
         if let permissionError = recorder.permissionError {
             warningBanner(permissionError, tint: ConsolePalette.crimsonBadge)
+        }
+        if let pressure = recorder.systemPressureBanner {
+            warningBanner(pressure, tint: ConsolePalette.amberWarning)
         }
         if let interruption = recorder.interruptionBanner {
             warningBanner(interruption, tint: ConsolePalette.amberWarning)
         }
-        if let error = recorder.lastError ?? server.lastError {
+        if let error = recorder.lastError ?? server.lastError,
+           error != recorder.unexpectedRecordingAlert
+        {
             warningBanner(error, tint: ConsolePalette.amberWarning)
         }
     }
@@ -272,7 +330,12 @@ struct PhoneCameraView: View {
     private var viewfinderCard: some View {
         ZStack(alignment: .bottomLeading) {
             if recorder.isConfigured {
-                CameraPreviewLayerView(session: recorder.captureSession)
+                CameraPreviewLayerView(
+                    session: recorder.captureSession,
+                    onPreviewLayerReady: { layer in
+                        recorder.attachPreviewLayer(layer)
+                    }
+                )
             } else {
                 ZStack {
                     Color(white: 0.06)
@@ -496,17 +559,20 @@ struct PhoneCameraView: View {
 /// Hosts `AVCaptureVideoPreviewLayer` cleanly for live local iPhone viewfinder preview.
 private struct CameraPreviewLayerView: UIViewRepresentable {
     let session: AVCaptureSession
+    let onPreviewLayerReady: (AVCaptureVideoPreviewLayer) -> Void
 
     func makeUIView(context: Context) -> PreviewContainerView {
         let view = PreviewContainerView()
         view.previewLayer.session = session
         view.previewLayer.videoGravity = .resizeAspectFill
+        onPreviewLayerReady(view.previewLayer)
         return view
     }
 
     func updateUIView(_ uiView: PreviewContainerView, context: Context) {
         if uiView.previewLayer.session !== session {
             uiView.previewLayer.session = session
+            onPreviewLayerReady(uiView.previewLayer)
         }
     }
 
@@ -530,6 +596,9 @@ private struct PhoneCameraNodeSettingsSheet: View {
     @State private var selectedRole: DeviceRoleOverride = .auto
     @State private var displayName = ""
     @State private var passcode = ""
+    @State private var originalPasscode: String?
+    @State private var passcodeLoadError: String?
+    @State private var passcodeSaveError: String?
     @State private var selectedResolution: PresetResolution = .p4K
     @State private var selectedFPS: Int = 30
     @State private var selectedFragmentSeconds: Double = 2.0
@@ -537,6 +606,7 @@ private struct PhoneCameraNodeSettingsSheet: View {
     @State private var showAllClips = false
     @State private var confirmEraseNodeData = false
     @State private var eraseFeedbackMessage: String?
+    @State private var clipPendingDelete: URL?
 
     var body: some View {
         NavigationStack {
@@ -566,9 +636,20 @@ private struct PhoneCameraNodeSettingsSheet: View {
                 Section {
                     TextField("Camera Node Name", text: $displayName)
                         .autocorrectionDisabled()
-                    SecureField("LAN Passcode (optional, Keychain)", text: $passcode)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+                    if let loadError = passcodeLoadError {
+                        Text("Keychain read failed (\(loadError)). Passcode editing disabled until Keychain is accessible.")
+                            .font(.caption)
+                            .foregroundStyle(ConsolePalette.amberText)
+                    } else {
+                        SecureField("LAN Passcode (optional, Keychain)", text: $passcode)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    }
+                    if let saveError = passcodeSaveError {
+                        Text(saveError)
+                            .font(.caption)
+                            .foregroundStyle(ConsolePalette.crimsonBadge)
+                    }
                     LabeledContent("Bonjour Service", value: PhoneCameraProtocol.serviceType)
                     LabeledContent("Local Address", value: recorder.localWiFiIP.map { "\($0):\(server.listeningPort)" } ?? "Port \(server.listeningPort)")
                     LabeledContent("Node ID", value: String(recorder.nodeID.uuidString.prefix(8)))
@@ -648,7 +729,17 @@ private struct PhoneCameraNodeSettingsSheet: View {
                                 ShareLink(item: url) {
                                     Label("Share \(url.lastPathComponent)", systemImage: "square.and.arrow.up")
                                         .labelStyle(.iconOnly)
+                                        .frame(minWidth: 36, minHeight: 36)
                                 }
+                                Button(role: .destructive) {
+                                    clipPendingDelete = url
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .frame(minWidth: 36, minHeight: 36)
+                                }
+                                .buttonStyle(.borderless)
+                                .disabled(recorder.isRecordingOrTransitioning)
+                                .accessibilityLabel("Delete \(url.lastPathComponent)")
                             }
                         }
                         if recorder.recentClipURLs.count > 10 {
@@ -665,19 +756,50 @@ private struct PhoneCameraNodeSettingsSheet: View {
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") {
-                        saveChanges()
-                        dismiss()
+                        if saveChanges() {
+                            dismiss()
+                        }
                     }
                 }
             }
             .onAppear {
                 selectedRole = roleOverride
                 displayName = recorder.nodeDisplayName
-                passcode = recorder.loadPasscode() ?? ""
+                switch recorder.loadPasscodeResult() {
+                case .success(let stored):
+                    originalPasscode = stored ?? ""
+                    passcode = stored ?? ""
+                    passcodeLoadError = nil
+                case .failure(let error):
+                    originalPasscode = nil
+                    passcode = ""
+                    passcodeLoadError = error.localizedDescription
+                }
+                passcodeSaveError = nil
                 selectedResolution = recorder.resolution
                 selectedFPS = recorder.frameRate
                 selectedFragmentSeconds = recorder.movieFragmentIntervalSeconds
                 shareStorageWithController = recorder.shareStorageWithController
+            }
+            .confirmationDialog(
+                "Delete recorded clip?",
+                isPresented: Binding(
+                    get: { clipPendingDelete != nil },
+                    set: { if !$0 { clipPendingDelete = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                Button("Delete Clip", role: .destructive) {
+                    if let target = clipPendingDelete, !recorder.isRecordingOrTransitioning {
+                        recorder.deleteClip(target)
+                    }
+                    clipPendingDelete = nil
+                }
+                Button("Cancel", role: .cancel) {
+                    clipPendingDelete = nil
+                }
+            } message: {
+                Text("Permanently deletes \(clipPendingDelete?.lastPathComponent ?? "this clip") from this device.")
             }
             .confirmationDialog(
                 "Erase local Camera Node credentials and settings?",
@@ -687,10 +809,16 @@ private struct PhoneCameraNodeSettingsSheet: View {
                 Button("Erase Local Data", role: .destructive) {
                     do {
                         try recorder.eraseLocalNodeData()
+                        originalPasscode = ""
                         passcode = ""
+                        passcodeLoadError = nil
+                        passcodeSaveError = nil
                         displayName = recorder.nodeDisplayName
+                        selectedResolution = recorder.resolution
+                        selectedFPS = recorder.frameRate
                         selectedFragmentSeconds = recorder.movieFragmentIntervalSeconds
                         shareStorageWithController = false
+                        server.revokeAuthenticatedClients(reason: "Local Camera Node credentials were erased.")
                         _ = server.start(
                             preferredPort: PhoneCameraProtocol.defaultPort,
                             serviceName: recorder.nodeDisplayName
@@ -708,13 +836,31 @@ private struct PhoneCameraNodeSettingsSheet: View {
         .preferredColorScheme(.dark)
     }
 
-    private func saveChanges() {
+    @discardableResult
+    private func saveChanges() -> Bool {
         let trimmedName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
         let nameChanged = !trimmedName.isEmpty && trimmedName != recorder.nodeDisplayName
         if nameChanged {
             recorder.nodeDisplayName = trimmedName
         }
-        recorder.savePasscode(passcode)
+
+        // Only write passcode when initial Keychain load succeeded and the value actually changed,
+        // so a Keychain read failure can never overwrite an existing stored credential with empty text.
+        if passcodeLoadError == nil {
+            let trimmedPasscode = passcode.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedPasscode != (originalPasscode ?? "") {
+                do {
+                    try recorder.savePasscode(trimmedPasscode)
+                    originalPasscode = trimmedPasscode
+                    passcodeSaveError = nil
+                    server.revokeAuthenticatedClients(reason: "Passcode changed on Camera Node.")
+                } catch {
+                    passcodeSaveError = "Could not save passcode to Keychain: \(error.localizedDescription)"
+                    return false
+                }
+            }
+        }
+
         recorder.shareStorageWithController = shareStorageWithController
         if !recorder.isRecordingOrTransitioning {
             recorder.setMovieFragmentInterval(seconds: selectedFragmentSeconds)
@@ -727,5 +873,6 @@ private struct PhoneCameraNodeSettingsSheet: View {
         if nameChanged && !recorder.isRecordingOrTransitioning {
             _ = server.start(preferredPort: PhoneCameraProtocol.defaultPort, serviceName: recorder.nodeDisplayName)
         }
+        return true
     }
 }
