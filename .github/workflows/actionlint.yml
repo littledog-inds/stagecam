@@ -21,4 +21,4 @@ jobs:
   actionlint:
     permissions:
       contents: read
-    uses: littledog-inds/.github/.github/workflows/actionlint-reusable.yml@a5f29e7260aec6c11c5e598e0774c9f6d20d9e6f # main
+    uses: littledog-inds/.github/.github/workflows/actionlint-reusable.yml@8cbbcd07a3f152f79276163c9344ae971b97c75b # main
