@@ -1999,11 +1999,27 @@ private struct WoodstockVideoPane: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             case .stalled:
-                ProgressView()
-                    .tint(.secondary)
-                Text("Reconnecting video…")
+                Image(systemName: "video.slash")
+                    .font(.title3)
+                    .foregroundStyle(.orange)
+                Text(session.linkStatus.isConnected ? "Preview stalled (camera still connected)" : "\(session.camera.nickname) · Offline")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 8)
+                if session.canRefreshLivePreview {
+                    Button {
+                        _ = session.refreshLivePreviewIfSafe()
+                    } label: {
+                        Label("Refresh Preview", systemImage: "arrow.clockwise")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .tint(.orange)
+                    .padding(.top, 2)
+                    .accessibilityLabel("Refresh live preview for \(session.camera.nickname)")
+                }
             case .waitingForKeyframe:
                 ProgressView()
                     .tint(.secondary)
