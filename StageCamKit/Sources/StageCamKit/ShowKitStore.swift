@@ -5,6 +5,13 @@ import Security
 public protocol ShowKitPersistence: Sendable {
     func load() throws -> ShowKit
     func save(_ kit: ShowKit) throws
+    /// Preserves a `.corrupt` backup copy of an unreadable kit file without deleting or modifying
+    /// the original file so `Retry Load` still inspects it and `Reset Show Kit` never loses data.
+    func preserveCorruptBackup() -> URL?
+}
+
+public extension ShowKitPersistence {
+    func preserveCorruptBackup() -> URL? { nil }
 }
 
 /// JSON file store writing atomically inside Application Support.
@@ -41,6 +48,44 @@ public struct JSONFileShowKitStore: ShowKitPersistence {
         encoder.dateEncodingStrategy = .iso8601
         let data = try encoder.encode(kit)
         try data.write(to: fileURL, options: .atomic)
+    }
+
+    public func preserveCorruptBackup() -> URL? {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: fileURL.path),
+              let rawData = try? Data(contentsOf: fileURL)
+        else {
+            return nil
+        }
+
+        let primaryBackupURL = fileURL.appendingPathExtension("corrupt")
+        if fm.fileExists(atPath: primaryBackupURL.path) {
+            if let existing = try? Data(contentsOf: primaryBackupURL), existing == rawData {
+                return primaryBackupURL
+            }
+            let fmt = DateFormatter()
+            fmt.locale = Locale(identifier: "en_US_POSIX")
+            fmt.timeZone = TimeZone(secondsFromGMT: 0)
+            fmt.dateFormat = "yyyyMMdd-HHmmss"
+            let stamp = fmt.string(from: Date())
+            let shortID = UUID().uuidString.prefix(8).lowercased()
+            let uniqueBackupURL = fileURL
+                .deletingLastPathComponent()
+                .appendingPathComponent("\(fileURL.lastPathComponent).\(stamp)-\(shortID).corrupt")
+            do {
+                try rawData.write(to: uniqueBackupURL, options: .atomic)
+                return uniqueBackupURL
+            } catch {
+                return primaryBackupURL
+            }
+        }
+
+        do {
+            try rawData.write(to: primaryBackupURL, options: .atomic)
+            return primaryBackupURL
+        } catch {
+            return nil
+        }
     }
 }
 

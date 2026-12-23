@@ -45,7 +45,7 @@ struct StageCamApp: App {
         let resolved = savedOverride.resolve(isPad: isPadDevice)
         if resolved == .controller {
             let store = StageControllerStore(transport: DJIAppleStationTransport())
-            if store.kit.preferences.deviceRoleOverride != savedOverride {
+            if store.showKitLoadError == nil, store.kit.preferences.deviceRoleOverride != savedOverride {
                 _ = store.updatePreferences { $0.deviceRoleOverride = savedOverride }
             }
             _controllerStore = State(initialValue: store)
@@ -143,7 +143,7 @@ struct StageCamApp: App {
         }
         DeviceRoleOverrideStore.save(next)
         roleOverride = next
-        if let store = controllerStore, store.kit.preferences.deviceRoleOverride != next {
+        if let store = controllerStore, store.showKitLoadError == nil, store.kit.preferences.deviceRoleOverride != next {
             _ = store.updatePreferences { $0.deviceRoleOverride = next }
         }
     }
@@ -151,7 +151,7 @@ struct StageCamApp: App {
     private func ensureControllerStore() {
         if controllerStore == nil {
             let store = StageControllerStore(transport: DJIAppleStationTransport())
-            if store.kit.preferences.deviceRoleOverride != roleOverride {
+            if store.showKitLoadError == nil, store.kit.preferences.deviceRoleOverride != roleOverride {
                 _ = store.updatePreferences { $0.deviceRoleOverride = roleOverride }
             }
             controllerStore = store

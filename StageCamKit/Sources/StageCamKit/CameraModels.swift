@@ -837,6 +837,7 @@ public protocol CameraSessionController: AnyObject {
     func disconnect()
     @discardableResult func startRecording() async -> CameraCommandOutcome
     @discardableResult func stopRecording() async -> CameraCommandOutcome
+    @discardableResult func stopRecording(expectedToken: TargetTakeToken?) async -> CameraCommandOutcome
     @discardableResult func runCapabilityTest() async -> Bool
     /// Switches to a specific optical lens stop, confirming via transport ACK and cleanly rejecting
     /// unsupported stops in the active mode/resolution without disrupting recording.
@@ -859,6 +860,11 @@ public extension CameraSessionController {
     var currentZoomFactor: Double { 1.0 }
     var hasReportedZoomFactor: Bool { false }
     var pendingOpticalLensID: String? { nil }
+
+    @discardableResult
+    func stopRecording(expectedToken: TargetTakeToken?) async -> CameraCommandOutcome {
+        await stopRecording()
+    }
 
     @discardableResult
     func selectOpticalLens(_ lens: OpticalLens) async -> Bool {

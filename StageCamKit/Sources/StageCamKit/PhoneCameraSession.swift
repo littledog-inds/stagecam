@@ -274,7 +274,14 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
     /// Sends explicit `stopRecording` (never a toggle) and waits for confirmation.
     @discardableResult
     public func stopRecording() async -> CameraCommandOutcome {
-        await submitRecordingCommand(start: false)
+        await submitRecordingCommand(start: false, expectedToken: nil, expectedTakeID: nil)
+    }
+
+    /// Sends explicit `stopRecording` bound to an approved `(connectionGeneration, recordingEpoch)`
+    /// token, re-validated immediately before dispatch.
+    @discardableResult
+    public func stopRecording(expectedToken: TargetTakeToken?) async -> CameraCommandOutcome {
+        await submitRecordingCommand(start: false, expectedToken: expectedToken, expectedTakeID: nil)
     }
 
     /// Switches the iPhone's active physical rear lens when connected and stopped.
@@ -636,7 +643,13 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
         }
 
         let stopOutcome: CameraCommandOutcome = startConfirmed
-            ? await stopRecording(expectedTakeID: testTakeID)
+            ? await stopRecording(
+                expectedToken: TargetTakeToken(
+                    connectionGeneration: connectionGeneration,
+                    recordingEpoch: testRecordingEpoch
+                ),
+                expectedTakeID: testTakeID
+            )
             : .notSent("start not confirmed")
         let stopConfirmed = stopOutcome == .confirmed && telemetry.recording.isConfirmedStopped
 
@@ -939,11 +952,26 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
     /// Sends explicit `stopRecording` bound to a specific take ID when known (never a toggle).
     @discardableResult
     public func stopRecording(expectedTakeID: UUID?) async -> CameraCommandOutcome {
-        await submitRecordingCommand(start: false, expectedTakeID: expectedTakeID)
+        await submitRecordingCommand(start: false, expectedToken: nil, expectedTakeID: expectedTakeID)
+    }
+
+    /// Sends explicit `stopRecording` bound to both an approved `(connectionGeneration, recordingEpoch)`
+    /// token and take ID, re-validated immediately before dispatch.
+    @discardableResult
+    public func stopRecording(
+        expectedToken: TargetTakeToken?,
+        expectedTakeID: UUID?
+    ) async -> CameraCommandOutcome {
+        await submitRecordingCommand(
+            start: false,
+            expectedToken: expectedToken,
+            expectedTakeID: expectedTakeID
+        )
     }
 
     private func submitRecordingCommand(
         start: Bool,
+        expectedToken: TargetTakeToken? = nil,
         expectedTakeID: UUID? = nil,
         requireStopped: Bool = false
     ) async -> CameraCommandOutcome {
@@ -955,6 +983,26 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
         }
         guard !isCommandInFlight else {
             return .notSent("Another command is already in flight.")
+        }
+        if !start, let expectedToken {
+            guard connectionGeneration == expectedToken.connectionGeneration,
+                  recordingEpoch == expectedToken.recordingEpoch,
+                  telemetry.recording.isConfirmedRecording
+            else {
+                let reason = "Recording take or connection changed before Stop dispatch."
+                appendLog(
+                    command: cmdLabel,
+                    stage: "notSent",
+                    startedAt: startedAt,
+                    detail: "stale stop token expected=(\(expectedToken.connectionGeneration),\(expectedToken.recordingEpoch)) current=(\(connectionGeneration),\(recordingEpoch))"
+                )
+                return .notSent(reason)
+            }
+            if let expectedTakeID, activeTakeID != expectedTakeID {
+                let reason = "Active take changed before Stop dispatch."
+                appendLog(command: cmdLabel, stage: "notSent", startedAt: startedAt, detail: "stale take ID")
+                return .notSent(reason)
+            }
         }
         if start && telemetry.recording.isConfirmedRecording {
             return requireStopped ? .refused("Camera is already recording.") : .confirmed

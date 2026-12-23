@@ -2075,7 +2075,15 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     /// Explicitly stops recording via OpenCine's `DJICameraSessionAdapter` (never toggles).
     @discardableResult
     public func stopRecording() async -> CameraCommandOutcome {
-        await submitRecordingCommand(start: false)
+        await submitRecordingCommand(start: false, expectedToken: nil)
+    }
+
+    /// Explicitly stops recording bound to an approved `(connectionGeneration, recordingEpoch)`
+    /// take token, re-validated immediately before dispatch so a stale Stop confirmation can never
+    /// halt a newer recording.
+    @discardableResult
+    public func stopRecording(expectedToken: TargetTakeToken?) async -> CameraCommandOutcome {
+        await submitRecordingCommand(start: false, expectedToken: expectedToken)
     }
 
     /// Runs a short add-a-camera verification test (start → hold → stop) and updates
@@ -2173,8 +2181,13 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         }
 
         let stopOutcome: CameraCommandOutcome
-        if startConfirmed {
-            stopOutcome = await stopRecording()
+        if startConfirmed, let pinnedTakeEpoch = startedTakeEpoch {
+            stopOutcome = await stopRecording(
+                expectedToken: TargetTakeToken(
+                    connectionGeneration: connectionGeneration,
+                    recordingEpoch: pinnedTakeEpoch
+                )
+            )
         } else {
             stopOutcome = .notSent("start not confirmed")
         }
@@ -5045,7 +5058,10 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         refreshZoomStopsObservation()
     }
 
-    private func submitRecordingCommand(start: Bool) async -> CameraCommandOutcome {
+    private func submitRecordingCommand(
+        start: Bool,
+        expectedToken: TargetTakeToken? = nil
+    ) async -> CameraCommandOutcome {
         let label = start ? "startRecording" : "stopRecording"
         let startedAt = now()
         let commandBusy = start ? isCommandInFlight : isRecordingCommandInFlight
@@ -5056,6 +5072,21 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         guard linkStatus.isConnected, datalink != nil else {
             appendLog(command: label, stage: "notSent", startedAt: startedAt, detail: "not connected")
             return .notSent("Camera is not connected.")
+        }
+        if !start, let expectedToken {
+            guard connectionGeneration == expectedToken.connectionGeneration,
+                  recordingEpoch == expectedToken.recordingEpoch,
+                  telemetry.recording.isConfirmedRecording
+            else {
+                let reason = "Recording take or connection changed before Stop dispatch."
+                appendLog(
+                    command: label,
+                    stage: "notSent",
+                    startedAt: startedAt,
+                    detail: "stale stop token expected=(\(expectedToken.connectionGeneration),\(expectedToken.recordingEpoch)) current=(\(connectionGeneration),\(recordingEpoch))"
+                )
+                return finishOutcome(.notSent(reason), start: start, originalRecordingEpoch: recordingEpoch)
+            }
         }
         if start, let pendingPoke = unresolvedFormatPoke {
             let msg = "\(camera.nickname) preview format recovery to \(pendingPoke.originalFormat.chipLabel) is not yet confirmed by telemetry; wait for format readback before starting recording."

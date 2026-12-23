@@ -398,22 +398,53 @@ struct PreferencesView: View {
                     Text("GPS tagging is off by default and stays local. Frame-rate warnings are always advisory and never block recording; intentional overrides are recorded in show-take.json.")
                 }
 
+                if store.hasPendingTakeSaveRetries {
+                    Section("Pending Take Sidecar Saves") {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(store.gpsCleanupError ?? store.takeSidecarSaveError ?? "One or more take sidecars failed to save.")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                            Button("Retry Saving Sidecars") {
+                                _ = store.retryFailedTakeSaves()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.orange)
+                            .controlSize(.small)
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+
                 if !store.recentTakes.isEmpty {
                     Section("Take Sidecars (\(store.recentTakes.count))") {
                         let visibleTakes = showAllTakes ? store.recentTakes : Array(store.recentTakes.prefix(5))
                         ForEach(visibleTakes) { take in
+                            let isGPSBlocked = store.isTakeExportBlockedForGPSCleanup(take.id)
                             let urls = store.exportURLs(for: take)
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack {
                                     Text(take.displayTitle)
                                         .font(.subheadline.weight(.semibold))
                                     Spacer()
-                                    if !urls.isEmpty {
+                                    if isGPSBlocked {
+                                        Button("Retry Cleanup") {
+                                            _ = store.retryGPSCleanup(for: take.id)
+                                        }
+                                        .font(.caption.weight(.semibold))
+                                        .buttonStyle(.bordered)
+                                        .tint(.red)
+                                        .controlSize(.mini)
+                                    } else if !urls.isEmpty {
                                         ShareLink(items: urls) {
                                             Label("Export", systemImage: "square.and.arrow.up")
                                                 .font(.caption.weight(.semibold))
                                         }
                                     }
+                                }
+                                if isGPSBlocked {
+                                    Text("Export blocked — stale GPS sidecar cleanup failed. Retry cleanup before sharing.")
+                                        .font(.caption2)
+                                        .foregroundStyle(.red)
                                 }
                                 Text("\(take.startedAtUTC.formatted(date: .abbreviated, time: .shortened)) · \(take.cameras.count) cam · \(take.markers.count) cue\(take.markers.count == 1 ? "" : "s")\(take.startLocation != nil ? " · GPS" : "")")
                                     .font(.caption2)

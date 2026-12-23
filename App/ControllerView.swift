@@ -48,6 +48,7 @@ struct ControllerView: View {
     @State private var showingLiveDirectorSheet = false
     @State private var showingAboutSheet = false
     @State private var showingActivityLogPage = false
+    @State private var confirmResetShowKit = false
     @State private var editingCamera: KitCamera?
     @State private var inspectorSession: DJIStationSession?
     @State private var wireLogTarget: WireLogTarget?
@@ -146,9 +147,11 @@ struct ControllerView: View {
 
     private var isStopAllDialogPresented: Binding<Bool> {
         Binding(
-            get: { store.pendingStopAllPlan != nil },
+            get: { !showingWoodstockMosaic && store.shouldPresentStopAllDialog(for: .controller) },
             set: { presented in
-                if !presented { store.cancelStopAll() }
+                if !presented && !showingWoodstockMosaic && store.shouldPresentStopAllDialog(for: .controller) {
+                    store.cancelStopAll(for: .controller)
+                }
             }
         )
     }
@@ -161,6 +164,12 @@ struct ControllerView: View {
                     compactTopBar
                     if isCompactWidth {
                         compactUtilityBar
+                    }
+                    if let showKitError = store.showKitLoadError {
+                        showKitLockedBanner(showKitError)
+                    }
+                    if store.hasPendingTakeSaveRetries {
+                        pendingTakeSaveBanner
                     }
                     directSoftAPBanner
                     if !store.directSoftAP.isDirectModeActive,
@@ -176,7 +185,11 @@ struct ControllerView: View {
                     if let status = store.commissioningStatus {
                         statusBanner(status, tint: .blue)
                     }
-                    if let error = store.lastError {
+                    if let error = store.lastError,
+                       error != store.showKitLoadError,
+                       error != store.takeSidecarSaveError,
+                       error != store.gpsCleanupError
+                    {
                         dismissibleStatusBanner(error, tint: .orange, dismissLabel: "Dismiss error") {
                             store.dismissLastError()
                         }
@@ -255,6 +268,13 @@ struct ControllerView: View {
             }
             .fullScreenCover(isPresented: $showingWoodstockMosaic) {
                 WoodstockMosaicView(store: store, demoMode: demoMode)
+            }
+            .onChange(of: showingWoodstockMosaic) { _, presented in
+                if presented {
+                    store.cancelStopAll(for: .controller)
+                } else {
+                    store.cancelStopAll(for: .woodstock)
+                }
             }
             .fullScreenCover(item: $expandedPreviewTarget) { target in
                 ExpandedCameraPreviewView(store: store, cameraID: target.id)
@@ -340,10 +360,22 @@ struct ControllerView: View {
                     Task { await store.confirmStopAll(approvedPlan) }
                 }
                 Button("Keep Recording", role: .cancel) {
-                    store.cancelStopAll()
+                    store.cancelStopAll(for: .controller)
                 }
             } message: {
                 Text(stopAllDialogMessage)
+            }
+            .confirmationDialog(
+                "Reset Show Kit?",
+                isPresented: $confirmResetShowKit,
+                titleVisibility: .visible
+            ) {
+                Button("Overwrite Show Kit", role: .destructive) {
+                    _ = store.resetShowKit()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Replaces the unreadable show-kit.json with a blank show kit. A .corrupt backup copy is preserved on disk.")
             }
             .onAppear {
                 store.refreshLocalStationIP()
@@ -392,6 +424,82 @@ struct ControllerView: View {
             lines.append("Skipped: \(skipped).")
         }
         return lines.joined(separator: " ")
+    }
+
+    @ViewBuilder
+    private func showKitLockedBanner(_ errorText: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                Text("Saved Show Kit Locked")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.orange)
+                Spacer(minLength: 0)
+            }
+            Text(errorText)
+                .font(.caption2)
+                .foregroundStyle(.primary)
+                .lineLimit(3)
+            Text("Saving is paused to protect show-kit.json. Retry loading or explicitly reset to a blank kit.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                Button("Retry Load") {
+                    _ = store.retryLoadShowKit()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                Button("Reset Show Kit", role: .destructive) {
+                    confirmResetShowKit = true
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .padding(10)
+        .background(Color.orange.opacity(0.16), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(Color.orange.opacity(0.55), lineWidth: 1)
+        )
+    }
+
+    @ViewBuilder
+    private var pendingTakeSaveBanner: some View {
+        let isGPSBlock = !store.gpsCleanupBlockedTakeIDs.isEmpty
+        let title = isGPSBlock
+            ? "Take GPS Cleanup Required (Export Blocked)"
+            : "Take Sidecar Save Failed"
+        let detail = store.gpsCleanupError
+            ?? store.takeSidecarSaveError
+            ?? "One or more take sidecar files could not be written to disk."
+        HStack(alignment: .center, spacing: 8) {
+            Image(systemName: isGPSBlock ? "hand.raised.fill" : "exclamationmark.triangle.fill")
+                .foregroundStyle(isGPSBlock ? .red : .orange)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(isGPSBlock ? .red : .orange)
+                Text(detail)
+                    .font(.caption2)
+                    .foregroundStyle(.primary)
+                    .lineLimit(3)
+            }
+            Spacer(minLength: 4)
+            Button(isGPSBlock ? "Retry Cleanup" : "Retry Save") {
+                _ = store.retryFailedTakeSaves()
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(isGPSBlock ? .red : .orange)
+            .controlSize(.small)
+        }
+        .padding(10)
+        .background((isGPSBlock ? Color.red : Color.orange).opacity(0.16), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder((isGPSBlock ? Color.red : Color.orange).opacity(0.55), lineWidth: 1)
+        )
     }
 
     @ToolbarContentBuilder
@@ -900,7 +1008,7 @@ struct ControllerView: View {
         let startCount = eligibility.startCount
         let stopCount = eligibility.stopCount
         return VStack(spacing: 8) {
-            if recordingCount > 0 || store.activeTake != nil {
+            if recordingCount > 0 || (store.activeTake != nil && store.activeTake?.stoppedAtUTC == nil) {
                 TypedCuePadView(
                     style: .controlsBar,
                     markerCount: store.activeTake?.markers.count ?? 0,
@@ -930,7 +1038,7 @@ struct ControllerView: View {
                 .accessibilityLabel("Start recording on \(startCount) eligible cameras")
 
                 Button {
-                    _ = store.prepareStopAll()
+                    _ = store.prepareStopAll(presenter: .controller)
                 } label: {
                     Label("Stop All (\(stopCount))", systemImage: "stop.fill")
                         .font(.subheadline.weight(.bold))
@@ -1380,7 +1488,7 @@ private struct WoodstockPhoneCameraTile: View {
     let onShowWireLog: () -> Void
 
     @State private var confirmStop = false
-    @State private var stopTargetToken: (connection: UInt64, recording: UInt64, takeID: UUID?)?
+    @State private var stopTargetToken: (token: TargetTakeToken, takeID: UUID?)?
     @State private var confirmRemove = false
     @State private var showingPhoneShotRecallSheet = false
 
@@ -1500,18 +1608,22 @@ private struct WoodstockPhoneCameraTile: View {
             titleVisibility: .visible
         ) {
             Button("Stop Recording", role: .destructive) {
-                guard let token = stopTargetToken,
-                      token.connection == session.connectionGeneration,
-                      token.recording == session.recordingEpoch,
-                      token.takeID == session.activeTakeID,
+                guard let approved = stopTargetToken,
+                      approved.token.connectionGeneration == session.connectionGeneration,
+                      approved.token.recordingEpoch == session.recordingEpoch,
+                      approved.takeID == session.activeTakeID,
                       isRecording
                 else {
                     stopTargetToken = nil
                     return
                 }
-                let approvedTakeID = token.takeID
                 stopTargetToken = nil
-                Task { await session.stopRecording(expectedTakeID: approvedTakeID) }
+                Task {
+                    await session.stopRecording(
+                        expectedToken: approved.token,
+                        expectedTakeID: approved.takeID
+                    )
+                }
             }
             Button("Keep Recording", role: .cancel) {
                 stopTargetToken = nil
@@ -1536,6 +1648,14 @@ private struct WoodstockPhoneCameraTile: View {
             }
         }
         .onChange(of: session.connectionGeneration) { _, _ in
+            confirmStop = false
+            stopTargetToken = nil
+        }
+        .onChange(of: session.recordingEpoch) { _, _ in
+            confirmStop = false
+            stopTargetToken = nil
+        }
+        .onChange(of: session.activeTakeID) { _, _ in
             confirmStop = false
             stopTargetToken = nil
         }
@@ -1833,8 +1953,10 @@ private struct WoodstockPhoneCameraTile: View {
             if isRecording {
                 Button {
                     stopTargetToken = (
-                        connection: session.connectionGeneration,
-                        recording: session.recordingEpoch,
+                        token: TargetTakeToken(
+                            connectionGeneration: session.connectionGeneration,
+                            recordingEpoch: session.recordingEpoch
+                        ),
                         takeID: session.activeTakeID
                     )
                     confirmStop = true
@@ -1921,7 +2043,7 @@ private struct WoodstockCameraTile: View {
     let onShowWireLog: () -> Void
 
     @State private var confirmStop = false
-    @State private var stopTargetToken: (connection: UInt64, recording: UInt64)?
+    @State private var stopTargetToken: TargetTakeToken?
     @State private var confirmRestoreAP = false
     @State private var confirmRemove = false
 
@@ -2057,16 +2179,16 @@ private struct WoodstockCameraTile: View {
             titleVisibility: .visible
         ) {
             Button("Stop Recording", role: .destructive) {
-                guard let token = stopTargetToken,
-                    token.connection == session.connectionGeneration,
-                    token.recording == session.recordingEpoch,
+                guard let approvedToken = stopTargetToken,
+                    approvedToken.connectionGeneration == session.connectionGeneration,
+                    approvedToken.recordingEpoch == session.recordingEpoch,
                     isRecording
                 else {
                     stopTargetToken = nil
                     return
                 }
                 stopTargetToken = nil
-                Task { await session.stopRecording() }
+                Task { await session.stopRecording(expectedToken: approvedToken) }
             }
             Button("Keep Recording", role: .cancel) {
                 stopTargetToken = nil
@@ -2742,9 +2864,9 @@ private struct WoodstockCameraTile: View {
             HStack(spacing: 10) {
                 if isRecording {
                     Button {
-                        stopTargetToken = (
-                            connection: session.connectionGeneration,
-                            recording: session.recordingEpoch
+                        stopTargetToken = TargetTakeToken(
+                            connectionGeneration: session.connectionGeneration,
+                            recordingEpoch: session.recordingEpoch
                         )
                         confirmStop = true
                     } label: {

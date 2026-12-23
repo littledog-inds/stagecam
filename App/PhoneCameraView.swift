@@ -63,6 +63,15 @@ struct PhoneCameraView: View {
                 }
                 stopTargetTakeID = nil
                 Task {
+                    // Re-validate immediately before dispatch so a remote restart between
+                    // confirmation tap and Task execution can never halt a newer take.
+                    guard recorder.activeTakeID == approvedTake,
+                          recorder.isRecording,
+                          !recorder.isRecordingTransitionInFlight,
+                          !isLocalCommandBusy
+                    else {
+                        return
+                    }
                     isLocalCommandBusy = true
                     _ = await recorder.stopRecording()
                     isLocalCommandBusy = false
