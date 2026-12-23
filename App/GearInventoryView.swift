@@ -108,6 +108,7 @@ struct GearInventoryView: View {
                 Text("Reference Catalog")
             }
         }
+        .consoleFormStyle(dimmed: store.isAuditoriumDimActive)
         .navigationTitle("Gear Inventory")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -426,6 +427,7 @@ private struct OwnedUnitDetailView: View {
                     .foregroundStyle(.secondary)
             }
         }
+        .consoleFormStyle()
         .navigationTitle(unit?.nickname ?? "Unit Details")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
@@ -503,6 +505,7 @@ private struct AddOwnedUnitSheet: View {
                         .lineLimit(2...5)
                 }
             }
+            .consoleFormStyle()
             .navigationTitle("Add Owned Unit")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -572,6 +575,7 @@ struct CameraCatalogReferenceView: View {
                 }
             }
         }
+        .consoleFormStyle()
         .navigationTitle("Camera Catalog")
         .navigationBarTitleDisplayMode(.inline)
         .preferredColorScheme(.dark)

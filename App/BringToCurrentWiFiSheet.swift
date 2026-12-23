@@ -169,7 +169,7 @@ struct BringToCurrentWiFiSheet: View {
                     }
                 } label: {
                     Image(systemName: "arrow.clockwise")
-                        .frame(width: 40, height: 40)
+                        .frame(width: 44, height: 44)
                 }
                 .buttonStyle(.bordered)
                 .disabled(coordinator.state.isBusy)
@@ -183,7 +183,7 @@ struct BringToCurrentWiFiSheet: View {
                     } label: {
                         Label("Allow Location to Auto-Detect Wi-Fi Name", systemImage: "location")
                             .font(.caption.weight(.semibold))
-                            .frame(maxWidth: .infinity, minHeight: 40)
+                            .frame(maxWidth: .infinity, minHeight: 44)
                     }
                     .buttonStyle(.bordered)
                 }
@@ -335,33 +335,37 @@ struct BringToCurrentWiFiSheet: View {
         VStack(alignment: .leading, spacing: 12) {
             vaultCredentialControls
 
-            Divider()
-                .overlay(Color.white.opacity(0.10))
-
-            Toggle("Also update saved SHOW default", isOn: $saveAsDefaultShowWiFi)
-                .font(.subheadline)
-                .disabled(coordinator.state.isBusy)
-
-            Label(
-                saveAsDefaultShowWiFi
-                    ? "Will overwrite your saved SHOW profile (\(savedShowLabel)) and default Keychain password."
-                    : "Saved SHOW profile (\(savedShowLabel)) stays untouched.",
-                systemImage: saveAsDefaultShowWiFi ? "exclamationmark.triangle" : "lock.shield"
-            )
-            .font(.caption2)
-            .foregroundStyle(saveAsDefaultShowWiFi ? .orange : .secondary)
-
             Button {
                 startBringAll()
             } label: {
                 Label(primaryButtonTitle, systemImage: "wifi.circle.fill")
                     .font(.subheadline.weight(.bold))
-                    .frame(maxWidth: .infinity, minHeight: 46)
+                    .frame(maxWidth: .infinity, minHeight: 44)
             }
             .buttonStyle(.borderedProminent)
-            .tint(.blue)
+            .tint(ConsolePalette.steelInteractive)
             .disabled(!canStartBringAll)
             .accessibilityLabel(primaryButtonTitle)
+
+            Divider()
+                .overlay(Color.white.opacity(0.10))
+
+            VStack(alignment: .leading, spacing: 6) {
+                Toggle("Also update saved SHOW default", isOn: $saveAsDefaultShowWiFi)
+                    .font(.subheadline)
+                    .disabled(coordinator.state.isBusy)
+
+                Label(
+                    saveAsDefaultShowWiFi
+                        ? "Will overwrite your saved SHOW profile (\(savedShowLabel)) and default Keychain password."
+                        : "Saved SHOW profile (\(savedShowLabel)) stays untouched.",
+                    systemImage: saveAsDefaultShowWiFi ? "exclamationmark.triangle" : "lock.shield"
+                )
+                .font(.caption2)
+                .foregroundStyle(saveAsDefaultShowWiFi ? ConsolePalette.amberText : .secondary)
+            }
+            .padding(10)
+            .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
         }
         .padding(14)
         .background(Color(white: 0.09), in: RoundedRectangle(cornerRadius: 14))
@@ -500,7 +504,7 @@ struct BringToCurrentWiFiSheet: View {
                         systemImage: store.isScanningBLE ? "stop.circle" : "dot.radiowaves.left.and.right"
                     )
                     .font(.caption.weight(.semibold))
-                    .frame(minHeight: 40)
+                    .frame(minHeight: 44)
                 }
                 .buttonStyle(.bordered)
                 .disabled(isBlocked || coordinator.state.isBusy)

@@ -300,7 +300,12 @@ struct ControllerView: View {
                 )
             }
             .sheet(isPresented: $showingLiveDirectorSheet) {
-                LiveDirectorSheet(store: store)
+                LiveDirectorSheet(
+                    store: store,
+                    onOpenWoodstockDirector: {
+                        showingWoodstockMosaic = true
+                    }
+                )
             }
             .sheet(isPresented: $showingAddCameraSheet, onDismiss: { store.refreshLocalStationIP() }) {
                 AddCameraSheet(store: store)
@@ -3080,6 +3085,7 @@ private struct ShowNetworkSheet: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            .consoleFormStyle()
             .navigationTitle("Show Network")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -3208,6 +3214,7 @@ private struct AddCameraSheet: View {
                     iphoneSections
                 }
             }
+            .consoleFormStyle()
             .navigationTitle("Add Camera")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -3447,6 +3454,7 @@ private struct EditCameraSheet: View {
                     }
                 }
             }
+            .consoleFormStyle()
             .navigationTitle("Edit \(camera.nickname)")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

@@ -398,6 +398,7 @@ struct ShotRecallPresetEditorSheet: View {
                     }
                 }
             }
+            .consoleFormStyle()
             .navigationTitle(isEditingExisting ? "Edit Shot Preset" : "New Shot Preset")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -800,10 +801,10 @@ struct WoodstockShotRecallHUDStrip: View {
                     .lineLimit(1)
             }
             .foregroundStyle(canRecall ? Color.white : Color.white.opacity(0.45))
-            .padding(.horizontal, 10)
-            .frame(minHeight: 28)
+            .padding(.horizontal, 11)
+            .frame(minHeight: 36)
             .background(
-                isActive ? Color.blue.opacity(0.86) : Color.white.opacity(canRecall ? 0.14 : 0.06),
+                isActive ? ConsolePalette.steelInteractive : Color.white.opacity(canRecall ? 0.14 : 0.06),
                 in: Capsule()
             )
             .overlay(
@@ -812,6 +813,8 @@ struct WoodstockShotRecallHUDStrip: View {
                     lineWidth: isActive ? 1 : 0.8
                 )
             )
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(!canRecall)
@@ -888,6 +891,7 @@ struct PhoneShotRecallSheet: View {
                 presetsSection
                 actionsSection
             }
+            .consoleFormStyle(dimmed: store.isAuditoriumDimActive)
             .navigationTitle("\(session.camera.nickname) Shots")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1089,6 +1093,7 @@ struct PhoneShotRecallSheet: View {
                     }
                 }
             }
+            .consoleFormStyle()
             .navigationTitle(editingPreset == nil ? "New Lens Preset" : "Edit Lens Preset")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
