@@ -46,6 +46,7 @@ struct ControllerView: View {
     @State private var showingDirectSoftAPSheet = false
     @State private var showingLiveDirectorSheet = false
     @State private var showingPreShowChecklistSheet = false
+    @State private var showingVenueSoundCheckSheet = false
     @State private var showingAboutSheet = false
     @State private var showingActivityLogPage = false
     @State private var confirmResetShowKit = false
@@ -313,6 +314,9 @@ struct ControllerView: View {
                 }
                 .preferredColorScheme(.dark)
             }
+            .sheet(isPresented: $showingVenueSoundCheckSheet) {
+                VenueSoundCheckView(store: store)
+            }
             .sheet(isPresented: $showingAddCameraSheet, onDismiss: { store.refreshLocalStationIP() }) {
                 AddCameraSheet(store: store)
             }
@@ -563,6 +567,12 @@ struct ControllerView: View {
                         Label("Pre-Show Checklist & LTC", systemImage: "checklist")
                     }
 
+                    Button {
+                        showingVenueSoundCheckSheet = true
+                    } label: {
+                        Label("Sound Check & Audio Presets", systemImage: "waveform.and.mic")
+                    }
+
                     Divider()
 
                     Menu {
@@ -804,6 +814,14 @@ struct ControllerView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Open Pre-Show Checklist and LTC sync")
+
+                Button {
+                    showingVenueSoundCheckSheet = true
+                } label: {
+                    compactUtilityChip(title: "Audio", systemImage: "waveform.and.mic")
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Open Sound Check and Venue Audio Presets")
 
                 Button {
                     showingActivityLogPage = true
