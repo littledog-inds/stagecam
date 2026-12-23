@@ -42,6 +42,10 @@ struct StageCamApp: App {
         self.demoPopulate = nil
         #endif
 
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+            StageCamMetricKitSubscriber.shared.start()
+        }
+
         let resolved = savedOverride.resolve(isPad: isPadDevice)
         if resolved == .controller {
             let store = StageControllerStore(transport: DJIAppleStationTransport())

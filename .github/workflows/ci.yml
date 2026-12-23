@@ -78,6 +78,80 @@ jobs:
         shell: bash
         run: bash scripts/build.sh
 
-      - name: Run StageCamKit tests (macOS host + iPad Simulator)
+      - name: Run StageCamKit & StageCamApp tests (macOS host + iPad Simulator)
         shell: bash
         run: bash scripts/test.sh
+
+  macos-packages:
+    name: Build & Test (StageCamSync & StageCamAI)
+    runs-on: macos-26
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select newest Xcode 26+
+        shell: bash
+        run: |
+          set -euo pipefail
+          best=""
+          best_ver="0.0"
+          for app in /Applications/Xcode*.app; do
+            [[ -d "$app" ]] || continue
+            ver=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$app/Contents/Info.plist" 2>/dev/null || echo "0.0")
+            major="${ver%%.*}"
+            if [[ "$major" =~ ^[0-9]+$ ]] && (( major >= 26 )); then
+              if [[ -z "$best" ]] || [[ "$(printf '%s\n%s\n' "$best_ver" "$ver" | sort -V | tail -n 1)" == "$ver" ]]; then
+                best="$app"
+                best_ver="$ver"
+              fi
+            fi
+          done
+          if [[ -z "$best" ]]; then
+            echo "No Xcode >= 26 found under /Applications" >&2
+            ls -la /Applications >&2
+            exit 1
+          fi
+          sudo xcode-select -s "$best/Contents/Developer"
+          xcodebuild -version
+
+      - name: Run StageCamSync tests
+        shell: bash
+        run: swift test --package-path StageCamSync
+
+      - name: Run StageCamAI tests
+        shell: bash
+        run: swift test --package-path StageCamAI
+
+  android-companion:
+    name: Test & Assemble (AndroidCompanion)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          gradle-version: '8.9'
+          cache-disabled: true
+
+      - name: Run AndroidCompanion unit tests & debug build
+        shell: bash
+        working-directory: AndroidCompanion
+        run: gradle --no-daemon testDebugUnitTest assembleDebug

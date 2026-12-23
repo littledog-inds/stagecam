@@ -309,6 +309,7 @@ public final class SessionLogStore: @unchecked Sendable {
 
     @ObservationIgnored public let fileURL: URL
     @ObservationIgnored public let maxEntries: Int
+    @ObservationIgnored public let mirrorToOSLog: Bool
     @ObservationIgnored private let maxBytes: Int
     @ObservationIgnored private let keepBytes: Int
     @ObservationIgnored private let queue = DispatchQueue(label: "com.littledoginds.stagecam.sessionlog")
@@ -319,6 +320,8 @@ public final class SessionLogStore: @unchecked Sendable {
     @ObservationIgnored private var nextSequence: UInt64 = 0
     @ObservationIgnored private var observers: [UUID: @MainActor (ActivityLogEntry) -> Void] = [:]
     @ObservationIgnored private var appliedFileAttributes = false
+    @ObservationIgnored private var hasReportedDiskWriteFailure = false
+    @ObservationIgnored private var _diskWriteFailureCount = 0
     @ObservationIgnored @MainActor private var lastDeliveredSequence: UInt64 = 0
     @ObservationIgnored @MainActor private var isDrainingOnMain = false
 
@@ -327,12 +330,14 @@ public final class SessionLogStore: @unchecked Sendable {
         maxBytes: Int = 256 * 1024,
         keepBytes: Int = 128 * 1024,
         maxEntries: Int = defaultMaxEntries,
-        hydrateFromDisk: Bool = true
+        hydrateFromDisk: Bool = true,
+        mirrorToOSLog: Bool = true
     ) {
         self.fileURL = fileURL
         self.maxBytes = maxBytes
         self.keepBytes = keepBytes
         self.maxEntries = max(1, maxEntries)
+        self.mirrorToOSLog = mirrorToOSLog
         self.formatter = Self.makeISOFormatter()
 
         if hydrateFromDisk {
@@ -385,6 +390,14 @@ public final class SessionLogStore: @unchecked Sendable {
     public var entryCount: Int {
         stateLock.lock()
         let count = ringBuffer.count
+        stateLock.unlock()
+        return count
+    }
+
+    /// Thread-safe count of persistent disk-write failures encountered by this store.
+    public var diskWriteFailureCount: Int {
+        stateLock.lock()
+        let count = _diskWriteFailureCount
         stateLock.unlock()
         return count
     }
@@ -457,6 +470,9 @@ public final class SessionLogStore: @unchecked Sendable {
         pendingMainDelivery.append((seq, entry))
         trimPendingDeliveryLocked()
         queue.async { [self] in
+            if self.mirrorToOSLog {
+                StageCamTelemetry.emit(entry: entry)
+            }
             let timestampString = self.formatter.string(from: now)
             let line = "\(timestampString) [\(escapedCategory)] \(severityTag) \(redactedMessage)\n"
             self.writeLineToDisk(line)
@@ -632,51 +648,96 @@ public final class SessionLogStore: @unchecked Sendable {
     private func writeLineToDisk(_ line: String) {
         let fm = FileManager.default
         let dir = fileURL.deletingLastPathComponent()
-        try? StorageProtection.ensureDirectory(at: dir, excludeFromBackup: false, protect: true)
-        let data = Data(line.utf8)
-        if fm.fileExists(atPath: fileURL.path) {
-            if let attrs = try? fm.attributesOfItem(atPath: fileURL.path),
-               let size = attrs[.size] as? Int,
-               size >= maxBytes,
-               let existing = try? Data(contentsOf: fileURL)
-            {
-                let retained = Self.trimmedToLineBoundary(existing, keepBytes: keepBytes)
-                do {
+        do {
+            try StorageProtection.ensureDirectory(at: dir, excludeFromBackup: false, protect: true)
+            let data = Data(line.utf8)
+            var isDirectory: ObjCBool = false
+            if fm.fileExists(atPath: fileURL.path, isDirectory: &isDirectory) {
+                if isDirectory.boolValue {
+                    throw CocoaError(.fileWriteUnknown)
+                }
+                let attrs = try? fm.attributesOfItem(atPath: fileURL.path)
+                if let size = attrs?[.size] as? Int,
+                   size >= maxBytes,
+                   let existing = try? Data(contentsOf: fileURL)
+                {
+                    let retained = Self.trimmedToLineBoundary(existing, keepBytes: keepBytes)
                     try StorageProtection.writeProtectedAtomically(
                         retained + data,
                         to: fileURL,
                         excludeFromBackup: true
                     )
                     appliedFileAttributes = true
-                } catch {
-                    appliedFileAttributes = false
+                    hasReportedDiskWriteFailure = false
+                    return
                 }
-                return
-            }
-            if !appliedFileAttributes {
-                do {
-                    try StorageProtection.applyFileProtection(at: fileURL)
-                    try StorageProtection.setExcludedFromBackup(true, at: fileURL)
-                    appliedFileAttributes = true
-                } catch {
-                    appliedFileAttributes = false
+                if !appliedFileAttributes {
+                    do {
+                        try StorageProtection.applyFileProtection(at: fileURL)
+                        try StorageProtection.setExcludedFromBackup(true, at: fileURL)
+                        appliedFileAttributes = true
+                    } catch {
+                        appliedFileAttributes = false
+                    }
                 }
-            }
-            if let handle = try? FileHandle(forWritingTo: fileURL) {
+                let handle = try FileHandle(forWritingTo: fileURL)
                 defer { try? handle.close() }
-                _ = try? handle.seekToEnd()
-                try? handle.write(contentsOf: data)
-            }
-        } else {
-            do {
+                try handle.seekToEnd()
+                try handle.write(contentsOf: data)
+            } else {
                 try StorageProtection.writeProtectedAtomically(
                     data,
                     to: fileURL,
                     excludeFromBackup: true
                 )
                 appliedFileAttributes = true
-            } catch {
-                appliedFileAttributes = false
+            }
+            hasReportedDiskWriteFailure = false
+        } catch {
+            appliedFileAttributes = false
+            reportDiskWriteFailureIfNeeded(error)
+        }
+    }
+
+    /// Reports persistent disk-write failures once per failure episode into memory and `os.Logger`
+    /// without re-enqueuing another disk write (preventing infinite recursion on full/read-only disks).
+    private func reportDiskWriteFailureIfNeeded(_ error: any Error) {
+        let nsError = error as NSError
+        let shouldSurfaceInMemory = !hasReportedDiskWriteFailure
+        hasReportedDiskWriteFailure = true
+
+        if mirrorToOSLog {
+            StageCamTelemetry.storage.error(
+                "session-log-write-failed domain=\(nsError.domain, privacy: .public) code=\(nsError.code, privacy: .public)"
+            )
+        }
+
+        stateLock.lock()
+        _diskWriteFailureCount += 1
+        guard shouldSurfaceInMemory else {
+            stateLock.unlock()
+            return
+        }
+        let message = "Session log disk write failed (\(nsError.domain) code=\(nsError.code)); events remain in memory"
+        let entry = ActivityLogEntry(
+            category: .system,
+            rawCategory: "storage",
+            severity: .warning,
+            message: message
+        )
+        nextSequence += 1
+        let seq = nextSequence
+        ringBuffer.append((seq, entry))
+        if ringBuffer.count > maxEntries {
+            ringBuffer.removeFirst(ringBuffer.count - maxEntries)
+        }
+        pendingMainDelivery.append((seq, entry))
+        trimPendingDeliveryLocked()
+        stateLock.unlock()
+
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                self?.drainPendingOnMain()
             }
         }
     }

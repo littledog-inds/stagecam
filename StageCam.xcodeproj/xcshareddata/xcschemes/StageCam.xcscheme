@@ -38,6 +38,16 @@
                ReferencedContainer = "container:StageCamKit">
             </BuildableReference>
          </TestableReference>
+         <TestableReference
+            skipped = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "4D1C0A000000000000000102"
+               BuildableName = "StageCamAppTests.xctest"
+               BlueprintName = "StageCamAppTests"
+               ReferencedContainer = "container:StageCam.xcodeproj">
+            </BuildableReference>
+         </TestableReference>
       </Testables>
    </TestAction>
    <LaunchAction
