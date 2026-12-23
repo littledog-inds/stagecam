@@ -20,6 +20,7 @@ struct PreferencesView: View {
     var roleOverride: DeviceRoleOverride = .auto
     var onRoleOverrideChanged: (DeviceRoleOverride) -> Void = { _ in }
     let onOpenShowNetwork: () -> Void
+    var onOpenBringToCurrentWiFi: () -> Void = {}
     @Environment(\.dismiss) private var dismiss
     @State private var showAllTakes = false
     @State private var presetEditorMode: PresetEditorMode?
@@ -238,6 +239,12 @@ struct PreferencesView: View {
                             Text(displayNetworkName)
                                 .foregroundStyle(.secondary)
                         }
+                    }
+                    Button {
+                        dismiss()
+                        onOpenBringToCurrentWiFi()
+                    } label: {
+                        Label("Bring All Cameras to Current Wi-Fi…", systemImage: "wifi.circle.fill")
                     }
                     if let ip = store.localStationIP {
                         LabeledContent("This Device IP", value: ip)

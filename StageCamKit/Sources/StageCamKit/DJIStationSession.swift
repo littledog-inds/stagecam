@@ -98,6 +98,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     public private(set) var linkMetrics: CameraLinkMetrics = .offline
     public private(set) var commandStatusMessage: String?
     public private(set) var lastError: String?
+    public private(set) var lastStationError: DJIStationError?
     public private(set) var commandLog: [CommandTimingEntry] = []
     public private(set) var isCommandInFlight = false
     public private(set) var isControlCommandInFlight = false
@@ -1609,6 +1610,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         reconnectTask = nil
         intentionallyDisconnected = false
         lastError = nil
+        lastStationError = nil
         commandStatusMessage = nil
         generation += 1
         connectionGeneration &+= 1
@@ -1791,11 +1793,17 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             guard generation == myGen else { return }
             teardownDatalink(resetRecordingToUnknown: true)
             lastError = error.localizedDescription
+            lastStationError = error as? DJIStationError
             linkStatus = .disconnected
             controlPort.link = .notLinked
             adapter.linkDidChange()
             log("connect failed: \(error.localizedDescription)")
         }
+    }
+
+    /// Cancels an in-flight `connect(...)` task without disconnecting an already-established link.
+    public func cancelPendingConnect() {
+        activeConnectTask?.cancel()
     }
 
     /// Disconnects the local datalink (or cancels an active connect/reconnect) without ever sending stop.

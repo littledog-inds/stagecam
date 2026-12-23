@@ -32,7 +32,14 @@ struct ControllerView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    private enum PendingPreferencesSheet {
+        case showNetwork
+        case bringToCurrentWiFi
+    }
+
     @State private var showingNetworkSheet = false
+    @State private var showingBringToCurrentWiFiSheet = false
+    @State private var pendingPreferencesSheet: PendingPreferencesSheet?
     @State private var showingPreferencesSheet: Bool
     @State private var showingWoodstockMosaic: Bool
     @State private var showingAddCameraSheet = false
@@ -222,13 +229,28 @@ struct ControllerView: View {
             .sheet(isPresented: $showingNetworkSheet, onDismiss: { store.refreshLocalStationIP() }) {
                 ShowNetworkSheet(store: store)
             }
-            .sheet(isPresented: $showingPreferencesSheet) {
+            .sheet(isPresented: $showingBringToCurrentWiFiSheet, onDismiss: { store.refreshLocalStationIP() }) {
+                BringToCurrentWiFiSheet(store: store)
+            }
+            .sheet(isPresented: $showingPreferencesSheet, onDismiss: {
+                guard let destination = pendingPreferencesSheet else { return }
+                pendingPreferencesSheet = nil
+                switch destination {
+                case .showNetwork:
+                    showingNetworkSheet = true
+                case .bringToCurrentWiFi:
+                    showingBringToCurrentWiFiSheet = true
+                }
+            }) {
                 PreferencesView(
                     store: store,
                     roleOverride: roleOverride,
                     onRoleOverrideChanged: onRoleOverrideChanged,
                     onOpenShowNetwork: {
-                        showingNetworkSheet = true
+                        pendingPreferencesSheet = .showNetwork
+                    },
+                    onOpenBringToCurrentWiFi: {
+                        pendingPreferencesSheet = .bringToCurrentWiFi
                     }
                 )
             }
@@ -339,6 +361,12 @@ struct ControllerView: View {
                     showingNetworkSheet = true
                 } label: {
                     Label("Show Wi-Fi (\(displayNetworkName))", systemImage: "wifi")
+                }
+
+                Button {
+                    showingBringToCurrentWiFiSheet = true
+                } label: {
+                    Label("Bring All Cameras to Current Wi-Fi", systemImage: "wifi.circle.fill")
                 }
 
                 Button {
