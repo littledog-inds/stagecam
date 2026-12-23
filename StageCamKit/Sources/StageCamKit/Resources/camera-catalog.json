@@ -21,6 +21,7 @@
       "capabilities": {
         "multiLens": true,
         "opticalStops": [1.0, 3.0],
+        "digitalZoomStops": [6.0, 12.0, 18.0],
         "gimbal": true,
         "livePreview": true,
         "hevc": true,
@@ -28,7 +29,34 @@
         "timecodeRead": true,
         "builtInTracking": true
       },
-      "notes": "Primary reference gimbal camera over 5 GHz station Wi-Fi via OpenCine. Supports 1x/3x optical lens stops, live HEVC preview, audio dBFS meters, and direct DJI Mic 2/Mini/3 Bluetooth pairing."
+      "notes": "Primary reference gimbal camera over 5 GHz station Wi-Fi via OpenCine. Supports 1x/3x optical lens stops, 6x/12x/18x digital zoom, live HEVC preview, audio dBFS meters, and direct DJI Mic 2/Mini/3 Bluetooth pairing."
+    },
+    {
+      "id": "dji-osmo-pocket-4",
+      "vendor": "DJI",
+      "modelName": "Osmo Pocket 4",
+      "aliases": [
+        "Pocket 4",
+        "OsmoPocket4"
+      ],
+      "family": "djiStation",
+      "bleModelId": 33,
+      "controlTransport": "wifiStation",
+      "supportStatus": "supported",
+      "minimumTestedFirmware": null,
+      "latestKnownFirmware": null,
+      "capabilities": {
+        "multiLens": false,
+        "opticalStops": [1.0],
+        "digitalZoomStops": [2.0, 4.0],
+        "gimbal": true,
+        "livePreview": true,
+        "hevc": true,
+        "bleStationCommissioning": true,
+        "timecodeRead": true,
+        "builtInTracking": true
+      },
+      "notes": "Single-lens 3-axis gimbal camera over 5 GHz station Wi-Fi via OpenCine with 1x optical and 2x/4x digital zoom."
     },
     {
       "id": "dji-osmo-pocket-3",
@@ -46,7 +74,8 @@
       "latestKnownFirmware": "01.06.10.04",
       "capabilities": {
         "multiLens": false,
-        "opticalStops": [1.0, 2.0],
+        "opticalStops": [1.0],
+        "digitalZoomStops": [2.0, 4.0],
         "gimbal": true,
         "livePreview": true,
         "hevc": true,

@@ -134,6 +134,13 @@ public enum ManagedCameraSession: Identifiable {
         }
     }
 
+    public var featureProfile: CameraFeatureProfile {
+        switch self {
+        case .dji(let s): s.featureProfile
+        case .phone(let s): s.featureProfile
+        }
+    }
+
     public var activeShotPresetID: UUID? {
         switch self {
         case .dji(let s): s.activeShotPresetID
@@ -1189,6 +1196,91 @@ public final class StageControllerStore {
         FirmwareCatalog.hasDriftedSinceTest(
             reported: session.telemetry.firmware,
             tested: session.camera.firmwareWhenTested
+        )
+    }
+
+    /// Resolves the unified `CameraFeatureProfile` for any camera in the show kit, layering live
+    /// session probes when active or falling back cleanly to catalog + driver defaults when offline.
+    public func featureProfile(for camera: KitCamera) -> CameraFeatureProfile {
+        if let djiSession = sessions[camera.id] {
+            return djiSession.featureProfile
+        }
+        if let phoneSession = phoneSessions[camera.id] {
+            return phoneSession.featureProfile
+        }
+        return CameraFeatureProfile.resolve(camera: camera, catalog: cameraCatalog)
+    }
+
+    /// Resolves the unified `CameraFeatureProfile` for an owned Gear Inventory unit.
+    /// Prefers live session telemetry when connected; when offline or telemetry firmware is absent,
+    /// distinguishes Gear Inventory `lastSeenFirmware` from `verifiedFirmware` / `firmwareWhenTested`.
+    public func featureProfile(for unit: OwnedCameraUnit) -> CameraFeatureProfile {
+        if let djiSession = sessions[unit.id]
+            ?? (unit.bleIdentifier.flatMap { ble in sessions.values.first(where: { $0.camera.bleIdentifier == ble }) })
+        {
+            if djiSession.linkStatus.isConnected, djiSession.telemetry.firmware != nil {
+                return djiSession.featureProfile
+            }
+            let isConnected = djiSession.linkStatus.isConnected
+            return CameraFeatureProfile.resolve(
+                camera: djiSession.camera,
+                catalog: cameraCatalog,
+                driver: .dji(
+                    model: djiSession.resolvedModel,
+                    modelId: djiSession.camera.modelId,
+                    captureProfile: djiSession.resolvedModel.captureProfile,
+                    controlCapabilities: djiSession.controlCapabilities,
+                    stealthCapability: djiSession.stealthCapability,
+                    voiceControlCapability: djiSession.voiceControlCapability,
+                    shotRecallCapability: djiSession.shotRecallCapability
+                ),
+                probe: CameraFeatureRuntimeProbe(
+                    telemetryFirmware: isConnected ? djiSession.telemetry.firmware : nil,
+                    lastSeenInventoryFirmware: unit.lastSeenFirmware,
+                    captureContext: isConnected ? djiSession.opticalCaptureContext : OpticalCaptureContext(),
+                    recordingState: isConnected ? djiSession.telemetry.recording : .unknown,
+                    linkStatus: djiSession.linkStatus,
+                    isInPlaybackMode: isConnected && (djiSession.isInPlaybackMode || djiSession.isPlaybackExitUncertain || djiSession.isMediaBrowseHoldingCamera),
+                    reportedZoomFactor: isConnected ? djiSession.reportedZoomFactor : nil,
+                    lastAcceptedZoomRequest: isConnected ? djiSession.lastAcceptedZoomRequest : nil
+                )
+            )
+        }
+        if let phoneSession = phoneSessions[unit.id] {
+            if phoneSession.linkStatus.isConnected, phoneSession.telemetry.firmware != nil {
+                return phoneSession.featureProfile
+            }
+            let isConnected = phoneSession.linkStatus.isConnected
+            return CameraFeatureProfile.resolve(
+                camera: phoneSession.camera,
+                catalog: cameraCatalog,
+                driver: .phoneNode(
+                    platform: phoneSession.nodePlatform,
+                    shotRecallCapability: phoneSession.shotRecallCapability
+                ),
+                probe: CameraFeatureRuntimeProbe(
+                    telemetryFirmware: isConnected ? phoneSession.telemetry.firmware : nil,
+                    lastSeenInventoryFirmware: unit.lastSeenFirmware,
+                    recordingState: isConnected ? phoneSession.telemetry.recording : .unknown,
+                    linkStatus: phoneSession.linkStatus,
+                    reportedZoomFactor: (isConnected && phoneSession.activeLens != nil) ? phoneSession.currentZoomFactor : nil,
+                    phoneLenses: (isConnected && !phoneSession.availableLenses.isEmpty) ? phoneSession.availableLenses : nil,
+                    phonePlatform: isConnected ? phoneSession.nodePlatform : nil
+                )
+            )
+        }
+        if let entry = unit.catalogEntry(in: cameraCatalog) {
+            return CameraFeatureProfile.resolve(
+                catalogEntry: entry,
+                lastSeenFirmware: unit.lastSeenFirmware,
+                recordedFirmware: unit.verifiedFirmware
+            )
+        }
+        return CameraFeatureProfile.unlisted(
+            modelID: unit.catalogModelID,
+            modelName: unit.resolvedModelName(in: cameraCatalog),
+            lastSeenFirmware: unit.lastSeenFirmware,
+            verifiedFirmware: unit.verifiedFirmware
         )
     }
 
@@ -5048,6 +5140,12 @@ public final class StageControllerStore {
             logStore: activityLog
         )
         ownerRef.value = session
+        session.lastSeenInventoryFirmwareProvider = { [weak self] in
+            guard let self else { return nil }
+            return self.gearInventory.units.first(where: { unit in
+                unit.id == saved.id || (saved.bleIdentifier != nil && unit.bleIdentifier == saved.bleIdentifier)
+            })?.lastSeenFirmware
+        }
         session.onRecordingWillStart = { [weak self] in
             guard let self else { return }
             self.activeRecordingPreparationCount += 1
@@ -5126,6 +5224,12 @@ public final class StageControllerStore {
             stealthWireProfileOverride: stealthWireProfileProvider?(saved)
         )
         ownerRef.value = session
+        session.lastSeenInventoryFirmwareProvider = { [weak self] in
+            guard let self else { return nil }
+            return self.gearInventory.units.first(where: { unit in
+                unit.id == saved.id || (saved.bleIdentifier != nil && unit.bleIdentifier == saved.bleIdentifier)
+            })?.lastSeenFirmware
+        }
         session.onRecordingWillStart = { [weak self] in
             guard let self else { return }
             self.activeRecordingPreparationCount += 1
