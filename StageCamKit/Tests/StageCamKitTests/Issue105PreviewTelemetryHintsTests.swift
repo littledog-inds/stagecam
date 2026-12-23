@@ -25,6 +25,89 @@ private final class Issue105TestClock: @unchecked Sendable {
     }
 }
 
+private final class Issue105KeepaliveGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var waiters: [UUID: CheckedContinuation<Void, Error>] = [:]
+    private var waiterOrder: [UUID] = []
+    private var pendingPermits = 0
+
+    func sleep(_ duration: Duration) async throws {
+        try Task.checkCancellation()
+        let waiterID = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                let action: Int = lock.withLock {
+                    if Task.isCancelled { return -1 }
+                    if pendingPermits > 0 {
+                        pendingPermits -= 1
+                        return 1
+                    }
+                    waiters[waiterID] = cont
+                    waiterOrder.append(waiterID)
+                    return 0
+                }
+                if action == 1 {
+                    cont.resume()
+                } else if action == -1 {
+                    cont.resume(throwing: CancellationError())
+                }
+            }
+        } onCancel: {
+            let cancelled: CheckedContinuation<Void, Error>? = lock.withLock {
+                waiterOrder.removeAll { $0 == waiterID }
+                return waiters.removeValue(forKey: waiterID)
+            }
+            cancelled?.resume(throwing: CancellationError())
+        }
+    }
+
+    @MainActor
+    func stepTicks(_ count: Int, on handle: Issue105TestHandle) async {
+        for _ in 0..<count {
+            let before = handle.keepaliveCount
+            let waiter: CheckedContinuation<Void, Error>? = lock.withLock {
+                while !waiterOrder.isEmpty {
+                    let nextID = waiterOrder.removeFirst()
+                    if let cont = waiters.removeValue(forKey: nextID) {
+                        return cont
+                    }
+                }
+                pendingPermits += 1
+                return nil
+            }
+            waiter?.resume()
+            for attempt in 0..<400 where handle.keepaliveCount == before {
+                if attempt < 20 {
+                    await Task.yield()
+                } else {
+                    try? await Task.sleep(for: .milliseconds(5))
+                }
+            }
+        }
+    }
+}
+
+@MainActor
+private final class Issue105DummyPhoneTransport: PhoneCameraTransport {
+    func browseBonjour() -> AsyncStream<PhoneCameraDiscoveryEvent> { AsyncStream { $0.finish() } }
+    func stopBonjourBrowse() {}
+    func connect(
+        host: String,
+        port: UInt16,
+        onData: @escaping @MainActor @Sendable (Data) -> Void,
+        onDisconnect: @escaping @MainActor @Sendable (String?) -> Void
+    ) async throws -> any PhoneCameraConnectionHandle {
+        throw PhoneCameraTransportError.transportUnavailable
+    }
+    func connect(
+        bonjourServiceName: String,
+        onData: @escaping @MainActor @Sendable (Data) -> Void,
+        onDisconnect: @escaping @MainActor @Sendable (String?) -> Void
+    ) async throws -> any PhoneCameraConnectionHandle {
+        throw PhoneCameraTransportError.transportUnavailable
+    }
+}
+
 private final class Issue105FakeWarmDecoder: WarmVideoDecoding, @unchecked Sendable {
     private let lock = NSLock()
     var onDeliverOutput: (@MainActor @Sendable (Bool) -> Void)?
@@ -288,6 +371,7 @@ struct Issue105PreviewTelemetryHintsTests {
     @MainActor
     func pocket3WarmPrimeBudgetResetsAfterSustainedHealthyOutput() async throws {
         let clock = Issue105TestClock()
+        let keepaliveGate = Issue105KeepaliveGate()
         let transport = Issue105TestTransport()
         let fakeDecoder = Issue105FakeWarmDecoder()
         let cam = KitCamera(
@@ -307,6 +391,7 @@ struct Issue105PreviewTelemetryHintsTests {
                 warmPrimeBudgetResetWindow: .seconds(10)
             ),
             now: { clock.now() },
+            sleep: { try await keepaliveGate.sleep($0) },
             logStore: nil,
             warmDecoderFactory: { fakeDecoder }
         )
@@ -315,16 +400,8 @@ struct Issue105PreviewTelemetryHintsTests {
         let handle = try #require(transport.handlesByHost["192.168.8.160"])
         transport.onFrameByHost["192.168.8.160"]?(makeIssue105Status0280(recording: false))
 
-        // Helper to wait for keepalive to run at least 2 ticks.
-        func waitKeepaliveTicks(_ count: Int = 2) async {
-            let target = handle.keepaliveCount + count
-            for _ in 0..<80 where handle.keepaliveCount < target {
-                try? await Task.sleep(for: .milliseconds(10))
-            }
-        }
-
         // Prime 1/3 -> brief single frame -> immediate discontinuity reset (must NOT reset budget).
-        await waitKeepaliveTicks(2)
+        await keepaliveGate.stepTicks(2, on: handle)
         #expect(handle.startLiveViewCount == 1)
         #expect(session.currentWarmPrimeAttempts == 1)
         fakeDecoder.emitFirstOutput(usingHardware: true)
@@ -334,20 +411,20 @@ struct Issue105PreviewTelemetryHintsTests {
 
         // Prime 2/3 after 8 s cooldown -> single frame followed by 15 s silence (NO sustained frames).
         clock.advance(seconds: 9)
-        await waitKeepaliveTicks(2)
+        await keepaliveGate.stepTicks(2, on: handle)
         #expect(handle.startLiveViewCount == 2)
         #expect(session.currentWarmPrimeAttempts == 2)
         fakeDecoder.emitFirstOutput(usingHardware: true)
         // Advance 15 s without emitting another frame: hidden stall must re-arm without resetting budget.
         clock.advance(seconds: 15)
-        await waitKeepaliveTicks(2)
+        await keepaliveGate.stepTicks(2, on: handle)
         #expect(handle.startLiveViewCount == 3)
         #expect(session.currentWarmPrimeAttempts == 3)
 
         // With 3/3 exhausted, another reset + 10 s wait must stay capped at 3 (no runaway loop).
         session.liveVideo.noteDiscontinuity()
         clock.advance(seconds: 10)
-        await waitKeepaliveTicks(2)
+        await keepaliveGate.stepTicks(2, on: handle)
         #expect(handle.startLiveViewCount == 3)
         #expect(session.currentWarmPrimeAttempts == 3)
 
@@ -362,7 +439,7 @@ struct Issue105PreviewTelemetryHintsTests {
         // resuming on the SAME VideoToolbox session (without another onFirstOutput) MUST restore
         // hasWarmDecodedOutput, clear warmNeedsPrime, and reset the budget after sustained output!
         clock.advance(seconds: 6)
-        await waitKeepaliveTicks(2)
+        await keepaliveGate.stepTicks(2, on: handle)
         #expect(!session.liveVideo.hasWarmDecodedOutput)
 
         fakeDecoder.emitOutput(presented: false)
@@ -382,7 +459,7 @@ struct Issue105PreviewTelemetryHintsTests {
         // Trigger a subsequent reset after 8 s cooldown -> a 4th prime MUST succeed!
         session.liveVideo.noteDiscontinuity()
         clock.advance(seconds: 9)
-        await waitKeepaliveTicks(2)
+        await keepaliveGate.stepTicks(2, on: handle)
         #expect(handle.startLiveViewCount == 4)
         #expect(session.currentWarmPrimeAttempts == 1)
 
@@ -735,6 +812,7 @@ struct Issue105PreviewTelemetryHintsTests {
 
         // 5. Codex Finding #9: Inferred 0 s remaining time from a 0 MB full card MUST clear to nil
         //    when capacity expires on keepalive!
+        let keepaliveGate = Issue105KeepaliveGate()
         let keepaliveSession = DJIStationSession(
             camera: cam,
             transport: transport,
@@ -745,21 +823,22 @@ struct Issue105PreviewTelemetryHintsTests {
                 storageTelemetryStaleTimeout: .seconds(10)
             ),
             now: { clock.now() },
+            sleep: { try await keepaliveGate.sleep($0) },
             logStore: nil
         )
         await keepaliveSession.connect(explicitHost: "192.168.8.164", allowBLEFallback: false)
-        let kaHandle = transport.handlesByHost["192.168.8.164"]
-        transport.onFrameByHost["192.168.8.164"]?(makeIssue105Storage02DC(sdTotalMB: 64_000, sdFreeMB: 0))
-        #expect(keepaliveSession.telemetry.storageFreeMB == 0)
-        #expect(keepaliveSession.telemetry.recordRemainingSeconds == 0)
+        if let kaHandle = transport.handlesByHost["192.168.8.164"] {
+            transport.onFrameByHost["192.168.8.164"]?(makeIssue105Storage02DC(sdTotalMB: 64_000, sdFreeMB: 0))
+            #expect(keepaliveSession.telemetry.storageFreeMB == 0)
+            #expect(keepaliveSession.telemetry.recordRemainingSeconds == 0)
 
-        clock.advance(seconds: 11)
-        let targetTicks = (kaHandle?.keepaliveCount ?? 0) + 2
-        for _ in 0..<80 where (kaHandle?.keepaliveCount ?? 0) < targetTicks {
-            try? await Task.sleep(for: .milliseconds(10))
+            clock.advance(seconds: 11)
+            await keepaliveGate.stepTicks(2, on: kaHandle)
+            #expect(keepaliveSession.telemetry.storageFreeMB == nil)
+            #expect(keepaliveSession.telemetry.recordRemainingSeconds == nil)
+        } else {
+            Issue.record("Expected datalink handle for keepalive storage expiry test")
         }
-        #expect(keepaliveSession.telemetry.storageFreeMB == nil)
-        #expect(keepaliveSession.telemetry.recordRemainingSeconds == nil)
         keepaliveSession.disconnect()
 
         session.disconnect()
@@ -807,11 +886,14 @@ struct Issue105PreviewTelemetryHintsTests {
         let gearPersistence = InMemoryGearInventoryStore(initial: GearInventory(units: [initialManualUnit]))
         let store = StageControllerStore(
             transport: transport,
+            phoneTransport: Issue105DummyPhoneTransport(),
             persistence: kitPersistence,
             secrets: InMemorySecretStore(),
             takeSidecars: InMemoryShowTakeSidecarStore(),
             gearInventoryPersistence: gearPersistence,
             locationProvider: NullLocationTaggingProvider(),
+            directSoftAPTransport: UnavailableDirectSoftAPTransport(),
+            currentWiFiProvider: UnavailableCurrentWiFiNetworkProvider(),
             timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
         )
         #expect(store.kit.cameras.first?.isHardwareVerified == true)
@@ -868,10 +950,13 @@ struct Issue105PreviewTelemetryHintsTests {
         )
         let bleStore = StageControllerStore(
             transport: transport,
+            phoneTransport: Issue105DummyPhoneTransport(),
             persistence: InMemoryShowKitStore(initial: ShowKit(showNetworkSSID: "SHOW", cameras: [blePairedCam])),
             secrets: InMemorySecretStore(),
             takeSidecars: InMemoryShowTakeSidecarStore(),
             locationProvider: NullLocationTaggingProvider(),
+            directSoftAPTransport: UnavailableDirectSoftAPTransport(),
+            currentWiFiProvider: UnavailableCurrentWiFiNetworkProvider(),
             timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
         )
         let manualAtReusedLease = try #require(await bleStore.addCameraByManualIP(
@@ -903,43 +988,26 @@ struct Issue105PreviewTelemetryHintsTests {
         )
         let phoneStore = StageControllerStore(
             transport: transport,
+            phoneTransport: Issue105DummyPhoneTransport(),
             persistence: InMemoryShowKitStore(initial: ShowKit(showNetworkSSID: "SHOW", cameras: [oldPhone])),
             secrets: phoneSecrets,
             takeSidecars: InMemoryShowTakeSidecarStore(),
             locationProvider: NullLocationTaggingProvider(),
+            directSoftAPTransport: UnavailableDirectSoftAPTransport(),
+            currentWiFiProvider: UnavailableCurrentWiFiNetworkProvider(),
             timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
         )
         phoneStore.savePhoneAuthToken("old-secret-passcode", for: oldPhone.id)
         #expect(phoneStore.loadPhoneAuthToken(for: oldPhone.id) == "old-secret-passcode")
-        // Replacing manual-IP phone with nil authToken wipes old passcode from Keychain.
-        // Note: `addPhoneCameraByManualIP` requires `phoneTransport != nil`, so verify via a dummy transport.
-        @MainActor
-        final class DummyPhoneTransport: PhoneCameraTransport {
-            func browseBonjour() -> AsyncStream<PhoneCameraDiscoveryEvent> { AsyncStream { $0.finish() } }
-            func stopBonjourBrowse() {}
-            func connect(
-                host: String,
-                port: UInt16,
-                onData: @escaping @MainActor @Sendable (Data) -> Void,
-                onDisconnect: @escaping @MainActor @Sendable (String?) -> Void
-            ) async throws -> any PhoneCameraConnectionHandle {
-                throw PhoneCameraTransportError.transportUnavailable
-            }
-            func connect(
-                bonjourServiceName: String,
-                onData: @escaping @MainActor @Sendable (Data) -> Void,
-                onDisconnect: @escaping @MainActor @Sendable (String?) -> Void
-            ) async throws -> any PhoneCameraConnectionHandle {
-                throw PhoneCameraTransportError.transportUnavailable
-            }
-        }
         let phoneStoreWithTransport = StageControllerStore(
             transport: transport,
-            phoneTransport: DummyPhoneTransport(),
+            phoneTransport: Issue105DummyPhoneTransport(),
             persistence: InMemoryShowKitStore(initial: ShowKit(showNetworkSSID: "SHOW", cameras: [oldPhone])),
             secrets: phoneSecrets,
             takeSidecars: InMemoryShowTakeSidecarStore(),
             locationProvider: NullLocationTaggingProvider(),
+            directSoftAPTransport: UnavailableDirectSoftAPTransport(),
+            currentWiFiProvider: UnavailableCurrentWiFiNetworkProvider(),
             timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
         )
         let replacedPhone = try #require(await phoneStoreWithTransport.addPhoneCameraByManualIP(
@@ -950,6 +1018,8 @@ struct Issue105PreviewTelemetryHintsTests {
         ))
         #expect(!replacedPhone.camera.isHardwareVerified)
         #expect(phoneStoreWithTransport.loadPhoneAuthToken(for: replacedPhone.camera.id) == nil)
+        phoneStoreWithTransport.disconnectCamera(replacedPhone.camera.id)
+        phoneStore.disconnectCamera(oldPhone.id)
     }
 
     // MARK: - N15: Nano 0xD6 record-start refusal hint
