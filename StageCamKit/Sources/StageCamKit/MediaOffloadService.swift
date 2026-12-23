@@ -858,7 +858,7 @@ public final class MediaOffloadCoordinator {
                 }
             }
             clipsByCameraID[cameraID] = sorted
-            logStore?.append("offload", "listed \(sorted.count) clip(s) from \(session.camera.nickname)")
+            logStore?.append("offload", "listed \(sorted.count) clip(s) from \(session.camera.nickname)", severity: .info)
             return sorted
         } catch is CancellationError {
             return clipsByCameraID[cameraID] ?? []

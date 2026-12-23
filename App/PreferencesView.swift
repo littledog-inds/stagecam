@@ -123,6 +123,17 @@ struct PreferencesView: View {
         )
     }
 
+    private var notificationLifespanBinding: Binding<NotificationLifespan> {
+        Binding(
+            get: { store.kit.preferences.notificationLifespan },
+            set: { newValue in
+                _ = store.updatePreferences { prefs in
+                    prefs.notificationLifespan = newValue
+                }
+            }
+        )
+    }
+
     private var showTitleBinding: Binding<String> {
         Binding(
             get: { store.kit.preferences.showTitle },
@@ -172,8 +183,9 @@ struct PreferencesView: View {
         return trimmed.isEmpty ? "Not configured" : trimmed
     }
 
-    private var logFileURL: URL {
-        SessionLogStore.defaultURL()
+    private var hasSessionLogToExport: Bool {
+        FileManager.default.fileExists(atPath: store.activityLog.fileURL.path)
+            || !store.activityLog.entries.isEmpty
     }
 
     var body: some View {
@@ -263,6 +275,39 @@ struct PreferencesView: View {
                     Text("Auditorium Display")
                 } footer: {
                     Text("Controls Layout switches camera tiles on the Controls screen between Asymmetric proportions and a single-column List (independent of the full-screen Woodstock video view). Auditorium Dim Mode lowers bright accents and hides non-essential badges while rolling, preserving REC tally, battery alerts, and Stop safety. Corner REC Timer shows a dim elapsed runtime badge when the Woodstock HUD auto-hides. Inline previews stay off by default and never auto-restore under elevated thermal load.")
+                }
+
+                Section {
+                    Picker("Main-Screen Notification Lifespan", selection: notificationLifespanBinding) {
+                        ForEach(NotificationLifespan.allCases) { option in
+                            Text(option.title).tag(option)
+                        }
+                    }
+
+                    NavigationLink {
+                        ActivityLogView(store: store)
+                    } label: {
+                        HStack {
+                            Label("Activity Log", systemImage: "list.bullet.rectangle")
+                            Spacer()
+                            if store.notifications.unreadAlertCount > 0 {
+                                Text("\(store.notifications.unreadAlertCount) alert\(store.notifications.unreadAlertCount == 1 ? "" : "s")")
+                                    .font(.caption2.weight(.semibold).monospacedDigit())
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(Color.orange.opacity(0.20), in: Capsule())
+                                    .foregroundStyle(.orange)
+                            } else {
+                                Text("\(store.activityLog.entries.count)")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                } header: {
+                    Text("Notifications & Activity Log")
+                } footer: {
+                    Text("Controls how long informational notices stay on Controls and Woodstock before disappearing into the Activity Log. Set to Off (Log Only) to keep the main screen quiet. Safety warnings and critical errors always stay pinned until acknowledged or resolved.")
                 }
 
                 Section {
@@ -390,8 +435,11 @@ struct PreferencesView: View {
                         }
                     }
                     LabeledContent("Firmware Table", value: store.firmwareCatalog.catalogDate)
-                    if FileManager.default.fileExists(atPath: logFileURL.path) {
-                        ShareLink(item: logFileURL) {
+                    if hasSessionLogToExport {
+                        ShareLink(
+                            item: SanitizedActivityLogExport(logStore: store.activityLog),
+                            preview: SharePreview("StageCam Activity Log")
+                        ) {
                             Label("Export Session Log", systemImage: "square.and.arrow.up")
                         }
                     } else {

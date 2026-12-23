@@ -39,6 +39,7 @@ struct ControllerView: View {
     @State private var showingMediaOffloadSheet = false
     @State private var showingLiveDirectorSheet = false
     @State private var showingAboutSheet = false
+    @State private var showingActivityLogSheet = false
     @State private var editingCamera: KitCamera?
     @State private var inspectorSession: DJIStationSession?
     @State private var wireLogTarget: WireLogTarget?
@@ -165,20 +166,51 @@ struct ControllerView: View {
                         statusBanner(status, tint: .blue)
                     }
                     if let error = store.lastError {
-                        statusBanner(error, tint: .orange)
+                        dismissibleStatusBanner(error, tint: .orange, dismissLabel: "Dismiss error") {
+                            store.dismissLastError()
+                        }
                     }
-                    if let groupSummary = store.lastGroupSummary {
+                    if let groupSummary = store.lastGroupSummary, !store.lastGroupOutcomeSucceeded {
                         groupSummaryBanner(
                             groupSummary,
-                            succeeded: store.lastGroupOutcomeSucceeded,
+                            succeeded: false,
                             exclusions: store.lastGroupExclusions
                         )
                     }
-                    if let presetSummary = store.lastPresetSummary {
-                        statusBanner(presetSummary, tint: .blue)
+                    if let presetSummary = store.lastPresetSummary, !store.lastPresetOutcomeSucceeded {
+                        dismissibleStatusBanner(presetSummary, tint: .orange, dismissLabel: "Dismiss preset warning") {
+                            store.dismissPresetSummary()
+                        }
                     }
-                    if let stealthSummary = store.lastStealthSummary {
+                    if let stealthSummary = store.lastStealthSummary, !stealthSummary.isFullSuccess {
                         stealthSummaryBanner(stealthSummary)
+                    }
+                    ForEach(store.notifications.visiblePinnedAlerts) { alert in
+                        ActivityPinnedAlertBanner(
+                            alert: alert,
+                            onOpenLog: { showingActivityLogSheet = true },
+                            onDismiss: { store.notifications.dismissPinnedAlert(id: alert.id) }
+                        )
+                    }
+                    if store.notifications.hiddenPinnedAlertCount > 0 {
+                        ActivityHiddenAlertsChip(
+                            hiddenCount: store.notifications.hiddenPinnedAlertCount,
+                            onOpenLog: { showingActivityLogSheet = true }
+                        )
+                    }
+                    if let infoToast = store.notifications.activeInfoToast {
+                        ActivityToastPillView(
+                            notification: infoToast,
+                            isDimmed: isDimmed,
+                            onOpenLog: {
+                                store.notifications.dismissInfoToast()
+                                showingActivityLogSheet = true
+                            },
+                            onDismiss: {
+                                store.notifications.dismissInfoToast()
+                            }
+                        )
+                        .transition(.move(edge: .top).combined(with: .opacity))
                     }
 
                     if store.allOrderedSessions.isEmpty {
@@ -204,6 +236,7 @@ struct ControllerView: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
             }
+            .animation(.easeInOut(duration: 0.2), value: store.notifications.activeInfoToast?.id)
             .navigationTitle("StageCam")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -243,6 +276,9 @@ struct ControllerView: View {
                         firmwareCatalogDate: store.firmwareCatalog.catalogDate
                     )
                 )
+            }
+            .sheet(isPresented: $showingActivityLogSheet) {
+                ActivityLogSheetView(store: store)
             }
             .sheet(item: $editingCamera) { camera in
                 EditCameraSheet(store: store, camera: camera)
@@ -397,6 +433,14 @@ struct ControllerView: View {
             ToolbarSpacer(.fixed, placement: .topBarTrailing)
 
             ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    showingActivityLogSheet = true
+                } label: {
+                    ActivityLogBadgeIcon(unreadCount: store.notifications.unreadAlertCount)
+                        .frame(minWidth: 44, minHeight: 44)
+                }
+                .accessibilityLabel(activityLogAccessibilityLabel)
+
                 Button {
                     showingPreferencesSheet = true
                 } label: {
@@ -591,6 +635,14 @@ struct ControllerView: View {
                 .accessibilityLabel("Wireless clip and proxy offload")
 
                 Button {
+                    showingActivityLogSheet = true
+                } label: {
+                    compactActivityLogChip
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(activityLogAccessibilityLabel)
+
+                Button {
                     showingPreferencesSheet = true
                 } label: {
                     compactUtilityChip(title: "Prefs", systemImage: "gearshape")
@@ -607,6 +659,42 @@ struct ControllerView: View {
                 .accessibilityLabel("About StageCam")
             }
         }
+    }
+
+    private var activityLogAccessibilityLabel: String {
+        let unread = store.notifications.unreadAlertCount
+        if unread > 0 {
+            return "Activity Log, \(unread) unread warning\(unread == 1 ? "" : "s")"
+        }
+        return "Activity Log"
+    }
+
+    private var compactActivityLogChip: some View {
+        let unread = store.notifications.unreadAlertCount
+        return HStack(spacing: 4) {
+            Image(systemName: "list.bullet.rectangle")
+                .font(.caption2.weight(.semibold))
+            Text("Log")
+                .font(.caption2.weight(.semibold))
+                .lineLimit(1)
+            if unread > 0 {
+                Text(unread > 99 ? "99+" : "\(unread)")
+                    .font(.system(size: 9, weight: .bold).monospacedDigit())
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Color.orange, in: Capsule())
+            }
+        }
+        .foregroundStyle(.white.opacity(0.9))
+        .padding(.horizontal, 10)
+        .frame(minHeight: 44)
+        .background(Color(white: 0.11), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(unread > 0 ? Color.orange.opacity(0.55) : Color.white.opacity(0.10), lineWidth: 0.75)
+        )
+        .contentShape(Rectangle())
     }
 
     private func compactUtilityChip(title: String, systemImage: String) -> some View {
@@ -740,6 +828,7 @@ struct ControllerView: View {
                     style: .controlsBar,
                     markerCount: store.activeTake?.markers.count ?? 0,
                     sloMoCameraSummary: store.sloMoCandidateCameraSummary,
+                    notificationLifespan: store.kit.preferences.notificationLifespan,
                     onTapCue: { cueType in
                         store.addCueMarkerWithOutcome(type: cueType)
                     }
@@ -797,6 +886,16 @@ struct ControllerView: View {
                 Text(text)
                     .font(.caption.weight(.semibold))
                 Spacer()
+                Button {
+                    store.dismissGroupSummary()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss group recording warning")
             }
             if !exclusions.isEmpty {
                 Text(exclusions.map { "\($0.nickname): \($0.reason)" }.joined(separator: " · "))
@@ -823,6 +922,8 @@ struct ControllerView: View {
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(.secondary)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Dismiss Auditorium Stealth summary")
@@ -1006,6 +1107,31 @@ struct ControllerView: View {
             Spacer()
         }
         .padding(10)
+        .background(tint.opacity(0.16), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func dismissibleStatusBanner(
+        _ text: String,
+        tint: Color,
+        dismissLabel: String,
+        onDismiss: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(tint)
+            Text(text).font(.caption)
+            Spacer()
+            Button(action: onDismiss) {
+                Image(systemName: "xmark.circle.fill")
+                    .foregroundStyle(.secondary)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(dismissLabel)
+        }
+        .padding(.leading, 10)
+        .padding(.trailing, 4)
+        .padding(.vertical, 4)
         .background(tint.opacity(0.16), in: RoundedRectangle(cornerRadius: 10))
     }
 

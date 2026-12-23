@@ -19,6 +19,7 @@ struct TypedCuePadView: View {
     let style: TypedCuePadStyle
     let markerCount: Int
     let sloMoCameraSummary: String?
+    var notificationLifespan: NotificationLifespan = .fiveSeconds
     let onTapCue: (ShowCueType) -> ShowCueAddResult?
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -40,6 +41,18 @@ struct TypedCuePadView: View {
             }
 
             cueButtonsContainer
+        }
+        .onChange(of: notificationLifespan) { _, next in
+            guard let active = recentFeedback, active.persisted else { return }
+            feedbackHideTask?.cancel()
+            feedbackHideTask = nil
+            if !next.showsInfoToastOnMainScreen {
+                withAnimation(.easeOut(duration: 0.16)) {
+                    recentFeedback = nil
+                }
+            } else if let duration = next.autoDismissDuration {
+                scheduleFeedbackAutoHide(after: duration)
+            }
         }
         .onDisappear {
             feedbackHideTask?.cancel()
@@ -208,13 +221,31 @@ struct TypedCuePadView: View {
             UINotificationFeedbackGenerator().notificationOccurred(.warning)
         }
         #endif
-        withAnimation(.easeInOut(duration: 0.16)) {
-            recentFeedback = result
-        }
         feedbackHideTask?.cancel()
-        let displayDuration: Duration = result.persisted ? .seconds(2.4) : .seconds(4.2)
+        feedbackHideTask = nil
+        if result.persisted {
+            guard notificationLifespan.showsInfoToastOnMainScreen else {
+                recentFeedback = nil
+                return
+            }
+            withAnimation(.easeInOut(duration: 0.16)) {
+                recentFeedback = result
+            }
+            if let duration = notificationLifespan.autoDismissDuration {
+                scheduleFeedbackAutoHide(after: duration)
+            }
+        } else {
+            withAnimation(.easeInOut(duration: 0.16)) {
+                recentFeedback = result
+            }
+            scheduleFeedbackAutoHide(after: .seconds(4.2))
+        }
+    }
+
+    private func scheduleFeedbackAutoHide(after duration: Duration) {
+        feedbackHideTask?.cancel()
         feedbackHideTask = Task {
-            try? await Task.sleep(for: displayDuration)
+            try? await Task.sleep(for: duration)
             guard !Task.isCancelled else { return }
             withAnimation(.easeOut(duration: 0.25)) {
                 recentFeedback = nil
