@@ -688,9 +688,9 @@ struct LiveSafetyAndTakeIntegrityTests {
         #expect(take2.markers[0].label == "Take 2 Highlight")
         #expect(abs(cue2.marker.elapsedSeconds - 4.0) < 0.01)
 
-        // Verify Take 1 was finalized cleanly with ONLY Take 1's cue.
+        // Verify Take 1 was finalized cleanly with ONLY Take 1's cue AND Take 1's actual stop time (40s, not 75s).
         let savedTake1 = try #require(store.recentTakes.first(where: { $0.id == take1ID }))
-        #expect(savedTake1.stoppedAtUTC != nil)
+        #expect(savedTake1.stoppedAtUTC == baseDate.addingTimeInterval(40))
         #expect(savedTake1.markers.count == 1)
         #expect(savedTake1.markers[0].label == "Take 1 Cue")
 
@@ -857,13 +857,14 @@ struct LiveSafetyAndTakeIntegrityTests {
         #expect(store.activeTake?.id == takeID)
         #expect(store.activeTake?.stoppedAtUTC == nil)
 
-        // Once Phone reconnects and confirms stopped, Offline Spare (non-participant) MUST NOT block finalization.
+        // Once Phone reconnects at T=90s and confirms stopped, Offline Spare (non-participant) MUST NOT block finalization.
+        clock.now = baseDate.addingTimeInterval(90)
         phoneTransport.isRecording = false
         phoneTransport.activeTakeID = nil
         await phoneSession.connect(explicitHost: "192.168.8.155")
         #expect(phoneSession.telemetry.recording.isConfirmedStopped)
 
-        clock.now = baseDate.addingTimeInterval(90)
+        clock.now = baseDate.addingTimeInterval(110)
         #expect(store.addCueMarkerWithOutcome(type: .mark) == nil)
         #expect(store.activeTake == nil)
         let finalizedTake = try #require(store.recentTakes.first(where: { $0.id == takeID }))
@@ -1008,6 +1009,91 @@ struct LiveSafetyAndTakeIntegrityTests {
         let cleanedNames = store2.exportURLs(for: cleaned).map(\.lastPathComponent)
         #expect(cleanedNames.contains("show-take.json"))
         #expect(!cleanedNames.contains("track.gpx"))
+    }
+
+    @Test("GPS export block survives corrupt show-kit.json + Reset Show Kit, and unreadable sidecar retains block")
+    @MainActor
+    func gpsBlockSurvivesCorruptShowKitResetAndUnreadableSidecar() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("stagecam-gps-corrupt-kit-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let kitURL = tempDir.appendingPathComponent("show-kit.json")
+        let takesDir = tempDir.appendingPathComponent("Takes", isDirectory: true)
+        let baseDate = Date(timeIntervalSince1970: 1_801_700_000)
+        let fix = try #require(LocationSample(timestampUTC: baseDate, latitude: 37.33182, longitude: -122.03118))
+        let cam = KitCamera(
+            nickname: "Pocket 4P",
+            role: "Wide",
+            family: .djiStation,
+            modelName: "Osmo Pocket 4 Pro",
+            lastKnownHost: "192.168.8.101",
+            capabilities: [.startStopRecording: .confirmed, .recordingState: .confirmed]
+        )
+        let kitStore = JSONFileShowKitStore(fileURL: kitURL)
+        try kitStore.save(ShowKit(showNetworkSSID: "SHOW", cameras: [cam]))
+        let switchableTakes = SwitchableSidecarStore(baseDirectory: takesDir)
+        let transport = SafetyTestDJITransport()
+
+        let store1 = StageControllerStore(
+            transport: transport,
+            persistence: kitStore,
+            secrets: InMemorySecretStore(),
+            takeSidecars: switchableTakes,
+            locationProvider: SafetySpyLocationProvider(sample: fix),
+            dateNow: { baseDate },
+            timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
+        )
+        #expect(store1.updatePreferences { $0.locationTaggingEnabled = true } == true)
+        let session = try #require(store1.sessions[cam.id])
+        await session.connect(explicitHost: "192.168.8.101", allowBLEFallback: false)
+        transport.onFrameByHost["192.168.8.101"]?(makeSafetyDJIStatusFrame(recording: false))
+        _ = await store1.startAllEligible()
+        let takeID = try #require(store1.activeTake?.id)
+
+        switchableTakes.setFailSaves("Disk full")
+        #expect(store1.updatePreferences { $0.locationTaggingEnabled = false } == false)
+        session.disconnect()
+
+        // Corrupt show-kit.json before restarting.
+        try Data("{corrupt".utf8).write(to: kitURL, options: .atomic)
+
+        let store2 = StageControllerStore(
+            transport: SafetyTestDJITransport(),
+            persistence: JSONFileShowKitStore(fileURL: kitURL),
+            secrets: InMemorySecretStore(),
+            takeSidecars: switchableTakes,
+            locationProvider: NullLocationTaggingProvider(),
+            dateNow: { baseDate.addingTimeInterval(60) }
+        )
+        #expect(store2.showKitLoadError != nil)
+        #expect(store2.isTakeExportBlockedForGPSCleanup(takeID) == true)
+        let reloaded = try #require(store2.recentTakes.first(where: { $0.id == takeID }))
+        #expect(store2.exportURLs(for: reloaded).isEmpty)
+
+        // Resetting the corrupt Show Kit MUST preserve the GPS export block!
+        #expect(store2.resetShowKit() == true)
+        #expect(store2.showKitLoadError == nil)
+        #expect(store2.isTakeExportBlockedForGPSCleanup(takeID) == true)
+        #expect(store2.exportURLs(for: reloaded).isEmpty)
+
+        // If the sidecar store is temporarily unreadable (empty loadAll), retry MUST fail closed and retain block!
+        struct EmptyReadSidecarStore: ShowTakeSidecarPersistence {
+            func save(_ take: ShowTakeSidecar) throws -> URL { URL(fileURLWithPath: "/dev/null") }
+            func loadAll() throws -> [ShowTakeSidecar] { [] }
+            func exportURLs(for take: ShowTakeSidecar) -> [URL] { [] }
+            func delete(_ take: ShowTakeSidecar) throws {}
+        }
+        let storeUnreadable = StageControllerStore(
+            transport: SafetyTestDJITransport(),
+            persistence: JSONFileShowKitStore(fileURL: kitURL),
+            secrets: InMemorySecretStore(),
+            takeSidecars: EmptyReadSidecarStore(),
+            locationProvider: NullLocationTaggingProvider()
+        )
+        #expect(storeUnreadable.isTakeExportBlockedForGPSCleanup(takeID) == true)
+        #expect(storeUnreadable.retryGPSCleanup(for: takeID) == false)
+        #expect(storeUnreadable.isTakeExportBlockedForGPSCleanup(takeID) == true)
     }
 
     @Test("resetShowKit refuses to overwrite show-kit.json if a current verified .corrupt backup cannot be written")

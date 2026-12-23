@@ -1044,7 +1044,40 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
             ? .startRecording(requestID: reqID, requireStopped: requireStopped)
             : .stopRecording(requestID: reqID, expectedTakeID: boundTakeID)
 
-        guard let reply = await sendCommandAndAwaitReply(cmd, requestID: reqID) else {
+        var blockedBeforeSendReason: String?
+        let preSendGuard: (@MainActor () -> String?)?
+        if !start, let expectedToken {
+            preSendGuard = { [weak self] in
+                guard let self else {
+                    blockedBeforeSendReason = "Camera session unavailable."
+                    return blockedBeforeSendReason
+                }
+                guard self.connectionGeneration == expectedToken.connectionGeneration,
+                      self.recordingEpoch == expectedToken.recordingEpoch,
+                      self.telemetry.recording.isConfirmedRecording
+                else {
+                    blockedBeforeSendReason = "Recording take or connection changed before Stop dispatch."
+                    return blockedBeforeSendReason
+                }
+                if let expectedTakeID, self.activeTakeID != expectedTakeID {
+                    blockedBeforeSendReason = "Active take changed before Stop dispatch."
+                    return blockedBeforeSendReason
+                }
+                return nil
+            }
+        } else {
+            preSendGuard = nil
+        }
+
+        guard let reply = await sendCommandAndAwaitReply(
+            cmd,
+            requestID: reqID,
+            preSendGuard: preSendGuard
+        ) else {
+            if let blockedBeforeSendReason {
+                appendLog(command: cmdLabel, stage: "notSent", startedAt: startedAt, detail: "stale stop token at send")
+                return .notSent(blockedBeforeSendReason)
+            }
             appendLog(command: cmdLabel, stage: "timeout", startedAt: startedAt)
             lastError = "No confirmation from \(camera.nickname) · check iPhone screen."
             let alreadyObservedTarget = start
@@ -1085,7 +1118,8 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
 
     private func sendCommandAndAwaitReply(
         _ command: PhoneCameraCommand,
-        requestID: UUID
+        requestID: UUID,
+        preSendGuard: (@MainActor () -> String?)? = nil
     ) async -> ReplyResult? {
         guard let handle, !handle.isClosed else { return nil }
         let encoded: Data
@@ -1110,10 +1144,16 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
         return await withCheckedContinuation { (continuation: CheckedContinuation<ReplyResult?, Never>) in
             pendingReplies[requestID] = continuation
             Task { @MainActor [weak self] in
+                guard let self else { return }
+                if preSendGuard?() != nil {
+                    if let waiter = self.pendingReplies.removeValue(forKey: requestID) {
+                        waiter.resume(returning: nil)
+                    }
+                    return
+                }
                 do {
                     try await handle.send(encoded)
                 } catch {
-                    guard let self else { return }
                     if let waiter = self.pendingReplies.removeValue(forKey: requestID) {
                         waiter.resume(returning: nil)
                     }

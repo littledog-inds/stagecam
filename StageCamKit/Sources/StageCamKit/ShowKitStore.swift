@@ -11,11 +11,18 @@ public protocol ShowKitPersistence: Sendable {
     /// Preserves a `.corrupt` backup copy containing the EXACT current contents of an unreadable
     /// kit file without deleting or modifying the original file. Returns `nil` on failure.
     func preserveCorruptBackup() -> URL?
+    /// Loads take IDs whose GPS opt-out cleanup failed, stored independently of `show-kit.json`
+    /// so corrupt-kit recovery or `resetShowKit()` never loses active GPS export blocks.
+    func loadGPSCleanupBlockedTakeIDs() -> Set<UUID>
+    /// Saves take IDs whose GPS opt-out cleanup failed independently of `show-kit.json`.
+    func saveGPSCleanupBlockedTakeIDs(_ ids: Set<UUID>)
 }
 
 public extension ShowKitPersistence {
     var requiresCorruptBackupBeforeReset: Bool { false }
     func preserveCorruptBackup() -> URL? { nil }
+    func loadGPSCleanupBlockedTakeIDs() -> Set<UUID> { [] }
+    func saveGPSCleanupBlockedTakeIDs(_ ids: Set<UUID>) {}
 }
 
 /// JSON file store writing atomically inside Application Support.
@@ -100,6 +107,38 @@ public struct JSONFileShowKitStore: ShowKitPersistence {
             return primaryBackupURL
         } catch {
             return nil
+        }
+    }
+
+    private var gpsCleanupBlockedFileURL: URL {
+        fileURL
+            .deletingLastPathComponent()
+            .appendingPathComponent("gps-cleanup-blocked.json")
+    }
+
+    public func loadGPSCleanupBlockedTakeIDs() -> Set<UUID> {
+        guard FileManager.default.fileExists(atPath: gpsCleanupBlockedFileURL.path),
+              let data = try? Data(contentsOf: gpsCleanupBlockedFileURL),
+              let ids = try? JSONDecoder().decode([UUID].self, from: data)
+        else {
+            return []
+        }
+        return Set(ids)
+    }
+
+    public func saveGPSCleanupBlockedTakeIDs(_ ids: Set<UUID>) {
+        let fm = FileManager.default
+        if ids.isEmpty {
+            if fm.fileExists(atPath: gpsCleanupBlockedFileURL.path) {
+                try? fm.removeItem(at: gpsCleanupBlockedFileURL)
+            }
+            return
+        }
+        let parent = gpsCleanupBlockedFileURL.deletingLastPathComponent()
+        try? fm.createDirectory(at: parent, withIntermediateDirectories: true)
+        let sorted = ids.sorted { $0.uuidString < $1.uuidString }
+        if let data = try? JSONEncoder().encode(sorted) {
+            try? data.write(to: gpsCleanupBlockedFileURL, options: .atomic)
         }
     }
 }

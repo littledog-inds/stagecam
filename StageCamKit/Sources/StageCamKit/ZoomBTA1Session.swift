@@ -853,7 +853,12 @@ public final class ZoomBTA1Session: CameraSessionController, GroupRecordableSess
             pendingAckByKey.removeValue(forKey: ackKey)
         }
 
-        let writeResult = await writeGuardedCommand(commandKind, sequence: seq, expectedGeneration: startGen)
+        let writeResult = await writeGuardedCommand(
+            commandKind,
+            sequence: seq,
+            expectedGeneration: startGen,
+            expectedStopToken: start ? nil : expectedToken
+        )
         switch writeResult {
         case .sent:
             break
@@ -928,11 +933,14 @@ public final class ZoomBTA1Session: CameraSessionController, GroupRecordableSess
         case linkLost
     }
 
+    private struct StaleStopTokenError: Error {}
+
     @discardableResult
     private func writeGuardedCommand(
         _ command: ZoomBTA1CommandKind,
         sequence explicitSequence: UInt8? = nil,
-        expectedGeneration myGen: Int
+        expectedGeneration myGen: Int,
+        expectedStopToken: TargetTakeToken? = nil
     ) async -> WriteDispatchResult {
         guard generation == myGen,
               let handle = linkHandle,
@@ -951,7 +959,20 @@ public final class ZoomBTA1Session: CameraSessionController, GroupRecordableSess
             let withResponse = profile.usesWriteWithResponse
             let wireTimeout = timing.wireTimeout
             let sleepFn = sleep
-            let writeTask = Task { @MainActor in
+            let writeTask = Task { @MainActor [weak self] in
+                guard let self, self.generation == myGen, !handle.isClosed else {
+                    throw CancellationError()
+                }
+                // Re-validate approved stop token immediately before dispatching BLE write so a
+                // stop/restart notification processed before this Task starts cannot stop a newer take.
+                if let expectedStopToken {
+                    guard self.connectionGeneration == expectedStopToken.connectionGeneration,
+                          self.recordingEpoch == expectedStopToken.recordingEpoch,
+                          self.telemetry.recording.isConfirmedRecording
+                    else {
+                        throw StaleStopTokenError()
+                    }
+                }
                 try await handle.writeCommand(data, to: writeUUID, withResponse: withResponse)
             }
             let timeoutTask: Task<Void, Never>? = wireTimeout > .zero
@@ -971,6 +992,9 @@ public final class ZoomBTA1Session: CameraSessionController, GroupRecordableSess
                 }
                 timeoutTask?.cancel()
                 return .sent(seq)
+            } catch is StaleStopTokenError {
+                timeoutTask?.cancel()
+                return .blocked("Recording take or connection changed before Stop dispatch.")
             } catch is CancellationError {
                 timeoutTask?.cancel()
                 if Task.isCancelled || generation != myGen || linkHandle?.isClosed != false {

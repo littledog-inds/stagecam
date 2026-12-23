@@ -420,6 +420,8 @@ struct PreferencesView: View {
                         let visibleTakes = showAllTakes ? store.recentTakes : Array(store.recentTakes.prefix(5))
                         ForEach(visibleTakes) { take in
                             let isGPSBlocked = store.isTakeExportBlockedForGPSCleanup(take.id)
+                            let isShowKitLockedGPS = store.showKitLoadError != nil
+                                && (take.locationTaggingEnabled || take.startLocation != nil || !take.locationTrack.isEmpty)
                             let urls = store.exportURLs(for: take)
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack {
@@ -434,7 +436,7 @@ struct PreferencesView: View {
                                         .buttonStyle(.bordered)
                                         .tint(.red)
                                         .controlSize(.mini)
-                                    } else if !urls.isEmpty {
+                                    } else if !isShowKitLockedGPS && !urls.isEmpty {
                                         ShareLink(items: urls) {
                                             Label("Export", systemImage: "square.and.arrow.up")
                                                 .font(.caption.weight(.semibold))
@@ -445,6 +447,10 @@ struct PreferencesView: View {
                                     Text("Export blocked — stale GPS sidecar cleanup failed. Retry cleanup before sharing.")
                                         .font(.caption2)
                                         .foregroundStyle(.red)
+                                } else if isShowKitLockedGPS {
+                                    Text("GPS export paused while show-kit.json is locked. Reload or reset Show Kit first.")
+                                        .font(.caption2)
+                                        .foregroundStyle(.orange)
                                 }
                                 Text("\(take.startedAtUTC.formatted(date: .abbreviated, time: .shortened)) · \(take.cameras.count) cam · \(take.markers.count) cue\(take.markers.count == 1 ? "" : "s")\(take.startLocation != nil ? " · GPS" : "")")
                                     .font(.caption2)
