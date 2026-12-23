@@ -26,14 +26,21 @@ public enum DJIBLEScanEvent: Equatable, Sendable {
     case unavailable(String)
 }
 
-/// Outcome of BLE station commissioning, carrying the camera's `07/07` identity and verified IP.
+/// Outcome of BLE station commissioning, carrying the camera's `07/07` identity, verified IP,
+/// and any permanent post-join LAN failure encountered after BLE join already succeeded.
 public struct DJICommissionResult: Equatable, Sendable {
     public let verifiedHost: String?
     public let stationIdentity: Data
+    public let postJoinLANError: DJIStationError?
 
-    public init(verifiedHost: String?, stationIdentity: Data) {
+    public init(
+        verifiedHost: String?,
+        stationIdentity: Data,
+        postJoinLANError: DJIStationError? = nil
+    ) {
         self.verifiedHost = verifiedHost
         self.stationIdentity = stationIdentity
+        self.postJoinLANError = postJoinLANError
     }
 }
 
@@ -72,6 +79,9 @@ public protocol DJIDatalinkHandle: AnyObject {
         onAccessUnit: (@MainActor ([UInt8]) -> Void)?,
         onDiscontinuity: (@MainActor () -> Void)?
     )
+    /// Propagates exclusive media browse ownership to the underlying datalink so background
+    /// UDP polling (such as OpenCine's 1 Hz `0x02/0x8E` selfie-flip GET) pauses during playback.
+    func setMediaBrowsing(_ browsing: Bool)
     /// Returns any complete initial Annex-B access units (parameter sets + IDR + immediate
     /// reference frames) captured during datalink handshake / identity verification before
     /// `adoptDatalink` attached live video callbacks.
@@ -90,6 +100,7 @@ public extension DJIDatalinkHandle {
         onAccessUnit: (@MainActor ([UInt8]) -> Void)?,
         onDiscontinuity: (@MainActor () -> Void)?
     ) {}
+    func setMediaBrowsing(_ browsing: Bool) {}
     func consumeInitialAccessUnits() -> [[UInt8]] { [] }
     #if os(iOS)
     var mediaIngressSlot: DjiAppleMediaIngressSlot? { nil }
@@ -102,12 +113,25 @@ public extension DJIDatalinkHandle {
 public protocol DJIStationTransport: AnyObject {
     func localStationAddress() -> String?
     func discoverCandidateHosts(excluding: Set<String>) async throws -> [String]
+    func discoverCandidateHosts(
+        excluding: Set<String>,
+        budget: DJILANDiscoveryBudget?
+    ) async throws -> [String]
     func probeHost(_ host: String) async -> Bool
+    func probeHostOutcome(_ host: String) async -> DJILANProbeOutcome
 
     func openDatalink(
         host: String,
         model: CameraModel,
         expectedIdentity: Data?,
+        onFrame: @escaping @MainActor (Duml.Frame) -> Void
+    ) async throws -> any DJIDatalinkHandle
+
+    func openDatalink(
+        host: String,
+        model: CameraModel,
+        expectedIdentity: Data?,
+        budget: DJILANDiscoveryBudget?,
         onFrame: @escaping @MainActor (Duml.Frame) -> Void
     ) async throws -> any DJIDatalinkHandle
 
@@ -125,22 +149,79 @@ public protocol DJIStationTransport: AnyObject {
     func restoreAccessPoint(bleIdentifier: UUID, name: String, modelId: Int?) async -> Bool
 }
 
+public extension DJIStationTransport {
+    func discoverCandidateHosts(
+        excluding: Set<String>,
+        budget: DJILANDiscoveryBudget?
+    ) async throws -> [String] {
+        try await discoverCandidateHosts(excluding: excluding)
+    }
+
+    func probeHostOutcome(_ host: String) async -> DJILANProbeOutcome {
+        await probeHost(host) ? .ready : .timeout
+    }
+
+    func openDatalink(
+        host: String,
+        model: CameraModel,
+        expectedIdentity: Data?,
+        budget: DJILANDiscoveryBudget?,
+        onFrame: @escaping @MainActor (Duml.Frame) -> Void
+    ) async throws -> any DJIDatalinkHandle {
+        try await openDatalink(
+            host: host,
+            model: model,
+            expectedIdentity: expectedIdentity,
+            onFrame: onFrame
+        )
+    }
+}
+
 public enum DJIStationError: Error, Equatable, LocalizedError {
     case noLocalStationNetwork
     case invalidHost(String)
     case cameraNotFoundOnNetwork
     case identityMismatch(String)
+    case localNetworkDenied
+    case unsupportedSubnet(interface: String, address: String, netmask: String)
+
+    /// True when the failure is a permanent iPad permission or subnet configuration error
+    /// (Local Network privacy denial or unsupported wide/narrow subnet) that cannot recover via
+    /// transient retries or BLE commissioning.
+    public var isPermanentPermissionOrSubnetError: Bool {
+        switch self {
+        case .localNetworkDenied, .unsupportedSubnet:
+            true
+        case .noLocalStationNetwork, .invalidHost, .cameraNotFoundOnNetwork, .identityMismatch:
+            false
+        }
+    }
+
+    /// True when the local iPad/network state should skip BLE commissioning fallback
+    /// (Local Network denial, unsupported subnet, or no active LAN IPv4 route on the iPad).
+    public var isPermanentLANFailure: Bool {
+        switch self {
+        case .localNetworkDenied, .unsupportedSubnet, .noLocalStationNetwork:
+            true
+        case .invalidHost, .cameraNotFoundOnNetwork, .identityMismatch:
+            false
+        }
+    }
 
     public var errorDescription: String? {
         switch self {
         case .noLocalStationNetwork:
-            "This device has no Wi-Fi IPv4 address on the show network."
+            "This device has no active Wi-Fi or Ethernet IPv4 address on the show network."
         case .invalidHost(let host):
             "Invalid IPv4 host address: \(host)"
         case .cameraNotFoundOnNetwork:
             "Camera did not answer on the show network."
         case .identityMismatch(let host):
             "A different DJI camera answered at \(host)."
+        case .localNetworkDenied:
+            "Local Network access is denied. Enable Local Network access for StageCam in iPad Settings > Privacy & Security > Local Network, then try again."
+        case .unsupportedSubnet(let interface, let address, let netmask):
+            "Automatic discovery needs a private IPv4 subnet with at most 1,022 device addresses (\(interface) is \(address) / \(netmask))."
         }
     }
 }

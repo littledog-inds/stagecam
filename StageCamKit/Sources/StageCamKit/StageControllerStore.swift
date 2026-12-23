@@ -1679,6 +1679,11 @@ public final class StageControllerStore {
             }
 
             upsertCamera(saved, replaceSession: existingMatch != nil)
+            if let postJoinError = result.postJoinLANError {
+                lastError = postJoinError.localizedDescription
+                let finalCamera = kit.cameras.first(where: { $0.id == saved.id }) ?? saved
+                return AddCameraOutcome(camera: finalCamera, connected: false)
+            }
             if let session = sessions[saved.id] {
                 // Initial commissioning just ran BLE join; never trigger a second BLE join if LAN lags.
                 await session.connect(explicitHost: result.verifiedHost, allowBLEFallback: false)

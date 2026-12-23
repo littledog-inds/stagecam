@@ -247,14 +247,21 @@ public struct MediaDownloadOutcome: Equatable, Sendable {
     }
 }
 
-/// Thrown when an in-flight download is cancelled/paused, optionally carrying URLSession resumeData.
+/// Thrown when an in-flight download is cancelled/paused, optionally carrying URLSession resumeData
+/// and the storage slot that was actually resolved (including after cross-mount fallback).
 public struct MediaTransferCancelledError: Error, Sendable {
     public let resumeData: Data?
     public let bytesWritten: UInt64
+    public let resolvedStorageSlot: Int?
 
-    public init(resumeData: Data? = nil, bytesWritten: UInt64 = 0) {
+    public init(
+        resumeData: Data? = nil,
+        bytesWritten: UInt64 = 0,
+        resolvedStorageSlot: Int? = nil
+    ) {
         self.resumeData = resumeData
         self.bytesWritten = bytesWritten
+        self.resolvedStorageSlot = resolvedStorageSlot
     }
 }
 
@@ -622,18 +629,28 @@ public final class MediaOffloadCoordinator {
 
     @ObservationIgnored private var browsingTask: Task<[CameraMediaClip], Error>?
     @ObservationIgnored private var browsingOperationID: UUID?
+    @ObservationIgnored private var browsingTaskOwnerID: UUID?
+    @ObservationIgnored private var recordingDrainDepth: Int = 0
     @ObservationIgnored private var activeDownloadTasks: [String: Task<URL?, Never>] = [:]
+    @ObservationIgnored private var activeDownloadOperationIDs: [String: UUID] = [:]
     @ObservationIgnored private var cancelReasons: [String: CancelDisposition] = [:]
     @ObservationIgnored private var resumeStateByKey: [String: SavedResumeState] = [:]
     @ObservationIgnored private var activeWrittenBytesByKey: [String: UInt64] = [:]
     @ObservationIgnored private var activeReservationsByKey: [String: ActiveStorageReservation] = [:]
+    @ObservationIgnored private var previousCompletedByKey: [String: CompletedTransferSnapshot] = [:]
     @ObservationIgnored private var ownedTempFiles: Set<URL> = []
+
+    private struct CompletedTransferSnapshot {
+        let localFileURL: URL
+        let metadataTagged: Bool
+    }
 
     private struct SavedResumeState {
         let data: Data
         let host: String
         let connectionGeneration: UInt64
         let bytesWritten: UInt64
+        let resolvedStorageSlot: Int?
     }
 
     private struct ActiveStorageReservation {
@@ -670,6 +687,9 @@ public final class MediaOffloadCoordinator {
     /// Blocks browsing and downloads whenever ANY camera is confirmed recording OR any connected
     /// camera has `.unknown` recording state. Offline/disconnected cameras do not block idle cameras.
     public func recordingBlockReason() -> MediaOffloadBlockReason? {
+        if recordingDrainDepth > 0 {
+            return .recordingInProgress(cameraNames: ["Recording starting"])
+        }
         let sessions = sessionsProvider()
         var recordingNames: [String] = []
         var unknownNames: [String] = []
@@ -806,46 +826,63 @@ public final class MediaOffloadCoordinator {
             return clipsByCameraID[cameraID] ?? []
         }
 
-        // Cancel and drain any prior browse before starting a new one so playback mode cleanup
-        // never overlaps or clears a newer browse's task state.
-        if let priorBrowse = browsingTask {
-            priorBrowse.cancel()
-            _ = try? await priorBrowse.value
-        }
-
-        if let block = recordingBlockReason() {
-            lastError = block.message
-            logStore?.append("offload", "browse blocked: \(block.message)")
-            return clipsByCameraID[cameraID] ?? []
-        }
-
-        guard let session = sessionsProvider().first(where: { $0.cameraID == cameraID }) else {
-            lastError = MediaOffloadError.cameraDisconnected(nickname: "Camera").localizedDescription
-            return []
-        }
-        guard session.linkStatus.isConnected else {
-            lastError = MediaOffloadError.cameraDisconnected(nickname: session.camera.nickname).localizedDescription
-            return []
-        }
-
+        // Allocate the browse operation token BEFORE any `await` suspension and immediately
+        // install our draining wrapper into `browsingTask` so concurrent overlapping calls always
+        // serialize cleanly and can never overwrite a newer browse's handler or catalog.
         let opID = UUID()
+        let priorBrowse = browsingTask
         browsingOperationID = opID
+        browsingTaskOwnerID = opID
         browsingCameraID = cameraID
-        let task = Task { @MainActor [transport] in
-            try await transport.listClips(for: session)
+        priorBrowse?.cancel()
+
+        let task = Task<[CameraMediaClip], Error> { @MainActor [weak self, transport] in
+            defer {
+                if let self, self.browsingTaskOwnerID == opID {
+                    self.browsingTask = nil
+                    self.browsingTaskOwnerID = nil
+                }
+            }
+            if let priorBrowse {
+                _ = try? await priorBrowse.value
+            }
+            try Task.checkCancellation()
+            guard let self, self.browsingOperationID == opID else {
+                throw CancellationError()
+            }
+            if let block = self.recordingBlockReason() {
+                throw block.error
+            }
+            guard let session = self.sessionsProvider().first(where: { $0.cameraID == cameraID }) else {
+                throw MediaOffloadError.cameraDisconnected(nickname: "Camera")
+            }
+            guard session.linkStatus.isConnected else {
+                throw MediaOffloadError.cameraDisconnected(nickname: session.camera.nickname)
+            }
+            return try await transport.listClips(for: session)
         }
         browsingTask = task
 
         defer {
             if browsingOperationID == opID {
                 browsingCameraID = nil
-                browsingTask = nil
                 browsingOperationID = nil
+            }
+            if browsingTaskOwnerID == opID {
+                browsingTask = nil
+                browsingTaskOwnerID = nil
             }
         }
 
         do {
-            let clips = try await task.value
+            let clips = try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
+                task.cancel()
+            }
+            guard browsingOperationID == opID, !Task.isCancelled else {
+                return clipsByCameraID[cameraID] ?? []
+            }
             // Re-verify recording did not begin while listing.
             if let block = recordingBlockReason() {
                 lastError = block.message
@@ -858,13 +895,17 @@ public final class MediaOffloadCoordinator {
                 }
             }
             clipsByCameraID[cameraID] = sorted
-            logStore?.append("offload", "listed \(sorted.count) clip(s) from \(session.camera.nickname)", severity: .info)
+            let nickname = sessionsProvider().first(where: { $0.cameraID == cameraID })?.camera.nickname ?? "Camera"
+            logStore?.append("offload", "listed \(sorted.count) clip(s) from \(nickname)", severity: .info)
             return sorted
         } catch is CancellationError {
             return clipsByCameraID[cameraID] ?? []
         } catch {
-            lastError = error.localizedDescription
-            logStore?.append("offload", "browse failed on \(session.camera.nickname): \(error.localizedDescription)")
+            if browsingOperationID == opID && !Task.isCancelled {
+                lastError = error.localizedDescription
+                let nickname = sessionsProvider().first(where: { $0.cameraID == cameraID })?.camera.nickname ?? "Camera"
+                logStore?.append("offload", "browse failed on \(nickname): \(error.localizedDescription)")
+            }
             return clipsByCameraID[cameraID] ?? []
         }
     }
@@ -950,22 +991,48 @@ public final class MediaOffloadCoordinator {
         )
 
         // Bind saved resumeData to the exact camera host and connection generation so a DHCP IP
-        // change or reconnect never resumes against a different camera body.
+        // change or reconnect never resumes against a different camera body. Discard saved resume
+        // state if its resolved storage slot conflicts with confirmed storage or single-SD policy.
         let savedResume = resumeStateByKey.removeValue(forKey: key)
         let priorResume: Data?
         let startingBytes: UInt64
+        var effectiveClip = clip
+        let resumeSlotCompatible: Bool = {
+            guard let savedSlot = savedResume?.resolvedStorageSlot else { return true }
+            if singleSD { return savedSlot == 0 }
+            if clip.storageKnown { return savedSlot == clip.storageSlot }
+            return true
+        }()
         if let savedResume,
            savedResume.host == host,
-           savedResume.connectionGeneration == currentGen
+           savedResume.connectionGeneration == currentGen,
+           resumeSlotCompatible
         {
             priorResume = savedResume.data
             startingBytes = savedResume.bytesWritten
+            if !singleSD && !clip.storageKnown, let resolvedSlot = savedResume.resolvedStorageSlot {
+                effectiveClip.storageSlot = resolvedSlot
+            }
         } else {
             priorResume = nil
             startingBytes = 0
         }
         activeWrittenBytesByKey[key] = startingBytes
         cancelReasons.removeValue(forKey: key)
+
+        // Capture any previously completed snapshot BEFORE overwriting `transfers[key]` so:
+        // - cancelling an in-flight replacement restores the previous completed file, and
+        // - completing a replacement deletes the superseded temp file cleanly.
+        if case .completed(let existingURL, let existingTagged) = transfers[key]?.status {
+            previousCompletedByKey[key] = CompletedTransferSnapshot(
+                localFileURL: existingURL,
+                metadataTagged: existingTagged
+            )
+        }
+        let priorCompleted = previousCompletedByKey[key]
+
+        let downloadOpID = UUID()
+        activeDownloadOperationIDs[key] = downloadOpID
 
         transfers[key] = MediaOffloadTransferRecord(
             id: key,
@@ -982,23 +1049,30 @@ public final class MediaOffloadCoordinator {
         let task = Task<URL?, Never> { @MainActor [weak self] in
             guard let self else { return nil }
             defer {
-                self.activeDownloadTasks.removeValue(forKey: key)
-                self.activeReservationsByKey.removeValue(forKey: key)
-                self.activeWrittenBytesByKey.removeValue(forKey: key)
-                self.cancelReasons.removeValue(forKey: key)
-                self.refreshAvailableStorage()
+                if self.activeDownloadOperationIDs[key] == downloadOpID {
+                    self.activeDownloadTasks.removeValue(forKey: key)
+                    self.activeDownloadOperationIDs.removeValue(forKey: key)
+                    self.activeReservationsByKey.removeValue(forKey: key)
+                    self.activeWrittenBytesByKey.removeValue(forKey: key)
+                    self.cancelReasons.removeValue(forKey: key)
+                    self.refreshAvailableStorage()
+                }
             }
 
             do {
                 let outcome = try await self.transport.downloadClip(
-                    clip,
+                    effectiveClip,
                     host: host,
                     quality: resolvedQuality,
                     singleSDStorage: singleSD,
                     resumeData: priorResume,
                     onProgress: { [weak self] progress in
                         Task { @MainActor [weak self] in
-                            guard let self, let activeTask = self.activeDownloadTasks[key] else { return }
+                            guard let self,
+                                  self.activeDownloadOperationIDs[key] == downloadOpID,
+                                  self.cancelReasons[key] == nil,
+                                  let activeTask = self.activeDownloadTasks[key]
+                            else { return }
                             self.activeWrittenBytesByKey[key] = progress.bytesWritten
                             // Dynamically grow reservation if actual HTTP Content-Length or written
                             // bytes exceed the initial estimate, and abort before consuming headroom.
@@ -1051,17 +1125,55 @@ public final class MediaOffloadCoordinator {
                     }
                 )
 
-                // Reject empty or truncated downloads before marking complete.
+                // Never publish `.completed` if this download was cancelled, superseded by a newer
+                // operation token, or its camera session disconnected/reconnected mid-transfer.
+                guard self.activeDownloadOperationIDs[key] == downloadOpID else {
+                    try? FileManager.default.removeItem(at: outcome.localFileURL)
+                    return nil
+                }
+                if Task.isCancelled || self.cancelReasons[key] != nil {
+                    try? FileManager.default.removeItem(at: outcome.localFileURL)
+                    self.applyCancellationState(
+                        key: key,
+                        clip: clip,
+                        quality: resolvedQuality,
+                        host: host,
+                        connectionGeneration: currentGen,
+                        resumeData: nil,
+                        bytesWritten: 0,
+                        resolvedStorageSlot: outcome.resolvedStorageSlot
+                    )
+                    return nil
+                }
+                guard self.isSessionCurrent(
+                    cameraID: clip.cameraID,
+                    expectedHost: host,
+                    expectedGeneration: currentGen
+                ) else {
+                    try? FileManager.default.removeItem(at: outcome.localFileURL)
+                    let err = MediaOffloadError.cameraDisconnected(nickname: clip.cameraNickname)
+                    self.lastError = err.localizedDescription
+                    self.transfers[key] = MediaOffloadTransferRecord(
+                        id: key,
+                        clip: clip,
+                        quality: resolvedQuality,
+                        status: .failed(err.localizedDescription)
+                    )
+                    return nil
+                }
+
+                // Reject empty, truncated, or oversized downloads against known exact manifest size.
                 guard outcome.bytesWritten > 0 else {
                     try? FileManager.default.removeItem(at: outcome.localFileURL)
                     throw MediaOffloadError.transferFailed("Downloaded file is empty (0 bytes).")
                 }
                 if let exactExpected = clip.exactManifestBytes(for: resolvedQuality),
-                   outcome.bytesWritten < exactExpected
+                   outcome.bytesWritten != exactExpected
                 {
                     try? FileManager.default.removeItem(at: outcome.localFileURL)
+                    let adjective = outcome.bytesWritten < exactExpected ? "incomplete" : "size mismatch"
                     throw MediaOffloadError.transferFailed(
-                        "Downloaded file is incomplete (\(CameraMediaClip.formatByteCount(outcome.bytesWritten)) of \(CameraMediaClip.formatByteCount(exactExpected)))."
+                        "Downloaded file \(adjective) (\(CameraMediaClip.formatByteCount(outcome.bytesWritten)) vs expected \(CameraMediaClip.formatByteCount(exactExpected)))."
                     )
                 }
 
@@ -1113,26 +1225,83 @@ public final class MediaOffloadCoordinator {
                         } catch is CancellationError {
                             try? FileManager.default.removeItem(at: taggedURL)
                             try? FileManager.default.removeItem(at: finalURL)
-                            self.applyCancellationState(
-                                key: key, clip: clip, quality: resolvedQuality,
-                                host: host, connectionGeneration: currentGen,
-                                resumeData: nil, bytesWritten: 0
-                            )
+                            if self.activeDownloadOperationIDs[key] == downloadOpID {
+                                self.applyCancellationState(
+                                    key: key, clip: clip, quality: resolvedQuality,
+                                    host: host, connectionGeneration: currentGen,
+                                    resumeData: nil, bytesWritten: 0,
+                                    resolvedStorageSlot: outcome.resolvedStorageSlot
+                                )
+                            }
                             return nil
                         } catch {
                             // Never lose a downloaded clip if passthrough remuxing rejects a codec/container.
                             try? FileManager.default.removeItem(at: taggedURL)
-                            self.lastNotice = "Downloaded \(clip.fileName), but lossless metadata tagging was skipped: \(error.localizedDescription)"
-                            self.logStore?.append("offload", "metadata injection skipped for \(clip.fileName): \(error.localizedDescription)")
+                            if self.activeDownloadOperationIDs[key] == downloadOpID {
+                                self.lastNotice = "Downloaded \(clip.fileName), but lossless metadata tagging was skipped: \(error.localizedDescription)"
+                                self.logStore?.append("offload", "metadata injection skipped for \(clip.fileName): \(error.localizedDescription)")
+                            }
                         }
                     }
                 }
 
-                // Replace any previously completed temp file for this key cleanly.
-                if let priorURL = self.transfers[key]?.status.completedFileURL, priorURL != finalURL {
-                    try? FileManager.default.removeItem(at: priorURL)
-                    self.ownedTempFiles.remove(priorURL)
+                // Final ownership, cancellation, session, and recording check before publishing `.completed`.
+                guard self.activeDownloadOperationIDs[key] == downloadOpID else {
+                    try? FileManager.default.removeItem(at: finalURL)
+                    return nil
                 }
+                if Task.isCancelled || self.cancelReasons[key] != nil {
+                    try? FileManager.default.removeItem(at: finalURL)
+                    self.applyCancellationState(
+                        key: key,
+                        clip: clip,
+                        quality: resolvedQuality,
+                        host: host,
+                        connectionGeneration: currentGen,
+                        resumeData: nil,
+                        bytesWritten: 0,
+                        resolvedStorageSlot: outcome.resolvedStorageSlot
+                    )
+                    return nil
+                }
+                guard self.isSessionCurrent(
+                    cameraID: clip.cameraID,
+                    expectedHost: host,
+                    expectedGeneration: currentGen
+                ) else {
+                    try? FileManager.default.removeItem(at: finalURL)
+                    let err = MediaOffloadError.cameraDisconnected(nickname: clip.cameraNickname)
+                    self.lastError = err.localizedDescription
+                    self.transfers[key] = MediaOffloadTransferRecord(
+                        id: key,
+                        clip: clip,
+                        quality: resolvedQuality,
+                        status: .failed(err.localizedDescription)
+                    )
+                    return nil
+                }
+                if let block = self.recordingBlockReason() {
+                    try? FileManager.default.removeItem(at: finalURL)
+                    self.transfers[key] = MediaOffloadTransferRecord(
+                        id: key,
+                        clip: clip,
+                        quality: resolvedQuality,
+                        status: .paused(resumeBytes: 0, reason: block.message)
+                    )
+                    self.lastError = block.message
+                    return nil
+                }
+
+                // Replace any previously completed temp file captured prior to this transfer.
+                let supersededURL = self.previousCompletedByKey[key]?.localFileURL ?? priorCompleted?.localFileURL
+                if let supersededURL, supersededURL != finalURL {
+                    try? FileManager.default.removeItem(at: supersededURL)
+                    self.ownedTempFiles.remove(supersededURL)
+                }
+                self.previousCompletedByKey[key] = CompletedTransferSnapshot(
+                    localFileURL: finalURL,
+                    metadataTagged: metadataTagged
+                )
                 self.ownedTempFiles.insert(finalURL)
                 self.transfers[key] = MediaOffloadTransferRecord(
                     id: key,
@@ -1142,10 +1311,11 @@ public final class MediaOffloadCoordinator {
                 )
                 self.logStore?.append(
                     "offload",
-                    "completed \(clip.fileName) quality=\(resolvedQuality.rawValue) bytes=\(outcome.bytesWritten) tagged=\(metadataTagged)"
+                    "completed \(clip.fileName) quality=\(resolvedQuality.rawValue) bytes=\(outcome.bytesWritten) slot=\(outcome.resolvedStorageSlot) tagged=\(metadataTagged)"
                 )
                 return finalURL
             } catch let cancelled as MediaTransferCancelledError {
+                guard self.activeDownloadOperationIDs[key] == downloadOpID else { return nil }
                 self.applyCancellationState(
                     key: key,
                     clip: clip,
@@ -1153,10 +1323,12 @@ public final class MediaOffloadCoordinator {
                     host: host,
                     connectionGeneration: currentGen,
                     resumeData: cancelled.resumeData,
-                    bytesWritten: max(cancelled.bytesWritten, self.activeWrittenBytesByKey[key] ?? 0)
+                    bytesWritten: max(cancelled.bytesWritten, self.activeWrittenBytesByKey[key] ?? 0),
+                    resolvedStorageSlot: cancelled.resolvedStorageSlot ?? effectiveClip.storageSlot
                 )
                 return nil
             } catch is CancellationError {
+                guard self.activeDownloadOperationIDs[key] == downloadOpID else { return nil }
                 self.applyCancellationState(
                     key: key,
                     clip: clip,
@@ -1164,10 +1336,12 @@ public final class MediaOffloadCoordinator {
                     host: host,
                     connectionGeneration: currentGen,
                     resumeData: nil,
-                    bytesWritten: 0
+                    bytesWritten: 0,
+                    resolvedStorageSlot: effectiveClip.storageSlot
                 )
                 return nil
             } catch {
+                guard self.activeDownloadOperationIDs[key] == downloadOpID else { return nil }
                 self.lastError = error.localizedDescription
                 self.transfers[key] = MediaOffloadTransferRecord(
                     id: key,
@@ -1192,7 +1366,10 @@ public final class MediaOffloadCoordinator {
         task.cancel()
     }
 
-    /// Cancels an active or paused transfer, discarding any resume data and removing its temp file.
+    /// Cancels an active or paused transfer, discarding any resume data.
+    /// - If a replacement download is active while a previous completed copy still exists, cancelling
+    ///   aborts the replacement and restores the previous completed copy.
+    /// - If no transfer is active, explicitly deletes the completed temp file and resets to `.idle`.
     public func cancelTransfer(for clip: CameraMediaClip, quality: OffloadQuality? = nil) {
         let resolvedQuality = quality ?? selectedQuality
         let key = transferKey(for: clip, quality: resolvedQuality)
@@ -1202,7 +1379,9 @@ public final class MediaOffloadCoordinator {
             cancelReasons[key] = .userCancel
             task.cancel()
         } else {
-            if let existingURL = transfers[key]?.status.completedFileURL {
+            if let existingURL = previousCompletedByKey.removeValue(forKey: key)?.localFileURL
+                ?? transfers[key]?.status.completedFileURL
+            {
                 try? FileManager.default.removeItem(at: existingURL)
                 ownedTempFiles.remove(existingURL)
             }
@@ -1218,6 +1397,7 @@ public final class MediaOffloadCoordinator {
     /// bandwidth for control and live preview.
     public func cancelActiveTransfersForRecording() {
         let hadWork = (browsingTask != nil) || !activeDownloadTasks.isEmpty
+        browsingOperationID = nil
         browsingTask?.cancel()
         browsingCameraID = nil
 
@@ -1239,14 +1419,26 @@ public final class MediaOffloadCoordinator {
         }
     }
 
-    /// Cancels all active offload work and awaits any in-progress media browse cleanup (such as
-    /// sending `0x02/0x0C` exit-playback) BEFORE returning so a recording Start command is never
-    /// transmitted while a camera is still in playback mode.
+    /// Cancels all active offload work, blocks any new browse/download from starting while draining,
+    /// and awaits BOTH in-progress media browse cleanup (such as `0x02/0x0C` exit-playback) AND
+    /// active HTTP download tasks BEFORE returning so recording Start never overlaps offload work.
     public func cancelAndDrainForRecording() async {
-        let browseToDrain = browsingTask
-        cancelActiveTransfersForRecording()
-        if let browseToDrain {
-            _ = try? await browseToDrain.value
+        recordingDrainDepth += 1
+        defer { recordingDrainDepth = max(0, recordingDrainDepth - 1) }
+
+        while true {
+            let browseToDrain = browsingTask
+            let downloadsToDrain = Array(activeDownloadTasks.values)
+            cancelActiveTransfersForRecording()
+            if browseToDrain == nil && downloadsToDrain.isEmpty {
+                break
+            }
+            if let browseToDrain {
+                _ = try? await browseToDrain.value
+            }
+            for downloadTask in downloadsToDrain {
+                _ = await downloadTask.value
+            }
         }
     }
 
@@ -1256,6 +1448,7 @@ public final class MediaOffloadCoordinator {
             try? FileManager.default.removeItem(at: url)
         }
         ownedTempFiles.removeAll()
+        previousCompletedByKey.removeAll()
         resumeStateByKey.removeAll()
         activeWrittenBytesByKey.removeAll()
         for (key, record) in transfers where !record.status.isInFlight {
@@ -1266,6 +1459,19 @@ public final class MediaOffloadCoordinator {
         refreshAvailableStorage()
     }
 
+    private func isSessionCurrent(
+        cameraID: UUID,
+        expectedHost: String,
+        expectedGeneration: UInt64
+    ) -> Bool {
+        guard let session = sessionsProvider().first(where: { $0.cameraID == cameraID }),
+              session.linkStatus.isConnected,
+              session.connectedHost == expectedHost,
+              session.connectionGeneration == expectedGeneration
+        else { return false }
+        return true
+    }
+
     private func applyCancellationState(
         key: String,
         clip: CameraMediaClip,
@@ -1273,22 +1479,39 @@ public final class MediaOffloadCoordinator {
         host: String,
         connectionGeneration: UInt64,
         resumeData: Data?,
-        bytesWritten: UInt64
+        bytesWritten: UInt64,
+        resolvedStorageSlot: Int? = nil
     ) {
         let disposition = cancelReasons[key] ?? .userCancel
         switch disposition {
         case .userCancel:
             resumeStateByKey.removeValue(forKey: key)
-            transfers[key] = MediaOffloadTransferRecord(
-                id: key, clip: clip, quality: quality, status: .idle
-            )
+            if let prev = previousCompletedByKey[key],
+               FileManager.default.fileExists(atPath: prev.localFileURL.path)
+            {
+                transfers[key] = MediaOffloadTransferRecord(
+                    id: key,
+                    clip: clip,
+                    quality: quality,
+                    status: .completed(
+                        localFileURL: prev.localFileURL,
+                        metadataTagged: prev.metadataTagged
+                    )
+                )
+            } else {
+                previousCompletedByKey.removeValue(forKey: key)
+                transfers[key] = MediaOffloadTransferRecord(
+                    id: key, clip: clip, quality: quality, status: .idle
+                )
+            }
         case .userPause:
             if let resumeData, !resumeData.isEmpty {
                 resumeStateByKey[key] = SavedResumeState(
                     data: resumeData,
                     host: host,
                     connectionGeneration: connectionGeneration,
-                    bytesWritten: bytesWritten
+                    bytesWritten: bytesWritten,
+                    resolvedStorageSlot: resolvedStorageSlot
                 )
                 transfers[key] = MediaOffloadTransferRecord(
                     id: key,
@@ -1328,7 +1551,8 @@ public final class MediaOffloadCoordinator {
                     data: resumeData,
                     host: host,
                     connectionGeneration: connectionGeneration,
-                    bytesWritten: bytesWritten
+                    bytesWritten: bytesWritten,
+                    resolvedStorageSlot: resolvedStorageSlot
                 )
                 transfers[key] = MediaOffloadTransferRecord(
                     id: key,
@@ -1355,6 +1579,442 @@ public final class MediaOffloadCoordinator {
     }
 }
 
+// MARK: - Media Transfer Integrity, Framing & Browse Retention Helpers
+
+/// Strongly retains a weakly-referenced media port alongside its service across the full
+/// browse lifecycle (through `browse.close()` and `service.retire()`), preventing optimized
+/// Release builds from deallocating the port mid-browse.
+@MainActor
+internal final class ActiveMediaBrowseRetention<Port: AnyObject, Service: AnyObject> {
+    let port: Port
+    let service: Service
+    private var retired = false
+
+    init(port: Port, service: Service) {
+        self.port = port
+        self.service = service
+    }
+
+    func keepingPortAlive<T>(_ body: () async throws -> T) async rethrows -> T {
+        defer { withExtendedLifetime(port) {} }
+        return try await body()
+    }
+
+    func retire(_ teardown: (Service, Port) -> Void) {
+        guard !retired else { return }
+        retired = true
+        withExtendedLifetime(port) {
+            teardown(service, port)
+        }
+    }
+}
+
+private final class ActiveBrowseRetentionStore: @unchecked Sendable {
+    @MainActor var entries: [UUID: AnyObject] = [:]
+    init() {}
+}
+
+/// Guards `0x00/0x27` (`0x4A`) manifest framing against premature `4A 03` state/end frames
+/// arriving before data chunks, deduplicates non-zero-seq retransmits, and preserves wrap-safe
+/// DUML sequence chunk order on both iOS (`DjiAppleMediaService`) and macOS direct browse.
+internal struct MediaManifestFrameFilter: Sendable {
+    enum StreamingDirective: Sendable {
+        case drop
+        case forwardImmediate(Duml.Frame)
+        case buffered(counter: UInt8)
+        case flush(counter: UInt8, frames: [Duml.Frame])
+    }
+
+    private struct BufferedChunk: Sendable {
+        let seq: UInt16
+        let arrivalOrder: Int
+        let frame: Duml.Frame
+    }
+
+    private var dataCountersSeen: Set<UInt8> = []
+    private var startFramesByCounter: [UInt8: Duml.Frame] = [:]
+    private var dataChunksByCounter: [UInt8: [BufferedChunk]] = [:]
+    private var seenNonZeroSeqsByCounter: [UInt8: [UInt16: [UInt8]]] = [:]
+    private var endFramesByCounter: [UInt8: Duml.Frame] = [:]
+    private var nextArrivalOrder = 0
+    #if os(iOS)
+    private var lastAdmission: DjiAppleMediaIngress?
+    #endif
+
+    init() {}
+
+    mutating func resetQuery() {
+        dataCountersSeen.removeAll()
+        startFramesByCounter.removeAll()
+        dataChunksByCounter.removeAll()
+        seenNonZeroSeqsByCounter.removeAll()
+        endFramesByCounter.removeAll()
+        nextArrivalOrder = 0
+    }
+
+    /// Processes a streaming `0x00/0x27` frame for OpenCine's `DjiAppleMediaService` on iOS,
+    /// resetting per-query state when the admission ticket advances.
+    #if os(iOS)
+    mutating func ingestForOpenCine(
+        _ frame: Duml.Frame,
+        admission: DjiAppleMediaIngress
+    ) -> StreamingDirective {
+        if lastAdmission != admission {
+            lastAdmission = admission
+            resetQuery()
+        }
+        return ingestStreaming(frame)
+    }
+    #endif
+
+    /// Streaming state machine used on iOS (and unit-tested on macOS):
+    /// - Forwards `4A 04` start frames immediately (resetting that counter's buffer).
+    /// - Buffers and deduplicates `4A 01` chunks per counter so out-of-order UDP chunks are
+    ///   reordered in wrap-safe DUML sequence order before OpenCine decodes the manifest.
+    /// - Drops premature `4A 03` state/end frames arriving before any `4A 01` chunk for that counter.
+    /// - On valid `4A 03`, flushes all buffered `4A 01` chunks in sequence order followed by `4A 03`.
+    mutating func ingestStreaming(_ frame: Duml.Frame) -> StreamingDirective {
+        guard frame.cmdSet == 0x00, frame.cmdId == 0x27 else { return .drop }
+        let payload = frame.payload
+        guard payload.count >= 10, payload[0] == 0x4A else { return .drop }
+        let subtype = payload[1]
+        let counter = payload[4]
+        switch subtype {
+        case 0x04:
+            dataCountersSeen.remove(counter)
+            dataChunksByCounter[counter] = nil
+            seenNonZeroSeqsByCounter[counter] = nil
+            return .forwardImmediate(frame)
+        case 0x01:
+            guard payload.count > 10 else { return .drop }
+            if frame.seq != 0, seenNonZeroSeqsByCounter[counter]?[frame.seq] == payload {
+                return .drop
+            }
+            if frame.seq != 0 {
+                seenNonZeroSeqsByCounter[counter, default: [:]][frame.seq] = payload
+            }
+            dataCountersSeen.insert(counter)
+            let order = nextArrivalOrder
+            nextArrivalOrder += 1
+            dataChunksByCounter[counter, default: []].append(
+                BufferedChunk(seq: frame.seq, arrivalOrder: order, frame: frame)
+            )
+            return .buffered(counter: counter)
+        case 0x03:
+            guard dataCountersSeen.contains(counter) else { return .drop }
+            var out = flushBufferedChunks(forCounter: counter)
+            out.append(frame)
+            return .flush(counter: counter, frames: out)
+        default:
+            return .forwardImmediate(frame)
+        }
+    }
+
+    /// Drains any buffered `4A 01` chunks for `counter` in wrap-safe DUML sequence order (used
+    /// both on `4A 03` end arrival and on quiet-window flush when a camera omits `4A 03`).
+    mutating func flushBufferedChunks(forCounter counter: UInt8) -> [Duml.Frame] {
+        guard let chunks = dataChunksByCounter.removeValue(forKey: counter), !chunks.isEmpty else {
+            return []
+        }
+        return Self.sortChunks(chunks).map(\.frame)
+    }
+
+    /// Buffers a `0x00/0x27` frame for ordered assembly (used on macOS direct manifest browse
+    /// and deterministic tests). Drops early `4A 03` frames and exact non-zero-seq duplicates.
+    @discardableResult
+    mutating func bufferForOrderedAssembly(_ frame: Duml.Frame) -> Bool {
+        guard frame.cmdSet == 0x00, frame.cmdId == 0x27 else { return false }
+        let payload = frame.payload
+        guard payload.count >= 10, payload[0] == 0x4A else { return false }
+        let subtype = payload[1]
+        let counter = payload[4]
+
+        switch subtype {
+        case 0x04:
+            if startFramesByCounter[counter] == nil {
+                startFramesByCounter[counter] = frame
+            }
+            return true
+        case 0x01:
+            guard payload.count > 10 else { return false }
+            if frame.seq != 0, seenNonZeroSeqsByCounter[counter]?[frame.seq] == payload {
+                return false
+            }
+            if frame.seq != 0 {
+                seenNonZeroSeqsByCounter[counter, default: [:]][frame.seq] = payload
+            }
+            dataCountersSeen.insert(counter)
+            let order = nextArrivalOrder
+            nextArrivalOrder += 1
+            dataChunksByCounter[counter, default: []].append(
+                BufferedChunk(seq: frame.seq, arrivalOrder: order, frame: frame)
+            )
+            return true
+        case 0x03:
+            // Ignore premature 4A 03 state frames before any 4A 01 data chunk for this counter.
+            guard dataCountersSeen.contains(counter) else { return false }
+            endFramesByCounter[counter] = frame
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Replays buffered frames into a fresh `MediaChunkAssembler` in wrap-safe DUML sequence order
+    /// (preserving arrival order when sequence numbers are zero).
+    func makeOrderedAssembler() -> MediaChunkAssembler {
+        var assembler = MediaChunkAssembler()
+        let counters = Set(startFramesByCounter.keys)
+            .union(dataChunksByCounter.keys)
+            .union(endFramesByCounter.keys)
+            .sorted()
+
+        for counter in counters {
+            if let start = startFramesByCounter[counter] {
+                _ = assembler.ingest(start)
+            }
+            if let chunks = dataChunksByCounter[counter], !chunks.isEmpty {
+                for chunk in Self.sortChunks(chunks) {
+                    _ = assembler.ingest(chunk.frame)
+                }
+            }
+            if let end = endFramesByCounter[counter] {
+                _ = assembler.ingest(end)
+            }
+        }
+        return assembler
+    }
+
+    private static func sortChunks(_ chunks: [BufferedChunk]) -> [BufferedChunk] {
+        if chunks.allSatisfy({ $0.seq != 0 }), let pivot = chunks.first?.seq {
+            return chunks.sorted { lhs, rhs in
+                let lOffset = Int16(bitPattern: lhs.seq &- pivot)
+                let rOffset = Int16(bitPattern: rhs.seq &- pivot)
+                if lOffset != rOffset { return lOffset < rOffset }
+                return lhs.arrivalOrder < rhs.arrivalOrder
+            }
+        }
+        return chunks.sorted { $0.arrivalOrder < $1.arrivalOrder }
+    }
+}
+
+/// Validates HTTP status, `Content-Length`, `Content-Range` coverage (for `206 Partial Content`),
+/// and exact known manifest byte sizes against the final file size written to disk.
+internal enum MediaHTTPTransferValidator {
+    struct ContentRange: Equatable, Sendable {
+        let start: UInt64
+        let end: UInt64
+        let total: UInt64?
+    }
+
+    /// Parses RFC 9110 `Content-Range: bytes <start>-<end>/<total|*>`.
+    /// Returns `nil` for unsatisfied ranges (`bytes */N`), malformed syntax, or invalid bounds.
+    static func parseContentRange(_ rawHeader: String) -> ContentRange? {
+        let trimmed = rawHeader.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count > 6 else { return nil }
+        let prefix = trimmed.prefix(6).lowercased()
+        guard prefix == "bytes " else { return nil }
+        let remainder = trimmed.dropFirst(6).trimmingCharacters(in: .whitespacesAndNewlines)
+        let slashParts = remainder.split(separator: "/", omittingEmptySubsequences: false)
+        guard slashParts.count == 2 else { return nil }
+
+        let rangePart = slashParts[0].trimmingCharacters(in: .whitespacesAndNewlines)
+        let totalPart = slashParts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard rangePart != "*" else { return nil }
+
+        let bounds = rangePart.split(separator: "-", omittingEmptySubsequences: false)
+        guard bounds.count == 2,
+              let start = UInt64(bounds[0]),
+              let end = UInt64(bounds[1]),
+              start <= end
+        else { return nil }
+
+        let total: UInt64?
+        if totalPart == "*" {
+            total = nil
+        } else {
+            guard let parsedTotal = UInt64(totalPart), end < parsedTotal else { return nil }
+            total = parsedTotal
+        }
+        return ContentRange(start: start, end: end, total: total)
+    }
+
+    /// Returns `nil` when the completed download satisfies all integrity invariants, or a
+    /// human-readable failure reason when the file must be rejected and deleted.
+    static func validate(
+        statusCode: Int,
+        expectedContentLength: Int64,
+        contentRangeHeader: String?,
+        isResumedTransfer: Bool,
+        fileSizeOnDisk: UInt64,
+        exactManifestBytes: UInt64?
+    ) -> String? {
+        guard fileSizeOnDisk > 0 else {
+            return "Downloaded file is empty (0 bytes)."
+        }
+
+        if statusCode == 206 {
+            guard let contentRangeHeader,
+                  let range = parseContentRange(contentRangeHeader),
+                  let total = range.total,
+                  total > 0
+            else {
+                return "HTTP 206 partial download missing valid Content-Range header."
+            }
+            guard range.end + 1 == total else {
+                return "HTTP 206 Content-Range does not reach end of file (\(range.start)-\(range.end)/\(total))."
+            }
+            if !isResumedTransfer && range.start != 0 {
+                return "Unexpected partial HTTP 206 response starting at byte \(range.start) for a fresh download."
+            }
+            let rangeSpan = (range.end - range.start) + 1
+            if expectedContentLength > 0 && UInt64(expectedContentLength) != rangeSpan {
+                return "HTTP 206 Content-Length (\(expectedContentLength)) does not match Content-Range span (\(rangeSpan))."
+            }
+            if fileSizeOnDisk != total {
+                return "Resumed download size mismatch (\(CameraMediaClip.formatByteCount(fileSizeOnDisk)) vs Content-Range total \(CameraMediaClip.formatByteCount(total)))."
+            }
+            if let exactManifestBytes,
+               total != exactManifestBytes || fileSizeOnDisk != exactManifestBytes
+            {
+                return "Resumed download size mismatch (\(CameraMediaClip.formatByteCount(fileSizeOnDisk)) vs manifest \(CameraMediaClip.formatByteCount(exactManifestBytes)))."
+            }
+            return nil
+        }
+
+        guard statusCode == 200 else {
+            return "Unexpected HTTP \(statusCode) response for media download."
+        }
+
+        if expectedContentLength > 0 && fileSizeOnDisk != UInt64(expectedContentLength) {
+            let expected = UInt64(expectedContentLength)
+            let kind = fileSizeOnDisk < expected ? "Truncated" : "Oversized"
+            return "\(kind) download (\(CameraMediaClip.formatByteCount(fileSizeOnDisk)) vs HTTP Content-Length \(CameraMediaClip.formatByteCount(expected)))."
+        }
+
+        if let exactManifestBytes, fileSizeOnDisk != exactManifestBytes {
+            let kind = fileSizeOnDisk < exactManifestBytes ? "Incomplete" : "Oversized"
+            return "\(kind) download (\(CameraMediaClip.formatByteCount(fileSizeOnDisk)) vs manifest \(CameraMediaClip.formatByteCount(exactManifestBytes)))."
+        }
+
+        return nil
+    }
+}
+
+/// Platform-neutral state bridge backing `DjiAppleMediaReturnAuthority` so fresh post-exit
+/// `0x02/0x80` verification and hidden-preview behavior are enforced and unit-tested cleanly.
+@MainActor
+internal final class MediaPlaybackReturnTracker {
+    private weak var session: DJIStationSession?
+    private let expectedEpoch: UInt64
+    private let baselineEnqueuedFrames: Int
+    private var exitBaseline0280: UInt64?
+    private var didTransmitExit = false
+    private(set) var playbackExitConfirmed = false
+
+    init(session: DJIStationSession, expectedEpoch: UInt64) {
+        self.session = session
+        self.expectedEpoch = expectedEpoch
+        self.baselineEnqueuedFrames = session.liveVideo.enqueuedFrames
+    }
+
+    func isCurrent() -> Bool {
+        guard let session else { return false }
+        // Hard safety rule: NEVER send exitPlayback or liveView if recording started!
+        return session.linkStatus.isConnected
+            && session.connectionGeneration == expectedEpoch
+            && session.telemetry.recording.isConfirmedStopped
+    }
+
+    func inPlayback() -> Bool {
+        guard let session else { return false }
+        if playbackExitConfirmed {
+            return session.isInPlaybackMode
+        }
+        // Treat the camera as still in playback until exitPlayback has been transmitted AND
+        // a strictly newer post-exit 0x02/0x80 observation confirms inPlayback == false.
+        guard let baseline = exitBaseline0280 else {
+            return session.isInPlaybackMode || session.isPlaybackExitUncertain
+        }
+        if session.isInPlaybackMode { return true }
+        if session.hasConfirmedPlaybackExited(since: baseline) {
+            playbackExitConfirmed = true
+            return false
+        }
+        return true
+    }
+
+    func pictureFresh() -> Bool {
+        guard let session else { return true }
+        // If live preview isn't active or is thermally paused (cannot decode/present),
+        // exiting playback alone completes return cleanly without blocking recording Start.
+        guard session.isLivePreviewRequested, session.liveVideo.policy.canPresentVideo else {
+            return true
+        }
+        // Require at least one newly decoded/enqueued preview frame AFTER exiting playback
+        // so a stale pre-browse `hasRenderedPicture` never skips re-enabling live view.
+        return session.liveVideo.enqueuedFrames > baselineEnqueuedFrames
+            && session.liveVideo.hasRenderedPicture
+    }
+
+    func exitPlayback() async -> Bool {
+        guard let session,
+              session.connectionGeneration == expectedEpoch,
+              session.telemetry.recording.isConfirmedStopped
+        else { return false }
+
+        // Preserve already-confirmed exit across retries (e.g., if preview is still warming up).
+        if playbackExitConfirmed {
+            return true
+        }
+        if let existing = exitBaseline0280, session.hasConfirmedPlaybackExited(since: existing) {
+            playbackExitConfirmed = true
+            return true
+        }
+
+        let result = await session.requestMediaExitPlayback(timeout: .milliseconds(900))
+        guard result.transmitted else { return false }
+        didTransmitExit = true
+        if let baseline = result.baseline0280, exitBaseline0280 == nil {
+            exitBaseline0280 = baseline
+        }
+        if result.confirmedByTelemetry {
+            playbackExitConfirmed = true
+            return true
+        }
+        if let baseline = exitBaseline0280, session.hasConfirmedPlaybackExited(since: baseline) {
+            playbackExitConfirmed = true
+            return true
+        }
+        return result.replyAccepted
+    }
+
+    func enableLiveView() -> Bool {
+        guard let session, session.connectionGeneration == expectedEpoch else { return false }
+        return session.restoreLiveViewAfterMediaBrowse()
+    }
+
+    func completed(restored: Bool) {
+        guard let session, session.connectionGeneration == expectedEpoch else { return }
+        let exitVerified = playbackExitConfirmed
+            || (exitBaseline0280.map { session.hasConfirmedPlaybackExited(since: $0) } ?? false)
+        if exitVerified {
+            // Keep confirmed playback exit independent of preview recovery exhaustion so a live
+            // preview stall never wedges Start Recording once 0x02/0x80 confirmed !inPlayback.
+            playbackExitConfirmed = true
+            session.setPlaybackExitUncertain(false)
+            if !restored {
+                SessionLogStore.shared.append(
+                    "offload",
+                    "playback exit confirmed for \(session.camera.nickname), but live preview did not render before deadline"
+                )
+            }
+        } else if didTransmitExit {
+            session.setPlaybackExitUncertain(true)
+        }
+    }
+}
+
 // MARK: - Real DJI / OpenCine Media Offload Transport
 
 /// Real streaming wireless offload transport wrapping OpenCine's `DjiAppleMediaService` (iOS),
@@ -1364,6 +2024,7 @@ public final class DJIMediaOffloadTransport: MediaOffloadTransport, @unchecked S
     private let downloadRouter: StreamingDownloadRouter
     private let urlSession: URLSession
     private let maxBrowsePages: Int
+    private let browseRetentions = ActiveBrowseRetentionStore()
 
     public init(maxBrowsePages: Int = 5) {
         let router = StreamingDownloadRouter()
@@ -1380,6 +2041,47 @@ public final class DJIMediaOffloadTransport: MediaOffloadTransport, @unchecked S
 
     deinit {
         urlSession.invalidateAndCancel()
+    }
+
+    /// Extracts the resolved storage slot (`0` or `1`) from `URLSessionDownloadTask` resumeData
+    /// so a download resumed after cross-mount fallback preserves its actual mount.
+    internal static func storageSlot(fromResumeData resumeData: Data) -> Int? {
+        if let plist = try? PropertyListSerialization.propertyList(
+            from: resumeData,
+            options: [],
+            format: nil
+        ) as? [String: Any] {
+            for key in ["NSURLSessionResumeCurrentRequest", "NSURLSessionResumeOriginalRequest"] {
+                if let reqData = plist[key] as? Data,
+                   let request = try? NSKeyedUnarchiver.unarchivedObject(ofClass: NSURLRequest.self, from: reqData),
+                   let url = request.url,
+                   let slot = storageSlot(from: url)
+                {
+                    return slot
+                }
+            }
+            if let urlString = plist["NSURLSessionDownloadURL"] as? String,
+               let url = URL(string: urlString),
+               let slot = storageSlot(from: url)
+            {
+                return slot
+            }
+        }
+        let text = String(decoding: resumeData, as: UTF8.self)
+        let hasZero = text.contains("storage=0")
+        let hasOne = text.contains("storage=1")
+        if hasOne && !hasZero { return 1 }
+        if hasZero && !hasOne { return 0 }
+        return nil
+    }
+
+    private static func storageSlot(from url: URL) -> Int? {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let value = components.queryItems?.first(where: { $0.name == "storage" })?.value,
+              let slot = Int(value),
+              slot == 0 || slot == 1
+        else { return nil }
+        return slot
     }
 
     /// Builds ordered `/v2?storage=<slot>&path=<path>` candidate URLs for `host` using OpenCine's
@@ -1445,7 +2147,7 @@ public final class DJIMediaOffloadTransport: MediaOffloadTransport, @unchecked S
         resumeData: Data?,
         onProgress: @escaping @Sendable (MediaTransferProgress) -> Void
     ) async throws -> MediaDownloadOutcome {
-        let candidates = try Self.candidateDownloadURLs(
+        var candidates = try Self.candidateDownloadURLs(
             for: clip,
             host: host,
             quality: quality,
@@ -1455,23 +2157,37 @@ public final class DJIMediaOffloadTransport: MediaOffloadTransport, @unchecked S
         let exactExpected = clip.exactManifestBytes(for: quality)
 
         if let resumeData, !resumeData.isEmpty {
-            do {
-                let primarySlot = candidates[0].storage
-                return try await performStreamingDownload(
-                    url: nil,
-                    resumeData: resumeData,
-                    storageSlot: primarySlot,
-                    fileName: localFileName,
-                    progressExpectedBytes: clip.estimatedBytes(for: quality),
-                    exactExpectedBytes: exactExpected,
-                    onProgress: onProgress
-                )
-            } catch let cancelled as MediaTransferCancelledError {
-                throw cancelled
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                // Fall through to fresh candidate download if stale resumeData is rejected.
+            let parsedResumeSlot = Self.storageSlot(fromResumeData: resumeData)
+            let resumeSlotAllowed: Bool = {
+                guard let parsedResumeSlot else { return true }
+                if singleSDStorage { return parsedResumeSlot == 0 }
+                if clip.storageKnown { return parsedResumeSlot == clip.storageSlot }
+                return true
+            }()
+            if resumeSlotAllowed {
+                let effectiveResumeSlot = singleSDStorage ? 0 : (parsedResumeSlot ?? candidates[0].storage)
+                // Promote the resolved resume slot to the front if resumeData falls through to fresh GETs.
+                if let matchIdx = candidates.firstIndex(where: { $0.storage == effectiveResumeSlot }), matchIdx != 0 {
+                    let matched = candidates.remove(at: matchIdx)
+                    candidates.insert(matched, at: 0)
+                }
+                do {
+                    return try await performStreamingDownload(
+                        url: nil,
+                        resumeData: resumeData,
+                        storageSlot: effectiveResumeSlot,
+                        fileName: localFileName,
+                        progressExpectedBytes: clip.estimatedBytes(for: quality),
+                        exactExpectedBytes: exactExpected,
+                        onProgress: onProgress
+                    )
+                } catch let cancelled as MediaTransferCancelledError {
+                    throw cancelled
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    // Fall through to fresh candidate download if stale resumeData is rejected.
+                }
             }
         }
 
@@ -1526,6 +2242,7 @@ public final class DJIMediaOffloadTransport: MediaOffloadTransport, @unchecked S
         onProgress: @escaping @Sendable (MediaTransferProgress) -> Void
     ) async throws -> MediaDownloadOutcome {
         let task: URLSessionDownloadTask
+        let isResumed = (resumeData != nil)
         if let resumeData {
             task = urlSession.downloadTask(withResumeData: resumeData)
         } else if let url {
@@ -1548,6 +2265,7 @@ public final class DJIMediaOffloadTransport: MediaOffloadTransport, @unchecked S
                     task: task,
                     destinationURL: destinationURL,
                     storageSlot: storageSlot,
+                    isResumedTransfer: isResumed,
                     fallbackExpectedBytes: progressExpectedBytes,
                     exactExpectedBytes: exactExpectedBytes,
                     isTaskCancelled: Task.isCancelled,
@@ -1566,6 +2284,7 @@ public final class DJIMediaOffloadTransport: MediaOffloadTransport, @unchecked S
     #if os(iOS)
     @MainActor
     private func listClipsViaDjiAppleMediaService(session: DJIStationSession) async throws -> [CameraMediaClip] {
+        let browseOpID = UUID()
         let sessionID = DJICameraSessionID(session.cameraID)
         let epoch = DJIControlEpoch(session.connectionGeneration)
         let identity = DjiAppleMediaIdentity(
@@ -1573,7 +2292,11 @@ public final class DJIMediaOffloadTransport: MediaOffloadTransport, @unchecked S
             epoch: epoch,
             cameraID: session.cameraID.uuidString
         )
-        let port = SessionDjiAppleMediaPort(session: session, identity: identity)
+        let port = SessionDjiAppleMediaPort(
+            session: session,
+            identity: identity,
+            ownerID: browseOpID
+        )
         // Bind DjiAppleMediaService directly to the datalink's ingress slot so tickets are captured
         // on the raw receive queue before hopping to @MainActor, rejecting stale chunks.
         let ingressSlot = session.mediaIngressSlot ?? DjiAppleMediaIngressSlot()
@@ -1585,31 +2308,91 @@ public final class DJIMediaOffloadTransport: MediaOffloadTransport, @unchecked S
                 SessionLogStore.shared.append("offload", line)
             }
         )
+        // Strongly retain `port` alongside `service` through `browse.close()` and `service.retire()`
+        // so optimized Release builds cannot deallocate OpenCine's weak `port` reference mid-browse.
+        let retention = ActiveMediaBrowseRetention(port: port, service: service)
+        browseRetentions.entries[browseOpID] = retention
 
-        session.setMediaFrameHandler { [weak service] frame, admission in
-            guard let service, let admission else { return }
-            _ = service.ingest(frame, admission: admission)
+        @MainActor final class StreamingReorderBox {
+            var filter = MediaManifestFrameFilter()
+            var quietFlushTasks: [UInt8: Task<Void, Never>] = [:]
+            var lastAdmission: DjiAppleMediaIngress?
+
+            func cancelAllFlushes() {
+                for task in quietFlushTasks.values {
+                    task.cancel()
+                }
+                quietFlushTasks.removeAll()
+            }
+        }
+        let reorderBox = StreamingReorderBox()
+
+        session.installMediaFrameHandler(ownerID: browseOpID) { [weak service, weak reorderBox] frame, admission in
+            guard let service, let reorderBox, let admission else { return }
+            if reorderBox.lastAdmission != admission {
+                reorderBox.cancelAllFlushes()
+                reorderBox.lastAdmission = admission
+            }
+            switch reorderBox.filter.ingestForOpenCine(frame, admission: admission) {
+            case .drop:
+                return
+            case .forwardImmediate(let immediate):
+                if immediate.payload.count >= 5 {
+                    let counter = immediate.payload[4]
+                    reorderBox.quietFlushTasks.removeValue(forKey: counter)?.cancel()
+                }
+                _ = service.ingest(immediate, admission: admission)
+            case .buffered(let counter):
+                reorderBox.quietFlushTasks[counter]?.cancel()
+                reorderBox.quietFlushTasks[counter] = Task { @MainActor [weak service, weak reorderBox] in
+                    try? await hostSleep(for: .milliseconds(200))
+                    guard !Task.isCancelled,
+                          let service,
+                          let reorderBox,
+                          reorderBox.lastAdmission == admission
+                    else { return }
+                    reorderBox.quietFlushTasks.removeValue(forKey: counter)
+                    let ordered = reorderBox.filter.flushBufferedChunks(forCounter: counter)
+                    for orderedFrame in ordered {
+                        _ = service.ingest(orderedFrame, admission: admission)
+                    }
+                }
+            case .flush(let counter, let frames):
+                reorderBox.quietFlushTasks.removeValue(forKey: counter)?.cancel()
+                for orderedFrame in frames {
+                    _ = service.ingest(orderedFrame, admission: admission)
+                }
+            }
         }
         defer {
-            session.setMediaFrameHandler(nil)
-            service.retire()
+            reorderBox.cancelAllFlushes()
+            retention.retire { service, port in
+                session.clearMediaFrameHandler(ownerID: browseOpID)
+                service.retire()
+                port.releaseOwnership()
+            }
+            browseRetentions.entries.removeValue(forKey: browseOpID)
         }
 
         let browse: any CameraMediaBrowse
         do {
-            browse = try await service.openBrowse()
+            browse = try await retention.keepingPortAlive {
+                try await service.openBrowse()
+            }
         } catch {
             throw MediaOffloadError.browseUnavailable(error.localizedDescription)
         }
 
-        // Run `browse.close()` in a non-cancelled MainActor task so playback exit (`0x02/0x0C`)
-        // completes cleanly even when the browse task was cancelled for an upcoming Start Record;
-        // `claimMediaReturn`'s `isCurrent` still aborts immediately if recording is already active.
+        // Run `browse.close()` in a non-cancelled MainActor task while strongly retaining `port`
+        // so playback exit (`0x02/0x0C`) and fresh `0x02/0x80` verification complete cleanly even
+        // when the browse task was cancelled for an upcoming Start Record.
         @MainActor func closeBrowseCleanly() async {
-            let cleanup = Task { @MainActor in
-                await browse.close()
+            let cleanup: Task<Void, Never> = Task { @MainActor in
+                await retention.keepingPortAlive {
+                    await browse.close()
+                }
             }
-            await cleanup.value
+            _ = await cleanup.value
         }
 
         var clips: [CameraMediaClip] = []
@@ -1617,13 +2400,17 @@ public final class DJIMediaOffloadTransport: MediaOffloadTransport, @unchecked S
         let singleSD = session.isSingleSDStorage
 
         do {
-            let cursor = try await browse.catalog()
+            let cursor = try await retention.keepingPortAlive {
+                try await browse.catalog()
+            }
             defer { cursor.close() }
 
             var pagesRead = 0
             while pagesRead < maxBrowsePages {
                 try Task.checkCancellation()
-                guard let delta = try await cursor.next() else { break }
+                guard let delta = try await retention.keepingPortAlive({
+                    try await cursor.next()
+                }) else { break }
                 pagesRead += 1
                 for asset in delta.upserts {
                     if let record = service.mediaCatalogRecord(asset.id, binding: browse.binding) {
@@ -1654,40 +2441,73 @@ public final class DJIMediaOffloadTransport: MediaOffloadTransport, @unchecked S
     /// Platform-neutral DUML manifest browse used when `OpenCineDJIApple` is not linked (macOS host).
     @MainActor
     private func listClipsViaManifestDirect(session: DJIStationSession) async throws -> [CameraMediaClip] {
-        var assembler = MediaChunkAssembler()
-        let previousChunkHandler = session.onMediaChunkFrame
-        session.onMediaChunkFrame = { frame in
-            _ = assembler.ingest(frame)
+        let browseOpID = UUID()
+        let startGen = session.connectionGeneration
+        var frameFilter = MediaManifestFrameFilter()
+
+        session.setMediaBrowseActive(true, ownerID: browseOpID, expectedGeneration: startGen)
+        session.setMediaWireHeld(true, ownerID: browseOpID, expectedGeneration: startGen)
+        session.installMediaChunkFrameHandler(ownerID: browseOpID) { frame in
+            _ = frameFilter.bufferForOrderedAssembly(frame)
         }
-        defer {
-            session.onMediaChunkFrame = previousChunkHandler
-            if session.telemetry.recording.isConfirmedStopped {
-                _ = session.sendMediaQueryFrame(Commands.exitPlayback(seq: 0))
+
+        // Run exit-playback and ownership release inside a non-cancelled MainActor cleanup task
+        // so inspector/tracking/preview traffic never resumes before playback exit finishes.
+        @MainActor func closeDirectBrowseCleanly() async {
+            let cleanup = Task { @MainActor in
+                session.clearMediaChunkFrameHandler(ownerID: browseOpID)
+                if session.connectionGeneration == startGen && session.telemetry.recording.isConfirmedStopped {
+                    let tracker = MediaPlaybackReturnTracker(session: session, expectedEpoch: startGen)
+                    var exitAcked = false
+                    for attempt in 1...3 {
+                        guard tracker.isCurrent() else { break }
+                        if !tracker.inPlayback() { break }
+                        let acked = await tracker.exitPlayback()
+                        exitAcked = exitAcked || acked
+                        if !tracker.inPlayback() { break }
+                        if attempt < 3 {
+                            try? await hostSleep(for: .milliseconds(180))
+                        }
+                    }
+                    tracker.completed(restored: !tracker.inPlayback() && exitAcked)
+                }
+                session.setMediaWireHeld(false, ownerID: browseOpID, expectedGeneration: startGen)
+                session.setMediaBrowseActive(false, ownerID: browseOpID, expectedGeneration: startGen)
             }
+            await cleanup.value
         }
 
-        _ = try? await session.requestMediaPlaybackFrame(Commands.enterPlayback(seq: 0), timeout: .milliseconds(900))
-        guard session.sendMediaQueryFrame(Commands.mediaList(counter: MediaListCommand.sdCounter, cursor: MediaListCommand.newestSD)) != nil else {
-            throw MediaOffloadError.browseUnavailable("Datalink unavailable or camera not stopped.")
-        }
-        try await hostSleep(for: .milliseconds(300))
-        _ = session.sendMediaQueryFrame(Commands.mediaListTrigger())
-        try await hostSleep(for: .milliseconds(200))
-        _ = session.sendMediaQueryFrame(Commands.mediaList(counter: MediaListCommand.internalCounter, cursor: MediaListCommand.newestInternal))
-        try await hostSleep(for: .milliseconds(300))
+        do {
+            session.noteMediaPlaybackEntered()
+            _ = try? await session.requestMediaPlaybackFrame(Commands.enterPlayback(seq: 0), timeout: .milliseconds(900))
+            guard session.sendMediaQueryFrame(Commands.mediaList(counter: MediaListCommand.sdCounter, cursor: MediaListCommand.newestSD)) != nil else {
+                throw MediaOffloadError.browseUnavailable("Datalink unavailable or camera not stopped.")
+            }
+            try await hostSleep(for: .milliseconds(300))
+            _ = session.sendMediaQueryFrame(Commands.mediaListTrigger())
+            try await hostSleep(for: .milliseconds(200))
+            _ = session.sendMediaQueryFrame(Commands.mediaList(counter: MediaListCommand.internalCounter, cursor: MediaListCommand.newestInternal))
+            try await hostSleep(for: .milliseconds(300))
 
-        guard assembler.hasResponse else {
-            throw MediaOffloadError.browseUnavailable("No media manifest chunks received.")
-        }
-        let files = MediaManifest.decodeStores(assembler: assembler)
-        let singleSD = session.isSingleSDStorage
-        return files.map {
-            CameraMediaClip(
-                mediaFile: $0,
-                cameraID: session.cameraID,
-                cameraNickname: session.camera.nickname,
-                singleSDStorage: singleSD
-            )
+            let assembler = frameFilter.makeOrderedAssembler()
+            guard assembler.hasResponse else {
+                throw MediaOffloadError.browseUnavailable("No media manifest chunks received.")
+            }
+            let files = MediaManifest.decodeStores(assembler: assembler)
+            let singleSD = session.isSingleSDStorage
+            let clips = files.map {
+                CameraMediaClip(
+                    mediaFile: $0,
+                    cameraID: session.cameraID,
+                    cameraNickname: session.camera.nickname,
+                    singleSDStorage: singleSD
+                )
+            }
+            await closeDirectBrowseCleanly()
+            return clips
+        } catch {
+            await closeDirectBrowseCleanly()
+            throw error
         }
     }
     #endif
@@ -1695,15 +2515,17 @@ public final class DJIMediaOffloadTransport: MediaOffloadTransport, @unchecked S
 
 #if os(iOS)
 /// Bridges StageCam's `DJIStationSession` into OpenCine's `DjiAppleMediaPort` while enforcing
-/// recording safety on every frame and cleanly exiting playback when browse closes.
+/// exclusive playback ownership, recording safety, and fresh post-exit `0x02/0x80` verification.
 @MainActor
 private final class SessionDjiAppleMediaPort: DjiAppleMediaPort {
     private weak var session: DJIStationSession?
     private let identity: DjiAppleMediaIdentity
+    private let ownerID: UUID
 
-    init(session: DJIStationSession, identity: DjiAppleMediaIdentity) {
+    init(session: DJIStationSession, identity: DjiAppleMediaIdentity, ownerID: UUID) {
         self.session = session
         self.identity = identity
+        self.ownerID = ownerID
     }
 
     var mediaFacts: DjiAppleMediaFacts? {
@@ -1713,6 +2535,8 @@ private final class SessionDjiAppleMediaPort: DjiAppleMediaPort {
         else { return nil }
         let canQuery = session.telemetry.recording.isConfirmedStopped
             && !session.isCommandInFlight
+            && !session.isControlCommandInFlight
+            && !session.hasActiveGimbalNudge
             && !session.isTestingCapabilities
         return DjiAppleMediaFacts(
             identity: identity,
@@ -1728,8 +2552,25 @@ private final class SessionDjiAppleMediaPort: DjiAppleMediaPort {
         )
     }
 
-    func mediaBrowseChanged(_ active: Bool, binding: MediaBrowseBinding, source: DjiAppleMediaIdentity) {}
-    func setMediaWireHeld(_ held: Bool, source: DjiAppleMediaIdentity) {}
+    func mediaBrowseChanged(_ active: Bool, binding: MediaBrowseBinding, source: DjiAppleMediaIdentity) {
+        guard source == identity, let session else { return }
+        session.setMediaBrowseActive(active, ownerID: ownerID, expectedGeneration: identity.epoch.value)
+        if !active {
+            session.setMediaWireHeld(false, ownerID: ownerID, expectedGeneration: identity.epoch.value)
+        }
+    }
+
+    func setMediaWireHeld(_ held: Bool, source: DjiAppleMediaIdentity) {
+        guard source == identity, let session else { return }
+        session.setMediaWireHeld(held, ownerID: ownerID, expectedGeneration: identity.epoch.value)
+    }
+
+    /// Fallback ownership release called strictly after `browse.close()` and `service.retire()`.
+    func releaseOwnership() {
+        guard let session else { return }
+        session.setMediaWireHeld(false, ownerID: ownerID, expectedGeneration: identity.epoch.value)
+        session.setMediaBrowseActive(false, ownerID: ownerID, expectedGeneration: identity.epoch.value)
+    }
 
     func writeMedia(_ frame: Duml.Frame, source: DjiAppleMediaIdentity) throws {
         guard source == identity,
@@ -1748,6 +2589,9 @@ private final class SessionDjiAppleMediaPort: DjiAppleMediaPort {
         else {
             throw MediaServiceError.retired
         }
+        // Mark playback exit uncertain immediately upon entering playback so Start Recording
+        // cannot fire until exitPlayback is sent and confirmed by a fresh post-exit 0x02/0x80.
+        session.noteMediaPlaybackEntered()
         return try await session.requestMediaPlaybackFrame(Commands.enterPlayback(seq: 0), timeout: timeout)
     }
 
@@ -1757,53 +2601,18 @@ private final class SessionDjiAppleMediaPort: DjiAppleMediaPort {
         operation: @escaping @MainActor (DjiAppleMediaReturnAuthority) async -> Void
     ) async {
         guard source == identity, let session else { return }
-        let expectedEpoch = identity.epoch.value
-        let baselineEnqueuedFrames = session.liveVideo.enqueuedFrames
+        let tracker = MediaPlaybackReturnTracker(
+            session: session,
+            expectedEpoch: identity.epoch.value
+        )
         let authority = DjiAppleMediaReturnAuthority(
-            isCurrent: { [weak session] in
-                guard let session else { return false }
-                // Hard safety rule: NEVER send exitPlayback or liveView if recording started!
-                return session.linkStatus.isConnected
-                    && session.connectionGeneration == expectedEpoch
-                    && session.telemetry.recording.isConfirmedStopped
-            },
-            inPlayback: { [weak session] in
-                session?.isInPlaybackMode ?? false
-            },
-            pictureFresh: { [weak session] in
-                guard let session else { return true }
-                // If live preview isn't active or is thermally paused (cannot decode/present),
-                // exiting playback alone completes return cleanly without blocking recording Start.
-                guard session.isLivePreviewRequested, session.liveVideo.policy.canPresentVideo else {
-                    return true
-                }
-                // Require at least one newly decoded/enqueued preview frame AFTER exiting playback
-                // so a stale pre-browse `hasRenderedPicture` never skips re-enabling live view.
-                return session.liveVideo.enqueuedFrames > baselineEnqueuedFrames
-                    && session.liveVideo.hasRenderedPicture
-            },
-            exitPlayback: { [weak session] in
-                guard let session, session.telemetry.recording.isConfirmedStopped else { return false }
-                do {
-                    let reply = try await session.requestMediaPlaybackFrame(
-                        Commands.exitPlayback(seq: 0),
-                        timeout: .milliseconds(900)
-                    )
-                    return CameraReply.parse(reply.payload).isSuccess || !session.isInPlaybackMode
-                } catch {
-                    return !session.isInPlaybackMode
-                }
-            },
-            enableLiveView: { [weak session] in
-                session?.restoreLiveViewAfterMediaBrowse() ?? false
-            },
-            completed: { [weak session] result in
-                guard let session else { return }
-                if result == .exhausted {
-                    session.setPlaybackExitUncertain(true)
-                } else if result == .restored {
-                    session.setPlaybackExitUncertain(false)
-                }
+            isCurrent: { tracker.isCurrent() },
+            inPlayback: { tracker.inPlayback() },
+            pictureFresh: { tracker.pictureFresh() },
+            exitPlayback: { await tracker.exitPlayback() },
+            enableLiveView: { tracker.enableLiveView() },
+            completed: { result in
+                tracker.completed(restored: result == .restored)
             }
         )
         await operation(authority)
@@ -1817,6 +2626,7 @@ private final class StreamingDownloadRouter: NSObject, URLSessionDownloadDelegat
     private struct Entry {
         let destinationURL: URL
         let storageSlot: Int
+        let isResumedTransfer: Bool
         let fallbackExpectedBytes: UInt64?
         let exactExpectedBytes: UInt64?
         let onProgress: @Sendable (MediaTransferProgress) -> Void
@@ -1835,6 +2645,7 @@ private final class StreamingDownloadRouter: NSObject, URLSessionDownloadDelegat
         task: URLSessionDownloadTask,
         destinationURL: URL,
         storageSlot: Int,
+        isResumedTransfer: Bool,
         fallbackExpectedBytes: UInt64?,
         exactExpectedBytes: UInt64?,
         isTaskCancelled: Bool,
@@ -1850,6 +2661,7 @@ private final class StreamingDownloadRouter: NSObject, URLSessionDownloadDelegat
             entries[taskID] = Entry(
                 destinationURL: destinationURL,
                 storageSlot: storageSlot,
+                isResumedTransfer: isResumedTransfer,
                 fallbackExpectedBytes: fallbackExpectedBytes,
                 exactExpectedBytes: exactExpectedBytes,
                 onProgress: onProgress,
@@ -1860,7 +2672,13 @@ private final class StreamingDownloadRouter: NSObject, URLSessionDownloadDelegat
         if alreadyCancelled {
             task.cancel()
             try? FileManager.default.removeItem(at: destinationURL.deletingLastPathComponent())
-            continuation.resume(throwing: MediaTransferCancelledError(resumeData: nil, bytesWritten: 0))
+            continuation.resume(
+                throwing: MediaTransferCancelledError(
+                    resumeData: nil,
+                    bytesWritten: 0,
+                    resolvedStorageSlot: storageSlot
+                )
+            )
             return false
         }
         return true
@@ -1884,17 +2702,26 @@ private final class StreamingDownloadRouter: NSObject, URLSessionDownloadDelegat
 
         task.cancel { [weak self] resumeData in
             guard let self else { return }
-            let resolved: (CheckedContinuation<MediaDownloadOutcome, Error>?, UInt64, URL?) = self.lock.withLock {
+            let resolved: (CheckedContinuation<MediaDownloadOutcome, Error>?, UInt64, Int, URL?) = self.lock.withLock {
                 guard let entry = self.entries.removeValue(forKey: taskID) else {
-                    return (nil, 0, nil)
+                    return (nil, 0, 0, nil)
                 }
-                return (entry.continuation, entry.bytesWritten, entry.destinationURL.deletingLastPathComponent())
+                return (
+                    entry.continuation,
+                    entry.bytesWritten,
+                    entry.storageSlot,
+                    entry.destinationURL.deletingLastPathComponent()
+                )
             }
-            if let dir = resolved.2 {
+            if let dir = resolved.3 {
                 try? FileManager.default.removeItem(at: dir)
             }
             resolved.0?.resume(
-                throwing: MediaTransferCancelledError(resumeData: resumeData, bytesWritten: resolved.1)
+                throwing: MediaTransferCancelledError(
+                    resumeData: resumeData,
+                    bytesWritten: resolved.1,
+                    resolvedStorageSlot: resolved.2
+                )
             )
         }
     }
@@ -1928,9 +2755,8 @@ private final class StreamingDownloadRouter: NSObject, URLSessionDownloadDelegat
         let entry = lock.withLock { entries.removeValue(forKey: taskID) }
         guard let entry, let continuation = entry.continuation else { return }
 
-        if let httpResponse = downloadTask.response as? HTTPURLResponse,
-           !(200...299).contains(httpResponse.statusCode)
-        {
+        let httpResponse = downloadTask.response as? HTTPURLResponse
+        if let httpResponse, !(200...299).contains(httpResponse.statusCode) {
             try? FileManager.default.removeItem(at: entry.destinationURL.deletingLastPathComponent())
             continuation.resume(throwing: MediaOffloadError.httpError(statusCode: httpResponse.statusCode))
             return
@@ -1943,34 +2769,21 @@ private final class StreamingDownloadRouter: NSObject, URLSessionDownloadDelegat
             try FileManager.default.moveItem(at: location, to: entry.destinationURL)
             let attrs = try? FileManager.default.attributesOfItem(atPath: entry.destinationURL.path)
             let fileSize = (attrs?[.size] as? NSNumber)?.uint64Value ?? entry.bytesWritten
-            guard fileSize > 0 else {
+
+            let validationFailure = MediaHTTPTransferValidator.validate(
+                statusCode: httpResponse?.statusCode ?? 200,
+                expectedContentLength: httpResponse?.expectedContentLength ?? -1,
+                contentRangeHeader: httpResponse?.value(forHTTPHeaderField: "Content-Range"),
+                isResumedTransfer: entry.isResumedTransfer,
+                fileSizeOnDisk: fileSize,
+                exactManifestBytes: entry.exactExpectedBytes
+            )
+            if let validationFailure {
                 try? FileManager.default.removeItem(at: entry.destinationURL.deletingLastPathComponent())
-                continuation.resume(
-                    throwing: MediaOffloadError.transferFailed("Downloaded file is empty (0 bytes).")
-                )
+                continuation.resume(throwing: MediaOffloadError.transferFailed(validationFailure))
                 return
             }
-            if let httpResponse = downloadTask.response as? HTTPURLResponse,
-               httpResponse.expectedContentLength > 0,
-               fileSize < UInt64(httpResponse.expectedContentLength)
-            {
-                try? FileManager.default.removeItem(at: entry.destinationURL.deletingLastPathComponent())
-                continuation.resume(
-                    throwing: MediaOffloadError.transferFailed(
-                        "Truncated download (\(CameraMediaClip.formatByteCount(fileSize)) of \(CameraMediaClip.formatByteCount(UInt64(httpResponse.expectedContentLength))))."
-                    )
-                )
-                return
-            }
-            if let exactExpected = entry.exactExpectedBytes, fileSize < exactExpected {
-                try? FileManager.default.removeItem(at: entry.destinationURL.deletingLastPathComponent())
-                continuation.resume(
-                    throwing: MediaOffloadError.transferFailed(
-                        "Incomplete download (\(CameraMediaClip.formatByteCount(fileSize)) of \(CameraMediaClip.formatByteCount(exactExpected)))."
-                    )
-                )
-                return
-            }
+
             continuation.resume(
                 returning: MediaDownloadOutcome(
                     localFileURL: entry.destinationURL,
@@ -2002,7 +2815,11 @@ private final class StreamingDownloadRouter: NSObject, URLSessionDownloadDelegat
         if let urlError = error as? URLError, urlError.code == .cancelled {
             let resumeData = urlError.userInfo[NSURLSessionDownloadTaskResumeData] as? Data
             continuation.resume(
-                throwing: MediaTransferCancelledError(resumeData: resumeData, bytesWritten: entry.bytesWritten)
+                throwing: MediaTransferCancelledError(
+                    resumeData: resumeData,
+                    bytesWritten: entry.bytesWritten,
+                    resolvedStorageSlot: entry.storageSlot
+                )
             )
             return
         }
