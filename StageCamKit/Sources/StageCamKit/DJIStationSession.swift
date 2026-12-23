@@ -803,7 +803,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     /// Evaluates whether this session has fresh, confirmed-stopped recording evidence and zero
     /// in-flight commands/tests, making it safe to disconnect and run BLE AP restoration.
     public func accessPointRestoreBlockReason() -> String? {
-        if hasAnyCommandInFlight || isMediaBrowseHoldingCamera {
+        if hasAnyCommandInFlight || isFormatPokeInFlight || isMediaBrowseHoldingCamera {
             return "Wait for the current command on \(camera.nickname) to finish before restoring its Wi-Fi AP."
         }
         if telemetry.recording.isConfirmedRecording {
@@ -4147,10 +4147,11 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     /// Verifies that recording status is confirmed `.stopped` AND has not expired past
     /// `timing.staleLinkTimeout` (protecting against staleness occurring while keepalive awaits a poke).
     private func verifyFreshStoppedRecordingTelemetry() -> Bool {
-        guard telemetry.recording.isConfirmedStopped else { return false }
+        guard telemetry.recording.isConfirmedStopped, recordingTransitionState == .idle else { return false }
         guard let lastRec = lastRecordingStatusAt else { return false }
         if (now() - lastRec) >= timing.staleLinkTimeout {
             controlPort.rawStatus.recordingReported = false
+            recordingTransitionState = .unknown
             var updated = telemetry
             updated.recording = .unknown
             telemetry = updated
@@ -4960,12 +4961,12 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         if start, let pendingPoke = unresolvedFormatPoke {
             let msg = "\(camera.nickname) preview format recovery to \(pendingPoke.originalFormat.chipLabel) is not yet confirmed by telemetry; wait for format readback before starting recording."
             appendLog(command: label, stage: "notSent", startedAt: startedAt, detail: "unresolved format poke")
-            return finishOutcome(.notSent(msg), start: start)
+            return finishOutcome(.notSent(msg), start: start, originalRecordingEpoch: recordingEpoch)
         }
         if start && isFormatPokeInFlight {
             let msg = "\(camera.nickname) preview format recovery is in flight; wait before starting recording."
             appendLog(command: label, stage: "notSent", startedAt: startedAt, detail: "format poke in flight")
-            return finishOutcome(.notSent(msg), start: start)
+            return finishOutcome(.notSent(msg), start: start, originalRecordingEpoch: recordingEpoch)
         }
 
         let startGeneration = generation
@@ -5527,8 +5528,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                 if !controlPort.rawStatus.inPlayback {
                     lastNonPlayback0280At = currentNow
                 }
-                if controlPort.rawStatus.isRecording {
-                    // Abort any active preview format-poke settle delay immediately when recording starts.
+                if decodedTransition == .recording || decodedTransition == .starting || decodedTransition == .stopping {
+                    // Abort any active preview format-poke settle delay immediately when recording starts/transitions.
                     activeFormatPokeSleepTask?.cancel()
                 }
                 if isPlaybackExitUncertain,
