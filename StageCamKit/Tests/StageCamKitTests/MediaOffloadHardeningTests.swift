@@ -449,6 +449,7 @@ struct MediaOffloadHardeningTests {
     @MainActor
     func freshPostExit0280RequiredBeforeUnblockingRecording() async throws {
         let (store, _, transport, cam) = makeHardeningHarness()
+        _ = store.updatePreferences { $0.autoShowInlinePreviewOnConnect = false }
         await store.connectCamera(cam.id)
         let session = try #require(store.sessions[cam.id])
         // Establish initial confirmed-stopped telemetry with inPlayback == false (obs #1).

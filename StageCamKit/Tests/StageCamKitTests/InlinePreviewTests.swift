@@ -437,7 +437,13 @@ struct InlinePreviewTests {
         let store = StageControllerStore(
             transport: djiTransport,
             phoneTransport: phoneBridge,
-            persistence: InMemoryShowKitStore(initial: ShowKit(showNetworkSSID: "SHOW", cameras: [djiCam, phoneCam])),
+            persistence: InMemoryShowKitStore(
+                initial: ShowKit(
+                    showNetworkSSID: "SHOW",
+                    cameras: [djiCam, phoneCam],
+                    preferences: ControllerPreferences(autoShowInlinePreviewOnConnect: false)
+                )
+            ),
             secrets: InMemorySecretStore(),
             takeSidecars: InMemoryShowTakeSidecarStore(),
             locationProvider: NullLocationTaggingProvider(),
@@ -648,6 +654,107 @@ struct InlinePreviewTests {
         store.disconnectCamera(cam.id)
     }
 
+    @Test("Issue #145: Auto-show inline preview on connect defaults ON under healthy thermal headroom, respects manual hide, and gates elevated thermal")
+    @MainActor
+    func autoShowInlinePreviewOnConnectDefaultsAndGuards() async throws {
+        // Legacy ShowKit JSON decodes with autoShowInlinePreviewOnConnect == true and default visibility.
+        let legacyJSON = #"{"showNetworkSSID":"SHOW","cameras":[{"id":"11111111-1111-4111-8111-111111111111","nickname":"Cam A","family":"djiStation","modelName":"Osmo Pocket 4 Pro"}]}"#
+        let decodedLegacy = try JSONDecoder().decode(ShowKit.self, from: Data(legacyJSON.utf8))
+        #expect(decodedLegacy.preferences.autoShowInlinePreviewOnConnect == true)
+        #expect(decodedLegacy.preferences.cardTelemetryVisibility == .default)
+        #expect(decodedLegacy.preferences.cardTelemetryVisibility.defaultInfoExpanded == false)
+        #expect(decodedLegacy.preferences.cardTelemetryVisibility.showWiFiPerformance == true)
+        #expect(decodedLegacy.preferences.cardTelemetryVisibility.showIPAddress == true)
+        #expect(decodedLegacy.preferences.cardTelemetryVisibility.showAudioLevels == true)
+
+        // Codable round-trip for custom CameraCardTelemetryVisibility & minimal/all presets.
+        var customPrefs = ControllerPreferences(
+            autoShowInlinePreviewOnConnect: false,
+            cardTelemetryVisibility: .minimal
+        )
+        customPrefs.cardTelemetryVisibility.showAudioLevels = true
+        customPrefs.cardTelemetryVisibility.defaultInfoExpanded = true
+        let encoded = try JSONEncoder().encode(customPrefs)
+        let decoded = try JSONDecoder().decode(ControllerPreferences.self, from: encoded)
+        #expect(decoded.autoShowInlinePreviewOnConnect == false)
+        #expect(decoded.cardTelemetryVisibility.showRecordingBanner == true)
+        #expect(decoded.cardTelemetryVisibility.showBatteryAndStorage == true)
+        #expect(decoded.cardTelemetryVisibility.showWiFiPerformance == false)
+        #expect(decoded.cardTelemetryVisibility.showIPAddress == false)
+        #expect(decoded.cardTelemetryVisibility.showAudioLevels == true)
+        #expect(decoded.cardTelemetryVisibility.defaultInfoExpanded == true)
+
+        let djiTransport = InlineDJITestTransport()
+        let phoneBridge = InlinePhoneLANBridge()
+        let phoneBackend = InlinePhoneBackend()
+        let server = PhoneCameraServer(transport: phoneBridge, backend: phoneBackend, telemetryInterval: .zero)
+        #expect(server.start(preferredPort: PhoneCameraProtocol.defaultPort, serviceName: "Stage iPhone"))
+
+        let djiCam = KitCamera(nickname: "Pocket 4P", family: .djiStation, modelName: "Osmo Pocket 4 Pro", lastKnownHost: "192.168.8.101")
+        let phoneCam = KitCamera(nickname: "Stage iPhone", family: .iPhoneCamera, modelName: "iPhone 18 Pro", lastKnownHost: "192.168.8.150", lastKnownPort: PhoneCameraProtocol.defaultPort)
+
+        let store = StageControllerStore(
+            transport: djiTransport,
+            phoneTransport: phoneBridge,
+            persistence: InMemoryShowKitStore(initial: ShowKit(showNetworkSSID: "SHOW", cameras: [djiCam, phoneCam])),
+            secrets: InMemorySecretStore(),
+            takeSidecars: InMemoryShowTakeSidecarStore(),
+            locationProvider: NullLocationTaggingProvider(),
+            timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero),
+            phoneTiming: .init(keepaliveInterval: .zero)
+        )
+        store.applyThermalLevel(.nominal)
+
+        // Connecting under .nominal automatically enables inline preview for both DJI & Phone nodes.
+        await store.connectCamera(djiCam.id)
+        await store.connectCamera(phoneCam.id)
+        #expect(store.isInlinePreviewEnabled(for: djiCam.id) == true)
+        #expect(store.isInlinePreviewEnabled(for: phoneCam.id) == true)
+        #expect(store.sessions[djiCam.id]?.isInlinePreviewEnabled == true)
+        #expect(store.phoneSessions[phoneCam.id]?.isInlinePreviewEnabled == true)
+
+        // Manually hiding preview during the session is respected on subsequent restore calls.
+        #expect(store.setInlinePreviewEnabled(false, for: djiCam.id) == true)
+        #expect(store.isInlinePreviewEnabled(for: djiCam.id) == false)
+        store.restoreRememberedInlinePreviewsIfSafe(for: djiCam.id)
+        #expect(store.isInlinePreviewEnabled(for: djiCam.id) == false)
+
+        // Explicit disconnect + reconnect under .serious MUST NOT auto-blast inline preview.
+        store.disconnectCamera(djiCam.id)
+        store.applyThermalLevel(.serious)
+        await store.connectCamera(djiCam.id)
+        #expect(store.isInlinePreviewEnabled(for: djiCam.id) == false)
+
+        // Explicit disconnect + reconnect under .nominal re-enables preview automatically.
+        store.disconnectCamera(djiCam.id)
+        store.applyThermalLevel(.nominal)
+        await store.connectCamera(djiCam.id)
+        #expect(store.isInlinePreviewEnabled(for: djiCam.id) == true)
+
+        // With rememberInlinePreviewPerCamera enabled, a newly added camera (override == nil)
+        // still auto-shows preview on first connect instead of treating unset as dismissed.
+        #expect(store.setRememberInlinePreviewPerCamera(true) == true)
+        let addedOutcome = await store.addCameraByManualIP(
+            host: "192.168.8.108",
+            nickname: "Action 6",
+            role: "Stage Left",
+            modelName: "Osmo Action 6"
+        )
+        let newCamID = try #require(addedOutcome?.camera.id)
+        #expect(store.isInlinePreviewEnabled(for: newCamID) == true)
+        // Explicitly hiding it persists `false` override and keeps it off on reconnect.
+        #expect(store.setInlinePreviewEnabled(false, for: newCamID) == true)
+        #expect(store.kit.cameras.first(where: { $0.id == newCamID })?.inlinePreviewPreferenceOverride == false)
+        store.disconnectCamera(newCamID)
+        await store.connectCamera(newCamID)
+        #expect(store.isInlinePreviewEnabled(for: newCamID) == false)
+
+        store.disconnectCamera(newCamID)
+        store.disconnectCamera(djiCam.id)
+        store.disconnectCamera(phoneCam.id)
+        server.stop()
+    }
+
     @Test("Woodstock handoff avoids duplicate decoder starts and preserves inline preview and warm Pocket 3 decode")
     @MainActor
     func woodstockHandoffNoDuplicateStreamsOrWarmVTDrop() async {
@@ -665,7 +772,13 @@ struct InlinePreviewTests {
         let store = StageControllerStore(
             transport: djiTransport,
             phoneTransport: phoneBridge,
-            persistence: InMemoryShowKitStore(initial: ShowKit(showNetworkSSID: "SHOW", cameras: [camP4, camP3, camAction, camPhone])),
+            persistence: InMemoryShowKitStore(
+                initial: ShowKit(
+                    showNetworkSSID: "SHOW",
+                    cameras: [camP4, camP3, camAction, camPhone],
+                    preferences: ControllerPreferences(autoShowInlinePreviewOnConnect: false)
+                )
+            ),
             secrets: InMemorySecretStore(),
             takeSidecars: InMemoryShowTakeSidecarStore(),
             locationProvider: NullLocationTaggingProvider(),

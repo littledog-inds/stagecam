@@ -284,7 +284,13 @@ struct LiveVideoAndPresetsTests {
         let camOffline = KitCamera(nickname: "Action 6", family: .djiStation, modelName: "Osmo Action 6", lastKnownHost: "192.168.8.103")
         let store = StageControllerStore(
             transport: transport,
-            persistence: InMemoryShowKitStore(initial: ShowKit(showNetworkSSID: "SHOW", cameras: [camHero, camSecondary, camOffline])),
+            persistence: InMemoryShowKitStore(
+                initial: ShowKit(
+                    showNetworkSSID: "SHOW",
+                    cameras: [camHero, camSecondary, camOffline],
+                    preferences: ControllerPreferences(autoShowInlinePreviewOnConnect: false)
+                )
+            ),
             secrets: InMemorySecretStore(),
             takeSidecars: InMemoryShowTakeSidecarStore(),
             locationProvider: NullLocationTaggingProvider(),

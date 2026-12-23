@@ -117,6 +117,17 @@ struct PreferencesView: View {
         )
     }
 
+    private var autoShowInlinePreviewBinding: Binding<Bool> {
+        Binding(
+            get: { store.kit.preferences.autoShowInlinePreviewOnConnect },
+            set: { newValue in
+                _ = store.updatePreferences { prefs in
+                    prefs.autoShowInlinePreviewOnConnect = newValue
+                }
+            }
+        )
+    }
+
     private var rememberInlinePreviewBinding: Binding<Bool> {
         Binding(
             get: { store.kit.preferences.rememberInlinePreviewPerCamera },
@@ -135,6 +146,29 @@ struct PreferencesView: View {
                 }
             }
         )
+    }
+
+    private var visibleTelemetryCountSummary: String {
+        let v = store.kit.preferences.cardTelemetryVisibility
+        let flags = [
+            v.showRecordingBanner,
+            v.showFormatAndZoom,
+            v.showFirmwareBadge,
+            v.showWiFiPerformance,
+            v.showIPAddress,
+            v.showAudioLevels,
+            v.showBatteryAndStorage,
+        ]
+        let enabledCount = flags.filter { $0 }.count
+        if enabledCount == flags.count { return "All" }
+        if enabledCount == 0 { return "None" }
+        return "\(enabledCount) of \(flags.count)"
+    }
+
+    private func updateTelemetryVisibility(_ mutate: (inout CameraCardTelemetryVisibility) -> Void) {
+        _ = store.updatePreferences { prefs in
+            mutate(&prefs.cardTelemetryVisibility)
+        }
     }
 
     private var showTitleBinding: Binding<String> {
@@ -279,11 +313,20 @@ struct PreferencesView: View {
                     Toggle("Auditorium Dim Mode", isOn: auditoriumDimModeBinding)
                     Toggle("Keep Screen Awake During Show", isOn: keepAwakeBinding)
                     Toggle("Woodstock Corner REC Timer", isOn: cornerRecTimerBinding)
+                    Toggle("Auto-Show Preview on Connect", isOn: autoShowInlinePreviewBinding)
                     Toggle("Remember Inline Previews per Camera", isOn: rememberInlinePreviewBinding)
+                    NavigationLink {
+                        CameraCardInfoPreferencesView(store: store)
+                    } label: {
+                        LabeledContent("Camera Card Visible Info") {
+                            Text(visibleTelemetryCountSummary)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 } header: {
                     Text("Auditorium Display")
                 } footer: {
-                    Text("Controls Layout switches camera tiles on the Controls screen between Asymmetric proportions and a single-column List (independent of the full-screen Woodstock video view). Auditorium Dim Mode lowers bright accents and hides non-essential badges while rolling, preserving REC tally, battery alerts, and Stop safety. Corner REC Timer shows a dim elapsed runtime badge when the Woodstock HUD auto-hides. Inline previews stay off by default and never auto-restore under elevated thermal load.")
+                    Text("Controls Layout switches camera tiles on the Controls screen between Asymmetric proportions and a single-column List (independent of the full-screen Woodstock video view). Auditorium Dim Mode lowers bright accents and hides non-essential badges while rolling, preserving REC tally, battery alerts, and Stop safety. Auto-Show Preview on Connect enables inline live video as soon as a preview-capable camera connects under healthy thermal headroom, and Camera Card Visible Info lets you choose which telemetry rows appear in the slide-out info overlay.")
                 }
 
                 Section {
@@ -818,6 +861,70 @@ private struct PresetEditorSheet: View {
                 Text("This removes the preset from your show kit. Cameras already configured are not changed.")
             }
         }
+        .preferredColorScheme(.dark)
+    }
+}
+
+/// Sub-screen in Preferences letting the operator pick which telemetry items appear inside camera
+/// cards and the slide-out camera info overlay, plus whether the overlay starts expanded.
+private struct CameraCardInfoPreferencesView: View {
+    let store: StageControllerStore
+
+    private var visibility: CameraCardTelemetryVisibility {
+        store.kit.preferences.cardTelemetryVisibility
+    }
+
+    private func binding(for keyPath: WritableKeyPath<CameraCardTelemetryVisibility, Bool>) -> Binding<Bool> {
+        Binding(
+            get: { store.kit.preferences.cardTelemetryVisibility[keyPath: keyPath] },
+            set: { newValue in
+                _ = store.updatePreferences { prefs in
+                    prefs.cardTelemetryVisibility[keyPath: keyPath] = newValue
+                }
+            }
+        )
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle("Expand Info Overlay by Default", isOn: binding(for: \.defaultInfoExpanded))
+            } header: {
+                Text("Overlay Behavior")
+            } footer: {
+                Text("Leave off for a minimal live-preview monitor. Tap the info icon in a camera's title bar or swipe from the right edge of its preview to slide the info overlay in or out at any time.")
+            }
+
+            Section {
+                Toggle("Recording Status & Timecode", isOn: binding(for: \.showRecordingBanner))
+                Toggle("Format, Codec & Zoom", isOn: binding(for: \.showFormatAndZoom))
+                Toggle("Firmware Status", isOn: binding(for: \.showFirmwareBadge))
+                Toggle("Wi-Fi Performance & Signal", isOn: binding(for: \.showWiFiPerformance))
+                Toggle("IP Address", isOn: binding(for: \.showIPAddress))
+                Toggle("Audio Level Meters", isOn: binding(for: \.showAudioLevels))
+                Toggle("Battery & Storage", isOn: binding(for: \.showBatteryAndStorage))
+            } header: {
+                Text("Visible Telemetry")
+            } footer: {
+                Text("Hidden items are omitted from both the slide-out preview overlay and collapsed camera cards. Critical recording and storage alerts always remain protected.")
+            }
+
+            Section("Quick Presets") {
+                Button("Minimal (Recording + Battery/Storage)") {
+                    _ = store.updatePreferences { prefs in
+                        prefs.cardTelemetryVisibility = .minimal
+                    }
+                }
+                Button("Show All Telemetry") {
+                    _ = store.updatePreferences { prefs in
+                        prefs.cardTelemetryVisibility = .all
+                    }
+                }
+            }
+        }
+        .consoleFormStyle()
+        .navigationTitle("Camera Card Info")
+        .navigationBarTitleDisplayMode(.inline)
         .preferredColorScheme(.dark)
     }
 }

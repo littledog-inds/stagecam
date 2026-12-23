@@ -309,45 +309,24 @@ struct PhoneCameraView: View {
         )
     }
 
-    @ViewBuilder
     private var landscapeRecordButton: some View {
-        if recorder.isRecording {
-            Button {
+        RecordShutterButton(
+            isRecording: recorder.isRecording,
+            isBusy: isLocalCommandBusy || recorder.isRecordingTransitionInFlight,
+            isDisabled: !recorder.isRecording && !recorder.isConfigured,
+            size: .shutter,
+            accessibilityTitle: recorder.isRecording ? "Stop Recording" : "Start Recording"
+        ) {
+            if recorder.isRecording {
                 stopTargetTakeID = recorder.activeTakeID
                 confirmLocalStop = true
-            } label: {
-                VStack(spacing: 3) {
-                    Image(systemName: "stop.fill")
-                        .font(.title3.weight(.bold))
-                    Text("STOP")
-                        .font(.caption2.weight(.heavy))
-                }
-                .frame(width: 56, height: 64)
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(ConsolePalette.neutralTransportFill)
-            .disabled(isLocalCommandBusy || recorder.isRecordingTransitionInFlight)
-            .accessibilityLabel("Stop Recording")
-        } else {
-            Button {
+            } else {
                 Task {
                     isLocalCommandBusy = true
                     _ = await recorder.startRecording()
                     isLocalCommandBusy = false
                 }
-            } label: {
-                VStack(spacing: 3) {
-                    Image(systemName: "record.circle.fill")
-                        .font(.title3.weight(.bold))
-                    Text(recorder.isRecordingTransitionInFlight ? "…" : "REC")
-                        .font(.caption2.weight(.heavy))
-                }
-                .frame(width: 56, height: 64)
             }
-            .buttonStyle(.borderedProminent)
-            .tint(ConsolePalette.crimsonTally)
-            .disabled(isLocalCommandBusy || recorder.isRecordingTransitionInFlight || !recorder.isConfigured)
-            .accessibilityLabel("Start Recording")
         }
     }
 
@@ -583,7 +562,7 @@ struct PhoneCameraView: View {
     }
 
     private var bottomControls: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 12) {
             Button {
                 isScreenDimmed = true
             } label: {
@@ -596,34 +575,28 @@ struct PhoneCameraView: View {
             .tint(.white)
             .accessibilityLabel("Black out screen for dark auditorium")
 
-            if recorder.isRecording {
-                Button {
+            Spacer(minLength: 8)
+
+            RecordShutterButton(
+                isRecording: recorder.isRecording,
+                isBusy: isLocalCommandBusy || recorder.isRecordingTransitionInFlight,
+                isDisabled: !recorder.isRecording && !recorder.isConfigured,
+                size: .shutter,
+                accessibilityTitle: recorder.isRecording ? "Stop Recording" : "Start Recording"
+            ) {
+                if recorder.isRecording {
                     stopTargetTakeID = recorder.activeTakeID
                     confirmLocalStop = true
-                } label: {
-                    Label("Stop Recording", systemImage: "stop.fill")
-                        .font(.subheadline.weight(.bold))
-                        .frame(maxWidth: .infinity, minHeight: 48)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(Color(white: 0.26))
-                .disabled(isLocalCommandBusy || recorder.isRecordingTransitionInFlight)
-            } else {
-                Button {
+                } else {
                     Task {
                         isLocalCommandBusy = true
                         _ = await recorder.startRecording()
                         isLocalCommandBusy = false
                     }
-                } label: {
-                    Label(recorder.isRecordingTransitionInFlight ? "Starting…" : "Start Recording", systemImage: "record.circle.fill")
-                        .font(.subheadline.weight(.bold))
-                        .frame(maxWidth: .infinity, minHeight: 48)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(Color(red: 0.65, green: 0.12, blue: 0.12))
-                .disabled(isLocalCommandBusy || recorder.isRecordingTransitionInFlight || !recorder.isConfigured)
             }
+
+            Spacer(minLength: 8)
 
             Button {
                 showingSettings = true

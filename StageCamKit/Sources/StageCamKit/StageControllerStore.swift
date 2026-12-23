@@ -201,6 +201,9 @@ public final class StageControllerStore {
     public private(set) var isWoodstockPreviewActive = false
     public private(set) var woodstockSoloCameraID: UUID?
     public private(set) var inlinePreviewEnabledIDs: Set<UUID> = []
+    /// Cameras whose inline preview the operator explicitly hid during this session so transient
+    /// reconnects never fight manual dismissal.
+    private var manuallyDismissedInlinePreviewIDs: Set<UUID> = []
     public private(set) var expandedInlinePreviewCameraID: UUID?
     public private(set) var thermalLevel: PreviewThermalLevel = .current
     public private(set) var lastPresetSummary: String?
@@ -485,6 +488,7 @@ public final class StageControllerStore {
                 }
                 directSession.onLinkConnected = { [weak self] in
                     guard let self else { return }
+                    self.handleSessionLinkConnected(for: directID)
                     if self.expandedInlinePreviewCameraID == directID {
                         self.syncSessionInlinePreview(for: directID)
                     }
@@ -504,6 +508,8 @@ public final class StageControllerStore {
                 guard let self else { return }
                 if let disconnectedID {
                     self.mediaOffload.cleanupDisconnectedSession(for: disconnectedID)
+                    self.handleSessionLinkDropped(for: disconnectedID)
+                    self.manuallyDismissedInlinePreviewIDs.remove(disconnectedID)
                     if self.expandedInlinePreviewCameraID == disconnectedID {
                         self.setExpandedInlinePreviewCamera(nil)
                     }
@@ -1140,6 +1146,7 @@ public final class StageControllerStore {
         pendingStopAllPresenter = nil
         woodstockSoloCameraID = nil
         inlinePreviewEnabledIDs.removeAll()
+        manuallyDismissedInlinePreviewIDs.removeAll()
         expandedInlinePreviewCameraID = nil
         for session in sessions.values {
             session.disconnect()
@@ -3433,6 +3440,7 @@ public final class StageControllerStore {
 
     public func disconnectCamera(_ id: UUID) {
         let hadInline = inlinePreviewEnabledIDs.remove(id) != nil
+        manuallyDismissedInlinePreviewIDs.remove(id)
         let hadExpanded = expandedInlinePreviewCameraID == id
         if hadExpanded {
             expandedInlinePreviewCameraID = nil
@@ -3790,22 +3798,24 @@ public final class StageControllerStore {
         let previouslyEnabled = inlinePreviewEnabledIDs.contains(cameraID)
         if kit.preferences.rememberInlinePreviewPerCamera,
            let idx = kit.cameras.firstIndex(where: { $0.id == cameraID }),
-           kit.cameras[idx].inlinePreviewPreferred != enabled
+           kit.cameras[idx].inlinePreviewPreferenceOverride != enabled
         {
-            let previousPreferred = kit.cameras[idx].inlinePreviewPreferred
-            kit.cameras[idx].inlinePreviewPreferred = enabled
+            let previousOverride = kit.cameras[idx].inlinePreviewPreferenceOverride
+            kit.cameras[idx].inlinePreviewPreferenceOverride = enabled
             guard persistKit() else {
-                kit.cameras[idx].inlinePreviewPreferred = previousPreferred
+                kit.cameras[idx].inlinePreviewPreferenceOverride = previousOverride
                 return false
             }
         }
         if enabled {
+            manuallyDismissedInlinePreviewIDs.remove(cameraID)
             inlinePreviewEnabledIDs.insert(cameraID)
             // Apply thermal/slot policy BEFORE starting preview so capped/throttled cameras never
             // briefly burst full-rate video before policy takes effect.
             refreshLivePreviewPolicies()
             syncSessionInlinePreview(for: cameraID)
         } else {
+            manuallyDismissedInlinePreviewIDs.insert(cameraID)
             inlinePreviewEnabledIDs.remove(cameraID)
             // Clear session preview demand BEFORE relaxing policy on the disabled camera so a
             // previously cap-paused camera never sends a spurious startPreview/startLiveView.
@@ -3849,6 +3859,7 @@ public final class StageControllerStore {
     /// Turns off all inline and expanded Controls previews without affecting Woodstock or recording.
     public func disableAllInlinePreviews() {
         let affected = inlinePreviewEnabledIDs.union(expandedInlinePreviewCameraID.map { [$0] } ?? [])
+        manuallyDismissedInlinePreviewIDs.formUnion(inlinePreviewEnabledIDs)
         inlinePreviewEnabledIDs.removeAll()
         expandedInlinePreviewCameraID = nil
         // Clear session preview demand BEFORE relaxing policies so cap-paused cameras never
@@ -3868,9 +3879,13 @@ public final class StageControllerStore {
         kit.preferences.rememberInlinePreviewPerCamera = remember
         for idx in kit.cameras.indices {
             if remember && InlinePreviewPolicy.supportsInlinePreview(camera: kit.cameras[idx]) {
-                kit.cameras[idx].inlinePreviewPreferred = inlinePreviewEnabledIDs.contains(kit.cameras[idx].id)
+                let id = kit.cameras[idx].id
+                let isConnected = managedSession(for: id)?.linkStatus.isConnected == true
+                if isConnected {
+                    kit.cameras[idx].inlinePreviewPreferenceOverride = inlinePreviewEnabledIDs.contains(id)
+                }
             } else {
-                kit.cameras[idx].inlinePreviewPreferred = false
+                kit.cameras[idx].inlinePreviewPreferenceOverride = nil
             }
         }
         guard persistKit() else {
@@ -3881,13 +3896,17 @@ public final class StageControllerStore {
         return true
     }
 
-    /// Restores remembered per-camera inline previews ONLY when opt-in remembrance is enabled AND
-    /// thermal state is healthy (`.nominal`/`.fair`), preventing reconnect thermal bursts.
+    /// Restores or auto-enables inline previews when a preview-capable camera connects under
+    /// healthy thermal headroom (`.nominal`/`.fair`), bounded by `InlinePreviewPolicy` concurrent
+    /// caps and respecting manual per-session dismissal or remembered per-camera preferences.
     public func restoreRememberedInlinePreviewsIfSafe(for cameraID: UUID? = nil) {
-        guard kit.preferences.rememberInlinePreviewPerCamera else { return }
         guard InlinePreviewPolicy.canAutoRestoreRememberedPreview(thermal: thermalLevel) else { return }
         let cap = InlinePreviewPolicy.maxConcurrentInlinePreviews(for: thermalLevel)
         guard cap > 0 else { return }
+
+        let rememberPerCamera = kit.preferences.rememberInlinePreviewPerCamera
+        let autoShowOnConnect = kit.preferences.autoShowInlinePreviewOnConnect
+        guard rememberPerCamera || autoShowOnConnect else { return }
 
         let candidates: [ManagedCameraSession] = if let cameraID {
             managedSession(for: cameraID).map { [$0] } ?? []
@@ -3895,13 +3914,24 @@ public final class StageControllerStore {
             allOrderedSessions
         }
 
-        let preferredByID = Dictionary(uniqueKeysWithValues: kit.cameras.map { ($0.id, $0.inlinePreviewPreferred) })
+        let overrideByID = Dictionary(
+            uniqueKeysWithValues: kit.cameras.compactMap { cam -> (UUID, Bool)? in
+                guard let explicit = cam.inlinePreviewPreferenceOverride else { return nil }
+                return (cam.id, explicit)
+            }
+        )
         var newlyEnabled: [UUID] = []
         for managed in candidates {
             let id = managed.cameraID
+            let shouldEnable: Bool
+            if rememberPerCamera, let remembered = overrideByID[id] {
+                shouldEnable = remembered
+            } else {
+                shouldEnable = autoShowOnConnect && !manuallyDismissedInlinePreviewIDs.contains(id)
+            }
             guard managed.linkStatus.isConnected,
                   InlinePreviewPolicy.supportsInlinePreview(camera: managed.camera),
-                  preferredByID[id] == true,
+                  shouldEnable,
                   !inlinePreviewEnabledIDs.contains(id)
             else { continue }
             guard inlinePreviewEnabledIDs.count < cap else { break }
@@ -5014,7 +5044,7 @@ public final class StageControllerStore {
                 }
                 if let idx = self.kit.cameras.firstIndex(where: { $0.id == updated.id }) {
                     var merged = updated
-                    merged.inlinePreviewPreferred = self.kit.cameras[idx].inlinePreviewPreferred
+                    merged.inlinePreviewPreferenceOverride = self.kit.cameras[idx].inlinePreviewPreferenceOverride
                     self.kit.cameras[idx] = merged
                     self.persistKit()
                 }
@@ -5084,7 +5114,7 @@ public final class StageControllerStore {
                 }
                 if let idx = self.kit.cameras.firstIndex(where: { $0.id == updated.id }) {
                     var merged = updated
-                    merged.inlinePreviewPreferred = self.kit.cameras[idx].inlinePreviewPreferred
+                    merged.inlinePreviewPreferenceOverride = self.kit.cameras[idx].inlinePreviewPreferenceOverride
                     self.kit.cameras[idx] = merged
                     self.persistKit()
                     _ = self.reconcileGearInventory()
