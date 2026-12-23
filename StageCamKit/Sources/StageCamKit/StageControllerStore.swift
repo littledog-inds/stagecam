@@ -1953,9 +1953,17 @@ public final class StageControllerStore {
         timecodeJam.invalidatePreRollJam()
     }
 
+    private func restoreAccessPointSafetyBlockReason(
+        for id: UUID,
+        nickname _: String
+    ) -> String? {
+        sessions[id]?.accessPointRestoreBlockReason()
+    }
+
     /// Removes a camera from the kit without stopping any active recording.
-    /// When `restoreAccessPoint` is `true`, runs BLE AP restoration first and retains the camera
-    /// if restoration fails so the operator keeps its Bluetooth identifier to retry or remove anyway.
+    /// When `restoreAccessPoint` is `true`, refuses to disconnect or restore AP unless the camera
+    /// is confirmed stopped and idle, runs BLE AP restoration first, and retains the camera if
+    /// restoration fails so the operator keeps its Bluetooth identifier to retry or remove anyway.
     @discardableResult
     public func removeCamera(_ id: UUID, restoreAccessPoint: Bool = false) async -> Bool {
         guard !restoringCameraIDs.contains(id) else {
@@ -1963,16 +1971,29 @@ public final class StageControllerStore {
             return false
         }
         guard let saved = kit.cameras.first(where: { $0.id == id }) else { return false }
+        if restoreAccessPoint, saved.bleIdentifier != nil,
+           let blockReason = restoreAccessPointSafetyBlockReason(for: id, nickname: saved.nickname)
+        {
+            lastError = blockReason
+            return false
+        }
         restoringCameraIDs.insert(id)
         defer { restoringCameraIDs.remove(id) }
 
-        sessions[id]?.disconnect()
-
         if restoreAccessPoint, let bleID = saved.bleIdentifier {
+            var safetyBlockReason: String?
             let restored: Bool
             do {
                 restored = try await bluetoothGate.withExclusiveAccess {
-                    await self.transport.restoreAccessPoint(
+                    if let reason = self.restoreAccessPointSafetyBlockReason(
+                        for: id,
+                        nickname: saved.nickname
+                    ) {
+                        safetyBlockReason = reason
+                        return false
+                    }
+                    self.sessions[id]?.disconnect()
+                    return await self.transport.restoreAccessPoint(
                         bleIdentifier: bleID,
                         name: saved.bleAdvertisedName ?? saved.modelName,
                         modelId: saved.modelId
@@ -1981,10 +2002,16 @@ public final class StageControllerStore {
             } catch {
                 restored = false
             }
+            if let safetyBlockReason {
+                lastError = safetyBlockReason
+                return false
+            }
             if !restored {
                 lastError = "Could not restore \(saved.nickname)'s Wi-Fi AP over Bluetooth. Camera was kept so you can retry or remove without AP restore."
                 return false
             }
+        } else {
+            sessions[id]?.disconnect()
         }
 
         // Disconnect again in case anything raced before removal.
@@ -2031,14 +2058,26 @@ public final class StageControllerStore {
             lastError = "Camera has no saved Bluetooth identifier for AP restore."
             return false
         }
+        if let blockReason = restoreAccessPointSafetyBlockReason(for: id, nickname: saved.nickname) {
+            lastError = blockReason
+            return false
+        }
         restoringCameraIDs.insert(id)
         defer { restoringCameraIDs.remove(id) }
 
-        sessions[id]?.disconnect()
+        var safetyBlockReason: String?
         let ok: Bool
         do {
             ok = try await bluetoothGate.withExclusiveAccess {
-                await self.transport.restoreAccessPoint(
+                if let reason = self.restoreAccessPointSafetyBlockReason(
+                    for: id,
+                    nickname: saved.nickname
+                ) {
+                    safetyBlockReason = reason
+                    return false
+                }
+                self.sessions[id]?.disconnect()
+                return await self.transport.restoreAccessPoint(
                     bleIdentifier: bleID,
                     name: saved.bleAdvertisedName ?? saved.modelName,
                     modelId: saved.modelId
@@ -2046,6 +2085,10 @@ public final class StageControllerStore {
             }
         } catch {
             ok = false
+        }
+        if let safetyBlockReason {
+            lastError = safetyBlockReason
+            return false
         }
         if !ok {
             lastError = "Could not restore \(saved.nickname) to its own Wi-Fi AP."

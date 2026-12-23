@@ -9,6 +9,31 @@ import OpenCineMulticam
 import OpenCineDJIApple
 #endif
 
+/// Explicit 2-bit DJI `0x02/0x80` recording state decoded from `(payload[0] >> 6) & 0x03`.
+public enum DJIRecordingTransitionState: Equatable, Hashable, Sendable {
+    case unknown
+    /// `0b00` (e.g. `0x01`): confirmed stable idle/stopped.
+    case idle
+    /// `0b01` (e.g. `0x41`): starting recording (not stopped, not yet stably recording).
+    case starting
+    /// `0b10` (e.g. `0x81`): confirmed stable recording.
+    case recording
+    /// `0b11` (e.g. `0xC1`): stopping recording (flushing clip; not stopped, not stably recording).
+    case stopping
+
+    /// Decodes the 2-bit recording state from raw `0x02/0x80` payload byte 0.
+    public static func fromStatus0280Payload(_ payload: [UInt8]) -> DJIRecordingTransitionState? {
+        guard payload.count >= 13 else { return nil }
+        switch (payload[0] >> 6) & 0x03 {
+        case 0: return .idle
+        case 1: return .starting
+        case 2: return .recording
+        case 3: return .stopping
+        default: return .unknown
+        }
+    }
+}
+
 /// Platform-neutral DJI station session wrapping OpenCine's `DJICameraSessionAdapter` and
 /// `DJIControlPort`.
 ///
@@ -117,6 +142,12 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     public private(set) var connectionGeneration: UInt64 = 0
     /// Monotonic token bumped each time the camera enters a new recording take.
     public private(set) var recordingEpoch: UInt64 = 0
+    /// Explicit 2-bit `0x02/0x80` recording transition state (`idle`/`starting`/`recording`/`stopping`/`unknown`).
+    public private(set) var recordingTransitionState: DJIRecordingTransitionState = .unknown
+    /// Tracks whether the camera's live-view stream (`0x09/0xA8`) has already been enabled on the
+    /// active datalink, decoupled from UI presentation attachment so view/inline/Woodstock toggles
+    /// never resend redundant `09/A8` packets and reset the encoder GOP.
+    public private(set) var isCameraLiveStreamEnabled = false
     /// Monotonic counter bumped whenever telemetry confirms a transition into `.stopped`.
     /// Does not increment across temporary `.unknown` telemetry gaps, allowing take sidecars and
     /// the corner REC timer to distinguish genuine stops from brief Wi-Fi hiccups.
@@ -152,6 +183,12 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     @ObservationIgnored private var lastRecordingStatusAt: MonotonicInstant?
     @ObservationIgnored private var activeRecordAttempt: ActiveRecordAttempt?
     @ObservationIgnored private var lastRecordRefusalReason: String?
+    @ObservationIgnored private var lastConfirmedStartTakeEpoch: UInt64?
+    @ObservationIgnored private var capabilityTestToken: UInt64 = 0
+    @ObservationIgnored private var capabilityTestLastEvidenceAt: MonotonicInstant?
+    @ObservationIgnored private var capabilityTestTelemetryGapDetected = false
+    @ObservationIgnored private var isPreparingStartCommand = false
+    @ObservationIgnored private var needsDiscontinuityResetAfterPlayback = false
     @ObservationIgnored private var generation = 0
 
     // 1 Hz throughput & latency sampling state (not observed directly).
@@ -169,6 +206,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     @ObservationIgnored private var lastObservedZoomStops: [Double] = []
     @ObservationIgnored private var zoomFeedbackSequence: UInt64 = 0
     @ObservationIgnored private var lastLiveViewEnableAt: MonotonicInstant?
+    @ObservationIgnored private var lastLiveViewPresentationAttachedAt: MonotonicInstant?
     @ObservationIgnored private var liveViewRecoveryAttempts = 0
     @ObservationIgnored private var loggedFirstLiveAU = false
     @ObservationIgnored private var loggedLatchedParams = false
@@ -608,6 +646,57 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         throw CancellationError()
     }
 
+    /// True whenever any recording, start-preparation, control, zoom, shot-recall, setting,
+    /// media-playback, or capability-test operation is currently in flight on this session.
+    public var hasAnyCommandInFlight: Bool {
+        isCommandInFlight
+            || isPreparingStartCommand
+            || activeRecordAttempt != nil
+            || isControlCommandInFlight
+            || isZoomCommandInFlight
+            || pendingShotPresetID != nil
+            || !awaitingSettingKeys.isEmpty
+            || !awaitingMediaReplyKeys.isEmpty
+            || isTestingCapabilities
+    }
+
+    private var hasFreshRecordingTelemetry: Bool {
+        guard let lastRec = lastRecordingStatusAt else { return false }
+        return (now() - lastRec) < timing.staleLinkTimeout
+    }
+
+    /// Unified safety gate for camera-side live-view commands (`0x09/0xA8`, warm prime, or stall
+    /// recovery). Pass `allowDuringMediaBrowseHold: true` only for `restoreLiveViewAfterMediaBrowse()`,
+    /// which runs inside media-browse exit cleanup while browse ownership is still draining.
+    private func canSendLiveViewCommand(allowDuringMediaBrowseHold: Bool = false) -> Bool {
+        telemetry.recording.isConfirmedStopped
+            && recordingTransitionState == .idle
+            && hasFreshRecordingTelemetry
+            && !isInPlaybackMode
+            && !isPlaybackExitUncertain
+            && (allowDuringMediaBrowseHold || !isMediaBrowseHoldingCamera)
+            && !hasAnyCommandInFlight
+    }
+
+    /// Evaluates whether this session has fresh, confirmed-stopped recording evidence and zero
+    /// in-flight commands/tests, making it safe to disconnect and run BLE AP restoration.
+    public func accessPointRestoreBlockReason() -> String? {
+        if hasAnyCommandInFlight || isMediaBrowseHoldingCamera {
+            return "Wait for the current command on \(camera.nickname) to finish before restoring its Wi-Fi AP."
+        }
+        if telemetry.recording.isConfirmedRecording {
+            return "Stop \(camera.nickname) before restoring its Wi-Fi AP."
+        }
+        guard linkStatus.isConnected,
+              recordingTransitionState == .idle,
+              telemetry.recording.isConfirmedStopped,
+              hasFreshRecordingTelemetry
+        else {
+            return "\(camera.nickname) recording state is unknown; wait for confirmed stopped telemetry before restoring its Wi-Fi AP."
+        }
+        return nil
+    }
+
     /// Re-enables live preview after exiting playback mode if live preview was requested,
     /// thermally permitted to decode/present, and the camera is still connected and confirmed stopped.
     @discardableResult
@@ -616,9 +705,23 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
               liveVideo.policy.canPresentVideo,
               let handle = datalink,
               !handle.isClosed,
-              telemetry.recording.isConfirmedStopped
+              canSendLiveViewCommand(allowDuringMediaBrowseHold: true)
         else { return false }
+        let currentNow = now()
+        // If the first post-playback `0x02/0x80` idle frame just enabled the stream moments ago,
+        // reuse that activation instead of sending an immediate duplicate `09/A8`, while keeping
+        // bounded media-return retries available once >= 2 s have elapsed without a picture.
+        if !usesContinuousWarmPreview,
+           isCameraLiveStreamEnabled,
+           let lastEnable = lastLiveViewEnableAt,
+           (currentNow - lastEnable) < .seconds(2)
+        {
+            return true
+        }
         liveVideo.noteDiscontinuity()
+        isCameraLiveStreamEnabled = true
+        lastLiveViewEnableAt = currentNow
+        lastLiveViewPresentationAttachedAt = currentNow
         handle.startLiveView(model: resolvedModel)
         return true
     }
@@ -1405,6 +1508,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         let id: UUID
         let targetRecording: Bool
         let cmdId: UInt8
+        let originalRecordingEpoch: UInt64
+        let originalConfirmedStopCount: UInt64
+        var sawInterveningStopOrAbort = false
         var activeSequences: Set<UInt16>
         let frame: Duml.Frame
         let admission: DJICommandAdmission?
@@ -1592,17 +1698,35 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                         // retry LAN first so an already-reachable camera skips unnecessary BLE join.
                         if didWaitForBluetooth {
                             do {
-                                recoveredViaLAN = try await self.openVerifiedDatalink(
+                                let lanRetry = try await self.openVerifiedDatalink(
                                     preferred: explicitHost ?? self.camera.lastKnownHost,
                                     generation: myGen
                                 )
+                                guard !Task.isCancelled,
+                                      self.generation == myGen,
+                                      !self.intentionallyDisconnected
+                                else {
+                                    lanRetry.1.close()
+                                    throw CancellationError()
+                                }
+                                recoveredViaLAN = lanRetry
                                 return nil
                             } catch is CancellationError {
                                 throw CancellationError()
                             } catch let error as DJIStationError where error.isPermanentLANFailure {
                                 throw error
                             } catch {
-                                // Transient LAN miss while queued; proceed to BLE commissioning.
+                                // Transient LAN miss while queued; re-check lifecycle below
+                                // before proceeding to BLE commissioning.
+                            }
+                            guard !Task.isCancelled,
+                                  self.generation == myGen,
+                                  !self.intentionallyDisconnected
+                            else {
+                                throw CancellationError()
+                            }
+                            guard self.transport.localStationAddress() != nil else {
+                                throw DJIStationError.noLocalStationNetwork
                             }
                         }
                         guard let freshCreds = try self.showNetworkCredentials(), !freshCreds.ssid.isEmpty else {
@@ -1703,15 +1827,16 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     }
 
     /// Runs a short add-a-camera verification test (start → hold → stop) and updates
-    /// evidence-based capabilities on `camera`. Bound to the starting connection generation so a
-    /// mid-test drop/reconnect never issues a surprise Stop on a replacement link.
+    /// evidence-based capabilities on `camera`. Bound to the starting connection generation,
+    /// confirmed `recordingEpoch`, and test ownership token so a mid-test drop/reconnect or
+    /// manual replacement take on the same link never issues a surprise Stop on a newer take.
     @discardableResult
     public func runCapabilityTest() async -> Bool {
         guard linkStatus.isConnected else {
             lastError = "Connect the camera before running the 3 s test."
             return false
         }
-        guard telemetry.recording == .stopped else {
+        guard recordingTransitionState == .idle, telemetry.recording == .stopped else {
             lastError = "Test 3 s requires the camera to be confirmed stopped."
             return false
         }
@@ -1721,22 +1846,72 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         }
 
         let testGeneration = generation
+        let stopCountBeforeStart = confirmedStopCount
+        capabilityTestToken &+= 1
+        let testToken = capabilityTestToken
+        capabilityTestLastEvidenceAt = nil
+        capabilityTestTelemetryGapDetected = false
         isTestingCapabilities = true
-        defer { isTestingCapabilities = false }
+        admissionRevision &+= 1
+        defer {
+            if capabilityTestToken == testToken {
+                isTestingCapabilities = false
+                capabilityTestLastEvidenceAt = nil
+                capabilityTestTelemetryGapDetected = false
+                admissionRevision &+= 1
+            }
+        }
 
         let startOutcome = await startRecording()
-        let startConfirmed = startOutcome == .confirmed && telemetry.recording.isConfirmedRecording
+        let startedTakeEpoch = lastConfirmedStartTakeEpoch
+        let hasOwnedTake = generation == testGeneration
+            && capabilityTestToken == testToken
+            && recordingTransitionState == .recording
+            && telemetry.recording.isConfirmedRecording
+            && confirmedStopCount == stopCountBeforeStart
+            && startedTakeEpoch != nil
+            && startedTakeEpoch == recordingEpoch
+        if startOutcome == .confirmed && !hasOwnedTake {
+            // Start confirmed on the wire, but ownership was lost (e.g. un-ACKed manual start,
+            // intervening stop, or link change). Treat as inconclusive without downgrading
+            // verified capability evidence or sending Stop to an unowned take.
+            lastError = "Recording take ownership could not be verified during 3 s test; check camera body."
+            return false
+        }
+        let startConfirmed = startOutcome == .confirmed && hasOwnedTake
 
-        if startConfirmed {
+        if startConfirmed, let pinnedTakeEpoch = startedTakeEpoch {
+            capabilityTestLastEvidenceAt = lastRecordingStatusAt ?? now()
+            capabilityTestTelemetryGapDetected = false
             do {
                 try await sleep(timing.capabilityTestHold)
             } catch {
                 lastError = "3 s test cancelled; check camera recording state."
                 return false
             }
-            // Codex P1: if connection changed or dropped during hold, never send Stop on a new link.
-            guard generation == testGeneration, linkStatus.isConnected else {
-                lastError = "Connection changed during 3 s test; check camera body."
+            // Generation + take-epoch + stable recording + continuous 02/80 freshness + ownership
+            // guard: never send Stop if the link changed, if take A was replaced by take B on the
+            // same link, or if 0x02/0x80 telemetry had a gap >= 2 s at any point during the hold.
+            let maxRecordingEvidenceAge = min(timing.staleLinkTimeout, Duration.seconds(2))
+            let hasFreshRecordingEvidence: Bool
+            if let lastRec = lastRecordingStatusAt {
+                hasFreshRecordingEvidence = !capabilityTestTelemetryGapDetected
+                    && (now() - lastRec) < maxRecordingEvidenceAge
+            } else {
+                hasFreshRecordingEvidence = false
+            }
+            guard !Task.isCancelled,
+                  generation == testGeneration,
+                  capabilityTestToken == testToken,
+                  isTestingCapabilities,
+                  linkStatus.isConnected,
+                  recordingEpoch == pinnedTakeEpoch,
+                  confirmedStopCount == stopCountBeforeStart,
+                  recordingTransitionState == .recording,
+                  telemetry.recording.isConfirmedRecording,
+                  hasFreshRecordingEvidence
+            else {
+                lastError = "Connection, recording take, or telemetry freshness changed during 3 s test; check camera body."
                 return false
             }
         }
@@ -1747,7 +1922,10 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         } else {
             stopOutcome = .notSent("start not confirmed")
         }
-        let stopConfirmed = stopOutcome == .confirmed && telemetry.recording.isConfirmedStopped
+        let stopConfirmed = stopOutcome == .confirmed
+            && generation == testGeneration
+            && recordingTransitionState == .idle
+            && telemetry.recording.isConfirmedStopped
 
         camera.capabilities[.joinShowNetwork] = .confirmed
         if startConfirmed && stopConfirmed {
@@ -1995,9 +2173,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             guard wasRequested || liveVideo.isPresentationActive || liveVideo.state != .idle else {
                 return
             }
-            if !usesContinuousWarmPreview {
-                lastLiveViewEnableAt = nil
-            }
+            lastLiveViewPresentationAttachedAt = nil
             liveViewRecoveryAttempts = 0
             loggedFirstLiveAU = false
             loggedNoPictureDiagnostic = false
@@ -2009,11 +2185,13 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                 liveVideo.setPresentationActive(false)
                 log("livePreview presentation detached (warmVT active)")
             } else {
-                handle.stopLiveView(model: resolvedModel)
+                // Presentation-only detach: keep `isCameraLiveStreamEnabled` intact so toggling
+                // views / inline preview / Woodstock never transmits wire stop commands or resends
+                // redundant `09/A8` (which resets the encoder GOP).
                 // Keep latched VPS/SPS/PPS for the active datalink so reopening preview mid-take
                 // decodes immediately on the next keyframe without requiring parameter-set repeat.
                 liveVideo.deactivate(preserveParameterSets: true)
-                log("livePreview stopped")
+                log("livePreview presentation detached (streamEnabled=\(isCameraLiveStreamEnabled))")
             }
         }
     }
@@ -2091,6 +2269,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     }
 
     private func wireLivePreview(on handle: any DJIDatalinkHandle, generation myGen: Int) {
+        lastLiveViewPresentationAttachedAt = now()
         liveViewRecoveryAttempts = 0
         loggedFirstLiveAU = false
         loggedNoPictureDiagnostic = false
@@ -2116,11 +2295,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                 // is already outputting decoded frames, or faster than the shared 8 s / 3-attempt
                 // priming rate limit.
                 let withinCooldown = lastLiveViewEnableAt.map { (currentNow - $0) < .seconds(8) } ?? false
-                let canColdStart = telemetry.recording.isConfirmedStopped
-                    && !isCommandInFlight
-                    && activeRecordAttempt == nil
-                    && !isTestingCapabilities
-                    && !isMediaBrowseHoldingCamera
+                let canColdStart = canSendLiveViewCommand()
                     && !liveVideo.hasWarmDecodedOutput
                     && warmPrimeAttempts < 3
                     && !withinCooldown
@@ -2138,10 +2313,29 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
 
         liveVideo.activate()
         attachVideoCallbacks(on: handle, generation: myGen)
-        if liveVideo.policy.canPresentVideo && !isMediaBrowseHoldingCamera {
+        maybeStartNonWarmLiveView(on: handle, reason: "wireLivePreview")
+    }
+
+    private func maybeStartNonWarmLiveView(on handle: any DJIDatalinkHandle, reason: String) {
+        guard !usesContinuousWarmPreview,
+              isLivePreviewRequested,
+              liveVideo.policy.canPresentVideo,
+              !handle.isClosed
+        else { return }
+
+        // Apply the same recording/in-flight/playback safety gate used on Pocket 3 so `09/A8` is
+        // NEVER fired while recording, while recording state is unknown/transitional, in playback,
+        // during media browse hold, or while any command/test is in flight, AND never resend `09/A8`
+        // once the camera live stream is already enabled on this datalink (preventing redundant GOP
+        // resets across UI toggles).
+        let canStartCameraStream = !isCameraLiveStreamEnabled && canSendLiveViewCommand()
+        if canStartCameraStream {
+            isCameraLiveStreamEnabled = true
             lastLiveViewEnableAt = now()
             handle.startLiveView(model: resolvedModel)
-            log("livePreview started receiver=0x\(String(resolvedModel.liveViewEnableReceiver, radix: 16))")
+            log("livePreview started receiver=0x\(String(resolvedModel.liveViewEnableReceiver, radix: 16)) (\(reason))")
+        } else {
+            log("livePreview presentation attached (\(reason) streamEnabled=\(isCameraLiveStreamEnabled) rec=\(telemetry.recording))")
         }
     }
 
@@ -3552,7 +3746,11 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         }
         try? await sleep(settleDuration)
         isCommandInFlight = false
-        guard generation == myGen, let liveHandle = datalink, !liveHandle.isClosed else { return }
+        guard generation == myGen,
+              canSendLiveViewCommand(),
+              let liveHandle = datalink,
+              !liveHandle.isClosed
+        else { return }
         liveHandle.startLiveView(model: resolvedModel)
         log("livePreview Pocket 3 format restored (\(original.chipLabel)) + liveView re-enabled")
     }
@@ -3708,8 +3906,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                 // Codex P1: expire 0x02/0x80 recording state independently of gimbal heartbeats.
                 if let lastRec = self.lastRecordingStatusAt,
                     (currentNow - lastRec) >= self.timing.staleLinkTimeout,
-                    self.telemetry.recording != .unknown
+                    (self.telemetry.recording != .unknown || self.recordingTransitionState != .unknown)
                 {
+                    self.recordingTransitionState = .unknown
                     self.controlPort.rawStatus.recordingReported = false
                     var updated = self.telemetry
                     updated.recording = .unknown
@@ -3750,11 +3949,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                    !self.liveVideo.hasWarmDecodedOutput,
                    self.liveVideo.policy.decodeEnabled,
                    self.warmPrimeAttempts < 3,
-                   self.telemetry.recording.isConfirmedStopped,
-                   self.activeRecordAttempt == nil,
-                   !self.isCommandInFlight,
-                   !self.isTestingCapabilities,
-                   !self.isMediaBrowseHoldingCamera
+                   self.canSendLiveViewCommand()
                 {
                     let canPrime = self.lastLiveViewEnableAt.map { (currentNow - $0) >= .seconds(8) } ?? true
                     if canPrime {
@@ -3765,22 +3960,23 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                     }
                 }
                 // Always detect frozen/stalled previews honestly even while recording or unknown;
-                // hard safety rule restricts recovery commands strictly to confirmed-stopped idle.
+                // hard safety rule restricts recovery commands strictly to confirmed-stopped idle
+                // outside playback mode, with a full 8 s grace window after both enable and attach.
                 let previewStalled = self.isLivePreviewRequested
                     && self.liveVideo.policy.canPresentVideo
                     && self.liveVideo.markStalledIfNeeded(now: currentNow)
                 if previewStalled,
-                   self.activeRecordAttempt == nil,
-                   !self.isCommandInFlight,
-                   !self.isTestingCapabilities,
-                   !self.isMediaBrowseHoldingCamera,
-                   self.telemetry.recording.isConfirmedStopped,
+                   self.canSendLiveViewCommand(),
                    self.liveViewRecoveryAttempts < 2
                 {
-                    let canRecover = self.lastLiveViewEnableAt.map { (currentNow - $0) >= .seconds(8) } ?? true
-                    if canRecover {
+                    let canRecoverAfterEnable = self.lastLiveViewEnableAt.map { (currentNow - $0) >= .seconds(8) } ?? true
+                    let canRecoverAfterAttach = self.lastLiveViewPresentationAttachedAt.map { (currentNow - $0) >= .seconds(8) } ?? true
+                    if canRecoverAfterEnable && canRecoverAfterAttach {
                         self.liveViewRecoveryAttempts += 1
                         self.lastLiveViewEnableAt = currentNow
+                        if !self.usesContinuousWarmPreview {
+                            self.isCameraLiveStreamEnabled = true
+                        }
                         handle.recoverStalledLiveView(model: self.resolvedModel)
                         self.log("livePreview stall recovery attempt \(self.liveViewRecoveryAttempts)/2 sent")
                         if self.resolvedModel.needsFirstPictureFormatPoke && !self.liveVideo.hasRenderedPicture {
@@ -3859,6 +4055,12 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         retransmitTask = nil
         activeRecordAttempt = nil
         lastRecordRefusalReason = nil
+        lastConfirmedStartTakeEpoch = nil
+        capabilityTestLastEvidenceAt = nil
+        capabilityTestTelemetryGapDetected = false
+        needsDiscontinuityResetAfterPlayback = false
+        recordingTransitionState = .unknown
+        isCameraLiveStreamEnabled = false
         lastRecordingStatusAt = nil
         lastSampleInstant = nil
         lastMetricErrors = 0
@@ -3869,6 +4071,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         lastFallbackAudioMeters = nil
         lastBatteryFrameAt = nil
         lastLiveViewEnableAt = nil
+        lastLiveViewPresentationAttachedAt = nil
         liveViewRecoveryAttempts = 0
         loggedFirstLiveAU = false
         loggedLatchedParams = false
@@ -4014,7 +4217,10 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         let startGeneration = generation
         if start, let onWillStart = onRecordingWillStart {
             // Drain active media browse (exiting playback mode) BEFORE setting `isCommandInFlight`
-            // so `requestMediaPlaybackFrame(Commands.exitPlayback)` can finish cleanly.
+            // so `requestMediaPlaybackFrame(Commands.exitPlayback)` can finish cleanly, while
+            // holding `isPreparingStartCommand` so AP restore / live-view gates see pending Start.
+            isPreparingStartCommand = true
+            defer { isPreparingStartCommand = false }
             await onWillStart()
             guard !Task.isCancelled else {
                 appendLog(command: label, stage: "outcomeUnknown", startedAt: startedAt, detail: "cancelled during browse exit")
@@ -4033,25 +4239,46 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                 return .notSent("Camera is not connected.")
             }
         }
+        let commandOriginalRecordingEpoch = recordingEpoch
         if start && (isInPlaybackMode || isPlaybackExitUncertain) {
             appendLog(command: label, stage: "notSent", startedAt: startedAt, detail: "camera still in playback mode")
-            return finishOutcome(.notSent("Camera is still in playback mode; exit playback before recording."), start: start)
+            return finishOutcome(
+                .notSent("Camera is still in playback mode; exit playback before recording."),
+                start: start,
+                originalRecordingEpoch: commandOriginalRecordingEpoch
+            )
         }
 
         isCommandInFlight = true
         lastRecordRefusalReason = nil
+        if start {
+            lastConfirmedStartTakeEpoch = nil
+        }
         commandStatusMessage = start ? "Starting…" : "Stopping…"
         defer {
             isCommandInFlight = false
             activeRecordAttempt = nil
             retransmitTask?.cancel()
             retransmitTask = nil
+            if !usesContinuousWarmPreview,
+               isLivePreviewRequested,
+               !isCameraLiveStreamEnabled,
+               telemetry.recording.isConfirmedStopped,
+               let handle = datalink,
+               !handle.isClosed
+            {
+                maybeStartNonWarmLiveView(on: handle, reason: "postCommandIdle")
+            }
         }
 
         let intent: CameraCommandIntent = start ? .startRecording : .stopRecording
         let receipt = adapter.request(intent)
         if receipt.isFinished {
-            return finishOutcome(mapReceiptStage(receipt.stage, command: label, startedAt: startedAt), start: start)
+            return finishOutcome(
+                mapReceiptStage(receipt.stage, command: label, startedAt: startedAt),
+                start: start,
+                originalRecordingEpoch: commandOriginalRecordingEpoch
+            )
         }
 
         // Poll `adapter.receipt(of:)` instead of cancelling OpenCine's `adapter.outcome(of:)`
@@ -4059,7 +4286,11 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         let op = receipt.operation
         while !Task.isCancelled {
             if let current = adapter.receipt(of: op), current.isFinished {
-                return finishOutcome(mapReceiptStage(current.stage, command: label, startedAt: startedAt), start: start)
+                return finishOutcome(
+                    mapReceiptStage(current.stage, command: label, startedAt: startedAt),
+                    start: start,
+                    originalRecordingEpoch: commandOriginalRecordingEpoch
+                )
             }
             do {
                 try await Task.sleep(for: .milliseconds(10))
@@ -4069,13 +4300,25 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         }
 
         if let current = adapter.receipt(of: op) {
-            return finishOutcome(mapReceiptStage(current.stage, command: label, startedAt: startedAt), start: start)
+            return finishOutcome(
+                mapReceiptStage(current.stage, command: label, startedAt: startedAt),
+                start: start,
+                originalRecordingEpoch: commandOriginalRecordingEpoch
+            )
         }
         appendLog(command: label, stage: "outcomeUnknown", startedAt: startedAt, detail: "no outcome")
-        return finishOutcome(.outcomeUnknown, start: start)
+        return finishOutcome(
+            .outcomeUnknown,
+            start: start,
+            originalRecordingEpoch: commandOriginalRecordingEpoch
+        )
     }
 
-    private func finishOutcome(_ outcome: CameraCommandOutcome, start: Bool) -> CameraCommandOutcome {
+    private func finishOutcome(
+        _ outcome: CameraCommandOutcome,
+        start: Bool,
+        originalRecordingEpoch: UInt64
+    ) -> CameraCommandOutcome {
         let verb = start ? "Start" : "Stop"
         switch outcome {
         case .confirmed:
@@ -4085,14 +4328,25 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         case .notSent(let reason):
             commandStatusMessage = "\(verb) not sent (\(reason))"
         case .timedOut, .outcomeUnknown, .acceptedUnconfirmed:
-            // Codex P1: never leave stale green STOPPED after an unconfirmed command.
-            controlPort.rawStatus.recordingReported = false
-            var updated = telemetry
-            updated.recording = .unknown
-            telemetry = updated
-            commandStatusMessage = "UNKNOWN — Check camera body"
-            adapter.sessionDidChange()
-            onRecordingStateChanged?(.unknown)
+            let supersededByNewerTake = !start
+                && recordingEpoch != originalRecordingEpoch
+                && recordingTransitionState == .recording
+                && telemetry.recording.isConfirmedRecording
+            if supersededByNewerTake {
+                // An older Stop attempt was superseded by a newer confirmed take on this link;
+                // preserve the newer take's confirmed recording state and epoch untouched.
+                commandStatusMessage = nil
+            } else {
+                // Codex P1: never leave stale green STOPPED after an unconfirmed command.
+                recordingTransitionState = .unknown
+                controlPort.rawStatus.recordingReported = false
+                var updated = telemetry
+                updated.recording = .unknown
+                telemetry = updated
+                commandStatusMessage = "UNKNOWN — Check camera body"
+                adapter.sessionDidChange()
+                onRecordingStateChanged?(.unknown)
+            }
         }
         return outcome
     }
@@ -4117,10 +4371,14 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         )
 
         let attemptID = UUID()
+        let originalRecordingEpoch = recordingEpoch
+        let originalConfirmedStopCount = confirmedStopCount
         let placeholder = ActiveRecordAttempt(
             id: attemptID,
             targetRecording: start,
             cmdId: frame.cmdId,
+            originalRecordingEpoch: originalRecordingEpoch,
+            originalConfirmedStopCount: originalConfirmedStopCount,
             activeSequences: [],
             frame: frame,
             admission: admission,
@@ -4148,7 +4406,12 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         if var current = activeRecordAttempt, current.id == attemptID {
             current.activeSequences.insert(seq)
             activeRecordAttempt = current
-            scheduleSingleRetransmit(attemptID: attemptID, generation: generation)
+            scheduleSingleRetransmit(
+                attemptID: attemptID,
+                generation: generation,
+                expectedRecordingEpoch: originalRecordingEpoch,
+                expectedConfirmedStopCount: originalConfirmedStopCount
+            )
         }
 
         appendLog(
@@ -4160,7 +4423,12 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         onStage?(.sent)
     }
 
-    private func scheduleSingleRetransmit(attemptID: UUID, generation myGen: Int) {
+    private func scheduleSingleRetransmit(
+        attemptID: UUID,
+        generation myGen: Int,
+        expectedRecordingEpoch: UInt64,
+        expectedConfirmedStopCount: UInt64
+    ) {
         retransmitTask?.cancel()
         retransmitTask = nil
         guard timing.retransmitDelay > .zero else { return }
@@ -4173,9 +4441,15 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             }
             guard !Task.isCancelled,
                 self.generation == myGen,
+                self.recordingEpoch == expectedRecordingEpoch,
+                self.confirmedStopCount == expectedConfirmedStopCount,
+                self.hasFreshRecordingTelemetry,
                 var attempt = self.activeRecordAttempt,
                 attempt.id == attemptID,
+                attempt.originalRecordingEpoch == expectedRecordingEpoch,
+                attempt.originalConfirmedStopCount == expectedConfirmedStopCount,
                 !attempt.acknowledged,
+                self.recordingTransitionState == (attempt.targetRecording ? .idle : .recording),
                 let handle = self.datalink,
                 !handle.isClosed,
                 handle.isFlowHealthy
@@ -4416,8 +4690,41 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
 
         let statusApplied = allowStatusDecode && CameraStatusDecoder.apply(frame, to: &controlPort.rawStatus, model: resolvedModel)
         if statusApplied || clearedStaleSubscribeField {
-            if frame.cmdSet == 0x02 && frame.cmdId == 0x80 && controlPort.rawStatus.recordingReported {
+            if frame.cmdSet == 0x02 && frame.cmdId == 0x80,
+               let decodedTransition = DJIRecordingTransitionState.fromStatus0280Payload(frame.payload)
+            {
                 status0280ObservationCount &+= 1
+                recordingTransitionState = decodedTransition
+                switch decodedTransition {
+                case .idle:
+                    controlPort.rawStatus.recordingReported = true
+                    controlPort.rawStatus.isRecording = false
+                case .recording:
+                    controlPort.rawStatus.recordingReported = true
+                    controlPort.rawStatus.isRecording = true
+                case .starting, .stopping, .unknown:
+                    // Transitional states `0x41` (Starting) and `0xC1` (Stopping) must NEVER
+                    // collapse into `.stopped` or `.recording` for OpenCine admission or StageCam
+                    // pre-roll/recording-only guards.
+                    controlPort.rawStatus.recordingReported = false
+                    controlPort.rawStatus.isRecording = false
+                }
+                if decodedTransition == .stopping,
+                   var attempt = activeRecordAttempt,
+                   attempt.targetRecording
+                {
+                    // An intervening stop/abort while waiting for Start confirmation means any
+                    // subsequent `0x81` may belong to a replacement take, not this Start command.
+                    attempt.sawInterveningStopOrAbort = true
+                    activeRecordAttempt = attempt
+                }
+                if isTestingCapabilities, let prevEvidence = capabilityTestLastEvidenceAt {
+                    let maxGap = min(timing.staleLinkTimeout, Duration.seconds(2))
+                    if (currentNow - prevEvidence) >= maxGap {
+                        capabilityTestTelemetryGapDetected = true
+                    }
+                    capabilityTestLastEvidenceAt = currentNow
+                }
                 lastRecordingStatusAt = currentNow
                 if !controlPort.rawStatus.inPlayback {
                     lastNonPlayback0280At = currentNow
@@ -4434,7 +4741,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                     pendingPlaybackExitGeneration = nil
                 }
                 if commandStatusMessage?.hasPrefix("Recording status stale") == true
-                    || commandStatusMessage?.hasPrefix("UNKNOWN") == true
+                    || (controlPort.rawStatus.recordingReported && commandStatusMessage?.hasPrefix("UNKNOWN") == true)
                 {
                     commandStatusMessage = nil
                 }
@@ -4487,10 +4794,47 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                     schedulePendingPlaybackExitRecoveryIfNeeded()
                 }
             }
+            if var attempt = activeRecordAttempt,
+                attempt.targetRecording,
+                confirmedStopCount != attempt.originalConfirmedStopCount
+            {
+                attempt.sawInterveningStopOrAbort = true
+                activeRecordAttempt = attempt
+            }
+            if let attempt = activeRecordAttempt,
+                !attempt.targetRecording,
+                recordingEpoch != attempt.originalRecordingEpoch
+            {
+                // Original Stop attempt has been superseded by a newer recording take on this link.
+                // Retire immediately without retransmitting or wiping out the newer take's telemetry.
+                retransmitTask?.cancel()
+                retransmitTask = nil
+                appendLog(
+                    command: "stopRecording",
+                    stage: "superseded",
+                    startedAt: attempt.startedAt,
+                    detail: "recordingEpoch \(attempt.originalRecordingEpoch) -> \(recordingEpoch)"
+                )
+                activeRecordAttempt = nil
+                attempt.onStage?(.unconfirmed)
+            }
             if let attempt = activeRecordAttempt,
                 controlPort.rawStatus.recordingReported,
-                controlPort.rawStatus.isRecording == attempt.targetRecording
+                controlPort.rawStatus.isRecording == attempt.targetRecording,
+                recordingTransitionState == (attempt.targetRecording ? .recording : .idle)
             {
+                if attempt.targetRecording {
+                    // Capability-test ownership requires a matching Start ACK plus no intervening
+                    // stop/abort so a lost Start packet + manual on-body Start never grants ownership.
+                    if attempt.acknowledged
+                        && !attempt.sawInterveningStopOrAbort
+                        && confirmedStopCount == attempt.originalConfirmedStopCount
+                    {
+                        lastConfirmedStartTakeEpoch = recordingEpoch
+                    } else {
+                        lastConfirmedStartTakeEpoch = nil
+                    }
+                }
                 retransmitTask?.cancel()
                 retransmitTask = nil
                 let label = attempt.targetRecording ? "startRecording" : "stopRecording"
@@ -4506,6 +4850,15 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             // Use `sessionDidChange()` for telemetry updates (`linkDidChange()` aborts in-flight ops).
             adapter.sessionDidChange()
             refreshAdmissionRevision()
+            if recordingTransitionState == .idle,
+               !usesContinuousWarmPreview,
+               isLivePreviewRequested,
+               !isCameraLiveStreamEnabled,
+               let handle = datalink,
+               !handle.isClosed
+            {
+                maybeStartNonWarmLiveView(on: handle, reason: "confirmedStopped")
+            }
         }
     }
 
@@ -4550,9 +4903,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     ) {
         let previousRecording = telemetry.recording
         let recording: RecordingState
-        if !status.recordingReported {
-            recording = .unknown
-        } else if status.isRecording {
+        switch recordingTransitionState {
+        case .recording where status.recordingReported && status.isRecording:
             let reportedSec = status.recordElapsedSec > 0 ? status.recordElapsedSec : nil
             // Pocket 3 pushes elapsed time via both 0x02/0x80 (@29) and 0x00/0x99 cam_record_time,
             // which can lag each other by 1 s. Keep displayed elapsed monotonic within one take.
@@ -4561,8 +4913,12 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             } else {
                 recording = .recording(elapsedSeconds: reportedSec)
             }
-        } else {
+        case .idle where status.recordingReported && !status.isRecording:
             recording = .stopped
+        case .starting, .stopping, .unknown:
+            recording = .unknown
+        default:
+            recording = .unknown
         }
 
         let battery: Int? = (0...100).contains(status.batteryPercent) ? status.batteryPercent : nil
@@ -4667,6 +5023,13 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
 
         if status.inPlayback != isInPlaybackMode {
             isInPlaybackMode = status.inPlayback
+            if status.inPlayback {
+                isCameraLiveStreamEnabled = false
+                needsDiscontinuityResetAfterPlayback = true
+            } else if needsDiscontinuityResetAfterPlayback {
+                needsDiscontinuityResetAfterPlayback = false
+                liveVideo.noteDiscontinuity()
+            }
         }
 
         let nextOpticalContext = OpticalCaptureContext(

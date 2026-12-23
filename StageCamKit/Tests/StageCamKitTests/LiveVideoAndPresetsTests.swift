@@ -251,9 +251,10 @@ struct LiveVideoAndPresetsTests {
         transport.onFrameByHost["192.168.8.102"]?(makeVideoStatusFrame(recording: true))
 
         store.setWoodstockPreviewActive(true)
-        #expect(transport.handlesByHost["192.168.8.101"]?.startLiveViewCount == 1)
-        // Pocket 3 runs a warm continuous VideoToolbox decoder from connect; opening Woodstock
-        // while recording must send ZERO live-view commands to Pocket 3.
+        // Hard recording safety (N25): opening Woodstock while recording must attach UI presentation
+        // WITHOUT firing `09/A8` `startLiveView` on Pocket 4 Pro or Pocket 3.
+        #expect(transport.handlesByHost["192.168.8.101"]?.startLiveViewCount == 0)
+        #expect(heroSession.liveVideo.state == .waitingForKeyframe)
         #expect(transport.handlesByHost["192.168.8.102"]?.startLiveViewCount == 0)
         #expect(secondarySession.liveVideo.isWarmDecodingActive)
         #expect(secondarySession.liveVideo.isPresentationActive)
@@ -320,7 +321,7 @@ struct LiveVideoAndPresetsTests {
 
         store.setWoodstockPreviewActive(false)
         #expect(heroSession.liveVideo.state == .idle)
-        #expect(transport.handlesByHost["192.168.8.101"]?.stopLiveViewCount == 1)
+        #expect(transport.handlesByHost["192.168.8.101"]?.stopLiveViewCount == 0)
         heroSession.disconnect()
         secondarySession.disconnect()
     }
