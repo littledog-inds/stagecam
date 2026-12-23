@@ -16,6 +16,10 @@ struct OpticalLensPillBar: View {
     var showCameraLabel: Bool = false
     let onSelect: (OpticalLens) -> Void
 
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
     private var hasDigitalZoomOffset: Bool {
         guard isInteractive, let activeLens else { return false }
         return abs(currentZoomFactor - activeLens.zoomFactor) >= 0.15
@@ -36,9 +40,20 @@ struct OpticalLensPillBar: View {
                         .accessibilityHidden(true)
                 }
 
-                HStack(spacing: 5) {
-                    ForEach(options) { option in
-                        lensPill(for: option)
+                if dynamicTypeSize.isAccessibilitySize {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 5) {
+                            ForEach(options) { option in
+                                lensPill(for: option)
+                            }
+                        }
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    HStack(spacing: 5) {
+                        ForEach(options) { option in
+                            lensPill(for: option)
+                        }
                     }
                 }
 
@@ -59,12 +74,22 @@ struct OpticalLensPillBar: View {
             .padding(.horizontal, showCameraLabel ? 10 : 8)
             .padding(.vertical, showCameraLabel ? 6 : 5)
             .background(
-                showCameraLabel ? Color.black.opacity(0.76) : Color.black.opacity(0.55),
+                ConsolePalette.pillSurface(
+                    reduceTransparency: reduceTransparency,
+                    opacity: showCameraLabel ? 0.76 : 0.55
+                ),
                 in: Capsule()
             )
             .overlay(
                 Capsule()
-                    .strokeBorder(Color.white.opacity(showCameraLabel ? 0.16 : 0.08), lineWidth: 1)
+                    .strokeBorder(
+                        ConsolePalette.hudBorder(
+                            reduceTransparency: reduceTransparency,
+                            contrast: colorSchemeContrast,
+                            defaultOpacity: showCameraLabel ? 0.16 : 0.08
+                        ),
+                        lineWidth: ConsolePalette.borderWidth(contrast: colorSchemeContrast)
+                    )
             )
         }
     }

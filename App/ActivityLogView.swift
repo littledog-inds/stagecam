@@ -324,12 +324,16 @@ struct ActivityLogView: View {
             .foregroundStyle(.secondary)
 
             if hasActiveFilters {
-                Button("Clear Filters") {
+                Button {
                     selectedSeverity = .all
                     selectedCategory = nil
                     searchText = ""
+                } label: {
+                    Text("Clear Filters")
+                        .font(.caption2.weight(.semibold))
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                 }
-                .font(.caption2.weight(.semibold))
                 .buttonStyle(.plain)
                 .foregroundStyle(isDimmed ? ActivityLogPalette.dimmedInfoAccent : ActivityLogPalette.infoAccent)
             }
@@ -433,13 +437,16 @@ struct ActivityLogView: View {
             .multilineTextAlignment(.center)
             .frame(maxWidth: 320)
             if hasActiveFilters {
-                Button("Reset Filters") {
+                Button {
                     selectedSeverity = .all
                     selectedCategory = nil
                     searchText = ""
+                } label: {
+                    Text("Reset Filters")
+                        .frame(minHeight: 44)
+                        .padding(.horizontal, 8)
                 }
                 .buttonStyle(.bordered)
-                .controlSize(.small)
             }
             Spacer(minLength: 24)
         }
@@ -515,7 +522,7 @@ private struct ActivityLogRowView: View {
 
                     if entry.severity.isHighPriority {
                         Text(entry.severity.label.uppercased())
-                            .font(.system(size: 9, weight: .bold))
+                            .font(.caption2.weight(.bold))
                             .foregroundStyle(accentColor)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
@@ -556,6 +563,9 @@ struct ActivityToastPillView: View {
     let onOpenLog: () -> Void
     let onDismiss: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @State private var dragOffset: CGSize = .zero
 
     var body: some View {
@@ -575,9 +585,10 @@ struct ActivityToastPillView: View {
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.caption2.weight(.semibold))
                         .foregroundStyle(.secondary)
                 }
+                .frame(minHeight: 44)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -597,12 +608,21 @@ struct ActivityToastPillView: View {
         .padding(.trailing, 2)
         .padding(.vertical, 2)
         .background(
-            Color(white: isDimmed ? 0.08 : 0.13).opacity(0.95),
+            reduceTransparency
+                ? ConsolePalette.opaqueHUDSurface
+                : Color(white: isDimmed ? 0.08 : 0.13).opacity(0.95),
             in: Capsule()
         )
         .overlay(
             Capsule()
-                .strokeBorder(Color.white.opacity(isDimmed ? 0.12 : 0.20), lineWidth: 0.75)
+                .strokeBorder(
+                    ConsolePalette.hudBorder(
+                        reduceTransparency: reduceTransparency,
+                        contrast: colorSchemeContrast,
+                        defaultOpacity: isDimmed ? 0.12 : 0.20
+                    ),
+                    lineWidth: ConsolePalette.borderWidth(contrast: colorSchemeContrast, defaultWidth: 0.75)
+                )
         )
         .shadow(color: .black.opacity(0.45), radius: 8, y: 3)
         .offset(x: dragOffset.width * 0.35, y: min(0, dragOffset.height))
@@ -615,7 +635,10 @@ struct ActivityToastPillView: View {
                     if value.translation.height < -20 || abs(value.translation.width) > 48 {
                         onDismiss()
                     } else {
-                        withAnimation(.spring(duration: 0.32, bounce: 0.18)) {
+                        ConsolePalette.withAccessibleAnimation(
+                            reduceMotion: reduceMotion,
+                            .spring(duration: 0.32, bounce: 0.18)
+                        ) {
                             dragOffset = .zero
                         }
                     }
@@ -629,6 +652,9 @@ struct ActivityPinnedAlertBanner: View {
     let alert: ActivityNotification
     let onOpenLog: () -> Void
     let onDismiss: () -> Void
+
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     private var tint: Color {
         alert.severity == .critical ? ActivityLogPalette.crimsonAccent : ActivityLogPalette.amberAccent
@@ -658,6 +684,7 @@ struct ActivityPinnedAlertBanner: View {
                     }
                     Spacer(minLength: 4)
                 }
+                .frame(minHeight: 44)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -674,10 +701,16 @@ struct ActivityPinnedAlertBanner: View {
         .padding(.leading, 10)
         .padding(.trailing, 4)
         .padding(.vertical, 4)
-        .background(tint.opacity(0.16), in: RoundedRectangle(cornerRadius: 10))
+        .background(
+            reduceTransparency ? ConsolePalette.opaqueHUDSurface : tint.opacity(0.16),
+            in: RoundedRectangle(cornerRadius: 10)
+        )
         .overlay(
             RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(tint.opacity(0.45), lineWidth: 1)
+                .strokeBorder(
+                    tint.opacity(colorSchemeContrast == .increased ? 0.95 : 0.45),
+                    lineWidth: ConsolePalette.borderWidth(contrast: colorSchemeContrast)
+                )
         )
     }
 }
@@ -686,6 +719,9 @@ struct ActivityPinnedAlertBanner: View {
 struct ActivityHiddenAlertsChip: View {
     let hiddenCount: Int
     let onOpenLog: () -> Void
+
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     var body: some View {
         Button(action: onOpenLog) {
@@ -702,11 +738,17 @@ struct ActivityHiddenAlertsChip: View {
                     .foregroundStyle(.secondary)
             }
             .padding(.horizontal, 10)
-            .frame(minHeight: 34)
-            .background(ActivityLogPalette.crimsonAccent.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+            .frame(minHeight: 44)
+            .background(
+                reduceTransparency ? ConsolePalette.opaqueHUDSurface : ActivityLogPalette.crimsonAccent.opacity(0.14),
+                in: RoundedRectangle(cornerRadius: 8)
+            )
             .overlay(
                 RoundedRectangle(cornerRadius: 8)
-                    .strokeBorder(ActivityLogPalette.crimsonAccent.opacity(0.42), lineWidth: 0.75)
+                    .strokeBorder(
+                        ActivityLogPalette.crimsonAccent.opacity(colorSchemeContrast == .increased ? 0.95 : 0.42),
+                        lineWidth: ConsolePalette.borderWidth(contrast: colorSchemeContrast, defaultWidth: 0.75)
+                    )
             )
             .contentShape(Rectangle())
         }
@@ -718,6 +760,7 @@ struct ActivityHiddenAlertsChip: View {
 /// Compact Activity Log toolbar icon with an optional unread warning/critical badge.
 struct ActivityLogBadgeIcon: View {
     let unreadCount: Int
+    @ScaledMetric(relativeTo: .caption2) private var badgeFontSize: CGFloat = 9
 
     var body: some View {
         ZStack(alignment: .topTrailing) {
@@ -726,7 +769,7 @@ struct ActivityLogBadgeIcon: View {
                 .frame(minWidth: 28, minHeight: 28)
             if unreadCount > 0 {
                 Text(unreadCount > 99 ? "99+" : "\(unreadCount)")
-                    .font(.system(size: 9, weight: .bold).monospacedDigit())
+                    .font(.system(size: min(badgeFontSize, 15), weight: .bold).monospacedDigit())
                     .foregroundStyle(.white)
                     .padding(.horizontal, 4)
                     .padding(.vertical, 1)

@@ -14,6 +14,7 @@ struct ChangeHistoryView: View {
     let info: StageCamAboutInfo
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @State private var selectedScope: Scope
     @State private var expandedReleases: Set<String>
 
@@ -77,34 +78,14 @@ struct ChangeHistoryView: View {
     @ViewBuilder
     private var buildSummaryCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(info.appName)
-                    .font(.headline.weight(.bold))
-                    .foregroundStyle(.primary)
-
-                Text(info.versionDisplay)
-                    .font(.caption.monospaced().weight(.semibold))
-                    .monospacedDigit()
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(ConsolePalette.elevatedSurface, in: Capsule())
-                    .foregroundStyle(.primary)
-
-                if let metadata, metadata.validatedShortCommitSHA != nil {
-                    Text(metadata.shortCommitDisplay)
-                        .font(.caption.monospaced().weight(.semibold))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(
-                            (metadata.gitDirty
-                                ? ConsolePalette.amberWarning.opacity(0.20)
-                                : ConsolePalette.steelInteractive.opacity(0.22)),
-                            in: Capsule()
-                        )
-                        .foregroundStyle(metadata.gitDirty ? ConsolePalette.amberText : ConsolePalette.steelHighlight)
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    buildSummaryBadges
+                    Spacer(minLength: 0)
                 }
-
-                Spacer(minLength: 0)
+                VStack(alignment: .leading, spacing: 6) {
+                    buildSummaryBadges
+                }
             }
 
             if let metadata {
@@ -128,8 +109,40 @@ struct ChangeHistoryView: View {
         )
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(ConsolePalette.hairline, lineWidth: 1)
+                .strokeBorder(
+                    ConsolePalette.cardBorder(contrast: colorSchemeContrast),
+                    lineWidth: ConsolePalette.borderWidth(contrast: colorSchemeContrast)
+                )
         )
+    }
+
+    @ViewBuilder
+    private var buildSummaryBadges: some View {
+        Text(info.appName)
+            .font(.headline.weight(.bold))
+            .foregroundStyle(.primary)
+
+        Text(info.versionDisplay)
+            .font(.caption.monospaced().weight(.semibold))
+            .monospacedDigit()
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(ConsolePalette.elevatedSurface, in: Capsule())
+            .foregroundStyle(.primary)
+
+        if let metadata, metadata.validatedShortCommitSHA != nil {
+            Text(metadata.shortCommitDisplay)
+                .font(.caption.monospaced().weight(.semibold))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(
+                    (metadata.gitDirty
+                        ? ConsolePalette.amberWarning.opacity(0.20)
+                        : ConsolePalette.steelInteractive.opacity(0.22)),
+                    in: Capsule()
+                )
+                .foregroundStyle(metadata.gitDirty ? ConsolePalette.amberText : ConsolePalette.steelHighlight)
+        }
     }
 
     @ViewBuilder
@@ -231,9 +244,11 @@ struct ChangeHistoryView: View {
                             Text(commit.validatedShortSHA)
                                 .font(.caption.monospaced().weight(.semibold))
                             Image(systemName: "arrow.up.right")
-                                .font(.system(size: 9, weight: .semibold))
+                                .font(.caption2.weight(.semibold))
                         }
                         .foregroundStyle(ConsolePalette.steelHighlight)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                     }
                     .accessibilityLabel("Open commit \(commit.validatedShortSHA) on GitHub")
                 } else {
@@ -247,10 +262,12 @@ struct ChangeHistoryView: View {
                         Link(destination: prURL) {
                             Text("#\(prNumber)")
                                 .font(.caption2.monospaced().weight(.semibold))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
                                 .background(ConsolePalette.elevatedSurface, in: Capsule())
                                 .foregroundStyle(ConsolePalette.steelHighlight)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
                         }
                         .accessibilityLabel("Open pull request \(prNumber) on GitHub")
                     } else {
@@ -316,18 +333,11 @@ struct ChangeHistoryView: View {
 
         VStack(alignment: .leading, spacing: 0) {
             Button {
-                let toggle = {
+                ConsolePalette.withAccessibleAnimation(reduceMotion: reduceMotion, .snappy(duration: 0.22)) {
                     if isExpanded {
                         expandedReleases.remove(release.version)
                     } else {
                         expandedReleases.insert(release.version)
-                    }
-                }
-                if reduceMotion {
-                    toggle()
-                } else {
-                    withAnimation(.snappy(duration: 0.22)) {
-                        toggle()
                     }
                 }
             } label: {

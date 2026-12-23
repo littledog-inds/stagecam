@@ -8,6 +8,7 @@ struct PreShowChecklistView: View {
     let store: StageControllerStore
     let checklistSession: PreShowChecklistSession = .shared
 
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var selectedFrameRate: LTCFrameRate = .fps30
     @State private var chirpDurationSeconds: Double = LTCGenerator.defaultDurationSeconds
     @State private var operatorSelectedFrameRate = false
@@ -227,16 +228,24 @@ struct PreShowChecklistView: View {
                             }
                             Spacer()
                         }
-                        .padding(.vertical, 2)
+                        .padding(.vertical, 4)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityAddTraits(isConfirmed ? .isSelected : [])
+                    .accessibilityValue(isConfirmed ? "Confirmed" : "Not confirmed")
                 }
 
                 if !activeManualChecks.isEmpty {
-                    Button("Reset Manual Checks", role: .destructive) {
+                    Button(role: .destructive) {
                         checklistSession.reset()
+                    } label: {
+                        Text("Reset Manual Checks")
+                            .font(.caption.weight(.semibold))
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                     }
-                    .font(.caption.weight(.semibold))
                 }
             } header: {
                 Text("Operator Physical Checks")
@@ -343,7 +352,7 @@ struct PreShowChecklistView: View {
                 }
                 Spacer(minLength: 8)
                 voiceControlStatusPill(for: session)
-                Button("Disable") {
+                Button {
                     Task {
                         let outcome = await session.disableVoiceControl()
                         if outcome == .confirmedOff {
@@ -352,10 +361,15 @@ struct PreShowChecklistView: View {
                             voiceControlOutcomeMessages[session.cameraID] = msg
                         }
                     }
+                } label: {
+                    Text("Disable")
+                        .font(.caption.weight(.semibold))
+                        .frame(minWidth: 44, minHeight: 44)
+                        .padding(.horizontal, 6)
                 }
                 .buttonStyle(.bordered)
-                .controlSize(.small)
                 .disabled(!canDisable)
+                .accessibilityLabel("Disable Voice Control on \(session.camera.nickname)")
             }
 
             if let errorMessage, !errorMessage.isEmpty {
@@ -399,7 +413,10 @@ struct PreShowChecklistView: View {
 
     @ViewBuilder
     private var action6VoiceControlControlsRow: some View {
-        HStack(spacing: 8) {
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(spacing: 8))
+            : AnyLayout(HStackLayout(spacing: 8))
+        layout {
             Button {
                 Task {
                     voiceControlOutcomeMessages.removeAll()
@@ -413,7 +430,7 @@ struct PreShowChecklistView: View {
                     systemImage: "mic.slash.fill"
                 )
                 .font(.subheadline.weight(.semibold))
-                .frame(maxWidth: .infinity, minHeight: 36)
+                .frame(maxWidth: .infinity, minHeight: 44)
             }
             .buttonStyle(.borderedProminent)
             .tint(.orange)
@@ -427,7 +444,7 @@ struct PreShowChecklistView: View {
             } label: {
                 Label("Check", systemImage: "arrow.clockwise")
                     .font(.subheadline.weight(.semibold))
-                    .frame(minHeight: 36)
+                    .frame(maxWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : nil, minHeight: 44)
             }
             .buttonStyle(.bordered)
             .disabled(store.isApplyingVoiceControlKillSwitch || !hasEligibleAction6ForVoiceControl)
@@ -442,10 +459,14 @@ struct PreShowChecklistView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(summary.isFullSuccess ? .green : .orange)
                 Spacer()
-                Button("Dismiss") {
+                Button {
                     store.dismissVoiceControlSummary()
+                } label: {
+                    Text("Dismiss")
+                        .font(.caption.weight(.semibold))
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
-                .font(.caption2)
             }
             if let detail = summary.detailText {
                 Text(detail)

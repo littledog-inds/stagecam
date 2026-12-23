@@ -13,6 +13,11 @@ struct PhoneCameraView: View {
     let roleOverride: DeviceRoleOverride
     let onRoleOverrideChanged: (DeviceRoleOverride) -> Void
 
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
     @State private var isScreenDimmed = false
     @State private var showingSettings = false
     @State private var confirmLocalStop = false
@@ -87,10 +92,23 @@ struct PhoneCameraView: View {
             confirmLocalStop = false
             stopTargetTakeID = nil
         }
-        .onChange(of: recorder.isRecording) { _, isRec in
+        .onChange(of: recorder.isRecording) { wasRec, isRec in
             if !isRec {
                 confirmLocalStop = false
                 stopTargetTakeID = nil
+            }
+            AccessibilityAnnouncer.announce(
+                AccessibilityAnnouncementFormatter.phoneNodeRecordingTransition(
+                    wasRecording: wasRec,
+                    isRecording: isRec
+                )
+            )
+        }
+        .onChange(of: recorder.unexpectedRecordingAlert) { _, nextAlert in
+            if let nextAlert {
+                AccessibilityAnnouncer.announce(
+                    AccessibilityAnnouncementFormatter.criticalAlert(message: nextAlert)
+                )
             }
         }
         .sheet(isPresented: $showingSettings) {
@@ -107,9 +125,15 @@ struct PhoneCameraView: View {
         VStack(spacing: 14) {
             Spacer()
             HStack(spacing: 10) {
-                Circle()
-                    .fill(recorder.isRecording ? Color.red.opacity(0.65) : Color.white.opacity(0.22))
-                    .frame(width: 10, height: 10)
+                if differentiateWithoutColor {
+                    Image(systemName: recorder.isRecording ? "record.circle.fill" : "pause.circle")
+                        .font(.subheadline)
+                        .foregroundStyle(recorder.isRecording ? Color.red.opacity(0.75) : Color.white.opacity(0.35))
+                } else {
+                    Circle()
+                        .fill(recorder.isRecording ? Color.red.opacity(0.65) : Color.white.opacity(0.22))
+                        .frame(width: 10, height: 10)
+                }
                 Text(recorder.isRecording ? "REC \(formattedElapsed)" : "STANDBY")
                     .font(.headline.monospacedDigit())
                     .foregroundStyle(recorder.isRecording ? Color.red.opacity(0.65) : Color.white.opacity(0.28))
@@ -122,6 +146,13 @@ struct PhoneCameraView: View {
                         .foregroundStyle(ConsolePalette.amberText)
                 }
             }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(
+                recorder.isRecording
+                    ? "Screen blacked out, recording \(formattedElapsed)\(recorder.isAudioAvailable ? "" : ", no audio")"
+                    : "Screen blacked out, standby\(recorder.isAudioAvailable ? "" : ", no audio")"
+            )
+
             if let alert = recorder.unexpectedRecordingAlert {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -132,16 +163,40 @@ struct PhoneCameraView: View {
                         .multilineTextAlignment(.leading)
                 }
                 .padding(10)
-                .background(ConsolePalette.crimsonTally.opacity(0.32), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(
+                    reduceTransparency ? ConsolePalette.opaqueHUDSurface : ConsolePalette.crimsonTally.opacity(0.32),
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                )
                 .overlay(
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(ConsolePalette.crimsonBadge.opacity(0.75), lineWidth: 1)
+                        .strokeBorder(
+                            ConsolePalette.crimsonBadge.opacity(colorSchemeContrast == .increased ? 1.0 : 0.75),
+                            lineWidth: ConsolePalette.borderWidth(contrast: colorSchemeContrast)
+                        )
                 )
                 .padding(.horizontal, 20)
             }
+
+            Button {
+                isScreenDimmed = false
+            } label: {
+                Text("Wake Screen from Blackout")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Color.white.opacity(colorSchemeContrast == .increased ? 0.55 : 0.28))
+                    .padding(.horizontal, 14)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Wake Screen from Blackout")
+            .accessibilityHint("Restores the camera viewfinder and controls.")
+
             Text("Double-tap anywhere to wake viewfinder · Screen stays awake")
                 .font(.caption2)
                 .foregroundStyle(Color.white.opacity(0.24))
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 16)
+                .accessibilityHidden(true)
             Spacer()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -150,9 +205,10 @@ struct PhoneCameraView: View {
         .onTapGesture(count: 2) {
             isScreenDimmed = false
         }
-        .accessibilityAddTraits(.isButton)
-        .accessibilityLabel("Screen blacked out. Double-tap to wake viewfinder.")
-        .accessibilityAction {
+        .accessibilityAction(named: Text("Wake Screen from Blackout")) {
+            isScreenDimmed = false
+        }
+        .accessibilityAction(.escape) {
             isScreenDimmed = false
         }
     }
@@ -217,6 +273,8 @@ struct PhoneCameraView: View {
                         .buttonStyle(.borderedProminent)
                         .tint(selected ? ConsolePalette.steelInteractive : ConsolePalette.elevatedSurface)
                         .disabled(recorder.isRecordingOrTransitioning || !recorder.isConfigured)
+                        .accessibilityLabel("\(descriptor.displayLabel) lens\(selected ? ", active" : "")")
+                        .accessibilityAddTraits(selected ? .isSelected : [])
                     }
                 }
             }
@@ -303,10 +361,13 @@ struct PhoneCameraView: View {
                     .font(.caption.weight(.semibold))
                     .lineLimit(3)
                 Spacer()
-                Button("Dismiss") {
+                Button {
                     recorder.dismissRecordingAlert()
+                } label: {
+                    Text("Dismiss")
+                        .font(.caption2.weight(.bold))
+                        .frame(minWidth: 44, minHeight: 44)
                 }
-                .font(.caption2.weight(.bold))
                 .buttonStyle(.bordered)
                 .tint(.white)
             }
@@ -372,7 +433,13 @@ struct PhoneCameraView: View {
             .foregroundStyle(.white.opacity(0.88))
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
-            .background(Color.black.opacity(0.68), in: Capsule())
+            .background(ConsolePalette.pillSurface(reduceTransparency: reduceTransparency, opacity: 0.68), in: Capsule())
+            .overlay(
+                Capsule().strokeBorder(
+                    ConsolePalette.hudBorder(reduceTransparency: reduceTransparency, contrast: colorSchemeContrast),
+                    lineWidth: (reduceTransparency || colorSchemeContrast == .increased) ? ConsolePalette.borderWidth(contrast: colorSchemeContrast) : 0
+                )
+            )
             .padding(10)
         }
         .clipShape(RoundedRectangle(cornerRadius: 14))
@@ -386,20 +453,31 @@ struct PhoneCameraView: View {
     }
 
     private var tallyHeader: some View {
-        HStack(spacing: 10) {
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
+            : AnyLayout(HStackLayout(spacing: 10))
+        return layout {
             HStack(spacing: 8) {
-                Circle()
-                    .fill(recorder.isRecording ? Color.red : Color(white: 0.35))
-                    .frame(width: 11, height: 11)
+                if differentiateWithoutColor {
+                    Image(systemName: recorder.isRecording ? "record.circle.fill" : "pause.circle")
+                        .font(.subheadline)
+                        .foregroundStyle(recorder.isRecording ? Color.red : Color(white: 0.55))
+                } else {
+                    Circle()
+                        .fill(recorder.isRecording ? Color.red : Color(white: 0.35))
+                        .frame(width: 11, height: 11)
+                }
                 Text(recorder.isRecording ? "REC  \(formattedElapsed)" : "STANDBY")
                     .font(.title3.weight(.heavy).monospacedDigit())
                     .contentTransition(.numericText())
                     .foregroundStyle(recorder.isRecording ? ConsolePalette.crimsonBadge : .white)
             }
 
-            Spacer()
+            if !dynamicTypeSize.isAccessibilitySize {
+                Spacer()
+            }
 
-            VStack(alignment: .trailing, spacing: 2) {
+            VStack(alignment: dynamicTypeSize.isAccessibilitySize ? .leading : .trailing, spacing: 2) {
                 HStack(spacing: 5) {
                     Image(systemName: server.connectedClientCount > 0 ? "antenna.radiowaves.left.and.right" : "wifi")
                         .foregroundStyle(server.connectedClientCount > 0 ? .green : .secondary)
@@ -417,12 +495,19 @@ struct PhoneCameraView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
         .background(
-            recorder.isRecording ? Color.red.opacity(0.16) : Color(white: 0.09),
+            recorder.isRecording
+                ? (reduceTransparency ? ConsolePalette.opaqueHUDSurface : Color.red.opacity(0.16))
+                : ConsolePalette.cardSurface,
             in: RoundedRectangle(cornerRadius: 12)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 12)
-                .strokeBorder(recorder.isRecording ? Color.red.opacity(0.75) : Color.white.opacity(0.10), lineWidth: 1)
+                .strokeBorder(
+                    recorder.isRecording
+                        ? Color.red.opacity(colorSchemeContrast == .increased ? 1.0 : 0.75)
+                        : ConsolePalette.cardBorder(contrast: colorSchemeContrast),
+                    lineWidth: ConsolePalette.borderWidth(contrast: colorSchemeContrast)
+                )
         )
     }
 
@@ -448,6 +533,8 @@ struct PhoneCameraView: View {
                 .buttonStyle(.borderedProminent)
                 .tint(selected ? ConsolePalette.steelInteractive : ConsolePalette.elevatedSurface)
                 .disabled(recorder.isRecordingOrTransitioning || !recorder.isConfigured)
+                .accessibilityLabel("\(descriptor.displayLabel) lens\(selected ? ", active" : "")")
+                .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
     }
@@ -738,13 +825,15 @@ private struct PhoneCameraNodeSettingsSheet: View {
                                 ShareLink(item: url) {
                                     Label("Share \(url.lastPathComponent)", systemImage: "square.and.arrow.up")
                                         .labelStyle(.iconOnly)
-                                        .frame(minWidth: 36, minHeight: 36)
+                                        .frame(minWidth: 44, minHeight: 44)
+                                        .contentShape(Rectangle())
                                 }
                                 Button(role: .destructive) {
                                     clipPendingDelete = url
                                 } label: {
                                     Image(systemName: "trash")
-                                        .frame(minWidth: 36, minHeight: 36)
+                                        .frame(minWidth: 44, minHeight: 44)
+                                        .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.borderless)
                                 .disabled(recorder.isRecordingOrTransitioning)

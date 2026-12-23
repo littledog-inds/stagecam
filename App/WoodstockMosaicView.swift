@@ -18,6 +18,10 @@ struct WoodstockMosaicView: View {
     var demoMode: Bool = false
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
+    @Environment(\.accessibilityVoiceOverEnabled) private var isVoiceOverRunning
 
     @State private var hudVisible = false
     @State private var showSubtleLabels = false
@@ -117,13 +121,15 @@ struct WoodstockMosaicView: View {
             if sessions.isEmpty {
                 VStack(spacing: 12) {
                     Image(systemName: "video.slash")
-                        .font(.system(size: 36))
+                        .font(.largeTitle)
                         .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
                     Text("No Cameras Configured")
                         .font(.headline)
                         .foregroundStyle(.white)
                     Button("Back to Controls") { dismiss() }
                         .buttonStyle(.borderedProminent)
+                        .frame(minHeight: 44)
                 }
             } else {
                 VStack(spacing: 0) {
@@ -164,7 +170,7 @@ struct WoodstockMosaicView: View {
                             sessions: sessions,
                             onToggleHUD: { toggleHUD() },
                             onExitDirectorMode: {
-                                withAnimation(.easeInOut(duration: 0.2)) {
+                                ConsolePalette.withAccessibleAnimation(reduceMotion: reduceMotion, .easeInOut(duration: 0.2)) {
                                     store.virtualSwitcher.setDirectorModeActive(false)
                                 }
                             }
@@ -229,8 +235,48 @@ struct WoodstockMosaicView: View {
         }
         .onAppear {
             isDismissing = false
+            if WoodstockAccessibilityHelper.shouldShowHUDInitially(isVoiceOverRunning: isVoiceOverRunning) {
+                hudVisible = true
+                hudAutoHideTask?.cancel()
+                hudAutoHideTask = nil
+            }
             if !demoMode {
                 store.setWoodstockPreviewActive(true)
+            }
+        }
+        .onChange(of: isVoiceOverRunning) { _, running in
+            if running {
+                hudAutoHideTask?.cancel()
+                hudAutoHideTask = nil
+                zoomPillAutoHideTask?.cancel()
+                zoomPillAutoHideTask = nil
+                hudVisible = true
+            } else {
+                if hudVisible {
+                    scheduleHUDAutoHide()
+                }
+                if interaction.zoomPillCameraID != nil {
+                    scheduleZoomPillAutoHide()
+                }
+            }
+        }
+        .onChange(of: store.pendingStopAllPlan == nil) { wasNil, isNil in
+            if !wasNil && isNil && hudVisible {
+                scheduleHUDAutoHide()
+            }
+        }
+        .accessibilityAction(.escape) {
+            if interaction.zoomPillCameraID != nil {
+                dismissQuickZoomPill()
+            } else if interaction.isSoloActive {
+                ConsolePalette.withAccessibleAnimation(reduceMotion: reduceMotion, .easeInOut(duration: 0.22)) {
+                    interaction.exitSolo()
+                }
+                soloHintTask?.cancel()
+                soloHintVisible = false
+                store.setWoodstockSoloCamera(nil)
+            } else {
+                dismiss()
             }
         }
         .onDisappear {
@@ -307,9 +353,12 @@ struct WoodstockMosaicView: View {
                     .foregroundStyle(.white.opacity(0.92))
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
-                    .background(Color.black.opacity(0.78), in: Capsule())
+                    .background(ConsolePalette.pillSurface(reduceTransparency: reduceTransparency, opacity: 0.78), in: Capsule())
                     .overlay(
-                        Capsule().strokeBorder(Color.white.opacity(0.35), lineWidth: 1)
+                        Capsule().strokeBorder(
+                            ConsolePalette.hudBorder(reduceTransparency: reduceTransparency, contrast: colorSchemeContrast, defaultOpacity: 0.35),
+                            lineWidth: ConsolePalette.borderWidth(contrast: colorSchemeContrast)
+                        )
                     )
                     .position(x: drag.location.x, y: max(36, drag.location.y - 36))
                     .allowsHitTesting(false)
@@ -338,9 +387,12 @@ struct WoodstockMosaicView: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
-                .background(Color.black.opacity(0.8), in: Capsule())
+                .background(ConsolePalette.pillSurface(reduceTransparency: reduceTransparency, opacity: 0.80), in: Capsule())
                 .overlay(
-                    Capsule().strokeBorder(Color.orange.opacity(0.65), lineWidth: 1)
+                    Capsule().strokeBorder(
+                        Color.orange.opacity(colorSchemeContrast == .increased ? 0.95 : 0.65),
+                        lineWidth: ConsolePalette.borderWidth(contrast: colorSchemeContrast)
+                    )
                 )
                 .padding(.top, 14)
                 Spacer()
@@ -358,7 +410,13 @@ struct WoodstockMosaicView: View {
                     .foregroundStyle(.white.opacity(0.75))
                     .padding(.horizontal, 12)
                     .padding(.vertical, 5)
-                    .background(Color.black.opacity(0.55), in: Capsule())
+                    .background(ConsolePalette.pillSurface(reduceTransparency: reduceTransparency, opacity: 0.55), in: Capsule())
+                    .overlay(
+                        Capsule().strokeBorder(
+                            ConsolePalette.hudBorder(reduceTransparency: reduceTransparency, contrast: colorSchemeContrast),
+                            lineWidth: reduceTransparency || colorSchemeContrast == .increased ? ConsolePalette.borderWidth(contrast: colorSchemeContrast) : 0
+                        )
+                    )
                     .padding(.top, 14)
                 Spacer()
             }
@@ -380,7 +438,7 @@ struct WoodstockMosaicView: View {
                         .foregroundStyle(.white.opacity(0.82))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
-                        .background(Color.black.opacity(0.62), in: Capsule())
+                        .background(ConsolePalette.pillSurface(reduceTransparency: reduceTransparency, opacity: 0.62), in: Capsule())
                         .padding(10)
                 }
             }
@@ -437,11 +495,16 @@ struct WoodstockMosaicView: View {
                     }
                     if isSafety {
                         Text(switcher.isSafetyLockEngaged ? "SAFE LOCK" : "SAFE")
-                            .font(.system(size: 9, weight: .bold).monospaced())
+                            .font(.caption2.weight(.bold).monospaced())
                             .foregroundStyle(.white.opacity(0.92))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 3)
-                            .background(Color(red: 0.14, green: 0.38, blue: 0.74).opacity(0.88), in: Capsule())
+                            .background(
+                                reduceTransparency
+                                    ? Color(red: 0.14, green: 0.38, blue: 0.74)
+                                    : Color(red: 0.14, green: 0.38, blue: 0.74).opacity(0.88),
+                                in: Capsule()
+                            )
                     }
                 }
                 .padding(8)
@@ -528,7 +591,7 @@ struct WoodstockMosaicView: View {
                     paneFrames: paneFrames,
                     excluding: managed.cameraID
                 ) {
-                    let swapped = withAnimation(.easeInOut(duration: 0.22)) {
+                    let swapped = ConsolePalette.withAccessibleAnimation(reduceMotion: reduceMotion, .easeInOut(duration: 0.22)) {
                         store.swapWoodstockPanes(managed.cameraID, with: target)
                     }
                     if swapped {
@@ -601,6 +664,51 @@ struct WoodstockMosaicView: View {
                 }
             }
 
+        let directorRole = directorPaneRole(for: managed.cameraID)
+        let isSoloThisPane = interaction.soloCameraID == managed.cameraID
+        let canToggleSolo = totalCount > 1 || interaction.isSoloActive
+        let canMoveEarlier = canDragSwap
+            && WoodstockAccessibilityHelper.canMoveEarlier(paneIndex: paneIndex, totalPanes: totalCount, isSolo: interaction.isSoloActive)
+        let canMoveLater = canDragSwap
+            && WoodstockAccessibilityHelper.canMoveLater(paneIndex: paneIndex, totalPanes: totalCount, isSolo: interaction.isSoloActive)
+        let canPromoteHero = canDragSwap
+            && WoodstockAccessibilityHelper.canPromoteToHero(paneIndex: paneIndex, isSolo: interaction.isSoloActive)
+        let activeLensLabel: String? = {
+            switch managed {
+            case .dji(let session):
+                return session.activeOpticalLens?.displayLabel
+            case .phone(let session):
+                return session.activeLens?.shortLabel
+            }
+        }()
+        let paneA11yLabel = WoodstockAccessibilityHelper.paneAccessibilityLabel(
+            nickname: managed.camera.nickname,
+            role: managed.camera.role,
+            activeLensLabel: activeLensLabel,
+            isConnected: managed.linkStatus.isConnected,
+            recordingState: managed.telemetry.recording,
+            isSolo: isSoloThisPane,
+            paneIndex: paneIndex,
+            totalPanes: totalCount,
+            directorRole: directorRole,
+            isSafetyLocked: store.virtualSwitcher.isSafetyLockEngaged
+        )
+        let paneA11yHint = WoodstockAccessibilityHelper.paneAccessibilityHint(
+            isSolo: isSoloThisPane,
+            canToggleSolo: canToggleSolo,
+            canZoom: canZoom,
+            canSwap: canDragSwap,
+            isDirectorMode: store.virtualSwitcher.isDirectorModeActive,
+            directTapToCutEnabled: store.virtualSwitcher.directTapToCutEnabled,
+            isZoomPillOpen: interaction.zoomPillCameraID != nil
+        )
+        let previewWarning = panePreviewStatusWarning(for: managed)
+        let paneA11yValue = WoodstockAccessibilityHelper.paneAccessibilityValue(
+            storageAlertLevel: managed.linkStatus.isConnected ? managed.telemetry.storageAlertLevel : .normal,
+            formattedStorageCompact: managed.linkStatus.isConnected ? managed.telemetry.formattedStorageCompact : nil,
+            previewStatusWarning: previewWarning
+        )
+
         ZStack {
             Group {
                 switch managed {
@@ -636,7 +744,7 @@ struct WoodstockMosaicView: View {
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 5)
-                                .background(Color.black.opacity(0.75), in: Capsule())
+                                .background(ConsolePalette.pillSurface(reduceTransparency: reduceTransparency, opacity: 0.75), in: Capsule())
                         }
                         .allowsHitTesting(false)
                 } else if store.virtualSwitcher.isDirectorModeActive {
@@ -648,6 +756,55 @@ struct WoodstockMosaicView: View {
             .simultaneousGesture(longPressGesture)
             .simultaneousGesture(dragSwapGesture)
             .simultaneousGesture(pinchZoomGesture)
+            .accessibilityElement(children: .ignore)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityLabel(paneA11yLabel)
+            .accessibilityValue(paneA11yValue)
+            .accessibilityHint(paneA11yHint)
+            .accessibilityAction {
+                handleSingleTap(on: managed.cameraID)
+            }
+            .accessibilityAction(named: Text(hudVisible ? "Hide Controls HUD" : "Show Controls HUD")) {
+                toggleHUD()
+            }
+            .modifier(
+                WoodstockPaneAccessibilityActionsModifier(
+                    canToggleSolo: canToggleSolo,
+                    soloActionName: isSoloThisPane ? "Exit Solo View" : "Solo Camera",
+                    canZoom: canZoom,
+                    canPinchZoom: canPinchZoom,
+                    canMoveEarlier: canMoveEarlier,
+                    canMoveLater: canMoveLater,
+                    canPromoteHero: canPromoteHero,
+                    onToggleSolo: {
+                        handleDoubleTap(on: managed.cameraID, orderedIDs: orderedIDs)
+                    },
+                    onAdjustZoom: {
+                        if let djiSession {
+                            openQuickZoomPill(for: djiSession)
+                        }
+                    },
+                    onZoomIn: {
+                        if let djiSession {
+                            stepZoomAccessibility(for: djiSession, increase: true)
+                        }
+                    },
+                    onZoomOut: {
+                        if let djiSession {
+                            stepZoomAccessibility(for: djiSession, increase: false)
+                        }
+                    },
+                    onMoveEarlier: {
+                        swapPaneAccessibility(managed.cameraID, direction: .earlier, orderedIDs: orderedIDs)
+                    },
+                    onMoveLater: {
+                        swapPaneAccessibility(managed.cameraID, direction: .later, orderedIDs: orderedIDs)
+                    },
+                    onPromoteHero: {
+                        promotePaneToHeroAccessibility(managed.cameraID, orderedIDs: orderedIDs)
+                    }
+                )
+            )
 
             if let feedback = activeFeedback {
                 VStack {
@@ -665,7 +822,7 @@ struct WoodstockMosaicView: View {
                     .font(.caption.monospacedDigit().weight(.semibold))
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
-                    .background(Color.black.opacity(0.72), in: Capsule())
+                    .background(ConsolePalette.pillSurface(reduceTransparency: reduceTransparency, opacity: 0.72), in: Capsule())
                     .padding(.bottom, isZoomPillOpen ? 56 : 14)
                 }
                 .allowsHitTesting(false)
@@ -679,7 +836,7 @@ struct WoodstockMosaicView: View {
                         .padding(.horizontal, 10)
                         .padding(.bottom, 12)
                 }
-                .transition(.opacity.combined(with: .scale(scale: 0.95)))
+                .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.95)))
             }
         }
         .onGeometryChange(for: CGRect.self) { proxy in
@@ -724,6 +881,8 @@ struct WoodstockMosaicView: View {
                         }
                         .buttonStyle(.plain)
                         .disabled(!canSend)
+                        .accessibilityLabel("\(session.camera.nickname) zoom \(WoodstockZoomGestureMath.formatZoom(stop))")
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
                     }
                 }
             }
@@ -743,9 +902,12 @@ struct WoodstockMosaicView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 4)
-        .background(ConsolePalette.smokedHUDGlass, in: Capsule())
+        .background(ConsolePalette.hudSurface(reduceTransparency: reduceTransparency), in: Capsule())
         .overlay(
-            Capsule().strokeBorder(ConsolePalette.hudHairline, lineWidth: 1)
+            Capsule().strokeBorder(
+                ConsolePalette.hudBorder(reduceTransparency: reduceTransparency, contrast: colorSchemeContrast),
+                lineWidth: ConsolePalette.borderWidth(contrast: colorSchemeContrast)
+            )
         )
     }
 
@@ -768,17 +930,29 @@ struct WoodstockMosaicView: View {
                 HStack {
                     Spacer()
                     HStack(spacing: 5) {
-                        Circle()
-                            .fill(ConsolePalette.crimsonBadge.opacity(0.75))
-                            .frame(width: 6, height: 6)
-                        Text(elapsed.map(WoodstockRecTimerFormatting.formatElapsed) ?? "REC")
+                        if differentiateWithoutColor {
+                            Image(systemName: "record.circle.fill")
+                                .font(.caption2)
+                                .foregroundStyle(ConsolePalette.crimsonBadge)
+                        } else {
+                            Circle()
+                                .fill(ConsolePalette.crimsonBadge.opacity(0.75))
+                                .frame(width: 6, height: 6)
+                        }
+                        Text(elapsed.map { differentiateWithoutColor ? "REC \(WoodstockRecTimerFormatting.formatElapsed($0))" : WoodstockRecTimerFormatting.formatElapsed($0) } ?? "REC")
                             .font(.caption2.monospacedDigit().weight(.medium))
                             .contentTransition(.numericText())
-                            .foregroundStyle(.white.opacity(0.62))
+                            .foregroundStyle(.white.opacity(reduceTransparency || colorSchemeContrast == .increased ? 0.92 : 0.62))
                     }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
-                    .background(Color.black.opacity(0.55), in: Capsule())
+                    .background(ConsolePalette.pillSurface(reduceTransparency: reduceTransparency, opacity: 0.55), in: Capsule())
+                    .overlay(
+                        Capsule().strokeBorder(
+                            ConsolePalette.hudBorder(reduceTransparency: reduceTransparency, contrast: colorSchemeContrast),
+                            lineWidth: reduceTransparency || colorSchemeContrast == .increased ? ConsolePalette.borderWidth(contrast: colorSchemeContrast) : 0
+                        )
+                    )
                     .padding(.trailing, 12)
                     .padding(anchorTop ? .top : .bottom, 12)
                 }
@@ -819,15 +993,19 @@ struct WoodstockMosaicView: View {
                 Spacer()
                 Button("Controls") { dismiss() }
                     .font(.caption.weight(.semibold))
+                    .frame(minHeight: 44)
                     .buttonStyle(.bordered)
                     .tint(ConsolePalette.amberWarning)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
-            .background(ConsolePalette.smokedHUDGlass, in: RoundedRectangle(cornerRadius: 12))
+            .background(ConsolePalette.hudSurface(reduceTransparency: reduceTransparency), in: RoundedRectangle(cornerRadius: 12))
             .overlay(
                 RoundedRectangle(cornerRadius: 12)
-                    .strokeBorder(ConsolePalette.amberWarning.opacity(0.75), lineWidth: 1)
+                    .strokeBorder(
+                        ConsolePalette.amberWarning.opacity(colorSchemeContrast == .increased ? 0.95 : 0.75),
+                        lineWidth: ConsolePalette.borderWidth(contrast: colorSchemeContrast)
+                    )
             )
         } else if let presetSummary = store.lastPresetSummary, !store.lastPresetOutcomeSucceeded {
             HStack(spacing: 8) {
@@ -853,10 +1031,13 @@ struct WoodstockMosaicView: View {
             .padding(.leading, 12)
             .padding(.trailing, 4)
             .padding(.vertical, 4)
-            .background(ConsolePalette.smokedHUDGlass, in: RoundedRectangle(cornerRadius: 12))
+            .background(ConsolePalette.hudSurface(reduceTransparency: reduceTransparency), in: RoundedRectangle(cornerRadius: 12))
             .overlay(
                 RoundedRectangle(cornerRadius: 12)
-                    .strokeBorder(ConsolePalette.amberWarning.opacity(0.75), lineWidth: 1)
+                    .strokeBorder(
+                        ConsolePalette.amberWarning.opacity(colorSchemeContrast == .increased ? 0.95 : 0.75),
+                        lineWidth: ConsolePalette.borderWidth(contrast: colorSchemeContrast)
+                    )
             )
         } else if let pinnedAlert = store.notifications.visiblePinnedAlerts.first {
             let overflow = max(0, store.notifications.pinnedAlerts.count - 1)
@@ -906,14 +1087,14 @@ struct WoodstockMosaicView: View {
                 } label: {
                     Label("Controls", systemImage: "chevron.left")
                         .font(.subheadline.weight(.semibold))
-                        .frame(minHeight: 36)
+                        .frame(minHeight: 44)
                 }
                 .buttonStyle(.bordered)
                 .tint(.white)
 
                 if interaction.isSoloActive {
                     Button {
-                        withAnimation(.easeInOut(duration: 0.22)) {
+                        ConsolePalette.withAccessibleAnimation(reduceMotion: reduceMotion, .easeInOut(duration: 0.22)) {
                             interaction.exitSolo()
                         }
                         soloHintTask?.cancel()
@@ -923,7 +1104,7 @@ struct WoodstockMosaicView: View {
                     } label: {
                         Label("Mosaic", systemImage: "square.grid.2x2")
                             .font(.subheadline.weight(.semibold))
-                            .frame(minHeight: 36)
+                            .frame(minHeight: 44)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(ConsolePalette.steelInteractive)
@@ -935,7 +1116,13 @@ struct WoodstockMosaicView: View {
                         .foregroundStyle(.white.opacity(0.85))
                     if recordingCount > 0 {
                         HStack(spacing: 4) {
-                            Circle().fill(ConsolePalette.crimsonBadge).frame(width: 7, height: 7)
+                            if differentiateWithoutColor {
+                                Image(systemName: "record.circle.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(ConsolePalette.crimsonBadge)
+                            } else {
+                                Circle().fill(ConsolePalette.crimsonBadge).frame(width: 7, height: 7)
+                            }
                             Text("\(recordingCount) REC")
                                 .font(.caption.weight(.bold).monospacedDigit())
                                 .contentTransition(.numericText(value: Double(recordingCount)))
@@ -966,7 +1153,8 @@ struct WoodstockMosaicView: View {
                     )
                     .contentTransition(.symbolEffect(.replace))
                     .font(.subheadline)
-                    .frame(minWidth: 36, minHeight: 36)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.bordered)
                 .tint(store.kit.preferences.woodstockCornerRecTimerEnabled ? ConsolePalette.crimsonBadge : .white)
@@ -975,14 +1163,11 @@ struct WoodstockMosaicView: View {
                         ? "Hide corner REC timer"
                         : "Show corner REC timer"
                 )
+                .accessibilityAddTraits(store.kit.preferences.woodstockCornerRecTimerEnabled ? .isSelected : [])
 
                 Button {
-                    if reduceMotion {
+                    ConsolePalette.withAccessibleAnimation(reduceMotion: reduceMotion, .smooth(duration: 0.28)) {
                         store.virtualSwitcher.toggleDirectorMode()
-                    } else {
-                        withAnimation(.smooth(duration: 0.28)) {
-                            store.virtualSwitcher.toggleDirectorMode()
-                        }
                     }
                     scheduleHUDAutoHide()
                 } label: {
@@ -994,7 +1179,7 @@ struct WoodstockMosaicView: View {
                     )
                     .contentTransition(.symbolEffect(.replace))
                     .font(.caption.weight(.semibold))
-                    .frame(minHeight: 36)
+                    .frame(minHeight: 44)
                 }
                 .buttonStyle(.bordered)
                 .tint(store.virtualSwitcher.isDirectorModeActive ? ConsolePalette.crimsonBadge : .white)
@@ -1003,6 +1188,7 @@ struct WoodstockMosaicView: View {
                         ? "Hide Director Mode switcher"
                         : "Show Director Mode switcher"
                 )
+                .accessibilityAddTraits(store.virtualSwitcher.isDirectorModeActive ? .isSelected : [])
 
                 Button {
                     showSubtleLabels.toggle()
@@ -1011,11 +1197,13 @@ struct WoodstockMosaicView: View {
                     Image(systemName: showSubtleLabels ? "tag.fill" : "tag")
                         .contentTransition(.symbolEffect(.replace))
                         .font(.subheadline)
-                        .frame(minWidth: 36, minHeight: 36)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.bordered)
                 .tint(showSubtleLabels ? ConsolePalette.steelHighlight : .white)
                 .accessibilityLabel(showSubtleLabels ? "Hide camera labels" : "Show camera labels")
+                .accessibilityAddTraits(showSubtleLabels ? .isSelected : [])
 
                 Button {
                     hudAutoHideTask?.cancel()
@@ -1023,7 +1211,8 @@ struct WoodstockMosaicView: View {
                 } label: {
                     ActivityLogBadgeIcon(unreadCount: store.notifications.unreadAlertCount)
                         .font(.subheadline)
-                        .frame(minWidth: 36, minHeight: 36)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.bordered)
                 .tint(store.notifications.unreadAlertCount > 0 ? ConsolePalette.amberText : .white)
@@ -1034,12 +1223,15 @@ struct WoodstockMosaicView: View {
                 )
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .padding(.vertical, 6)
         }
         .scrollIndicators(.hidden)
-        .background(ConsolePalette.smokedHUDGlass, in: Capsule())
+        .background(ConsolePalette.hudSurface(reduceTransparency: reduceTransparency), in: Capsule())
         .overlay(
-            Capsule().strokeBorder(ConsolePalette.hudHairline, lineWidth: 1)
+            Capsule().strokeBorder(
+                ConsolePalette.hudBorder(reduceTransparency: reduceTransparency, contrast: colorSchemeContrast),
+                lineWidth: ConsolePalette.borderWidth(contrast: colorSchemeContrast)
+            )
         )
         .padding(.horizontal, 16)
         .padding(.top, 12)
@@ -1064,6 +1256,7 @@ struct WoodstockMosaicView: View {
                 Spacer()
                 Button("Controls") { dismiss() }
                     .font(.caption.weight(.semibold))
+                    .frame(minHeight: 44)
                     .buttonStyle(.bordered)
                     .tint(.orange)
                 Button {
@@ -1071,7 +1264,7 @@ struct WoodstockMosaicView: View {
                 } label: {
                     Image(systemName: "xmark")
                         .font(.caption2.weight(.bold))
-                        .frame(minWidth: 36, minHeight: 36)
+                        .frame(minWidth: 44, minHeight: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -1080,10 +1273,13 @@ struct WoodstockMosaicView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
-            .background(Color.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 10))
+            .background(ConsolePalette.pillSurface(reduceTransparency: reduceTransparency, opacity: 0.84), in: RoundedRectangle(cornerRadius: 10))
             .overlay(
                 RoundedRectangle(cornerRadius: 10)
-                    .strokeBorder(Color.orange.opacity(0.75), lineWidth: 1)
+                    .strokeBorder(
+                        Color.orange.opacity(colorSchemeContrast == .increased ? 0.95 : 0.75),
+                        lineWidth: ConsolePalette.borderWidth(contrast: colorSchemeContrast)
+                    )
             )
             .padding(.horizontal, 16)
         }
@@ -1127,13 +1323,24 @@ struct WoodstockMosaicView: View {
                 } label: {
                     Image(systemName: "xmark")
                         .font(.caption2.weight(.bold))
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(.white.opacity(0.75))
+                .accessibilityLabel("Dismiss preset warning")
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(Color.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 10))
+            .padding(.leading, 12)
+            .padding(.trailing, 4)
+            .padding(.vertical, 4)
+            .background(ConsolePalette.pillSurface(reduceTransparency: reduceTransparency, opacity: 0.78), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .strokeBorder(
+                        Color.orange.opacity(colorSchemeContrast == .increased ? 0.95 : 0.65),
+                        lineWidth: ConsolePalette.borderWidth(contrast: colorSchemeContrast)
+                    )
+            )
             .padding(.horizontal, 16)
         }
 
@@ -1149,10 +1356,13 @@ struct WoodstockMosaicView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
-            .background(Color.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 10))
+            .background(ConsolePalette.pillSurface(reduceTransparency: reduceTransparency, opacity: 0.84), in: RoundedRectangle(cornerRadius: 10))
             .overlay(
                 RoundedRectangle(cornerRadius: 10)
-                    .strokeBorder(Color.orange.opacity(0.55), lineWidth: 1)
+                    .strokeBorder(
+                        Color.orange.opacity(colorSchemeContrast == .increased ? 0.95 : 0.55),
+                        lineWidth: ConsolePalette.borderWidth(contrast: colorSchemeContrast)
+                    )
             )
             .padding(.horizontal, 16)
         }
@@ -1174,29 +1384,40 @@ struct WoodstockMosaicView: View {
                         .lineLimit(1)
                 }
                 Spacer(minLength: 4)
-                Button("Align \(suggestedFPS.label)") {
+                Button {
                     Task { _ = await store.alignIdleCamerasToFrameRate(suggestedFPS) }
                     scheduleHUDAutoHide()
+                } label: {
+                    Text("Align \(suggestedFPS.label)")
+                        .font(.caption.weight(.semibold))
+                        .frame(minHeight: 44)
+                        .padding(.horizontal, 4)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(tint.opacity(0.85))
-                .controlSize(.mini)
                 .disabled(store.isGroupCommandInFlight)
 
-                Button("Override") {
+                Button {
                     _ = store.setGlobalMixedFrameRateOverride(true)
                     scheduleHUDAutoHide()
+                } label: {
+                    Text("Override")
+                        .font(.caption.weight(.semibold))
+                        .frame(minHeight: 44)
+                        .padding(.horizontal, 4)
                 }
                 .buttonStyle(.bordered)
                 .tint(.white)
-                .controlSize(.mini)
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-            .background(Color.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 10))
+            .padding(.vertical, 6)
+            .background(ConsolePalette.pillSurface(reduceTransparency: reduceTransparency, opacity: 0.84), in: RoundedRectangle(cornerRadius: 10))
             .overlay(
                 RoundedRectangle(cornerRadius: 10)
-                    .strokeBorder(tint.opacity(0.55), lineWidth: 1)
+                    .strokeBorder(
+                        tint.opacity(colorSchemeContrast == .increased ? 0.95 : 0.55),
+                        lineWidth: ConsolePalette.borderWidth(contrast: colorSchemeContrast)
+                    )
             )
             .padding(.horizontal, 16)
         } else if fpsAudit.isOverrideActive {
@@ -1209,7 +1430,7 @@ struct WoodstockMosaicView: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 4)
-            .background(Color.black.opacity(0.72), in: Capsule())
+            .background(ConsolePalette.pillSurface(reduceTransparency: reduceTransparency, opacity: 0.72), in: Capsule())
         }
     }
 
@@ -1231,10 +1452,10 @@ struct WoodstockMosaicView: View {
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
-                    .background(Color.black.opacity(0.84), in: Capsule())
+                    .background(ConsolePalette.pillSurface(reduceTransparency: reduceTransparency, opacity: 0.84), in: Capsule())
                     .overlay(
                         Capsule()
-                            .strokeBorder(Color.orange.opacity(0.55), lineWidth: 1)
+                            .strokeBorder(Color.orange.opacity(colorSchemeContrast == .increased ? 0.95 : 0.55), lineWidth: ConsolePalette.borderWidth(contrast: colorSchemeContrast))
                     )
                     .padding(.horizontal, 16)
                 }
@@ -1316,7 +1537,7 @@ struct WoodstockMosaicView: View {
                             systemImage: "bolt.horizontal.fill"
                         )
                         .font(.subheadline.weight(.semibold))
-                        .frame(minHeight: 36)
+                        .frame(minHeight: 44)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(ConsolePalette.steelInteractive)
@@ -1329,7 +1550,7 @@ struct WoodstockMosaicView: View {
                 } label: {
                     Label("Start All (\(eligibility.startCount))", systemImage: "record.circle.fill")
                         .font(.subheadline.weight(.semibold))
-                        .frame(minHeight: 36)
+                        .frame(minHeight: 44)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(ConsolePalette.crimsonTally)
@@ -1341,7 +1562,7 @@ struct WoodstockMosaicView: View {
                 } label: {
                     Label("Stop All (\(eligibility.stopCount))", systemImage: "stop.fill")
                         .font(.subheadline.weight(.semibold))
-                        .frame(minHeight: 36)
+                        .frame(minHeight: 44)
                 }
                 .buttonStyle(.bordered)
                 .tint(.white)
@@ -1359,7 +1580,7 @@ struct WoodstockMosaicView: View {
                 } label: {
                     Label("Presets", systemImage: "slider.horizontal.3")
                         .font(.subheadline.weight(.medium))
-                        .frame(minHeight: 36)
+                        .frame(minHeight: 44)
                 }
                 .buttonStyle(.bordered)
                 .tint(.white)
@@ -1371,7 +1592,7 @@ struct WoodstockMosaicView: View {
                     } label: {
                         Label("Zoom", systemImage: "plus.magnifyingglass")
                             .font(.subheadline.weight(.medium))
-                            .frame(minHeight: 36)
+                            .frame(minHeight: 44)
                     }
                     .buttonStyle(.bordered)
                     .tint(.white)
@@ -1387,19 +1608,22 @@ struct WoodstockMosaicView: View {
                     } label: {
                         Label("Zoom", systemImage: "plus.magnifyingglass")
                             .font(.subheadline.weight(.medium))
-                            .frame(minHeight: 36)
+                            .frame(minHeight: 44)
                     }
                     .buttonStyle(.bordered)
                     .tint(.white)
                 }
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .padding(.vertical, 6)
         }
         .scrollIndicators(.hidden)
-        .background(ConsolePalette.smokedHUDGlass, in: Capsule())
+        .background(ConsolePalette.hudSurface(reduceTransparency: reduceTransparency), in: Capsule())
         .overlay(
-            Capsule().strokeBorder(ConsolePalette.hudHairline, lineWidth: 1)
+            Capsule().strokeBorder(
+                ConsolePalette.hudBorder(reduceTransparency: reduceTransparency, contrast: colorSchemeContrast),
+                lineWidth: ConsolePalette.borderWidth(contrast: colorSchemeContrast)
+            )
         )
         .padding(.horizontal, 16)
         .padding(.bottom, 16)
@@ -1436,7 +1660,7 @@ struct WoodstockMosaicView: View {
         if !interaction.isSoloActive && orderedIDs.count <= 1 {
             return
         }
-        withAnimation(.easeInOut(duration: 0.22)) {
+        ConsolePalette.withAccessibleAnimation(reduceMotion: reduceMotion, .easeInOut(duration: 0.22)) {
             interaction.toggleSolo(for: cameraID, availableIDs: orderedIDs)
         }
         store.setWoodstockSoloCamera(interaction.soloCameraID)
@@ -1444,27 +1668,122 @@ struct WoodstockMosaicView: View {
 
         soloHintTask?.cancel()
         if interaction.isSoloActive {
-            withAnimation(.easeInOut(duration: 0.2)) {
+            ConsolePalette.withAccessibleAnimation(reduceMotion: reduceMotion, .easeInOut(duration: 0.2)) {
                 soloHintVisible = true
             }
             soloHintTask = Task {
                 try? await Task.sleep(for: .seconds(2.2))
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
-                    withAnimation(.easeInOut(duration: 0.3)) {
+                    ConsolePalette.withAccessibleAnimation(reduceMotion: reduceMotion, .easeInOut(duration: 0.3)) {
                         soloHintVisible = false
                     }
                 }
             }
         } else {
-            withAnimation(.easeInOut(duration: 0.15)) {
+            ConsolePalette.withAccessibleAnimation(reduceMotion: reduceMotion, .easeInOut(duration: 0.15)) {
                 soloHintVisible = false
             }
         }
     }
 
+    private func panePreviewStatusWarning(for managed: ManagedCameraSession) -> String? {
+        guard !demoMode else { return nil }
+        switch managed {
+        case .dji(let session):
+            switch session.liveVideo.state {
+            case .pausedForThermal:
+                return "Preview paused due to thermal state"
+            case .stalled:
+                return "Reconnecting video"
+            case .waitingForKeyframe:
+                return "Waiting for video frame"
+            case .idle, .streaming:
+                return nil
+            }
+        case .phone(let session):
+            switch session.previewState {
+            case .pausedForThermal:
+                return "Preview paused due to thermal state"
+            case .stalled:
+                return "Reconnecting video"
+            case .waitingForKeyframe:
+                return "Waiting for video frame"
+            case .idle, .streaming:
+                return nil
+            }
+        }
+    }
+
+    private func directorPaneRole(for cameraID: UUID) -> WoodstockDirectorPaneRole {
+        guard store.virtualSwitcher.isDirectorModeActive else { return .none }
+        let isProgram = store.virtualSwitcher.programCameraID == cameraID
+        let isPreview = store.virtualSwitcher.previewCameraID == cameraID && !isProgram
+        let isSafety = store.virtualSwitcher.safetyWideCameraID == cameraID
+        switch (isProgram, isPreview, isSafety) {
+        case (true, _, true): return .programAndSafety
+        case (true, _, false): return .program
+        case (false, true, true): return .previewAndSafety
+        case (false, true, false): return .preview
+        case (false, false, true): return .safetyWide
+        case (false, false, false): return .none
+        }
+    }
+
+    private func swapPaneAccessibility(
+        _ cameraID: UUID,
+        direction: WoodstockPaneSwapDirection,
+        orderedIDs: [UUID]
+    ) {
+        guard let target = WoodstockAccessibilityHelper.swapTargetID(
+            for: cameraID,
+            direction: direction,
+            orderedIDs: orderedIDs
+        ) else {
+            return
+        }
+        let swapped = ConsolePalette.withAccessibleAnimation(reduceMotion: reduceMotion, .easeInOut(duration: 0.22)) {
+            store.swapWoodstockPanes(cameraID, with: target)
+        }
+        if swapped {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        } else {
+            UINotificationFeedbackGenerator().notificationOccurred(.error)
+            showSwapError(store.lastError ?? "Could not save pane order.")
+        }
+    }
+
+    private func promotePaneToHeroAccessibility(_ cameraID: UUID, orderedIDs: [UUID]) {
+        guard let heroID = orderedIDs.first, heroID != cameraID else { return }
+        let swapped = ConsolePalette.withAccessibleAnimation(reduceMotion: reduceMotion, .easeInOut(duration: 0.22)) {
+            store.swapWoodstockPanes(cameraID, with: heroID)
+        }
+        if swapped {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        } else {
+            UINotificationFeedbackGenerator().notificationOccurred(.error)
+            showSwapError(store.lastError ?? "Could not save pane order.")
+        }
+    }
+
+    private func stepZoomAccessibility(for session: DJIStationSession, increase: Bool) {
+        let current = pendingZoomTargets[session.cameraID]
+            ?? inFlightZoomTargets[session.cameraID]
+            ?? session.currentZoomFactor
+        guard let next = WoodstockAccessibilityHelper.steppedZoomFactor(
+            currentFactor: current,
+            increase: increase,
+            supportedStops: session.supportedZoomStops
+        ) else {
+            return
+        }
+        pinchFeedback[session.cameraID] = .active(next)
+        enqueueZoomSend(for: session.cameraID, factor: next)
+        schedulePinchBadgeHide(for: session.cameraID)
+    }
+
     private func openQuickZoomPill(for session: DJIStationSession) {
-        let opened = withAnimation(.easeInOut(duration: 0.18)) {
+        let opened = ConsolePalette.withAccessibleAnimation(reduceMotion: reduceMotion, .easeInOut(duration: 0.18)) {
             interaction.openZoomPill(
                 for: session.cameraID,
                 supportedStops: session.supportedZoomStops
@@ -1473,10 +1792,10 @@ struct WoodstockMosaicView: View {
         guard opened else { return }
         suppressTapUntil = Date().addingTimeInterval(0.6)
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        if hudVisible {
+        if hudVisible && !isVoiceOverRunning {
             hudAutoHideTask?.cancel()
             hudAutoHideTask = nil
-            withAnimation(.easeInOut(duration: 0.18)) {
+            ConsolePalette.withAccessibleAnimation(reduceMotion: reduceMotion, .easeInOut(duration: 0.18)) {
                 hudVisible = false
             }
         }
@@ -1487,18 +1806,19 @@ struct WoodstockMosaicView: View {
         zoomPillAutoHideTask?.cancel()
         zoomPillAutoHideTask = nil
         guard interaction.zoomPillCameraID != nil else { return }
-        withAnimation(.easeInOut(duration: 0.18)) {
+        ConsolePalette.withAccessibleAnimation(reduceMotion: reduceMotion, .easeInOut(duration: 0.18)) {
             interaction.dismissZoomPill()
         }
     }
 
     private func scheduleZoomPillAutoHide() {
         zoomPillAutoHideTask?.cancel()
+        guard !isVoiceOverRunning else { return }
         zoomPillAutoHideTask = Task {
             try? await Task.sleep(for: .seconds(4))
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                withAnimation(.easeInOut(duration: 0.2)) {
+                ConsolePalette.withAccessibleAnimation(reduceMotion: reduceMotion, .easeInOut(duration: 0.2)) {
                     interaction.dismissZoomPill()
                 }
             }
@@ -1565,14 +1885,14 @@ struct WoodstockMosaicView: View {
 
     private func showSwapError(_ message: String) {
         swapErrorTask?.cancel()
-        withAnimation(.easeInOut(duration: 0.2)) {
+        ConsolePalette.withAccessibleAnimation(reduceMotion: reduceMotion, .easeInOut(duration: 0.2)) {
             swapErrorMessage = message
         }
         swapErrorTask = Task {
             try? await Task.sleep(for: .seconds(3.0))
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                withAnimation(.easeInOut(duration: 0.25)) {
+                ConsolePalette.withAccessibleAnimation(reduceMotion: reduceMotion, .easeInOut(duration: 0.25)) {
                     swapErrorMessage = nil
                 }
             }
@@ -1585,7 +1905,7 @@ struct WoodstockMosaicView: View {
             try? await Task.sleep(for: delay)
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                withAnimation(.easeInOut(duration: 0.2)) {
+                ConsolePalette.withAccessibleAnimation(reduceMotion: reduceMotion, .easeInOut(duration: 0.2)) {
                     pinchFeedback[cameraID] = nil
                 }
             }
@@ -1593,7 +1913,7 @@ struct WoodstockMosaicView: View {
     }
 
     private func toggleHUD() {
-        withAnimation(.easeInOut(duration: 0.2)) {
+        ConsolePalette.withAccessibleAnimation(reduceMotion: reduceMotion, .easeInOut(duration: 0.2)) {
             hudVisible.toggle()
         }
         if hudVisible {
@@ -1606,12 +1926,24 @@ struct WoodstockMosaicView: View {
 
     private func scheduleHUDAutoHide() {
         hudAutoHideTask?.cancel()
+        hudAutoHideTask = nil
+        guard WoodstockAccessibilityHelper.shouldAutoHideHUD(
+            isVoiceOverRunning: isVoiceOverRunning,
+            hasPendingStopAll: store.pendingStopAllPlan != nil
+        ) else {
+            return
+        }
         hudAutoHideTask = Task {
             try? await Task.sleep(for: .seconds(5))
             guard !Task.isCancelled else { return }
-            guard store.pendingStopAllPlan == nil else { return }
+            guard WoodstockAccessibilityHelper.shouldAutoHideHUD(
+                isVoiceOverRunning: isVoiceOverRunning,
+                hasPendingStopAll: store.pendingStopAllPlan != nil
+            ) else {
+                return
+            }
             await MainActor.run {
-                withAnimation(.easeInOut(duration: 0.25)) {
+                ConsolePalette.withAccessibleAnimation(reduceMotion: reduceMotion, .easeInOut(duration: 0.25)) {
                     hudVisible = false
                 }
             }
@@ -1639,6 +1971,49 @@ struct WoodstockMosaicView: View {
     }
 }
 
+/// Attaches conditional VoiceOver rotor actions for zoom and pane reordering to a Woodstock pane.
+private struct WoodstockPaneAccessibilityActionsModifier: ViewModifier {
+    let canToggleSolo: Bool
+    let soloActionName: String
+    let canZoom: Bool
+    let canPinchZoom: Bool
+    let canMoveEarlier: Bool
+    let canMoveLater: Bool
+    let canPromoteHero: Bool
+    let onToggleSolo: () -> Void
+    let onAdjustZoom: () -> Void
+    let onZoomIn: () -> Void
+    let onZoomOut: () -> Void
+    let onMoveEarlier: () -> Void
+    let onMoveLater: () -> Void
+    let onPromoteHero: () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .modifier(OptionalNamedAction(isEnabled: canToggleSolo, name: soloActionName, action: onToggleSolo))
+            .modifier(OptionalNamedAction(isEnabled: canZoom, name: "Adjust Zoom", action: onAdjustZoom))
+            .modifier(OptionalNamedAction(isEnabled: canPinchZoom, name: "Zoom In", action: onZoomIn))
+            .modifier(OptionalNamedAction(isEnabled: canPinchZoom, name: "Zoom Out", action: onZoomOut))
+            .modifier(OptionalNamedAction(isEnabled: canMoveEarlier, name: "Move Pane Earlier", action: onMoveEarlier))
+            .modifier(OptionalNamedAction(isEnabled: canMoveLater, name: "Move Pane Later", action: onMoveLater))
+            .modifier(OptionalNamedAction(isEnabled: canPromoteHero, name: "Promote to Hero Pane", action: onPromoteHero))
+    }
+}
+
+private struct OptionalNamedAction: ViewModifier {
+    let isEnabled: Bool
+    let name: String
+    let action: () -> Void
+
+    func body(content: Content) -> some View {
+        if isEnabled {
+            content.accessibilityAction(named: Text(name), action)
+        } else {
+            content
+        }
+    }
+}
+
 /// One pure-video pane in the Woodstock mosaic for an iPhone Camera Node receiving low-bitrate
 /// JPEG preview frames over LAN.
 private struct WoodstockPhoneVideoPane: View {
@@ -1646,6 +2021,9 @@ private struct WoodstockPhoneVideoPane: View {
     let paneIndex: Int
     let showLabel: Bool
     let demoMode: Bool
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
 
     private var trimmedRole: String {
         session.camera.role.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1675,20 +2053,46 @@ private struct WoodstockPhoneVideoPane: View {
         .clipped()
         .overlay(alignment: .topLeading) {
             let isUnknownState = session.linkStatus.isConnected && session.telemetry.recording == .unknown
+            let isRecording = session.telemetry.recording.isConfirmedRecording
+            let isOffline = !session.linkStatus.isConnected
             let lensSuffix = session.activeLens.map { " · \($0.shortLabel)" } ?? ""
+            let showPillChrome = showLabel || isUnknownState || isRecording || isOffline
             HStack(spacing: 5) {
-                if session.telemetry.recording.isConfirmedRecording {
-                    Circle()
-                        .fill(Color.red)
-                        .frame(width: 7, height: 7)
+                if isRecording {
+                    if differentiateWithoutColor {
+                        Image(systemName: "record.circle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.red)
+                        Text("REC")
+                            .font(.caption2.weight(.heavy))
+                            .foregroundStyle(.red)
+                    } else {
+                        Circle()
+                            .fill(Color.red)
+                            .frame(width: 7, height: 7)
+                    }
                 } else if isUnknownState {
-                    Text("?")
+                    Image(systemName: "questionmark.circle.fill")
                         .font(.caption2.weight(.heavy))
                         .foregroundStyle(.orange)
-                } else if !session.linkStatus.isConnected {
-                    Circle()
-                        .fill(Color.secondary.opacity(0.65))
-                        .frame(width: 6, height: 6)
+                    if differentiateWithoutColor {
+                        Text("UNKNOWN")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.orange)
+                    }
+                } else if isOffline {
+                    if differentiateWithoutColor {
+                        Image(systemName: "wifi.slash")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Text("OFFLINE")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Circle()
+                            .fill(Color.secondary.opacity(0.65))
+                            .frame(width: 6, height: 6)
+                    }
                 }
                 if showLabel || isUnknownState {
                     if !trimmedRole.isEmpty {
@@ -1709,13 +2113,19 @@ private struct WoodstockPhoneVideoPane: View {
                 }
             }
             .lineLimit(1)
-            .padding(.horizontal, (showLabel || isUnknownState) ? 8 : 6)
-            .padding(.vertical, (showLabel || isUnknownState) ? 4 : 5)
+            .padding(.horizontal, (showLabel || isUnknownState || differentiateWithoutColor) ? 8 : 6)
+            .padding(.vertical, (showLabel || isUnknownState || differentiateWithoutColor) ? 4 : 5)
             .background(
-                (showLabel || isUnknownState || session.telemetry.recording.isConfirmedRecording || !session.linkStatus.isConnected)
-                    ? Color.black.opacity(showLabel || isUnknownState ? 0.72 : 0.50)
+                showPillChrome
+                    ? ConsolePalette.pillSurface(reduceTransparency: reduceTransparency, opacity: (showLabel || isUnknownState) ? 0.72 : 0.50)
                     : Color.clear,
                 in: Capsule()
+            )
+            .overlay(
+                Capsule().strokeBorder(
+                    ConsolePalette.hudBorder(reduceTransparency: reduceTransparency, contrast: colorSchemeContrast),
+                    lineWidth: (showPillChrome && (reduceTransparency || colorSchemeContrast == .increased)) ? ConsolePalette.borderWidth(contrast: colorSchemeContrast) : 0
+                )
             )
             .padding(8)
         }
@@ -1737,7 +2147,16 @@ private struct WoodstockPhoneVideoPane: View {
                 .foregroundStyle(tint)
                 .padding(.horizontal, 7)
                 .padding(.vertical, 4)
-                .background(Color.black.opacity(storageAlert >= .critical ? 0.78 : 0.55), in: Capsule())
+                .background(
+                    ConsolePalette.pillSurface(reduceTransparency: reduceTransparency, opacity: storageAlert >= .critical ? 0.78 : 0.55),
+                    in: Capsule()
+                )
+                .overlay(
+                    Capsule().strokeBorder(
+                        ConsolePalette.hudBorder(reduceTransparency: reduceTransparency, contrast: colorSchemeContrast),
+                        lineWidth: (reduceTransparency || colorSchemeContrast == .increased) ? ConsolePalette.borderWidth(contrast: colorSchemeContrast) : 0
+                    )
+                )
                 .padding(8)
             }
         }
@@ -1780,6 +2199,9 @@ private struct WoodstockVideoPane: View {
     let paneIndex: Int
     let showLabel: Bool
     let demoMode: Bool
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
 
     private var trimmedRole: String {
         session.camera.role.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1809,19 +2231,45 @@ private struct WoodstockVideoPane: View {
         .clipped()
         .overlay(alignment: .topLeading) {
             let isUnknownState = session.linkStatus.isConnected && session.telemetry.recording == .unknown
+            let isRecording = session.telemetry.recording.isConfirmedRecording
+            let isOffline = !session.linkStatus.isConnected
+            let showPillChrome = showLabel || isUnknownState || isRecording || isOffline
             HStack(spacing: 5) {
-                if session.telemetry.recording.isConfirmedRecording {
-                    Circle()
-                        .fill(Color.red)
-                        .frame(width: 7, height: 7)
+                if isRecording {
+                    if differentiateWithoutColor {
+                        Image(systemName: "record.circle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.red)
+                        Text("REC")
+                            .font(.caption2.weight(.heavy))
+                            .foregroundStyle(.red)
+                    } else {
+                        Circle()
+                            .fill(Color.red)
+                            .frame(width: 7, height: 7)
+                    }
                 } else if isUnknownState {
-                    Text("?")
+                    Image(systemName: "questionmark.circle.fill")
                         .font(.caption2.weight(.heavy))
                         .foregroundStyle(.orange)
-                } else if !session.linkStatus.isConnected {
-                    Circle()
-                        .fill(Color.secondary.opacity(0.65))
-                        .frame(width: 6, height: 6)
+                    if differentiateWithoutColor {
+                        Text("UNKNOWN")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.orange)
+                    }
+                } else if isOffline {
+                    if differentiateWithoutColor {
+                        Image(systemName: "wifi.slash")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Text("OFFLINE")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Circle()
+                            .fill(Color.secondary.opacity(0.65))
+                            .frame(width: 6, height: 6)
+                    }
                 }
                 if showLabel || isUnknownState {
                     if !trimmedRole.isEmpty {
@@ -1842,13 +2290,19 @@ private struct WoodstockVideoPane: View {
                 }
             }
             .lineLimit(1)
-            .padding(.horizontal, (showLabel || isUnknownState) ? 8 : 6)
-            .padding(.vertical, (showLabel || isUnknownState) ? 4 : 5)
+            .padding(.horizontal, (showLabel || isUnknownState || differentiateWithoutColor) ? 8 : 6)
+            .padding(.vertical, (showLabel || isUnknownState || differentiateWithoutColor) ? 4 : 5)
             .background(
-                (showLabel || isUnknownState || session.telemetry.recording.isConfirmedRecording || !session.linkStatus.isConnected)
-                    ? Color.black.opacity(showLabel || isUnknownState ? 0.72 : 0.50)
+                showPillChrome
+                    ? ConsolePalette.pillSurface(reduceTransparency: reduceTransparency, opacity: (showLabel || isUnknownState) ? 0.72 : 0.50)
                     : Color.clear,
                 in: Capsule()
+            )
+            .overlay(
+                Capsule().strokeBorder(
+                    ConsolePalette.hudBorder(reduceTransparency: reduceTransparency, contrast: colorSchemeContrast),
+                    lineWidth: (showPillChrome && (reduceTransparency || colorSchemeContrast == .increased)) ? ConsolePalette.borderWidth(contrast: colorSchemeContrast) : 0
+                )
             )
             .padding(8)
         }
@@ -1870,7 +2324,16 @@ private struct WoodstockVideoPane: View {
                 .foregroundStyle(tint)
                 .padding(.horizontal, 7)
                 .padding(.vertical, 4)
-                .background(Color.black.opacity(storageAlert >= .critical ? 0.78 : 0.55), in: Capsule())
+                .background(
+                    ConsolePalette.pillSurface(reduceTransparency: reduceTransparency, opacity: storageAlert >= .critical ? 0.78 : 0.55),
+                    in: Capsule()
+                )
+                .overlay(
+                    Capsule().strokeBorder(
+                        ConsolePalette.hudBorder(reduceTransparency: reduceTransparency, contrast: colorSchemeContrast),
+                        lineWidth: (reduceTransparency || colorSchemeContrast == .increased) ? ConsolePalette.borderWidth(contrast: colorSchemeContrast) : 0
+                    )
+                )
                 .padding(8)
             }
         }
@@ -1971,7 +2434,7 @@ private struct DemoStageAnglePreview: View {
                 )
                 VStack(spacing: 4) {
                     Image(systemName: "video.fill")
-                        .font(.system(size: 26, weight: .ultraLight))
+                        .font(.title.weight(.ultraLight))
                         .foregroundStyle(.white.opacity(0.28))
                     Text(role.isEmpty ? cameraName : role)
                         .font(.caption.weight(.medium))

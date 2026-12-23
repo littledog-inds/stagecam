@@ -8,6 +8,9 @@ struct CameraInspectorView: View {
     let session: DJIStationSession
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     @State private var draftCustomKelvin: Int = 5600
     @State private var draftTint: Int = 0
@@ -163,24 +166,33 @@ struct CameraInspectorView: View {
 
     private var recordingBadge: some View {
         let label: String
+        let icon: String
         let color: Color
         switch session.telemetry.recording {
         case .recording:
             label = "REC"
+            icon = "record.circle.fill"
             color = .red
         case .stopped:
             label = "STOPPED"
+            icon = "stop.circle"
             color = .green
         case .unknown:
             label = "UNKNOWN"
+            icon = "questionmark.circle.fill"
             color = .orange
         }
-        return Text(label)
-            .font(.caption2.weight(.bold).monospacedDigit())
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(color.opacity(0.22), in: Capsule())
-            .foregroundStyle(color)
+        return HStack(spacing: 4) {
+            Image(systemName: icon)
+                .font(.caption2.weight(.bold))
+            Text(label)
+                .font(.caption2.weight(.bold).monospacedDigit())
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(color.opacity(0.22), in: Capsule())
+        .foregroundStyle(color)
+        .accessibilityElement(children: .combine)
     }
 
     private func noticeRow(_ text: String, icon: String, tint: Color) -> some View {
@@ -345,7 +357,8 @@ struct CameraInspectorView: View {
                     runControl("EV \(next.label)") { await controls.setEVCompensation(next) }
                 } label: {
                     Image(systemName: "minus")
-                        .frame(minWidth: 44, minHeight: 42)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.bordered)
                 .disabled(!canLiveSafe || currentThirds <= -9)
@@ -357,7 +370,8 @@ struct CameraInspectorView: View {
                     Text(displayLabel)
                         .font(.subheadline.weight(.semibold).monospacedDigit())
                         .contentTransition(.numericText())
-                        .frame(maxWidth: .infinity, minHeight: 42)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.bordered)
                 .disabled(!canLiveSafe)
@@ -368,7 +382,8 @@ struct CameraInspectorView: View {
                     runControl("EV \(next.label)") { await controls.setEVCompensation(next) }
                 } label: {
                     Image(systemName: "plus")
-                        .frame(minWidth: 44, minHeight: 42)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.bordered)
                 .disabled(!canLiveSafe || currentThirds >= 9)
@@ -660,8 +675,20 @@ struct CameraInspectorView: View {
     }
 
     private var tapFocusPadRow: some View {
-        let pt = state.focusPoint
-        let label = String(format: "%.0f%%, %.0f%%", pt.x * 100, pt.y * 100)
+        let confirmedPoint = state.focusPoint
+        let pendingPoint = session.requestedControlState.focusPoint
+        let pt = pendingPoint ?? confirmedPoint
+        let isPendingReadback = pendingPoint != nil
+        let hasFocusPosition = isPendingReadback || state.hasCameraFocusPoint
+        let label: String = {
+            if isPendingReadback {
+                return String(format: "Pending %.0f%%, %.0f%%", pt.x * 100, pt.y * 100)
+            }
+            if state.hasCameraFocusPoint {
+                return String(format: "%.0f%%, %.0f%%", pt.x * 100, pt.y * 100)
+            }
+            return "Unreported"
+        }()
         return VStack(alignment: .leading, spacing: 6) {
             HStack {
                 rowTitle("Tap-to-Focus", preRollLocked: false)
@@ -669,12 +696,17 @@ struct CameraInspectorView: View {
                 Text(label)
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
-                Button("Center") {
+                Button {
                     runControl("Focus Center") { await controls.tapToFocus(x: 0.5, y: 0.5) }
+                } label: {
+                    Text("Center")
+                        .font(.caption.weight(.semibold))
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.bordered)
-                .controlSize(.mini)
                 .disabled(!canLiveSafe)
+                .accessibilityLabel("Focus Center")
             }
 
             GeometryReader { geo in
@@ -705,20 +737,30 @@ struct CameraInspectorView: View {
                     }
                     .stroke(Color.white.opacity(session.liveVideo.state == .streaming ? 0.16 : 0.08), lineWidth: 1)
 
-                    // Display P3 focus reticle (Halide / Apple Camera convention)
-                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .strokeBorder(Color(.displayP3, red: 1.0, green: 0.85, blue: 0.0), lineWidth: 2)
-                        .frame(width: 30, height: 30)
-                        .position(
-                            x: pt.x * geo.size.width,
-                            y: pt.y * geo.size.height
-                        )
-                        .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: pt)
+                    // Display P3 focus reticle (dashed when awaiting readback confirmation)
+                    if hasFocusPosition {
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .strokeBorder(
+                                Color(.displayP3, red: 1.0, green: 0.85, blue: 0.0),
+                                style: isPendingReadback
+                                    ? StrokeStyle(lineWidth: 2, dash: [4, 3])
+                                    : StrokeStyle(lineWidth: 2)
+                            )
+                            .frame(width: 30, height: 30)
+                            .position(
+                                x: pt.x * geo.size.width,
+                                y: pt.y * geo.size.height
+                            )
+                            .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: pt)
+                    }
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(ConsolePalette.hudHairline, lineWidth: 1)
+                        .strokeBorder(
+                            ConsolePalette.hudBorder(reduceTransparency: false, contrast: colorSchemeContrast),
+                            lineWidth: ConsolePalette.borderWidth(contrast: colorSchemeContrast)
+                        )
                 )
                 .contentShape(Rectangle())
                 .onTapGesture { location in
@@ -730,11 +772,44 @@ struct CameraInspectorView: View {
                     }
                 }
                 .sensoryFeedback(.selection, trigger: pt)
-                .accessibilityAddTraits(.isButton)
             }
             .frame(height: session.liveVideo.state == .streaming ? 156 : 112)
             .opacity(canLiveSafe ? 1.0 : 0.45)
+            .accessibilityElement(children: .ignore)
+            .accessibilityAddTraits(.isButton)
             .accessibilityLabel("Tap-to-focus pad")
+            .accessibilityValue(
+                TapFocusAccessibilityHelper.accessibilityValue(
+                    x: pt.x,
+                    y: pt.y,
+                    isPending: isPendingReadback,
+                    hasConfirmedPoint: state.hasCameraFocusPoint
+                )
+            )
+            .accessibilityHint("Swipe up or down to move focus across nine frame zones, or activate to focus center.")
+            .accessibilityAdjustableAction { direction in
+                guard canLiveSafe else { return }
+                let target: TapFocusPresetPoint
+                switch direction {
+                case .increment:
+                    target = TapFocusAccessibilityHelper.steppedPreset(fromX: pt.x, y: pt.y, increment: true)
+                case .decrement:
+                    target = TapFocusAccessibilityHelper.steppedPreset(fromX: pt.x, y: pt.y, increment: false)
+                @unknown default:
+                    return
+                }
+                runControl("Focus \(target.displayName)") {
+                    await controls.tapToFocus(x: target.x, y: target.y)
+                }
+            }
+            .accessibilityAction {
+                guard canLiveSafe else { return }
+                runControl("Focus Center") { await controls.tapToFocus(x: 0.5, y: 0.5) }
+            }
+            .accessibilityAction(named: Text("Focus Center")) {
+                guard canLiveSafe else { return }
+                runControl("Focus Center") { await controls.tapToFocus(x: 0.5, y: 0.5) }
+            }
         }
     }
 
@@ -748,13 +823,16 @@ struct CameraInspectorView: View {
         }
 
         return Section {
-            HStack(spacing: 8) {
+            let gimbalActionLayout = dynamicTypeSize.isAccessibilitySize
+                ? AnyLayout(VStackLayout(spacing: 8))
+                : AnyLayout(HStackLayout(spacing: 8))
+            gimbalActionLayout {
                 Button {
                     runControl("Gimbal Recentered") { await controls.recenterGimbal() }
                 } label: {
                     Label("Recenter", systemImage: "scope")
                         .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity, minHeight: 40)
+                        .frame(maxWidth: .infinity, minHeight: 44)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(Color(white: 0.22))
@@ -765,7 +843,7 @@ struct CameraInspectorView: View {
                 } label: {
                     Label("Flip (\(faceLabel))", systemImage: "arrow.triangle.2.circlepath.camera")
                         .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity, minHeight: 40)
+                        .frame(maxWidth: .infinity, minHeight: 44)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(Color(white: 0.22))
@@ -829,11 +907,13 @@ struct CameraInspectorView: View {
             Image(systemName: icon)
                 .font(.headline)
                 .frame(width: 56, height: 44)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.borderedProminent)
         .tint(Color(white: 0.20))
         .disabled(!canLiveSafe)
         .accessibilityLabel(direction.label)
+        .accessibilityHint("Nudges camera gimbal \(direction.label.lowercased())")
     }
 
     // MARK: - Section 4: Action 6 Voice Control Pre-Show Safety (separate from LED/beep stealth)
@@ -871,23 +951,36 @@ struct CameraInspectorView: View {
         case .on: "On (Risk)"
         case nil: "Unverified"
         }
+        let icon: String = switch voiceControlState {
+        case .off: "checkmark.shield.fill"
+        case .on: "exclamationmark.triangle.fill"
+        case nil: "questionmark.circle"
+        }
         let tint: Color = switch voiceControlState {
         case .off: .green
         case .on: .red
         case nil: .orange
         }
-        Text(label)
-            .font(.caption2.weight(.bold))
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(tint.opacity(0.22), in: Capsule())
-            .foregroundStyle(tint)
+        HStack(spacing: 4) {
+            Image(systemName: icon)
+                .font(.caption2.weight(.bold))
+            Text(label)
+                .font(.caption2.weight(.bold))
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(tint.opacity(0.22), in: Capsule())
+        .foregroundStyle(tint)
+        .accessibilityElement(children: .combine)
     }
 
     @ViewBuilder
     private var action6VoiceControlActionButtons: some View {
         let isVerifiedOff = voiceControlState == .off
-        HStack(spacing: 8) {
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(spacing: 8))
+            : AnyLayout(HStackLayout(spacing: 8))
+        layout {
             Button {
                 runVoiceControlDisable()
             } label: {
@@ -896,7 +989,7 @@ struct CameraInspectorView: View {
                     systemImage: isVerifiedOff ? "checkmark.shield.fill" : "mic.slash.fill"
                 )
                 .font(.subheadline.weight(.semibold))
-                .frame(maxWidth: .infinity, minHeight: 42)
+                .frame(maxWidth: .infinity, minHeight: 44)
             }
             .buttonStyle(.borderedProminent)
             .tint(isVerifiedOff ? ConsolePalette.emeraldReady : ConsolePalette.amberWarning)
@@ -908,7 +1001,7 @@ struct CameraInspectorView: View {
             } label: {
                 Label("Check", systemImage: "magnifyingglass")
                     .font(.subheadline.weight(.semibold))
-                    .frame(minHeight: 42)
+                    .frame(maxWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : nil, minHeight: 44)
             }
             .buttonStyle(.bordered)
             .disabled(!canPreRoll)
@@ -1051,7 +1144,7 @@ struct CameraInspectorView: View {
                 )
                 .contentTransition(.symbolEffect(.replace))
                 .font(.subheadline.weight(.semibold))
-                .frame(maxWidth: .infinity, minHeight: 42)
+                .frame(maxWidth: .infinity, minHeight: 44)
             }
         .buttonStyle(.borderedProminent)
         .tint(fullConfirmed ? ConsolePalette.emeraldReady : ConsolePalette.steelInteractive)
@@ -1075,12 +1168,20 @@ struct CameraInspectorView: View {
     }
 
     private func rowHeader(_ title: String, preRollLocked: Bool, detail: String) -> some View {
-        HStack {
-            rowTitle(title, preRollLocked: preRollLocked)
-            Spacer()
-            Text(detail)
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
+        ViewThatFits(in: .horizontal) {
+            HStack {
+                rowTitle(title, preRollLocked: preRollLocked)
+                Spacer()
+                Text(detail)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                rowTitle(title, preRollLocked: preRollLocked)
+                Text(detail)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 
@@ -1094,12 +1195,16 @@ struct CameraInspectorView: View {
                 .foregroundStyle(.secondary)
         }
         .padding(.horizontal, 12)
-        .frame(minHeight: 38)
+        .frame(minHeight: 44)
         .background(ConsolePalette.elevatedSurface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(ConsolePalette.hairline, lineWidth: 1)
+                .strokeBorder(
+                    ConsolePalette.cardBorder(contrast: colorSchemeContrast),
+                    lineWidth: ConsolePalette.borderWidth(contrast: colorSchemeContrast)
+                )
         )
+        .contentShape(Rectangle())
     }
 
     private func choiceButton(
@@ -1111,13 +1216,15 @@ struct CameraInspectorView: View {
         Button(action: action) {
             Text(title)
                 .font(.caption.weight(selected ? .bold : .medium))
-                .lineLimit(1)
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
                 .minimumScaleFactor(0.8)
-                .frame(maxWidth: .infinity, minHeight: 42)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.borderedProminent)
         .tint(selected ? ConsolePalette.steelInteractive : ConsolePalette.elevatedSurface)
         .disabled(disabled)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private func seedWhiteBalanceDraft() {

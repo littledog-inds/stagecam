@@ -15,6 +15,7 @@ struct MediaOffloadView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     @State private var selectedCameraID: UUID?
     @State private var showingDirectSoftAPSheet = false
@@ -308,7 +309,7 @@ struct MediaOffloadView: View {
                         systemImage: "arrow.down.circle.fill"
                     )
                     .font(.subheadline.weight(.semibold).monospacedDigit())
-                    .frame(maxWidth: .infinity, minHeight: 36)
+                    .frame(maxWidth: .infinity, minHeight: 44)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(ConsolePalette.steelInteractive)
@@ -322,7 +323,10 @@ struct MediaOffloadView: View {
                 .accessibilityLabel("Download all \(pendingProxyClips.count) remaining LRF proxy clips")
             }
 
-            HStack(spacing: 10) {
+            let controlsLayout = dynamicTypeSize.isAccessibilitySize
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+                : AnyLayout(HStackLayout(spacing: 10))
+            controlsLayout {
                 Picker("Quality", selection: qualityBinding) {
                     ForEach(OffloadQuality.allCases) { quality in
                         Text(quality.label).tag(quality)
@@ -334,10 +338,11 @@ struct MediaOffloadView: View {
                 Toggle(isOn: embedMetadataBinding) {
                     Text("Tag Take Info")
                         .font(.caption.weight(.semibold))
+                        .frame(minHeight: 36)
                 }
                 .toggleStyle(.button)
                 .tint(.blue)
-                .controlSize(.small)
+                .frame(minHeight: 44)
                 .accessibilityLabel("Embed lossless show take metadata when matching sidecar exists")
             }
 
@@ -398,12 +403,15 @@ struct MediaOffloadView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 4)
-                Button("Disconnect", role: .destructive) {
+                Button(role: .destructive) {
                     Task { await store.directSoftAP.disconnectDirectSoftAP() }
+                } label: {
+                    Text("Disconnect")
+                        .font(.caption.weight(.semibold))
+                        .frame(minHeight: 44)
+                        .padding(.horizontal, 4)
                 }
-                .font(.caption.weight(.semibold))
                 .buttonStyle(.bordered)
-                .controlSize(.small)
                 .disabled(store.directSoftAP.state.isBusy)
             }
             .padding(10)
@@ -494,7 +502,7 @@ struct MediaOffloadView: View {
                         .font(.subheadline.weight(.semibold).monospaced())
                         .lineLimit(1)
                     Text(record.clip.cameraNickname)
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.caption2.weight(.semibold))
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(Color.white.opacity(0.10), in: Capsule())
@@ -504,7 +512,8 @@ struct MediaOffloadView: View {
                         offload.cancelTransfer(for: record.clip, quality: record.quality)
                     } label: {
                         Image(systemName: "trash")
-                            .frame(minWidth: 36, minHeight: 36)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.bordered)
                     .accessibilityLabel("Remove temporary downloaded copy of \(record.clip.fileName)")
@@ -547,14 +556,14 @@ struct MediaOffloadView: View {
                             .font(.subheadline.weight(.semibold).monospaced())
                             .lineLimit(1)
                         Text(clip.storageLabel)
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.caption2.weight(.semibold))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(Color.white.opacity(0.10), in: Capsule())
                             .foregroundStyle(.secondary)
                         if clip.hasProxy {
                             Text(".LRF")
-                                .font(.system(size: 10, weight: .bold))
+                                .font(.caption2.weight(.bold))
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
                                 .background(Color.blue.opacity(0.24), in: Capsule())
@@ -641,19 +650,29 @@ struct MediaOffloadView: View {
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Button("Pause") {
+                        Button {
                             offload.pauseTransfer(for: clip, quality: quality)
+                        } label: {
+                            Text("Pause")
+                                .font(.caption.weight(.semibold))
+                                .frame(minWidth: 44, minHeight: 44)
+                                .padding(.horizontal, 6)
+                                .contentShape(Rectangle())
                         }
-                        .font(.caption2.weight(.semibold))
                         .buttonStyle(.bordered)
-                        .controlSize(.mini)
+                        .accessibilityLabel("Pause download of \(clip.fileName)")
 
-                        Button("Cancel", role: .destructive) {
+                        Button(role: .destructive) {
                             offload.cancelTransfer(for: clip, quality: quality)
+                        } label: {
+                            Text("Cancel")
+                                .font(.caption.weight(.semibold))
+                                .frame(minWidth: 44, minHeight: 44)
+                                .padding(.horizontal, 6)
+                                .contentShape(Rectangle())
                         }
-                        .font(.caption2.weight(.semibold))
                         .buttonStyle(.bordered)
-                        .controlSize(.mini)
+                        .accessibilityLabel("Cancel download of \(clip.fileName)")
                     }
                 }
 
@@ -685,12 +704,17 @@ struct MediaOffloadView: View {
                         }
                     }
                     Spacer()
-                    Button("Discard", role: .destructive) {
+                    Button(role: .destructive) {
                         offload.cancelTransfer(for: clip, quality: quality)
+                    } label: {
+                        Text("Discard")
+                            .font(.caption.weight(.semibold))
+                            .frame(minWidth: 44, minHeight: 44)
+                            .padding(.horizontal, 6)
+                            .contentShape(Rectangle())
                     }
-                    .font(.caption2.weight(.semibold))
                     .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                    .accessibilityLabel("Discard partial download of \(clip.fileName)")
                 }
 
             case .completed(let localURL, let tagged):
@@ -834,7 +858,7 @@ struct MediaOffloadView: View {
             }
             return "Ready on iPad (raw)"
         }()
-        let isCompact = horizontalSizeClass != .regular
+        let isCompact = horizontalSizeClass != .regular || dynamicTypeSize.isAccessibilitySize
         if isCompact {
             VStack(alignment: .leading, spacing: 8) {
                 Label(
@@ -850,7 +874,7 @@ struct MediaOffloadView: View {
                     } label: {
                         Label("Photos", systemImage: "photo.on.rectangle.angled")
                             .font(.caption.weight(.semibold))
-                            .frame(maxWidth: .infinity, minHeight: 36)
+                            .frame(maxWidth: .infinity, minHeight: 44)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(ConsolePalette.steelInteractive)
@@ -862,7 +886,7 @@ struct MediaOffloadView: View {
                     } label: {
                         Label("Files", systemImage: "externaldrive.badge.plus")
                             .font(.caption.weight(.semibold))
-                            .frame(maxWidth: .infinity, minHeight: 36)
+                            .frame(maxWidth: .infinity, minHeight: 44)
                     }
                     .buttonStyle(.bordered)
                     .accessibilityLabel("Export \(fileName) to Files, iCloud Drive, or USB-C SSD")
@@ -870,7 +894,7 @@ struct MediaOffloadView: View {
                     ShareLink(item: localURL) {
                         Label("Share", systemImage: "square.and.arrow.up")
                             .font(.caption.weight(.semibold))
-                            .frame(maxWidth: .infinity, minHeight: 36)
+                            .frame(maxWidth: .infinity, minHeight: 44)
                     }
                     .buttonStyle(.bordered)
                 }
@@ -891,7 +915,7 @@ struct MediaOffloadView: View {
                 } label: {
                     Label("Photos", systemImage: "photo.on.rectangle.angled")
                         .font(.caption.weight(.semibold))
-                        .frame(minHeight: 36)
+                        .frame(minHeight: 44)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(ConsolePalette.steelInteractive)
@@ -903,7 +927,7 @@ struct MediaOffloadView: View {
                 } label: {
                     Label("Files / SSD", systemImage: "externaldrive.badge.plus")
                         .font(.caption.weight(.semibold))
-                        .frame(minHeight: 36)
+                        .frame(minHeight: 44)
                 }
                 .buttonStyle(.bordered)
                 .accessibilityLabel("Export \(fileName) to Files, iCloud Drive, or USB-C SSD")
@@ -911,7 +935,7 @@ struct MediaOffloadView: View {
                 ShareLink(item: localURL) {
                     Label("Share", systemImage: "square.and.arrow.up")
                         .font(.caption.weight(.semibold))
-                        .frame(minHeight: 36)
+                        .frame(minHeight: 44)
                 }
                 .buttonStyle(.bordered)
             }
@@ -973,12 +997,17 @@ struct MediaOffloadView: View {
                             }
 
                             if resolvedMatch != nil, canRePullTagged {
-                                Button("Re-pull Tagged") {
+                                Button {
                                     Task { _ = await offload.downloadClip(clip, quality: quality) }
+                                } label: {
+                                    Text("Re-pull Tagged")
+                                        .font(.caption.weight(.semibold))
+                                        .frame(minWidth: 44, minHeight: 44)
+                                        .padding(.horizontal, 6)
+                                        .contentShape(Rectangle())
                                 }
-                                .font(.caption2.weight(.semibold))
                                 .buttonStyle(.bordered)
-                                .controlSize(.mini)
+                                .accessibilityLabel("Re-pull \(clip.fileName) with embedded take metadata")
                             }
                         }
                     }
