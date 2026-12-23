@@ -930,6 +930,9 @@ public struct ShowKit: Codable, Equatable, Hashable, Sendable {
     /// Take IDs whose GPS opt-out sidecar cleanup failed on disk; persisted across restarts so
     /// unsanitized takes remain export-blocked until cleanup succeeds or the take is deleted.
     public var gpsCleanupBlockedTakeIDs: [UUID]
+    /// Named venue audio presets storing verified DJI pre-roll DSP settings, per-camera manual
+    /// gain guidance, and observed sound-check loudness metadata (no secrets, no audio recordings).
+    public var venueAudioPresets: [VenueAudioPreset]
 
     public init(
         showNetworkSSID: String = "",
@@ -937,7 +940,8 @@ public struct ShowKit: Codable, Equatable, Hashable, Sendable {
         preferences: ControllerPreferences = ControllerPreferences(),
         presets: [CameraPreset] = CameraPreset.defaults,
         woodstockPaneOrder: [UUID] = [],
-        gpsCleanupBlockedTakeIDs: [UUID] = []
+        gpsCleanupBlockedTakeIDs: [UUID] = [],
+        venueAudioPresets: [VenueAudioPreset] = []
     ) {
         self.showNetworkSSID = showNetworkSSID
         self.cameras = cameras
@@ -945,6 +949,7 @@ public struct ShowKit: Codable, Equatable, Hashable, Sendable {
         self.presets = presets.isEmpty ? CameraPreset.defaults : presets
         self.woodstockPaneOrder = woodstockPaneOrder
         self.gpsCleanupBlockedTakeIDs = gpsCleanupBlockedTakeIDs
+        self.venueAudioPresets = venueAudioPresets.map { $0.normalized() }
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -954,6 +959,7 @@ public struct ShowKit: Codable, Equatable, Hashable, Sendable {
         case presets
         case woodstockPaneOrder
         case gpsCleanupBlockedTakeIDs
+        case venueAudioPresets
     }
 
     public init(from decoder: any Decoder) throws {
@@ -965,6 +971,8 @@ public struct ShowKit: Codable, Equatable, Hashable, Sendable {
         self.presets = decodedPresets.isEmpty ? CameraPreset.defaults : decodedPresets
         self.woodstockPaneOrder = try c.decodeIfPresent([UUID].self, forKey: .woodstockPaneOrder) ?? []
         self.gpsCleanupBlockedTakeIDs = try c.decodeIfPresent([UUID].self, forKey: .gpsCleanupBlockedTakeIDs) ?? []
+        let decodedVenuePresets = try c.decodeIfPresent([VenueAudioPreset].self, forKey: .venueAudioPresets) ?? []
+        self.venueAudioPresets = decodedVenuePresets.map { $0.normalized() }
     }
 }
 
