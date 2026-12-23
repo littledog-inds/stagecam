@@ -1012,4 +1012,215 @@ struct BackgroundOffloadStorageTests {
         #expect(FileManager.default.fileExists(atPath: takeDir.appendingPathComponent("take.fcpxml").path))
         #expect(try sidecarStore.loadAll().count == 1)
     }
+
+    // MARK: 7. Codex Adversarial Review Regressions
+
+    @Test("Codex P1/P2: completed GPS status survives clear/relaunch, validated clip is indexed before remux, truncated clips are rejected on recovery, index write failures keep prior copy, and userCancel wins over background expiration")
+    @MainActor
+    func codexAdversarialReviewRegressions() async throws {
+        let stagingDir = try makeTempDirectory(prefix: "stagecam-codex-135")
+        defer { try? FileManager.default.removeItem(at: stagingDir) }
+
+        let driver = SpyBackgroundTaskDriver()
+        let stationTransport = StorageTestStationTransport()
+        let cam = makeVerifiedCamera()
+        let session = await makeConnectedSession(camera: cam, stationTransport: stationTransport)
+        let mediaTransport = StorageTestMediaTransport()
+
+        let t0 = Date(timeIntervalSince1970: 1_786_700_000)
+        let loc = try #require(LocationSample(timestampUTC: t0, latitude: 37.3318, longitude: -122.0312))
+        let takeA = ShowTakeSidecar(
+            showTitle: "Take A GPS",
+            startedAtUTC: t0,
+            stoppedAtUTC: t0.addingTimeInterval(120),
+            locationTaggingEnabled: true,
+            startLocation: loc,
+            locationTrack: [loc],
+            cameras: [
+                TakeCameraRecord(
+                    cameraID: cam.id,
+                    nickname: cam.nickname,
+                    role: cam.role,
+                    modelName: cam.modelName,
+                    startedAtUTC: t0,
+                    stoppedAtUTC: t0.addingTimeInterval(120),
+                    confirmedStart: true,
+                    confirmedStop: true
+                ),
+            ]
+        )
+        let takeB = ShowTakeSidecar(
+            showTitle: "Take B No GPS",
+            startedAtUTC: t0.addingTimeInterval(100),
+            stoppedAtUTC: t0.addingTimeInterval(240),
+            locationTaggingEnabled: false,
+            cameras: [
+                TakeCameraRecord(
+                    cameraID: cam.id,
+                    nickname: cam.nickname,
+                    role: cam.role,
+                    modelName: cam.modelName,
+                    startedAtUTC: t0.addingTimeInterval(100),
+                    stoppedAtUTC: t0.addingTimeInterval(240),
+                    confirmedStart: true,
+                    confirmedStop: true
+                ),
+            ]
+        )
+
+        let clip = CameraMediaClip(
+            fileName: "DJI_CODEX_0001.MP4",
+            remotePath: "DCIM/DJI_001/DJI_CODEX_0001.MP4",
+            proxyPath: "DCIM/DJI_001/DJI_CODEX_0001.LRF",
+            sizeBytes: 2048,
+            proxySizeBytes: 512,
+            createdAt: t0.addingTimeInterval(90),
+            durationSeconds: 40, // overlaps both takeA and takeB -> ambiguous
+            cameraID: cam.id,
+            cameraNickname: cam.nickname
+        )
+
+        // 1 & 2. Validated raw clip is committed to durable staging + ready-index.json BEFORE remux finishes,
+        // and completed GPS status stays accurate after clearConfirmedTakeMatch AND across app relaunch!
+        let remuxEntered = AsyncStream<Void>.makeStream()
+        let allowRemuxFinish = AsyncStream<Void>.makeStream()
+        let coordinator = MediaOffloadCoordinator(
+            transport: mediaTransport,
+            sessionsProvider: { [session] },
+            takesProvider: { [takeA, takeB] },
+            availableStorageProvider: { 32_000_000_000 },
+            metadataInjector: { _, dest, _, _ in
+                remuxEntered.continuation.yield()
+                var iter = allowRemuxFinish.stream.makeAsyncIterator()
+                _ = await iter.next()
+                try Data(repeating: 0x77, count: 600).write(to: dest)
+            },
+            stagingDirectory: stagingDir,
+            backgroundTaskDriver: driver,
+            logStore: nil
+        )
+
+        coordinator.confirmTakeMatch(takeA.id, for: clip)
+        let downloadTask = Task { @MainActor in
+            await coordinator.downloadClip(clip, quality: .proxyLRF)
+        }
+        var enteredIter = remuxEntered.stream.makeAsyncIterator()
+        _ = await enteredIter.next()
+
+        // While remux is still in flight, simulate a hard crash/relaunch: a fresh coordinator reading
+        // stagingDir MUST already recover the validated untagged clip from ready-index.json!
+        let midRemuxCrashRecovery = MediaOffloadCoordinator(
+            transport: mediaTransport,
+            sessionsProvider: { [] },
+            availableStorageProvider: { 32_000_000_000 },
+            stagingDirectory: stagingDir,
+            logStore: nil
+        )
+        let midRecovered = midRemuxCrashRecovery.transferRecord(for: clip, quality: .proxyLRF)
+        if case .completed(let rawURL, let rawTagged) = midRecovered?.status {
+            #expect(rawTagged == false)
+            #expect(FileManager.default.fileExists(atPath: rawURL.path))
+        } else {
+            Issue.record("Expected validated untagged clip already indexed on disk before remux finished")
+        }
+
+        // Now let remux finish -> tagged file with embeddedGPS == true is committed.
+        allowRemuxFinish.continuation.yield()
+        let taggedURL = try #require(await downloadTask.value)
+        #expect(FileManager.default.fileExists(atPath: taggedURL.path))
+        #expect(coordinator.completedMetadata(for: clip, quality: .proxyLRF)?.embeddedGPS == true)
+        #expect(coordinator.completedMetadata(for: clip, quality: .proxyLRF)?.takeTitle == "Take A GPS")
+
+        // Clearing next-pull confirmation MUST NOT erase the exported file's embedded GPS metadata!
+        coordinator.clearConfirmedTakeMatch(for: clip)
+        #expect(coordinator.completedMetadata(for: clip, quality: .proxyLRF)?.embeddedGPS == true)
+
+        // Relaunching the app MUST preserve embeddedGPS == true and takeTitle on the recovered entry!
+        let relaunched = MediaOffloadCoordinator(
+            transport: mediaTransport,
+            sessionsProvider: { [] },
+            availableStorageProvider: { 32_000_000_000 },
+            stagingDirectory: stagingDir,
+            logStore: nil
+        )
+        #expect(relaunched.completedMetadata(for: clip, quality: .proxyLRF)?.embeddedGPS == true)
+        #expect(relaunched.completedMetadata(for: clip, quality: .proxyLRF)?.takeTitle == "Take A GPS")
+
+        // 3. Index persistence failure keeps prior completed copy intact and deletes the failed replacement.
+        let indexURL = stagingDir.appendingPathComponent("ready-index.json")
+        let savedIndexData = try Data(contentsOf: indexURL)
+        // Make stagingDirectory read-only so atomic write of ready-index.json fails on replacement.
+        // Instead, lock ready-index.json by replacing it with a non-empty directory? No, make stagingDir
+        // read-only AFTER creating a new staged folder? Better: test by making `ready-index.json` a directory
+        // so `promoteCompletedClipToStaging` succeeds into `Ready/`, while `writeProtectedAtomically` to
+        // `ready-index.json` fails!
+        try FileManager.default.removeItem(at: indexURL)
+        try FileManager.default.createDirectory(at: indexURL, withIntermediateDirectories: true)
+        let failedReplace = await coordinator.downloadClip(clip, quality: .proxyLRF)
+        #expect(failedReplace == nil)
+        #expect(FileManager.default.fileExists(atPath: taggedURL.path))
+        if case .completed(let keptURL, _) = coordinator.transferRecord(for: clip, quality: .proxyLRF)?.status {
+            #expect(keptURL == taggedURL)
+        } else {
+            Issue.record("Expected prior completed copy retained when index commit fails")
+        }
+        // Restore ready-index.json file.
+        try FileManager.default.removeItem(at: indexURL)
+        try savedIndexData.write(to: indexURL)
+
+        // 4. Truncated staged clip on disk is rejected and pruned during recovery (never exported as completed!).
+        try Data("short".utf8).write(to: taggedURL) // shrink from 600 bytes to 5 bytes
+        let afterTruncate = MediaOffloadCoordinator(
+            transport: mediaTransport,
+            sessionsProvider: { [] },
+            availableStorageProvider: { 32_000_000_000 },
+            stagingDirectory: stagingDir,
+            logStore: nil
+        )
+        #expect(afterTruncate.transferRecord(for: clip, quality: .proxyLRF) == nil)
+        #expect(!FileManager.default.fileExists(atPath: taggedURL.path))
+        let hasTruncateNotice = afterTruncate.lastNotice?.contains("incomplete") == true
+        #expect(hasTruncateNotice)
+
+        // 5. Explicit userCancel followed by background expiration MUST remain userCancel
+        // (neither saving unwanted resumeData during download nor publishing a cancelled clip during remux).
+        let cancelRemuxEntered = AsyncStream<Void>.makeStream()
+        let cancelCoord = MediaOffloadCoordinator(
+            transport: mediaTransport,
+            sessionsProvider: { [session] },
+            takesProvider: { [takeA] },
+            availableStorageProvider: { 32_000_000_000 },
+            metadataInjector: { _, _, _, _ in
+                cancelRemuxEntered.continuation.yield()
+                try await hostSleep(for: .seconds(10))
+            },
+            stagingDirectory: stagingDir,
+            backgroundTaskDriver: driver,
+            logStore: nil
+        )
+        let cancelClip = CameraMediaClip(
+            fileName: "DJI_CANCEL_VS_BG.MP4",
+            remotePath: "DCIM/DJI_001/DJI_CANCEL_VS_BG.MP4",
+            proxyPath: "DCIM/DJI_001/DJI_CANCEL_VS_BG.LRF",
+            sizeBytes: 2048,
+            proxySizeBytes: 512,
+            createdAt: t0.addingTimeInterval(20),
+            durationSeconds: 30,
+            cameraID: cam.id,
+            cameraNickname: cam.nickname
+        )
+        let cancelTask = Task { @MainActor in
+            await cancelCoord.downloadClip(cancelClip, quality: .proxyLRF)
+        }
+        var cancelIter = cancelRemuxEntered.stream.makeAsyncIterator()
+        _ = await cancelIter.next()
+
+        // Operator explicitly cancels, and immediately afterwards iOS background task expires!
+        cancelCoord.cancelTransfer(for: cancelClip, quality: .proxyLRF)
+        driver.triggerAllExpirations()
+
+        let cancelledResult = await cancelTask.value
+        #expect(cancelledResult == nil)
+        #expect(cancelCoord.transferRecord(for: cancelClip, quality: .proxyLRF)?.status == .idle)
+    }
 }

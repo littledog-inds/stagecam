@@ -489,7 +489,8 @@ struct MediaOffloadView: View {
                     localURL: localURL,
                     isVideo: record.clip.isVideo,
                     fileName: record.clip.fileName,
-                    tagged: tagged
+                    tagged: tagged,
+                    completedMetadata: offload.completedMetadata(for: record)
                 )
             }
             .padding(12)
@@ -552,6 +553,8 @@ struct MediaOffloadView: View {
 
                     sidecarMatchBadge(
                         clip: clip,
+                        status: status,
+                        completedMetadata: offload.completedMetadata(for: clip, quality: quality),
                         resolution: matchResolution,
                         resolvedMatch: matched
                     )
@@ -658,7 +661,8 @@ struct MediaOffloadView: View {
                     localURL: localURL,
                     isVideo: clip.isVideo,
                     fileName: clip.fileName,
-                    tagged: tagged
+                    tagged: tagged,
+                    completedMetadata: offload.completedMetadata(for: clip, quality: quality)
                 )
 
             case .failed(let message):
@@ -770,13 +774,22 @@ struct MediaOffloadView: View {
         localURL: URL,
         isVideo: Bool,
         fileName: String,
-        tagged: Bool
+        tagged: Bool,
+        completedMetadata: CompletedClipMetadata?
     ) -> some View {
+        let readyLabel: String = {
+            if tagged {
+                return completedMetadata?.embeddedGPS == true
+                    ? "Ready (tagged · GPS)"
+                    : "Ready (tagged · no GPS)"
+            }
+            return "Ready on iPad (raw)"
+        }()
         let isCompact = horizontalSizeClass == .compact
         if isCompact {
             VStack(alignment: .leading, spacing: 8) {
                 Label(
-                    tagged ? "Ready (tagged)" : "Ready on iPad",
+                    readyLabel,
                     systemImage: "checkmark.circle.fill"
                 )
                 .font(.caption2.weight(.semibold))
@@ -816,7 +829,7 @@ struct MediaOffloadView: View {
         } else {
             HStack(spacing: 8) {
                 Label(
-                    tagged ? "Ready (tagged)" : "Ready on iPad",
+                    readyLabel,
                     systemImage: "checkmark.circle.fill"
                 )
                 .font(.caption2.weight(.semibold))
@@ -859,10 +872,30 @@ struct MediaOffloadView: View {
     @ViewBuilder
     private func sidecarMatchBadge(
         clip: CameraMediaClip,
+        status: MediaOffloadTransferStatus,
+        completedMetadata: CompletedClipMetadata?,
         resolution: TakeSidecarMatchResolution,
         resolvedMatch: (take: ShowTakeSidecar, camera: TakeCameraRecord?)?
     ) -> some View {
-        if let resolvedMatch {
+        if case .completed(_, let tagged) = status {
+            if tagged {
+                let title = completedMetadata?.takeTitle ?? "Take metadata"
+                let gpsLabel = completedMetadata?.embeddedGPS == true ? "GPS embedded" : "no GPS"
+                Label(
+                    "Export file tagged: \(title) (\(gpsLabel))",
+                    systemImage: "tag.fill"
+                )
+                .font(.caption2)
+                .foregroundStyle(.blue)
+            } else {
+                Label(
+                    "Export file untagged (raw · no GPS)",
+                    systemImage: "doc.fill"
+                )
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            }
+        } else if let resolvedMatch {
             HStack(spacing: 6) {
                 Label(
                     "Matches take: \(resolvedMatch.take.displayTitle)\(resolvedMatch.take.locationTaggingEnabled ? " (GPS opt-in)" : "")",
@@ -891,7 +924,7 @@ struct MediaOffloadView: View {
         } else if case .ambiguous(let candidates) = resolution {
             HStack(spacing: 6) {
                 Label(
-                    "Ambiguous take (\(candidates.count) matches) — GPS skipped",
+                    "Ambiguous take (\(candidates.count) matches) — GPS skipped for next pull",
                     systemImage: "exclamationmark.triangle.fill"
                 )
                 .font(.caption2)
