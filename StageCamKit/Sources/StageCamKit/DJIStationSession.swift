@@ -306,6 +306,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     @ObservationIgnored private var lastCommandRTTMs: Int?
     @ObservationIgnored private var batteryDrainEstimator = BatteryDrainEstimator()
     @ObservationIgnored private var audioMeterDecoder = DJIAudioMeterDecoder.StreamDecoder()
+    @ObservationIgnored private var audioPocketV2Scale: DJIAudioMeterDecoder.PocketV2Scale?
     @ObservationIgnored private var audioMeterBallistics = AudioMeterBallisticsFilter()
     @ObservationIgnored private var lastFallbackAudioMeters: AudioMeterLevels?
     @ObservationIgnored private var lastAudioLevelAt: MonotonicInstant?
@@ -1810,11 +1811,23 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
 
     /// Updates editable metadata (nickname, role, host) in place without resetting an active link.
     public func applyMetadataUpdate(_ updated: KitCamera) {
+        let previousModel = resolvedModel
+        let previousEffectiveAudioScale = effectiveAudioPocketV2Scale
         let verifiedChanged = camera.isHardwareVerified != updated.isHardwareVerified
         let reassignedHostWithoutIdentity = camera.stationIdentity == nil
             && updated.stationIdentity == nil
             && camera.lastKnownHost != updated.lastKnownHost
         camera = updated
+        if resolvedModel != previousModel {
+            audioPocketV2Scale = nil
+            if effectiveAudioPocketV2Scale != previousEffectiveAudioScale {
+                audioMeterBallistics.reset()
+                lastAudioLevelAt = nil
+                if audioLevels != nil {
+                    audioLevels = nil
+                }
+            }
+        }
         if reassignedHostWithoutIdentity && unresolvedFormatPoke != nil {
             // Manual-IP host changed without identity verification: never auto-send the previous
             // camera's format restoration command to an unverified replacement host.
@@ -2321,6 +2334,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         receivedBytesSinceLastTick = 0
         batteryDrainEstimator.reset()
         audioMeterDecoder.reset()
+        audioPocketV2Scale = nil
         audioMeterBallistics.reset()
         lastFallbackAudioMeters = nil
         lastAudioLevelAt = nil
@@ -4892,6 +4906,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         receivedBytesSinceLastTick = 0
         batteryDrainEstimator.reset()
         audioMeterDecoder.reset()
+        audioPocketV2Scale = nil
         audioMeterBallistics.reset()
         lastFallbackAudioMeters = nil
         lastAudioLevelAt = nil
@@ -6427,32 +6442,65 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             if let raw = status.audioStatusRaw {
                 lastFallbackAudioMeters = nil
                 if status.inPlayback {
-                    maybeLogAudioStatusDiagnostic(raw: raw, decoded: nil, at: currentNow)
+                    maybeLogAudioStatusDiagnostic(
+                        raw: raw,
+                        decoded: nil,
+                        pocketV2Scale: raw.count >= 14 ? effectiveAudioPocketV2Scale : nil,
+                        at: currentNow
+                    )
                     audioMeterBallistics.reset()
                     lastAudioLevelAt = nil
                     if audioLevels != nil {
                         audioLevels = nil
-                    }
-                } else if let decoded = audioMeterDecoder.decode(raw: raw) {
-                    maybeLogAudioStatusDiagnostic(raw: raw, decoded: decoded, at: currentNow)
-                    if let previousAudioAt = lastAudioLevelAt,
-                       (currentNow - previousAudioAt) >= Self.audioMeterStaleTimeout
-                    {
-                        audioMeterBallistics.reset()
-                    }
-                    lastAudioLevelAt = currentNow
-                    let smoothed = audioMeterBallistics.process(decoded, at: currentNow)
-                    if smoothed != audioLevels {
-                        audioLevels = smoothed
                     }
                 } else {
-                    maybeLogAudioStatusDiagnostic(raw: raw, decoded: nil, at: currentNow)
-                    // Clear visible levels and ballistics on malformed/unknown payloads, while
-                    // retaining any connection-scoped signed scale until disconnect/reconnect.
-                    audioMeterBallistics.reset()
-                    lastAudioLevelAt = nil
-                    if audioLevels != nil {
-                        audioLevels = nil
+                    var didUpgradePocketV2Scale = false
+                    if effectiveAudioPocketV2Scale == .segment0To14,
+                       !DJIAudioMeterDecoder.isKnownSegmentPocketV2Model(resolvedModel),
+                       DJIAudioMeterDecoder.pocketV2ExceedsSegmentRange(raw)
+                    {
+                        audioPocketV2Scale = .percent0To100
+                        didUpgradePocketV2Scale = true
+                    }
+                    let activePocketV2Scale = effectiveAudioPocketV2Scale
+                    let loggedPocketV2Scale: DJIAudioMeterDecoder.PocketV2Scale? =
+                        raw.count >= 14 ? activePocketV2Scale : nil
+                    if let decoded = audioMeterDecoder.decode(
+                        raw: raw,
+                        pocketV2Scale: activePocketV2Scale
+                    ) {
+                        maybeLogAudioStatusDiagnostic(
+                            raw: raw,
+                            decoded: decoded,
+                            pocketV2Scale: loggedPocketV2Scale,
+                            at: currentNow
+                        )
+                        if didUpgradePocketV2Scale {
+                            audioMeterBallistics.reset()
+                        } else if let previousAudioAt = lastAudioLevelAt,
+                                  (currentNow - previousAudioAt) >= Self.audioMeterStaleTimeout
+                        {
+                            audioMeterBallistics.reset()
+                        }
+                        lastAudioLevelAt = currentNow
+                        let smoothed = audioMeterBallistics.process(decoded, at: currentNow)
+                        if smoothed != audioLevels {
+                            audioLevels = smoothed
+                        }
+                    } else {
+                        maybeLogAudioStatusDiagnostic(
+                            raw: raw,
+                            decoded: nil,
+                            pocketV2Scale: loggedPocketV2Scale,
+                            at: currentNow
+                        )
+                        // Clear visible levels and ballistics on malformed/unknown payloads, while
+                        // retaining any connection-scoped learned scales until disconnect/reconnect.
+                        audioMeterBallistics.reset()
+                        lastAudioLevelAt = nil
+                        if audioLevels != nil {
+                            audioLevels = nil
+                        }
                     }
                 }
             } else if status.inPlayback {
@@ -6892,9 +6940,14 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         }
     }
 
+    private var effectiveAudioPocketV2Scale: DJIAudioMeterDecoder.PocketV2Scale {
+        audioPocketV2Scale ?? DJIAudioMeterDecoder.defaultPocketV2Scale(for: resolvedModel)
+    }
+
     private func maybeLogAudioStatusDiagnostic(
         raw: [UInt8],
         decoded: AudioChannelLevel?,
+        pocketV2Scale: DJIAudioMeterDecoder.PocketV2Scale?,
         at currentNow: MonotonicInstant
     ) {
         guard let logStore else { return }
@@ -6928,9 +6981,10 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         } else {
             decodedSummary = "nil"
         }
+        let scaleField = pocketV2Scale.map { " scale=\($0.diagnosticLabel)" } ?? ""
         logStore.append(
             "audio",
-            "cam=\(camera.nickname) cam_audio_status_v2 len=\(raw.count) decoded=\(decodedSummary) hex=\(hex)",
+            "cam=\(camera.nickname) cam_audio_status_v2 len=\(raw.count)\(scaleField) decoded=\(decodedSummary) hex=\(hex)",
             severity: .info
         )
     }
