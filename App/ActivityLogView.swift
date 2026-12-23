@@ -9,7 +9,7 @@ struct SanitizedActivityLogExport: Transferable {
 
     static var transferRepresentation: some TransferRepresentation {
         DataRepresentation(exportedContentType: .plainText) { export in
-            let text = export.logStore.sanitizedExportText()
+            let text = await export.logStore.sanitizedExportTextAsync()
             let payload = text.isEmpty ? "StageCam Activity Log (empty)\n" : text
             return Data(payload.utf8)
         }

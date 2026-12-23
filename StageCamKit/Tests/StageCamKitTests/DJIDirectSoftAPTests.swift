@@ -732,6 +732,7 @@ struct DJIDirectSoftAPTests {
         let discovered = DJIDiscoveredCamera(id: UUID(), name: "OsmoAction6-4F2A", modelName: "Osmo Action 6", modelId: 0x0018)
         _ = await coordinator.joinViaBLE(camera: discovered)
         await coordinator.disconnectDirectSoftAP()
+        logStore.flush()
 
         let logContents = (try? String(contentsOf: tempLogURL, encoding: .utf8)) ?? ""
         #expect(!logContents.isEmpty)

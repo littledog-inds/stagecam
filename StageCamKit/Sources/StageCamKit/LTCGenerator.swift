@@ -893,14 +893,61 @@ private final class LTCAudioPlayerDelegateBridge: NSObject, AVAudioPlayerDelegat
     }
 }
 
-#if os(iOS)
-private final class LTCInterruptionObserverBox: @unchecked Sendable {
-    private let token: any NSObjectProtocol
+/// Testable abstraction over `AVAudioSession` so LTC interruption, route-change, media-services
+/// reset, and `.notifyOthersOnDeactivation` teardown are verified deterministically across macOS
+/// and iPad Simulator.
+@MainActor
+public protocol LTCAudioSessionManaging: AnyObject {
+    func activateForPlayback() throws
+    func deactivateNotifyingOthers() throws
+    func currentOutputRouteDescription() -> String
+}
 
-    init(onInterruptionBegan: @escaping @Sendable () -> Void) {
-        self.token = NotificationCenter.default.addObserver(
+@MainActor
+private final class SystemLTCAudioSessionManager: LTCAudioSessionManaging {
+    func activateForPlayback() throws {
+        #if os(iOS)
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        try session.setActive(true)
+        #endif
+    }
+
+    func deactivateNotifyingOthers() throws {
+        #if os(iOS)
+        try AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+        #endif
+    }
+
+    func currentOutputRouteDescription() -> String {
+        #if os(iOS)
+        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+        guard !outputs.isEmpty else { return "Unavailable" }
+        let labels = outputs.map { output -> String in
+            let name = output.portName.trimmingCharacters(in: .whitespacesAndNewlines)
+            return name.isEmpty ? output.portType.rawValue : name
+        }
+        return labels.joined(separator: " + ")
+        #else
+        return "System Default"
+        #endif
+    }
+}
+
+#if os(iOS)
+private final class LTCAudioSessionObserverBox: @unchecked Sendable {
+    private let tokens: [any NSObjectProtocol]
+
+    init(
+        onInterruptionBegan: @escaping @Sendable () -> Void,
+        onRouteChange: @escaping @Sendable (UInt) -> Void,
+        onMediaServicesReset: @escaping @Sendable () -> Void
+    ) {
+        let center = NotificationCenter.default
+        let session = AVAudioSession.sharedInstance()
+        let interruptionToken = center.addObserver(
             forName: AVAudioSession.interruptionNotification,
-            object: AVAudioSession.sharedInstance(),
+            object: session,
             queue: .main
         ) { notification in
             let typeRaw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
@@ -908,10 +955,28 @@ private final class LTCInterruptionObserverBox: @unchecked Sendable {
                 onInterruptionBegan()
             }
         }
+        let routeToken = center.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: session,
+            queue: .main
+        ) { notification in
+            let reasonRaw = (notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt) ?? 0
+            onRouteChange(reasonRaw)
+        }
+        let resetToken = center.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: session,
+            queue: .main
+        ) { _ in
+            onMediaServicesReset()
+        }
+        self.tokens = [interruptionToken, routeToken, resetToken]
     }
 
     deinit {
-        NotificationCenter.default.removeObserver(token)
+        for token in tokens {
+            NotificationCenter.default.removeObserver(token)
+        }
     }
 }
 #endif
@@ -931,12 +996,23 @@ public final class LTCAudioPlayer {
     public static let maxAcceptableLatenessSeconds: TimeInterval = 0.005
 
     public private(set) var isPlaying = false
+    public private(set) var activeOutputRouteDescription: String
     public private(set) var lastChirpStartTimecode: SMPTETimecode?
     public private(set) var lastChirpEndTimecode: SMPTETimecode?
     public private(set) var lastChirpFrameRate: LTCFrameRate?
+    /// Timestamp at which the most recent chirp was scheduled to air.
+    public private(set) var lastChirpScheduledAt: Date?
+    /// Timestamp at which the most recent chirp finished playing cleanly (nil until completion).
+    public private(set) var lastChirpCompletedAt: Date?
+    /// `true` only when the most recent chirp played all the way to clean completion.
+    public private(set) var lastChirpDidComplete = false
+    /// Compatibility alias updated strictly upon clean playback completion (never on schedule).
     public private(set) var lastChirpPlayedAt: Date?
     public private(set) var lastError: String?
 
+    @ObservationIgnored private let audioSession: any LTCAudioSessionManaging
+    @ObservationIgnored private let dateNow: @Sendable () -> Date
+    @ObservationIgnored private var audioSessionActivated = false
     @ObservationIgnored private var audioPlayer: AVAudioPlayer?
     @ObservationIgnored private var delegateBridge: LTCAudioPlayerDelegateBridge?
     @ObservationIgnored private var synthesisTask: Task<Void, Never>?
@@ -944,21 +1020,74 @@ public final class LTCAudioPlayer {
     @ObservationIgnored private let audioSessionOwnerID = UUID()
     @ObservationIgnored private let audioSessionCoordinator: StageCamAudioSessionCoordinator
     #if os(iOS)
-    @ObservationIgnored private var interruptionObserver: LTCInterruptionObserverBox?
+    @ObservationIgnored private var sessionObserver: LTCAudioSessionObserverBox?
     #endif
 
-    public init(audioSessionCoordinator: StageCamAudioSessionCoordinator = .shared) {
+    public convenience init(audioSessionCoordinator: StageCamAudioSessionCoordinator = .shared) {
+        self.init(
+            audioSession: SystemLTCAudioSessionManager(),
+            audioSessionCoordinator: audioSessionCoordinator,
+            dateNow: Date.init
+        )
+    }
+
+    public init(
+        audioSession: any LTCAudioSessionManaging,
+        audioSessionCoordinator: StageCamAudioSessionCoordinator = .shared,
+        dateNow: @escaping @Sendable () -> Date = Date.init
+    ) {
+        self.audioSession = audioSession
         self.audioSessionCoordinator = audioSessionCoordinator
+        self.dateNow = dateNow
+        self.activeOutputRouteDescription = audioSession.currentOutputRouteDescription()
         #if os(iOS)
-        interruptionObserver = LTCInterruptionObserverBox { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self, self.isPlaying else { return }
-                self.stop()
-                self.lastError = "LTC chirp interrupted by system audio. Replay the sync chirp."
-                SessionLogStore.shared.append("ltc", "chirp interrupted by AVAudioSession interruption")
+        sessionObserver = LTCAudioSessionObserverBox(
+            onInterruptionBegan: { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.handleAudioInterruption()
+                }
+            },
+            onRouteChange: { [weak self] reasonRaw in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let reason = AVAudioSession.RouteChangeReason(rawValue: reasonRaw)
+                    let shouldStop: Bool
+                    let description: String
+                    switch reason {
+                    case .oldDeviceUnavailable:
+                        shouldStop = true
+                        description = "audio output disconnected"
+                    case .categoryChange:
+                        shouldStop = true
+                        description = "audio category changed"
+                    case .override:
+                        shouldStop = true
+                        description = "audio route overridden"
+                    case .newDeviceAvailable:
+                        shouldStop = false
+                        description = "new audio device connected"
+                    default:
+                        shouldStop = false
+                        description = "route updated"
+                    }
+                    self.handleAudioRouteChange(
+                        reasonDescription: description,
+                        shouldStopPlayback: shouldStop
+                    )
+                }
+            },
+            onMediaServicesReset: { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.handleMediaServicesReset()
+                }
             }
-        }
+        )
         #endif
+    }
+
+    /// Refreshes the displayed active audio output route (e.g., Speaker, Headphones, USB Audio).
+    public func refreshOutputRoute() {
+        activeOutputRouteDescription = audioSession.currentOutputRouteDescription()
     }
 
     /// Synthesizes and plays an LTC sync chirp. When `startDate` is `nil` (default live mode),
@@ -973,12 +1102,14 @@ public final class LTCAudioPlayer {
     ) {
         stop()
         lastError = nil
+        lastChirpDidComplete = false
         playbackToken &+= 1
         let token = playbackToken
         isPlaying = true
 
         audioSessionCoordinator.beginLTCPlayback(ownerID: audioSessionOwnerID)
         configureAudioSessionIfNeeded()
+        refreshOutputRoute()
         let isLiveWallClock = (startDate == nil)
 
         synthesisTask = Task { [weak self] in
@@ -994,8 +1125,9 @@ public final class LTCAudioPlayer {
                 switch result {
                 case .failure(let error):
                     self.isPlaying = false
-                    self.audioSessionCoordinator.endLTCPlayback(ownerID: self.audioSessionOwnerID)
                     self.lastError = error.localizedDescription
+                    self.deactivateAudioSessionIfNeeded()
+                    self.audioSessionCoordinator.endLTCPlayback(ownerID: self.audioSessionOwnerID)
                 case .success(let payload):
                     _ = self.startPreparedPlayback(
                         payload: payload,
@@ -1010,7 +1142,7 @@ public final class LTCAudioPlayer {
             let leadTimes = [Self.liveScheduleLeadTimeSeconds, Self.retryScheduleLeadTimeSeconds]
             for (attempt, leadTime) in leadTimes.enumerated() {
                 let boundary = SMPTETimecode.nextFrameBoundary(
-                    after: Date().addingTimeInterval(leadTime),
+                    after: self.dateNow().addingTimeInterval(leadTime),
                     frameRate: frameRate,
                     timeZone: timeZone
                 )
@@ -1023,8 +1155,9 @@ public final class LTCAudioPlayer {
                 switch result {
                 case .failure(let error):
                     self.isPlaying = false
-                    self.audioSessionCoordinator.endLTCPlayback(ownerID: self.audioSessionOwnerID)
                     self.lastError = error.localizedDescription
+                    self.deactivateAudioSessionIfNeeded()
+                    self.audioSessionCoordinator.endLTCPlayback(ownerID: self.audioSessionOwnerID)
                     return
                 case .success(let payload):
                     let outcome = self.startPreparedPlayback(
@@ -1039,8 +1172,9 @@ public final class LTCAudioPlayer {
                     case .missedDeadline:
                         if attempt + 1 >= leadTimes.count {
                             self.isPlaying = false
-                            self.audioSessionCoordinator.endLTCPlayback(ownerID: self.audioSessionOwnerID)
                             self.lastError = "Audio hardware missed the LTC frame deadline. Tap Play to retry."
+                            self.deactivateAudioSessionIfNeeded()
+                            self.audioSessionCoordinator.endLTCPlayback(ownerID: self.audioSessionOwnerID)
                             SessionLogStore.shared.append("ltc", "aborted stale chirp after \(leadTimes.count) scheduling attempts")
                             return
                         }
@@ -1050,7 +1184,8 @@ public final class LTCAudioPlayer {
         }
     }
 
-    /// Stops any in-flight synthesis or active LTC chirp playback cleanly.
+    /// Stops any in-flight synthesis or active LTC chirp playback cleanly and deactivates the
+    /// audio session with `.notifyOthersOnDeactivation`.
     public func stop() {
         playbackToken &+= 1
         synthesisTask?.cancel()
@@ -1059,7 +1194,89 @@ public final class LTCAudioPlayer {
         audioPlayer = nil
         delegateBridge = nil
         isPlaying = false
+        deactivateAudioSessionIfNeeded()
         audioSessionCoordinator.endLTCPlayback(ownerID: audioSessionOwnerID)
+    }
+
+    /// Handles an `AVAudioSession.interruptionNotification` `.began` event cleanly.
+    public func handleAudioInterruption() {
+        let wasActive = isPlaying || audioSessionActivated
+        guard wasActive else { return }
+        stop()
+        lastChirpDidComplete = false
+        lastError = "LTC chirp interrupted by system audio. Replay the sync chirp."
+        SessionLogStore.shared.append("ltc", "chirp interrupted by AVAudioSession interruption", severity: .warning)
+    }
+
+    /// Handles an `AVAudioSession.routeChangeNotification`, updating the visible output route and
+    /// halting/resetting playback if the active output device disconnected or changed underneath.
+    public func handleAudioRouteChange(reasonDescription: String, shouldStopPlayback: Bool) {
+        refreshOutputRoute()
+        guard shouldStopPlayback, isPlaying || audioSessionActivated else { return }
+        stop()
+        lastChirpDidComplete = false
+        lastError = "LTC chirp stopped because audio output changed (\(reasonDescription)). Replay the sync chirp."
+        SessionLogStore.shared.append(
+            "ltc",
+            "chirp stopped on audio route change (\(reasonDescription)) route=\(activeOutputRouteDescription)",
+            severity: .warning
+        )
+    }
+
+    /// Handles `AVAudioSession.mediaServicesWereResetNotification`, resetting audio player state cleanly.
+    public func handleMediaServicesReset() {
+        let wasActive = isPlaying || audioSessionActivated
+        stop()
+        refreshOutputRoute()
+        if wasActive {
+            lastChirpDidComplete = false
+            lastError = "Audio services reset by iOS during LTC chirp. Replay the sync chirp."
+        }
+        SessionLogStore.shared.append("ltc", "AVAudioSession media services were reset; player reset", severity: .warning)
+    }
+
+    /// Records scheduled playback state cleanly for tests simulating an active chirp without
+    /// requiring host audio hardware.
+    internal func simulateActiveChirpForTesting(
+        startTimecode: SMPTETimecode,
+        endTimecode: SMPTETimecode,
+        frameRate: LTCFrameRate,
+        scheduledAt: Date
+    ) -> UInt64 {
+        stop()
+        lastError = nil
+        playbackToken &+= 1
+        let token = playbackToken
+        isPlaying = true
+        audioSessionCoordinator.beginLTCPlayback(ownerID: audioSessionOwnerID)
+        configureAudioSessionIfNeeded()
+        refreshOutputRoute()
+        lastChirpStartTimecode = startTimecode
+        lastChirpEndTimecode = endTimecode
+        lastChirpFrameRate = frameRate
+        lastChirpScheduledAt = scheduledAt
+        lastChirpDidComplete = false
+        return token
+    }
+
+    internal func handlePlaybackDidFinish(token: UInt64, succeeded: Bool, errorDetail: String?) {
+        guard playbackToken == token else { return }
+        isPlaying = false
+        audioPlayer = nil
+        delegateBridge = nil
+        deactivateAudioSessionIfNeeded()
+        audioSessionCoordinator.endLTCPlayback(ownerID: audioSessionOwnerID)
+        if succeeded {
+            let completed = dateNow()
+            lastChirpCompletedAt = completed
+            lastChirpPlayedAt = completed
+            lastChirpDidComplete = true
+            SessionLogStore.shared.append("ltc", "chirp playback completed cleanly route=\(activeOutputRouteDescription)")
+        } else {
+            lastChirpDidComplete = false
+            lastError = errorDetail ?? "LTC audio playback failed to complete."
+            SessionLogStore.shared.append("ltc", "playback failed: \(lastError ?? "unknown")", severity: .warning)
+        }
     }
 
     private enum ScheduleOutcome {
@@ -1087,16 +1304,24 @@ public final class LTCAudioPlayer {
     }
 
     private func configureAudioSessionIfNeeded() {
-        #if os(iOS)
         do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-            try session.setActive(true)
+            try audioSession.activateForPlayback()
+            audioSessionActivated = true
         } catch {
             // Non-fatal: still attempt AVAudioPlayer playback if session configuration fails in simulator/restricted audio states.
-            SessionLogStore.shared.append("ltc", "AVAudioSession setup warning: \(error.localizedDescription)")
+            audioSessionActivated = false
+            SessionLogStore.shared.append("ltc", "AVAudioSession setup warning: \(error.localizedDescription)", severity: .warning)
         }
-        #endif
+    }
+
+    private func deactivateAudioSessionIfNeeded() {
+        guard audioSessionActivated else { return }
+        audioSessionActivated = false
+        do {
+            try audioSession.deactivateNotifyingOthers()
+        } catch {
+            SessionLogStore.shared.append("ltc", "AVAudioSession deactivate warning: \(error.localizedDescription)", severity: .warning)
+        }
     }
 
     private func startPreparedPlayback(
@@ -1109,15 +1334,11 @@ public final class LTCAudioPlayer {
             let player = try AVAudioPlayer(data: payload.wavData, fileTypeHint: AVFileType.wav.rawValue)
             let bridge = LTCAudioPlayerDelegateBridge { [weak self] succeeded, errorDetail in
                 Task { @MainActor [weak self] in
-                    guard let self, self.playbackToken == token else { return }
-                    self.isPlaying = false
-                    self.audioPlayer = nil
-                    self.delegateBridge = nil
-                    self.audioSessionCoordinator.endLTCPlayback(ownerID: self.audioSessionOwnerID)
-                    if !succeeded {
-                        self.lastError = errorDetail ?? "LTC audio playback failed to complete."
-                        SessionLogStore.shared.append("ltc", "playback failed: \(self.lastError ?? "unknown")")
-                    }
+                    self?.handlePlaybackDidFinish(
+                        token: token,
+                        succeeded: succeeded,
+                        errorDetail: errorDetail
+                    )
                 }
             }
             player.delegate = bridge
@@ -1140,8 +1361,10 @@ public final class LTCAudioPlayer {
 
             guard started else {
                 isPlaying = false
-                audioSessionCoordinator.endLTCPlayback(ownerID: audioSessionOwnerID)
+                lastChirpDidComplete = false
                 lastError = "Unable to start LTC audio playback on this device."
+                deactivateAudioSessionIfNeeded()
+                audioSessionCoordinator.endLTCPlayback(ownerID: audioSessionOwnerID)
                 return .failed
             }
             self.delegateBridge = bridge
@@ -1149,16 +1372,19 @@ public final class LTCAudioPlayer {
             self.lastChirpStartTimecode = payload.startTimecode
             self.lastChirpEndTimecode = payload.endTimecode
             self.lastChirpFrameRate = payload.frameRate
-            self.lastChirpPlayedAt = targetAirDate
+            self.lastChirpScheduledAt = targetAirDate
+            self.lastChirpDidComplete = false
             SessionLogStore.shared.append(
                 "ltc",
-                "scheduled chirp fps=\(payload.frameRate.rawValue) start=\(payload.startTimecode.formatted) end=\(payload.endTimecode.formatted) frames=\(payload.frameCount)"
+                "scheduled chirp fps=\(payload.frameRate.rawValue) start=\(payload.startTimecode.formatted) end=\(payload.endTimecode.formatted) frames=\(payload.frameCount) route=\(activeOutputRouteDescription)"
             )
             return .started
         } catch {
             isPlaying = false
-            audioSessionCoordinator.endLTCPlayback(ownerID: audioSessionOwnerID)
+            lastChirpDidComplete = false
             lastError = "LTC playback error: \(error.localizedDescription)"
+            deactivateAudioSessionIfNeeded()
+            audioSessionCoordinator.endLTCPlayback(ownerID: audioSessionOwnerID)
             return .failed
         }
     }

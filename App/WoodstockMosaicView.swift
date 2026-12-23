@@ -2102,8 +2102,7 @@ private struct WoodstockPhoneVideoPane: View {
                     role: session.camera.role
                 )
             } else if session.previewState == .streaming,
-                      let jpeg = session.latestPreviewJPEG,
-                      let image = UIImage(data: jpeg)
+                      let image = session.latestDecodedPreviewImage
             {
                 Image(uiImage: image)
                     .resizable()

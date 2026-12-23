@@ -267,3 +267,63 @@ public final class InMemorySecretStore: SecretStore, @unchecked Sendable {
         lock.withLock { _ = secrets.removeValue(forKey: account) }
     }
 }
+
+/// Serialized off-`@MainActor` persistence actor for `ShowKit`, take sidecars, and Keychain
+/// secrets so disk encoding, atomic file writes, and Keychain queries never block UI rendering
+/// or interleave out of order.
+public actor StageCamPersistenceActor {
+    private let kitStore: any ShowKitPersistence
+    private let sidecarStore: any ShowTakeSidecarPersistence
+    private let secretStore: any SecretStore
+
+    public init(
+        kitStore: any ShowKitPersistence,
+        sidecarStore: any ShowTakeSidecarPersistence,
+        secretStore: any SecretStore
+    ) {
+        self.kitStore = kitStore
+        self.sidecarStore = sidecarStore
+        self.secretStore = secretStore
+    }
+
+    public func loadKit() throws -> ShowKit {
+        try kitStore.load()
+    }
+
+    public func saveKit(_ kit: ShowKit) throws {
+        try kitStore.save(kit)
+    }
+
+    public func loadGPSCleanupBlockedTakeIDs() throws -> Set<UUID> {
+        try kitStore.loadGPSCleanupBlockedTakeIDs()
+    }
+
+    public func saveGPSCleanupBlockedTakeIDs(_ ids: Set<UUID>) throws {
+        try kitStore.saveGPSCleanupBlockedTakeIDs(ids)
+    }
+
+    public func loadAllTakes() throws -> [ShowTakeSidecar] {
+        try sidecarStore.loadAll()
+    }
+
+    @discardableResult
+    public func saveTake(_ take: ShowTakeSidecar) throws -> URL {
+        try sidecarStore.save(take)
+    }
+
+    public func deleteTake(_ take: ShowTakeSidecar) throws {
+        try sidecarStore.delete(take)
+    }
+
+    public func readSecret(account: String) throws -> String? {
+        try secretStore.readSecret(account: account)
+    }
+
+    public func writeSecret(_ secret: String, account: String) throws {
+        try secretStore.writeSecret(secret, account: account)
+    }
+
+    public func deleteSecret(account: String) throws {
+        try secretStore.deleteSecret(account: account)
+    }
+}

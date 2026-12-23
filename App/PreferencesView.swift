@@ -27,6 +27,9 @@ struct PreferencesView: View {
     @State private var presetPendingDelete: CameraPreset?
     @State private var confirmEraseAllData = false
     @State private var eraseResultMessage: String?
+    @State private var showTitleDraft = ""
+    @State private var showTitleHydrated = false
+    @State private var showTitleSaveTask: Task<Void, Never>?
 
     private var roleOverrideBinding: Binding<DeviceRoleOverride> {
         Binding(
@@ -171,15 +174,29 @@ struct PreferencesView: View {
         }
     }
 
-    private var showTitleBinding: Binding<String> {
-        Binding(
-            get: { store.kit.preferences.showTitle },
-            set: { newValue in
-                _ = store.updatePreferences { prefs in
-                    prefs.showTitle = newValue
-                }
-            }
-        )
+    private func scheduleDebouncedShowTitleSave(_ nextValue: String) {
+        guard showTitleHydrated else { return }
+        showTitleSaveTask?.cancel()
+        if nextValue == store.kit.preferences.showTitle {
+            showTitleSaveTask = nil
+            return
+        }
+        showTitleSaveTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled else { return }
+            _ = await store.updateShowTitleAsync(nextValue)
+            showTitleSaveTask = nil
+        }
+    }
+
+    private func flushPendingShowTitleSave() {
+        showTitleSaveTask?.cancel()
+        showTitleSaveTask = nil
+        guard showTitleHydrated, showTitleDraft != store.kit.preferences.showTitle else { return }
+        let draft = showTitleDraft
+        Task { @MainActor in
+            _ = await store.updateShowTitleAsync(draft)
+        }
     }
 
     private var locationTaggingBinding: Binding<Bool> {
@@ -428,9 +445,19 @@ struct PreferencesView: View {
                 }
 
                 Section {
-                    TextField("Show Title (optional)", text: showTitleBinding)
+                    TextField("Show Title (optional)", text: $showTitleDraft)
                         .autocorrectionDisabled()
+                        .onSubmit {
+                            flushPendingShowTitleSave()
+                        }
                     Toggle("Tag Takes with GPS Location", isOn: locationTaggingBinding)
+                    if store.kit.preferences.locationTaggingEnabled,
+                       let gpsWarning = store.locationTaggingWarning
+                    {
+                        Label(gpsWarning, systemImage: "location.slash.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
                     Toggle("Allow Mixed Frame Rates (Intentional Override)", isOn: allowMixedFPSBinding)
                     if store.kit.preferences.allowMixedFrameRates || perCameraOverrideCount > 0 {
                         Button("Reset All Frame-Rate Overrides", role: .destructive) {
@@ -582,6 +609,21 @@ struct PreferencesView: View {
             }
         }
         .preferredColorScheme(.dark)
+        .onAppear {
+            showTitleDraft = store.kit.preferences.showTitle
+            showTitleHydrated = true
+        }
+        .onChange(of: showTitleDraft) { _, nextValue in
+            scheduleDebouncedShowTitleSave(nextValue)
+        }
+        .onChange(of: store.kit.preferences.showTitle) { _, persisted in
+            if showTitleSaveTask == nil && persisted != showTitleDraft {
+                showTitleDraft = persisted
+            }
+        }
+        .onDisappear {
+            flushPendingShowTitleSave()
+        }
     }
 
     private var isEraseBlocked: Bool {

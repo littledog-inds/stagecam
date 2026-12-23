@@ -673,9 +673,24 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
             maxWidth: requestedPreview.maxWidth,
             jpegQuality: requestedPreview.jpegQuality
         )
+        let previewOut = previewOutput
+        sessionQueue.async {
+            if let conn = previewOut.connection(with: .video), conn.isEnabled != effectiveEnabled {
+                conn.isEnabled = effectiveEnabled
+            }
+        }
+        if effectiveEnabled {
+            applyPreviewRotationIfNeeded()
+        }
         if changed {
             onStatusChanged?(currentStatus(serverPort: PhoneCameraProtocol.defaultPort))
         }
+    }
+
+    /// Sheds transient preview-encoding memory under iOS memory pressure without ever stopping
+    /// active recording or tearing down `AVCaptureMovieFileOutput`.
+    func handleMemoryWarning() {
+        previewBridge.clearTransientCaches()
     }
 
     // MARK: - Capture Setup Helpers
@@ -769,12 +784,23 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
                     session.addOutput(movieOut)
 
                     previewOut.alwaysDiscardsLateVideoFrames = true
+                    let availableFormats = Set(previewOut.availableVideoPixelFormatTypes)
+                    let preferredPixelFormat: OSType
+                    if availableFormats.contains(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
+                        preferredPixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                    } else if availableFormats.contains(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
+                        preferredPixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                    } else {
+                        preferredPixelFormat = kCVPixelFormatType_32BGRA
+                    }
                     previewOut.videoSettings = [
-                        kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                        kCVPixelBufferPixelFormatTypeKey as String: preferredPixelFormat,
                     ]
                     previewOut.setSampleBufferDelegate(bridge, queue: pQueue)
                     if session.canAddOutput(previewOut) {
                         session.addOutput(previewOut)
+                        // Start with the preview-only connection disabled until a controller requests preview.
+                        previewOut.connection(with: .video)?.isEnabled = false
                     }
 
                     let applied = Self.applyVideoFormatOnQueue(
@@ -1363,6 +1389,10 @@ private final class PreviewEncoderBridge: NSObject, AVCaptureVideoDataOutputSamp
             self.maxWidth = CGFloat(min(max(maxWidth, 240), 960))
             self.jpegQuality = CGFloat(min(max(jpegQuality, 0.2), 0.8))
         }
+    }
+
+    func clearTransientCaches() {
+        ciContext.clearCaches()
     }
 
     func captureOutput(
