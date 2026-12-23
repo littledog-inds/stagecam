@@ -54,23 +54,32 @@ Audited Wireshark dissectors `comm_dissector/wireshark/dji-dumlv1-camera.lua` an
 | Legacy DUMLv1 Opcode | Dissector Label | Why NOT Used on Osmo Bodies | Evidence |
 | --- | --- | --- | --- |
 | `0x02/0xB6`, `0x02/0xB7` | `Forearm Lamp Config Set/Get` (`auto_turn_off_fore_led` in `0x02/0x81`) | Drone forearm navigation LEDs (Phantom / Mavic / Inspire) that auto-extinguish during capture; unverified and semantically different from Osmo body tally LEDs. | `legacy-drone-only` |
-| `0x02/0xE0` | `Capture Sound` (comment: `Capability Range Get`) | Ambiguous Phantom-era opcode with no Osmo payload schema or hardware capture. | `legacy-drone-only` |
+| `0x02/0xE0` | `CameraCapabilityInfoGet` (legacy Phantom dissector labeled `Capture Sound`) | Current DJI Mimo identifies `0x02/0xE0` as a capability query (empty body returns `0xE0` on Pocket 4), not a sound-mute control. | `legacy-drone-only` |
 | `0x00/0x48` | `LED Control` | General UAV/center-board LED diagnostic command; no Osmo receiver or payload mapping. | `legacy-drone-only` |
 | `0x00/0x5A` | `Play Sound` | Diagnostic buzzer trigger, not persistent camera prompt-volume mute configuration. | `legacy-drone-only` |
 
 > [!CAUTION]
 > **Do NOT fuzz or replay unverified DUML opcodes on Osmo hardware.** OpenCine documents that sweeping unverified `0x02/0xE1` values froze an Osmo Nano solid until a hard power cycle. StageCam strictly refuses to emit any DUML command not backed by an isolated physical capture and verified ACK table.
 
+### 5. Physical Action 6 Capture & Deep Ecosystem Audit (2026-12-22)
+
+- **Physical Osmo Action 6 (`ac206`, FW `01.05.0803`) DJI Mimo capture (macOS USB `rvictl`, 55,889 CRC-valid DUML frames):**
+  - **0 `0x02/0x8E` SETs** — DJI Mimo exposes no remote UI toggles for Status/Tally LEDs, System Beeps/Sounds, or Front Screen on Action 6.
+  - All 11 `0x02/0x8E` GET PIDs polled by Mimo (`0006`, `0008`, `0009`, `000A`, `000E`, `0014`, `0015`, `0018`, `0020`, `0028`, `0029`) map to video IQ, EIS, FOV, Voice Control/language, orientation, spot metering, loop duration, audio channel, HDR, and short-video duration (cross-verified across `OpenPocketCine`, `RB14/dji-vcam`, and `shiye515/open-mimo-control`). None controls LEDs, beeps, or display brightness/timeout.
+  - Complete 62-key `0x00/0x99` subscription catalog contains zero LED, beep/prompt-tone, or front-screen keys. Earlier direct UDP `9004` captures of onboard Action 6 Sounds (`High ↔ Mute`) and Front Screen toggles emitted zero unsolicited DUML state diffs.
+- **UI Service lead (`cmdSet 0x53`, receiver `0x1C`):** DJI Mimo 2.12.1 symbol tables (`RB14/dji-vcam`, `Dagel4k/cabina`, `tkleisas/AndroidStreamingCamera`) name `53/10` (`UI_SERVICE_CONTROL`), `53/15` (`get_ui_service_parameter_option`), and `53/16` (`set_ui_service_parameter_option`), alongside `GuiServiceCmd` (`WAKE_UP=0`, `HIBERNATE=1`, `QUERY_STATE=2`, `FIND_ME=3`, `STOP_FIND=4`). No public payload schema exists for `53/15`, `53/16`, or `HIBERNATE`; never transmit guessed `0x53` payloads. Note that `DJIStealthControls.swift` currently models `cmdSet 0x02` only and will need a `cmdSet 0x53` case if verified payloads are captured later (for example, from DJI's FrameTap remote introduced in Action 6 FW `01.06.01.37`).
+- **Wireless microphone LEDs (separate protocol):** DJI Mic Mini and Mic 3 transmitter LEDs use `cmdSet 0x5B/0x01` → receiver `0x5A` over USB (`qubik89/MicControl-APP`), not camera-body DUML `0x02`.
+
 ---
 
 ## Per-Model Verification Matrix
 
-| Model | BLE Model ID | Tally / Status LEDs | System Beeps / Sounds | Onboard Fallback (Verified UI Path) |
+| Model | BLE Model ID | Tally / Status LEDs | System Beeps / Sounds | Onboard Fallback (Verified Manual / Hardware Paths) |
 | --- | --- | --- | --- | --- |
-| **Osmo Pocket 4 Pro** | `0x0022` | `unverified-awaiting-capture` | `unverified-awaiting-capture` | Swipe down → **Settings** → **LED** / **Sounds** |
-| **Osmo Pocket 3** | `0x0020` | `unverified-awaiting-capture` | `unverified-awaiting-capture` | Swipe down → **Settings** → **LED** / **Sounds** |
-| **Osmo Nano** | `0x0019` | `unverified-awaiting-capture` | `unverified-awaiting-capture` | Swipe down on Vision Dock → **Settings** → **LED** / **Sounds** |
-| **Osmo Action 6** | `0x0018` | `unverified-awaiting-capture` | `unverified-awaiting-capture` | Swipe down → **Settings** → **LED** / **Sounds** |
+| **Osmo Pocket 4 Pro** | `0x0022` | `unverified-awaiting-capture` | `unverified-awaiting-capture` | Control Center → **Sounds** (no LED setting documented in DJI manual). Folded dark-screen mode keeps display off while preserving preview, REC, and gimbal control (set Landscape on-body first). |
+| **Osmo Pocket 3** | `0x0020` | `unverified-awaiting-capture` | `unverified-awaiting-capture` | Swipe down → **Settings** → **LEDs** / **Sounds** (only target body where DJI manuals document both). |
+| **Osmo Nano** | `0x0019` | `unverified-awaiting-capture` | `unverified-awaiting-capture` | Vision Dock → **System Settings** → **LED** (Sounds toggle not documented in DJI manual). |
+| **Osmo Action 6** | `0x0018` | `unverified-awaiting-capture` | `unverified-awaiting-capture` | No onboard LED toggle (hardwired; physical tape/LightDims required). Onboard **Sounds**, **Single Screen Preview**, and **Quick Switch → Screen Off** (FW `01.02.05.21+`). |
 
 > [!NOTE]
 > DJI Mimo's live-view remote UI for Pocket 3 / Pocket 4 / Nano / Action 6 exposes exposure, focus, color, audio-recording DSP (Mono/Stereo/Wind NR/Vocal Boost), and gimbal settings, while physical status LEDs and system prompt tones are typically configured in the camera's onboard System Settings menu. Hardware captures must confirm whether DJI firmware accepts remote writes for LEDs/beeps at all (e.g., via `0x02/0x8E` PIDs or a dedicated `0x02/*` opcode) or rejects them (`0xE0` unsupported).
@@ -131,7 +140,8 @@ All stealth writes are strictly **pre-roll only**:
 Run once per camera body (Pocket 4 Pro, Pocket 3, Osmo Nano, Action 6) on the reference bench:
 
 1. **Record baseline metadata:** camera model, BLE model ID, firmware version (`0x00/0x00` readout), and DJI Mimo version.
-2. **Capture DJI Mimo traffic (Android PCAPdroid or macOS Wireshark on SoftAP/LAN):**
+2. **Capture DJI Mimo traffic (macOS USB `rvictl` on iOS — preferred, zero VPN — or Wireshark on SoftAP/LAN):**
+   - *Note:* Non-root Android PCAPdroid uses `VpnService`, and DJI Mimo blocks camera settings whenever an active VPN is detected. Use macOS `/Library/Apple/usr/bin/rvictl -s <UDID>` + `tcpdump -i rvi0 udp port 9004` on a USB-connected iPhone/iPad (and Apple's Bluetooth logging profile + `PacketLogger.app` for BLE `fff4`/`fff5`).
    - Connect DJI Mimo to the camera and wait 10 s idle (note baseline `0x00/0x99` subscriptions and `0x02/0x8E` GETs).
    - Check every DJI Mimo settings menu (General / Device / System / Sound / LED) for any remote LED or beep/prompt-volume control.
    - If DJI Mimo exposes the control, toggle it **Off → On → Off** (and for volume, **Mute → Low → Medium → High → Mute**) at 5-second intervals with exact wall-clock timestamps.
