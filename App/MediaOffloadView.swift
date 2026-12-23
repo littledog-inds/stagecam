@@ -7,8 +7,8 @@ import UIKit
 
 /// Dark-auditorium wireless clip and proxy offload sheet.
 /// Enforces hard recording-safety guardrails, displays local iPad free-space warnings,
-/// streams `.LRF` proxies or full `.MP4` clips directly to disk, and exports to Apple Photos
-/// (iCloud Photos), Files / iCloud Drive, or an external USB-C SSD.
+/// streams `.LRF` proxies or full `.MP4` clips directly to disk, and exports to the local Apple
+/// Photos library, Files / iCloud Drive, or an external USB-C SSD.
 struct MediaOffloadView: View {
     let store: StageControllerStore
     var initialCameraID: UUID? = nil
@@ -505,6 +505,7 @@ struct MediaOffloadView: View {
         let quality = offload.selectedQuality
         let record = offload.transferRecord(for: clip, quality: quality)
         let status = record?.status ?? .idle
+        let matchResolution = offload.sidecarMatchResolution(for: clip)
         let matched = offload.matchingTake(for: clip)
         // Use side-effect-free cached storage snapshot during SwiftUI body evaluation.
         let preflight = offload.cachedPreflightStorage(for: clip, quality: quality)
@@ -549,14 +550,11 @@ struct MediaOffloadView: View {
                         }
                     }
 
-                    if let matched {
-                        Label(
-                            "Matches take: \(matched.take.displayTitle)\(matched.take.locationTaggingEnabled ? " (GPS opt-in)" : "")",
-                            systemImage: "tag.fill"
-                        )
-                        .font(.caption2)
-                        .foregroundStyle(.blue)
-                    }
+                    sidecarMatchBadge(
+                        clip: clip,
+                        resolution: matchResolution,
+                        resolvedMatch: matched
+                    )
                 }
 
                 Spacer(minLength: 4)
@@ -858,6 +856,83 @@ struct MediaOffloadView: View {
         }
     }
 
+    @ViewBuilder
+    private func sidecarMatchBadge(
+        clip: CameraMediaClip,
+        resolution: TakeSidecarMatchResolution,
+        resolvedMatch: (take: ShowTakeSidecar, camera: TakeCameraRecord?)?
+    ) -> some View {
+        if let resolvedMatch {
+            HStack(spacing: 6) {
+                Label(
+                    "Matches take: \(resolvedMatch.take.displayTitle)\(resolvedMatch.take.locationTaggingEnabled ? " (GPS opt-in)" : "")",
+                    systemImage: "tag.fill"
+                )
+                .font(.caption2)
+                .foregroundStyle(.blue)
+
+                if case .ambiguous(let candidates) = resolution {
+                    Menu("Change") {
+                        ForEach(candidates) { candidate in
+                            Button {
+                                offload.confirmTakeMatch(candidate.take.id, for: clip)
+                            } label: {
+                                Text(takeCandidateLabel(candidate))
+                            }
+                        }
+                        Divider()
+                        Button("Skip Take Tagging", role: .destructive) {
+                            offload.clearConfirmedTakeMatch(for: clip)
+                        }
+                    }
+                    .font(.caption2.weight(.semibold))
+                }
+            }
+        } else if case .ambiguous(let candidates) = resolution {
+            HStack(spacing: 6) {
+                Label(
+                    "Ambiguous take (\(candidates.count) matches) — GPS skipped",
+                    systemImage: "exclamationmark.triangle.fill"
+                )
+                .font(.caption2)
+                .foregroundStyle(.orange)
+
+                Menu("Confirm Take") {
+                    ForEach(candidates) { candidate in
+                        Button {
+                            offload.confirmTakeMatch(candidate.take.id, for: clip)
+                        } label: {
+                            Text(takeCandidateLabel(candidate))
+                        }
+                    }
+                }
+                .font(.caption2.weight(.semibold))
+                .accessibilityLabel("Confirm matching take for \(clip.fileName)")
+            }
+        }
+    }
+
+    private func takeCandidateLabel(_ candidate: TakeSidecarMatchCandidate) -> String {
+        let start = candidate.intervalStart.formatted(date: .omitted, time: .shortened)
+        let end = candidate.intervalEnd.formatted(date: .omitted, time: .shortened)
+        let gpsSuffix = candidate.take.locationTaggingEnabled ? " · GPS" : ""
+        return "\(candidate.take.displayTitle) (\(start)–\(end))\(gpsSuffix)"
+    }
+
+    private enum PhotosExportError: LocalizedError {
+        case fileMissing(fileName: String)
+        case assetCreationFailed(fileName: String)
+
+        var errorDescription: String? {
+            switch self {
+            case .fileMissing(let fileName):
+                "\(fileName) is no longer present on this iPad."
+            case .assetCreationFailed(let fileName):
+                "Photos rejected \(fileName). The file may be unreadable or in an unsupported format."
+            }
+        }
+    }
+
     private func saveToPhotos(url: URL, isVideo: Bool, fileName: String) async {
         isSavingToPhotos = true
         defer { isSavingToPhotos = false }
@@ -868,15 +943,24 @@ struct MediaOffloadView: View {
             return
         }
         do {
+            guard FileManager.default.fileExists(atPath: url.path) else {
+                throw PhotosExportError.fileMissing(fileName: fileName)
+            }
+            let createdFlag = LockedBoolBox()
             try await PHPhotoLibrary.shared().performChanges {
+                let request: PHAssetChangeRequest?
                 if isVideo {
-                    PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
+                    request = PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
                 } else {
-                    PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: url)
+                    request = PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: url)
                 }
+                createdFlag.set(request != nil)
+            }
+            guard createdFlag.get() else {
+                throw PhotosExportError.assetCreationFailed(fileName: fileName)
             }
             photosFeedbackIsError = false
-            photosFeedback = "Saved \(fileName) to Photos (queues iCloud Photos sync when online)."
+            photosFeedback = "Saved \(fileName) locally to the Photos library on this iPad."
         } catch {
             photosFeedbackIsError = true
             photosFeedback = "Could not save \(fileName) to Photos: \(error.localizedDescription)"
@@ -954,3 +1038,16 @@ private struct DocumentExportSheet: UIViewControllerRepresentable {
     }
 }
 #endif
+
+private final class LockedBoolBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+
+    func set(_ next: Bool) {
+        lock.withLock { value = next }
+    }
+
+    func get() -> Bool {
+        lock.withLock { value }
+    }
+}

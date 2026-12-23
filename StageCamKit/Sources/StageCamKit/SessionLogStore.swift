@@ -318,6 +318,7 @@ public final class SessionLogStore: @unchecked Sendable {
     @ObservationIgnored private var pendingMainDelivery: [(seq: UInt64, entry: ActivityLogEntry)] = []
     @ObservationIgnored private var nextSequence: UInt64 = 0
     @ObservationIgnored private var observers: [UUID: @MainActor (ActivityLogEntry) -> Void] = [:]
+    @ObservationIgnored private var appliedFileAttributes = false
     @ObservationIgnored @MainActor private var lastDeliveredSequence: UInt64 = 0
     @ObservationIgnored @MainActor private var isDrainingOnMain = false
 
@@ -631,7 +632,7 @@ public final class SessionLogStore: @unchecked Sendable {
     private func writeLineToDisk(_ line: String) {
         let fm = FileManager.default
         let dir = fileURL.deletingLastPathComponent()
-        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? StorageProtection.ensureDirectory(at: dir, excludeFromBackup: false, protect: true)
         let data = Data(line.utf8)
         if fm.fileExists(atPath: fileURL.path) {
             if let attrs = try? fm.attributesOfItem(atPath: fileURL.path),
@@ -640,8 +641,18 @@ public final class SessionLogStore: @unchecked Sendable {
                let existing = try? Data(contentsOf: fileURL)
             {
                 let retained = Self.trimmedToLineBoundary(existing, keepBytes: keepBytes)
-                try? (retained + data).write(to: fileURL, options: .atomic)
+                try? StorageProtection.writeProtectedAtomically(
+                    retained + data,
+                    to: fileURL,
+                    excludeFromBackup: true
+                )
+                appliedFileAttributes = true
                 return
+            }
+            if !appliedFileAttributes {
+                try? StorageProtection.applyFileProtection(at: fileURL)
+                try? StorageProtection.setExcludedFromBackup(true, at: fileURL)
+                appliedFileAttributes = true
             }
             if let handle = try? FileHandle(forWritingTo: fileURL) {
                 defer { try? handle.close() }
@@ -649,7 +660,12 @@ public final class SessionLogStore: @unchecked Sendable {
                 try? handle.write(contentsOf: data)
             }
         } else {
-            try? data.write(to: fileURL, options: .atomic)
+            try? StorageProtection.writeProtectedAtomically(
+                data,
+                to: fileURL,
+                excludeFromBackup: true
+            )
+            appliedFileAttributes = true
         }
     }
 

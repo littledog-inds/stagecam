@@ -1304,9 +1304,14 @@ public protocol ShowTakeSidecarPersistence: Sendable {
 /// File-backed atomic store under `Library/Application Support/StageCam/Takes/`.
 public final class FileShowTakeSidecarStore: ShowTakeSidecarPersistence, @unchecked Sendable {
     public let baseDirectory: URL
+    private let backgroundTaskDriver: any BackgroundTaskDriver
 
-    public init(baseDirectory: URL = FileShowTakeSidecarStore.defaultDirectory()) {
+    public init(
+        baseDirectory: URL = FileShowTakeSidecarStore.defaultDirectory(),
+        backgroundTaskDriver: any BackgroundTaskDriver = SystemBackgroundTaskDriver.shared
+    ) {
         self.baseDirectory = baseDirectory
+        self.backgroundTaskDriver = backgroundTaskDriver
     }
 
     public static func defaultDirectory() -> URL {
@@ -1323,8 +1328,14 @@ public final class FileShowTakeSidecarStore: ShowTakeSidecarPersistence, @unchec
     public func save(_ take: ShowTakeSidecar) throws -> URL {
         // Re-enforce privacy invariant before writing to disk.
         let sanitized = take.sanitizedForPrivacy()
+        let bgTask = BackgroundTaskAssertion.begin(
+            name: "StageCam.SidecarWrite.\(sanitized.folderName)",
+            driver: backgroundTaskDriver
+        )
+        defer { bgTask.end() }
+
         let dir = takeDirectory(for: sanitized)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try StorageProtection.ensureDirectory(at: dir, excludeFromBackup: false, protect: true)
 
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -1335,11 +1346,11 @@ public final class FileShowTakeSidecarStore: ShowTakeSidecarPersistence, @unchec
             try container.encode(fmt.string(from: date))
         }
         let jsonURL = dir.appendingPathComponent("show-take.json")
-        try encoder.encode(sanitized).write(to: jsonURL, options: [.atomic])
+        try StorageProtection.writeProtectedAtomically(try encoder.encode(sanitized), to: jsonURL)
 
         let gpxURL = dir.appendingPathComponent("track.gpx")
         if let gpx = GPXTrackExporter.render(sanitized) {
-            try Data(gpx.utf8).write(to: gpxURL, options: [.atomic])
+            try StorageProtection.writeProtectedAtomically(Data(gpx.utf8), to: gpxURL)
         } else if FileManager.default.fileExists(atPath: gpxURL.path) {
             // Propagate cleanup failures so stale GPS tracks never silently survive opt-out.
             try FileManager.default.removeItem(at: gpxURL)
@@ -1350,7 +1361,7 @@ public final class FileShowTakeSidecarStore: ShowTakeSidecarPersistence, @unchec
             sanitized,
             fps: FCPXMLTakeExporter.resolvedFPS(for: sanitized)
         )
-        try Data(fcpxml.utf8).write(to: fcpxmlURL, options: [.atomic])
+        try StorageProtection.writeProtectedAtomically(Data(fcpxml.utf8), to: fcpxmlURL)
 
         return jsonURL
     }
@@ -1522,20 +1533,13 @@ public enum LosslessVideoMetadataInjector {
         destinationURL: URL,
         take: ShowTakeSidecar,
         camera: TakeCameraRecord? = nil,
-        fileType: AVFileType = .mov
+        fileType: AVFileType = .mov,
+        backgroundTaskDriver: any BackgroundTaskDriver = SystemBackgroundTaskDriver.shared
     ) async throws {
         let canonicalSource = sourceURL.standardizedFileURL.resolvingSymlinksInPath()
         let canonicalDest = destinationURL.standardizedFileURL.resolvingSymlinksInPath()
         guard canonicalSource != canonicalDest else {
             throw InjectionError.sameSourceAndDestination
-        }
-
-        let asset = AVURLAsset(url: canonicalSource)
-        guard let session = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetPassthrough) else {
-            throw InjectionError.cannotCreateExportSession
-        }
-        guard session.supportedFileTypes.contains(fileType) else {
-            throw InjectionError.unsupportedFileType
         }
 
         let ext = destinationURL.pathExtension.isEmpty ? "mov" : destinationURL.pathExtension
@@ -1548,14 +1552,38 @@ public enum LosslessVideoMetadataInjector {
             }
         }
 
-        session.metadata = makeMetadataItems(take: take, camera: camera)
-        try await session.export(to: stagingURL, as: fileType)
+        let exportTask = Task<Void, Error> {
+            let asset = AVURLAsset(url: canonicalSource)
+            guard let session = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetPassthrough) else {
+                throw InjectionError.cannotCreateExportSession
+            }
+            guard session.supportedFileTypes.contains(fileType) else {
+                throw InjectionError.unsupportedFileType
+            }
+            session.metadata = makeMetadataItems(take: take, camera: camera)
+            try await session.export(to: stagingURL, as: fileType)
+        }
+
+        let bgTask = BackgroundTaskAssertion.begin(
+            name: "StageCam.MetadataRemux.\(destinationURL.lastPathComponent)",
+            driver: backgroundTaskDriver
+        ) {
+            exportTask.cancel()
+        }
+        defer { bgTask.end() }
+
+        try await withTaskCancellationHandler {
+            try await exportTask.value
+        } onCancel: {
+            exportTask.cancel()
+        }
 
         if FileManager.default.fileExists(atPath: destinationURL.path) {
             _ = try FileManager.default.replaceItemAt(destinationURL, withItemAt: stagingURL)
         } else {
             try FileManager.default.moveItem(at: stagingURL, to: destinationURL)
         }
+        try? StorageProtection.applyFileProtection(at: destinationURL)
     }
 }
 #endif

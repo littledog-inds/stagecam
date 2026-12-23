@@ -279,13 +279,11 @@ public struct JSONFileGearInventoryStore: GearInventoryPersistence {
     }
 
     public func save(_ inventory: GearInventory) throws {
-        let parent = fileURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
         let data = try encoder.encode(inventory)
-        try data.write(to: fileURL, options: .atomic)
+        try StorageProtection.writeProtectedAtomically(data, to: fileURL)
     }
 }
 

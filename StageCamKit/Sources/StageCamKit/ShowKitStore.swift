@@ -34,13 +34,11 @@ public struct JSONFileShowKitStore: ShowKitPersistence {
     }
 
     public func save(_ kit: ShowKit) throws {
-        let parent = fileURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
         let data = try encoder.encode(kit)
-        try data.write(to: fileURL, options: .atomic)
+        try StorageProtection.writeProtectedAtomically(data, to: fileURL)
     }
 }
 
