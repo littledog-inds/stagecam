@@ -935,4 +935,310 @@ struct LiveSafetyAndTakeIntegrityTests {
 
         session.disconnect()
     }
+
+    // MARK: 5. Codex Adversarial Review Regressions
+
+    @Test("GPS export block persists across app restarts and refuses export until cleanup succeeds")
+    @MainActor
+    func gpsExportBlockPersistsAcrossRestart() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("stagecam-gps-restart-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let kitURL = tempDir.appendingPathComponent("show-kit.json")
+        let takesDir = tempDir.appendingPathComponent("Takes", isDirectory: true)
+        let baseDate = Date(timeIntervalSince1970: 1_801_400_000)
+        let fix = try #require(LocationSample(timestampUTC: baseDate, latitude: 37.33182, longitude: -122.03118))
+        let cam = KitCamera(
+            nickname: "Pocket 4P",
+            role: "Wide",
+            family: .djiStation,
+            modelName: "Osmo Pocket 4 Pro",
+            lastKnownHost: "192.168.8.101",
+            capabilities: [.startStopRecording: .confirmed, .recordingState: .confirmed]
+        )
+        let kitStore = JSONFileShowKitStore(fileURL: kitURL)
+        try kitStore.save(ShowKit(showNetworkSSID: "SHOW", cameras: [cam]))
+        let switchableTakes = SwitchableSidecarStore(baseDirectory: takesDir)
+        let transport = SafetyTestDJITransport()
+
+        let store1 = StageControllerStore(
+            transport: transport,
+            persistence: kitStore,
+            secrets: InMemorySecretStore(),
+            takeSidecars: switchableTakes,
+            locationProvider: SafetySpyLocationProvider(sample: fix),
+            dateNow: { baseDate },
+            timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
+        )
+        #expect(store1.updatePreferences { $0.locationTaggingEnabled = true } == true)
+        let session = try #require(store1.sessions[cam.id])
+        await session.connect(explicitHost: "192.168.8.101", allowBLEFallback: false)
+        transport.onFrameByHost["192.168.8.101"]?(makeSafetyDJIStatusFrame(recording: false))
+        _ = await store1.startAllEligible()
+        let takeID = try #require(store1.activeTake?.id)
+
+        // Fail GPS cleanup rewrite.
+        switchableTakes.setFailSaves("Disk read-only")
+        #expect(store1.updatePreferences { $0.locationTaggingEnabled = false } == false)
+        #expect(store1.isTakeExportBlockedForGPSCleanup(takeID) == true)
+        session.disconnect()
+
+        // Simulate app restart with fresh StageControllerStore reading the same disk files.
+        switchableTakes.setFailSaves(nil)
+        let store2 = StageControllerStore(
+            transport: SafetyTestDJITransport(),
+            persistence: JSONFileShowKitStore(fileURL: kitURL),
+            secrets: InMemorySecretStore(),
+            takeSidecars: switchableTakes,
+            locationProvider: NullLocationTaggingProvider(),
+            dateNow: { baseDate.addingTimeInterval(120) },
+            timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
+        )
+        #expect(store2.isTakeExportBlockedForGPSCleanup(takeID) == true)
+        #expect(store2.gpsCleanupError != nil)
+        let reloadedTake = try #require(store2.recentTakes.first(where: { $0.id == takeID }))
+        #expect(store2.exportURLs(for: reloadedTake).isEmpty)
+
+        // Retry cleanup after restart succeeds and unblocks export.
+        #expect(store2.retryGPSCleanup(for: takeID) == true)
+        #expect(store2.isTakeExportBlockedForGPSCleanup(takeID) == false)
+        let cleaned = try #require(store2.recentTakes.first(where: { $0.id == takeID }))
+        #expect(cleaned.locationTaggingEnabled == false)
+        let cleanedNames = store2.exportURLs(for: cleaned).map(\.lastPathComponent)
+        #expect(cleanedNames.contains("show-take.json"))
+        #expect(!cleanedNames.contains("track.gpx"))
+    }
+
+    @Test("resetShowKit refuses to overwrite show-kit.json if a current verified .corrupt backup cannot be written")
+    @MainActor
+    func resetShowKitRequiresFreshVerifiedBackup() async throws {
+        struct UnbackupableCorruptKitStore: ShowKitPersistence {
+            struct DecodeFailed: LocalizedError {
+                var errorDescription: String? { "Corrupt JSON" }
+            }
+            let requiresCorruptBackupBeforeReset = true
+            func load() throws -> ShowKit { throw DecodeFailed() }
+            func save(_ kit: ShowKit) throws {
+                Issue.record("save() must NOT be called when backup verification fails")
+            }
+            func preserveCorruptBackup() -> URL? { nil }
+        }
+
+        let store = StageControllerStore(
+            transport: SafetyTestDJITransport(),
+            persistence: UnbackupableCorruptKitStore(),
+            secrets: InMemorySecretStore(),
+            takeSidecars: InMemoryShowTakeSidecarStore(),
+            locationProvider: NullLocationTaggingProvider()
+        )
+        #expect(store.showKitLoadError != nil)
+        #expect(store.resetShowKit() == false)
+        #expect(store.showKitLoadError != nil)
+
+        // Also verify JSONFileShowKitStore captures updated bytes if show-kit.json changed after startup.
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("stagecam-fresh-backup-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let kitURL = tempDir.appendingPathComponent("show-kit.json")
+        let initialCorrupt = Data("{first-corrupt".utf8)
+        try initialCorrupt.write(to: kitURL, options: .atomic)
+
+        let fileStore = StageControllerStore(
+            transport: SafetyTestDJITransport(),
+            persistence: JSONFileShowKitStore(fileURL: kitURL),
+            secrets: InMemorySecretStore(),
+            takeSidecars: InMemoryShowTakeSidecarStore(),
+            locationProvider: NullLocationTaggingProvider()
+        )
+        let firstBackup = try #require(fileStore.showKitCorruptBackupURL)
+        #expect(try Data(contentsOf: firstBackup) == initialCorrupt)
+
+        // File on disk changes to a different corrupt payload before Reset Show Kit is confirmed.
+        let updatedCorrupt = Data("{second-corrupt-payload".utf8)
+        try updatedCorrupt.write(to: kitURL, options: .atomic)
+
+        #expect(fileStore.resetShowKit() == true)
+        let latestBackup = try #require(fileStore.showKitCorruptBackupURL)
+        #expect(latestBackup != firstBackup)
+        #expect(try Data(contentsOf: firstBackup) == initialCorrupt)
+        #expect(try Data(contentsOf: latestBackup) == updatedCorrupt)
+    }
+
+    @Test("Temporary DJI telemetry gap keeps continuous recording in one take, while offline Phone take-ID change starts a new take")
+    @MainActor
+    func djiTelemetryGapPreservesTakeAndOfflinePhoneRestartSplitsTake() async throws {
+        let baseDate = Date(timeIntervalSince1970: 1_801_500_000)
+        let clock = MutableSafetyClock(baseDate)
+        let djiTransport = SafetyTestDJITransport()
+        let phoneTransport = DirectFakePhoneTransport()
+
+        let camDJI = KitCamera(
+            nickname: "Pocket 4P",
+            role: "Wide",
+            family: .djiStation,
+            modelName: "Osmo Pocket 4 Pro",
+            lastKnownHost: "192.168.8.101",
+            capabilities: [.startStopRecording: .confirmed, .recordingState: .confirmed]
+        )
+        let storeDJI = StageControllerStore(
+            transport: djiTransport,
+            persistence: InMemoryShowKitStore(initial: ShowKit(showNetworkSSID: "SHOW", cameras: [camDJI])),
+            secrets: InMemorySecretStore(),
+            takeSidecars: InMemoryShowTakeSidecarStore(),
+            locationProvider: NullLocationTaggingProvider(),
+            dateNow: { clock.now },
+            timing: .init(readbackTimeout: .milliseconds(40), wireTimeout: .milliseconds(40), retransmitDelay: .zero, keepaliveInterval: .zero)
+        )
+        let djiSession = try #require(storeDJI.sessions[camDJI.id])
+        await djiSession.connect(explicitHost: "192.168.8.101", allowBLEFallback: false)
+        djiTransport.onFrameByHost["192.168.8.101"]?(makeSafetyDJIStatusFrame(recording: false))
+        _ = await storeDJI.startAllEligible()
+        let continuousTakeID = try #require(storeDJI.activeTake?.id)
+        djiTransport.onFrameByHost["192.168.8.101"]?(makeSafetyDJIStatusFrame(recording: true, elapsedSec: 15))
+        _ = storeDJI.addCueMarkerWithOutcome(type: .mark, label: "Before Gap")
+
+        // Trigger a temporary `.unknown` telemetry gap WITHOUT disconnecting (same connectionGeneration):
+        // timed-out command drops recording state to `.unknown`, then telemetry resumes at 20 s.
+        let connBeforeGap = djiSession.connectionGeneration
+        let epochBeforeGap = djiSession.recordingEpoch
+        let stopCountBeforeGap = djiSession.confirmedStopCount
+        djiTransport.autoConfirmRecord = false
+        _ = await djiSession.stopRecording()
+        #expect(djiSession.linkStatus.isConnected == true)
+        #expect(djiSession.connectionGeneration == connBeforeGap)
+        #expect(djiSession.telemetry.recording == .unknown)
+        djiTransport.autoConfirmRecord = true
+        clock.now = baseDate.addingTimeInterval(20)
+        djiTransport.onFrameByHost["192.168.8.101"]?(makeSafetyDJIStatusFrame(recording: true, elapsedSec: 20))
+        #expect(djiSession.connectionGeneration == connBeforeGap)
+        #expect(djiSession.recordingEpoch != epochBeforeGap)
+        #expect(djiSession.confirmedStopCount == stopCountBeforeGap)
+
+        // Cue dropped after telemetry recovers MUST stay on the SAME continuous take!
+        let afterGapCue = try #require(storeDJI.addCueMarkerWithOutcome(type: .mark, label: "After Gap"))
+        #expect(afterGapCue.persisted == true)
+        #expect(storeDJI.activeTake?.id == continuousTakeID)
+        #expect(storeDJI.activeTake?.markers.count == 2)
+        djiSession.disconnect()
+
+        // Part 2: Phone stops Take A and starts Take B while OFFLINE, then reconnects with a new activeTakeID.
+        let camPhone = KitCamera(
+            nickname: "Stage iPhone",
+            role: "Handheld",
+            family: .iPhoneCamera,
+            modelName: "iPhone18,2",
+            lastKnownHost: "192.168.8.155",
+            lastKnownPort: PhoneCameraProtocol.defaultPort,
+            capabilities: [.startStopRecording: .confirmed, .recordingState: .confirmed]
+        )
+        let storePhone = StageControllerStore(
+            transport: SafetyTestDJITransport(),
+            phoneTransport: phoneTransport,
+            persistence: InMemoryShowKitStore(initial: ShowKit(showNetworkSSID: "SHOW", cameras: [camPhone])),
+            secrets: InMemorySecretStore(),
+            takeSidecars: InMemoryShowTakeSidecarStore(),
+            locationProvider: NullLocationTaggingProvider(),
+            dateNow: { clock.now },
+            phoneTiming: .init(commandTimeout: .seconds(5), keepaliveInterval: .zero, reconnectDelays: [])
+        )
+        let phoneSession = try #require(storePhone.phoneSessions[camPhone.id])
+        await phoneSession.connect(explicitHost: "192.168.8.155")
+        _ = await storePhone.startAllEligible()
+        let phoneTake1ID = try #require(storePhone.activeTake?.id)
+        let wireTakeA = try #require(phoneSession.activeTakeID)
+        let phoneStopCountAtStart = phoneSession.confirmedStopCount
+        _ = storePhone.addCueMarkerWithOutcome(type: .mark, label: "Phone Take A Cue")
+
+        // Phone drops offline, stops Take A, starts Take B (new UUID), and reconnects without controller seeing `.stopped`.
+        phoneTransport.simulateDisconnect()
+        let wireTakeB = UUID()
+        phoneTransport.isRecording = true
+        phoneTransport.activeTakeID = wireTakeB
+        #expect(wireTakeB != wireTakeA)
+        clock.now = baseDate.addingTimeInterval(120)
+        await phoneSession.connect(explicitHost: "192.168.8.155")
+        #expect(phoneSession.activeTakeID == wireTakeB)
+        #expect(phoneSession.confirmedStopCount == phoneStopCountAtStart)
+
+        // Next cue MUST finalize Take A and attach to a fresh Take B!
+        let phoneCueB = try #require(storePhone.addCueMarkerWithOutcome(type: .highlight, label: "Phone Take B Cue"))
+        #expect(phoneCueB.persisted == true)
+        #expect(storePhone.activeTake?.id != phoneTake1ID)
+        #expect(storePhone.activeTake?.markers.count == 1)
+        #expect(storePhone.activeTake?.markers[0].label == "Phone Take B Cue")
+        let finalizedPhoneA = try #require(storePhone.recentTakes.first(where: { $0.id == phoneTake1ID }))
+        #expect(finalizedPhoneA.markers.count == 1)
+        #expect(finalizedPhoneA.markers[0].label == "Phone Take A Cue")
+        phoneSession.disconnect()
+    }
+
+    @Test("Finalized take snapshot stays frozen during save retries and invalidates pre-roll timecode jam immediately")
+    @MainActor
+    func finalizedSnapshotFrozenAndPreRollJamClearedOnTakeEnd() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("stagecam-freeze-retry-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let baseDate = Date(timeIntervalSince1970: 1_801_600_000)
+        let clock = MutableSafetyClock(baseDate)
+        let fixStart = try #require(LocationSample(timestampUTC: baseDate, latitude: 37.33, longitude: -122.03))
+        let fixAfterStop = try #require(LocationSample(timestampUTC: baseDate.addingTimeInterval(200), latitude: 40.71, longitude: -74.00))
+        let spyLocation = SafetySpyLocationProvider(sample: fixStart)
+        let switchableStore = SwitchableSidecarStore(baseDirectory: tempDir)
+        let transport = SafetyTestDJITransport()
+        let cam = KitCamera(
+            nickname: "Pocket 4P",
+            role: "Wide",
+            family: .djiStation,
+            modelName: "Osmo Pocket 4 Pro",
+            lastKnownHost: "192.168.8.101",
+            capabilities: [.startStopRecording: .confirmed, .recordingState: .confirmed]
+        )
+
+        let store = StageControllerStore(
+            transport: transport,
+            persistence: InMemoryShowKitStore(initial: ShowKit(showNetworkSSID: "SHOW", cameras: [cam])),
+            secrets: InMemorySecretStore(),
+            takeSidecars: switchableStore,
+            locationProvider: spyLocation,
+            dateNow: { clock.now },
+            timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
+        )
+        #expect(store.updatePreferences { $0.locationTaggingEnabled = true } == true)
+        let session = try #require(store.sessions[cam.id])
+        await session.connect(explicitHost: "192.168.8.101", allowBLEFallback: false)
+        transport.onFrameByHost["192.168.8.101"]?(makeSafetyDJIStatusFrame(recording: false))
+
+        _ = await store.startAllEligible()
+        clock.now = baseDate.addingTimeInterval(60)
+        switchableStore.setFailSaves("Temporary I/O error")
+        let stopPlan = store.prepareStopAll()
+        _ = await store.confirmStopAll(stopPlan)
+
+        let frozenTake = try #require(store.activeTake)
+        let frozenTrackCount = frozenTake.locationTrack.count
+        #expect(frozenTake.stoppedAtUTC == baseDate.addingTimeInterval(60))
+
+        // Emit a post-stop GPS fix while save retry is pending: finalized snapshot MUST remain immutable!
+        clock.now = baseDate.addingTimeInterval(200)
+        spyLocation.latestSample = fixAfterStop
+        spyLocation.onSample?(fixAfterStop)
+        #expect(store.activeTake?.locationTrack.count == frozenTrackCount)
+        let containsPostStopFix = store.activeTake?.locationTrack.contains(where: { $0 == fixAfterStop }) ?? false
+        #expect(containsPostStopFix == false)
+
+        // Retry save succeeds with the exact frozen snapshot (no post-stop location or timestamp mutation).
+        switchableStore.setFailSaves(nil)
+        #expect(store.retryFailedTakeSaves() == true)
+        let saved = try #require(try switchableStore.loadAll().first(where: { $0.id == frozenTake.id }))
+        #expect(saved.stoppedAtUTC == baseDate.addingTimeInterval(60))
+        #expect(saved.locationTrack.count == frozenTrackCount)
+        let savedContainsPostStopFix = saved.locationTrack.contains(where: { $0 == fixAfterStop })
+        #expect(savedContainsPostStopFix == false)
+
+        session.disconnect()
+    }
 }

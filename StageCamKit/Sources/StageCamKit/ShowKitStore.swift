@@ -5,12 +5,16 @@ import Security
 public protocol ShowKitPersistence: Sendable {
     func load() throws -> ShowKit
     func save(_ kit: ShowKit) throws
-    /// Preserves a `.corrupt` backup copy of an unreadable kit file without deleting or modifying
-    /// the original file so `Retry Load` still inspects it and `Reset Show Kit` never loses data.
+    /// True when an on-disk kit file exists and MUST have a verified `.corrupt` backup matching
+    /// its current bytes before `resetShowKit()` is permitted to overwrite it.
+    var requiresCorruptBackupBeforeReset: Bool { get }
+    /// Preserves a `.corrupt` backup copy containing the EXACT current contents of an unreadable
+    /// kit file without deleting or modifying the original file. Returns `nil` on failure.
     func preserveCorruptBackup() -> URL?
 }
 
 public extension ShowKitPersistence {
+    var requiresCorruptBackupBeforeReset: Bool { false }
     func preserveCorruptBackup() -> URL? { nil }
 }
 
@@ -50,6 +54,10 @@ public struct JSONFileShowKitStore: ShowKitPersistence {
         try data.write(to: fileURL, options: .atomic)
     }
 
+    public var requiresCorruptBackupBeforeReset: Bool {
+        FileManager.default.fileExists(atPath: fileURL.path)
+    }
+
     public func preserveCorruptBackup() -> URL? {
         let fm = FileManager.default
         guard fm.fileExists(atPath: fileURL.path),
@@ -74,14 +82,21 @@ public struct JSONFileShowKitStore: ShowKitPersistence {
                 .appendingPathComponent("\(fileURL.lastPathComponent).\(stamp)-\(shortID).corrupt")
             do {
                 try rawData.write(to: uniqueBackupURL, options: .atomic)
+                guard let verified = try? Data(contentsOf: uniqueBackupURL), verified == rawData else {
+                    return nil
+                }
                 return uniqueBackupURL
             } catch {
-                return primaryBackupURL
+                // Never fall back to an older backup whose bytes do not match the current file.
+                return nil
             }
         }
 
         do {
             try rawData.write(to: primaryBackupURL, options: .atomic)
+            guard let verified = try? Data(contentsOf: primaryBackupURL), verified == rawData else {
+                return nil
+            }
             return primaryBackupURL
         } catch {
             return nil
