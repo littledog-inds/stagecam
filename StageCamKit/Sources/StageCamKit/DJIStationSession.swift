@@ -1245,6 +1245,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             } catch is CancellationError {
                 throw CancellationError()
             } catch let lanError {
+                if let stationError = lanError as? DJIStationError, stationError.isPermanentLANFailure {
+                    throw stationError
+                }
                 guard allowBLEFallback,
                     generation == myGen,
                     !intentionallyDisconnected,
@@ -1290,14 +1293,20 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                         }
                         // If we waited behind another camera (or user switched Wi-Fi while queued),
                         // retry LAN first so an already-reachable camera skips unnecessary BLE join.
-                        if didWaitForBluetooth,
-                           let lanRetry = try? await self.openVerifiedDatalink(
-                               preferred: explicitHost ?? self.camera.lastKnownHost,
-                               generation: myGen
-                           )
-                        {
-                            recoveredViaLAN = lanRetry
-                            return nil
+                        if didWaitForBluetooth {
+                            do {
+                                recoveredViaLAN = try await self.openVerifiedDatalink(
+                                    preferred: explicitHost ?? self.camera.lastKnownHost,
+                                    generation: myGen
+                                )
+                                return nil
+                            } catch is CancellationError {
+                                throw CancellationError()
+                            } catch let error as DJIStationError where error.isPermanentLANFailure {
+                                throw error
+                            } catch {
+                                // Transient LAN miss while queued; proceed to BLE commissioning.
+                            }
                         }
                         guard let freshCreds = try self.showNetworkCredentials(), !freshCreds.ssid.isEmpty else {
                             throw lanError
@@ -1330,6 +1339,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                         camera.lastKnownHost = verifiedHost
                     }
                     onCameraUpdated(camera)
+                    if let postJoinError = result.postJoinLANError {
+                        throw postJoinError
+                    }
                     (host, handle) = try await openVerifiedDatalink(
                         preferred: result.verifiedHost ?? camera.lastKnownHost,
                         generation: myGen
@@ -3245,11 +3257,17 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         generation myGen: Int
     ) async throws -> (String, any DJIDatalinkHandle) {
         let excluded = claimedHosts()
-        var lastOpenError: Error?
+        var preferredError: Error?
+        var subnetError: Error?
         var triedPreferred: String?
 
         if let preferred, !preferred.isEmpty, !excluded.contains(preferred) {
-            if await transport.probeHost(preferred) {
+            let probeOutcome = await transport.probeHostOutcome(preferred)
+            if probeOutcome == .waitingLocalNetworkDenied {
+                log("preferred \(preferred) probe blocked: Local Network access denied")
+                throw DJIStationError.localNetworkDenied
+            }
+            if probeOutcome == .ready {
                 triedPreferred = preferred
                 try Task.checkCancellation()
                 guard generation == myGen, !intentionallyDisconnected else {
@@ -3267,45 +3285,82 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                     return (preferred, handle)
                 } catch is CancellationError {
                     throw CancellationError()
+                } catch let error as DJIStationError where error.isPermanentLANFailure {
+                    log("preferred \(preferred) permanent LAN error: \(error.localizedDescription)")
+                    throw error
                 } catch {
-                    lastOpenError = error
+                    preferredError = error
+                    log("preferred \(preferred) datalink open failed: \(error.localizedDescription)")
                 }
+            } else {
+                log("preferred \(preferred) probe outcome=\(probeOutcome.rawValue)")
             }
         }
 
         // Codex P1: without a verified 07/07 stationIdentity, never guess another host on the LAN.
         guard let identity = camera.stationIdentity, !identity.isEmpty else {
-            throw lastOpenError ?? DJIStationError.cameraNotFoundOnNetwork
+            if let preferredError {
+                throw preferredError
+            }
+            if transport.localStationAddress() == nil {
+                throw DJIStationError.noLocalStationNetwork
+            }
+            throw DJIStationError.cameraNotFoundOnNetwork
         }
 
         var discoveryExcluded = excluded
         if let triedPreferred {
             discoveryExcluded.insert(triedPreferred)
         }
-        let discovered = try await transport.discoverCandidateHosts(excluding: discoveryExcluded)
+        // Apply ONE unified monotonic budget across subnet discovery AND all subsequent candidate
+        // datalink opens / 07/07 identity checks so a busy LAN with many port-7001 responders
+        // cannot stall connect or reconnect loops for minutes.
+        let connectBudget = DJILANDiscoveryBudget(startingAt: now(), duration: .seconds(24))
+        let discoveryBudget = DJILANDiscoveryBudget.discoverySubBudget(
+            from: connectBudget,
+            reserveForIdentity: .seconds(8),
+            maxDiscoveryDuration: .seconds(16),
+            at: now()
+        )
+        let discovered = try await transport.discoverCandidateHosts(
+            excluding: discoveryExcluded,
+            budget: discoveryBudget
+        )
         for host in discovered {
             try Task.checkCancellation()
             guard generation == myGen, !intentionallyDisconnected else {
                 throw CancellationError()
+            }
+            if connectBudget.isExpired(at: now()) {
+                log("subnet candidate verification budget exhausted before trying \(host)")
+                break
             }
             linkStatus = .connecting(phase: "Opening datalink to \(host)")
             do {
                 let handle = try await transport.openDatalink(
                     host: host,
                     model: resolvedModel,
-                    expectedIdentity: identity
+                    expectedIdentity: identity,
+                    budget: connectBudget
                 ) { [weak self] frame in
                     self?.handleInboundFrame(frame, generation: myGen)
                 }
                 return (host, handle)
             } catch is CancellationError {
                 throw CancellationError()
+            } catch let error as DJIStationError where error.isPermanentLANFailure {
+                log("subnet \(host) permanent LAN error: \(error.localizedDescription)")
+                throw error
             } catch {
-                lastOpenError = error
+                subnetError = error
+                log("subnet candidate \(host) datalink open failed: \(error.localizedDescription)")
             }
         }
 
-        throw lastOpenError ?? DJIStationError.cameraNotFoundOnNetwork
+        if let preferredError, let subnetError {
+            log("connect exhausted: preferred=(\(preferredError.localizedDescription)) subnet=(\(subnetError.localizedDescription))")
+        }
+        throw subnetError ?? preferredError ?? DJIStationError.cameraNotFoundOnNetwork
     }
 
     private func startKeepaliveLoop(generation myGen: Int) {
