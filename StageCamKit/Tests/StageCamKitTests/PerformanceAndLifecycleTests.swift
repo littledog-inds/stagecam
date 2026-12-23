@@ -178,13 +178,16 @@ private final class MockLTCAudioSession: LTCAudioSessionManaging {
     var activateCount = 0
     var deactivateCount = 0
     var outputRoute = "USB Audio Interface"
+    var onEvent: ((String) -> Void)?
 
     func activateForPlayback() throws {
         activateCount += 1
+        onEvent?("activate")
     }
 
     func deactivateNotifyingOthers() throws {
         deactivateCount += 1
+        onEvent?("deactivate")
     }
 
     func currentOutputRouteDescription() -> String {
@@ -653,17 +656,31 @@ struct PerformanceAndLifecycleTests {
     func ltcAudioSessionHardeningLifecycle() throws {
         let baseDate = Date(timeIntervalSince1970: 1_798_000_000)
         let clock = MutablePerfClock(baseDate)
+        let coordinator = StageCamAudioSessionCoordinator()
+        var events: [String] = []
+        let observerToken = coordinator.registerObserver(
+            onLTCBegan: { events.append("coord-began") },
+            onLTCEnded: { events.append("coord-ended") }
+        )
+        defer { coordinator.unregisterObserver(observerToken) }
+
         let mockSession = MockLTCAudioSession()
-        let player = LTCAudioPlayer(audioSession: mockSession, dateNow: { clock.now })
+        mockSession.onEvent = { events.append($0) }
+        let player = LTCAudioPlayer(
+            audioSession: mockSession,
+            audioSessionCoordinator: coordinator,
+            dateNow: { clock.now }
+        )
 
         #expect(player.activeOutputRouteDescription == "USB Audio Interface")
         #expect(player.lastChirpDidComplete == false)
         #expect(player.lastChirpCompletedAt == nil)
+        #expect(!coordinator.isLTCPlaybackActive)
 
         let startTC = try SMPTETimecode(hours: 10, minutes: 0, seconds: 0, frames: 0, frameRate: .fps30)
         let endTC = try SMPTETimecode(hours: 10, minutes: 0, seconds: 3, frames: 0, frameRate: .fps30)
 
-        // 1. Interruption stops playback cleanly and deactivates AVAudioSession without marking completed.
+        // 1. Interruption stops playback cleanly and deactivates AVAudioSession BEFORE notifying coordinator.
         _ = player.simulateActiveChirpForTesting(
             startTimecode: startTC,
             endTimecode: endTC,
@@ -671,6 +688,7 @@ struct PerformanceAndLifecycleTests {
             scheduledAt: baseDate
         )
         #expect(player.isPlaying)
+        #expect(coordinator.isLTCPlaybackActive)
         #expect(player.lastChirpScheduledAt == baseDate)
         #expect(player.lastChirpCompletedAt == nil)
         #expect(player.lastChirpPlayedAt == nil)
@@ -678,12 +696,15 @@ struct PerformanceAndLifecycleTests {
 
         player.handleAudioInterruption()
         #expect(!player.isPlaying)
+        #expect(!coordinator.isLTCPlaybackActive)
         #expect(!player.lastChirpDidComplete)
         #expect(player.lastChirpCompletedAt == nil)
         #expect(player.lastError != nil)
         #expect(mockSession.deactivateCount == 1)
+        #expect(events == ["coord-began", "activate", "deactivate", "coord-ended"])
 
         // 2. Route change (unplug) updates visible route, stops playback, and deactivates session.
+        events.removeAll()
         _ = player.simulateActiveChirpForTesting(
             startTimecode: startTC,
             endTimecode: endTC,
@@ -693,12 +714,15 @@ struct PerformanceAndLifecycleTests {
         mockSession.outputRoute = "Speaker"
         player.handleAudioRouteChange(reasonDescription: "audio output disconnected", shouldStopPlayback: true)
         #expect(!player.isPlaying)
+        #expect(!coordinator.isLTCPlaybackActive)
         #expect(player.activeOutputRouteDescription == "Speaker")
         #expect(!player.lastChirpDidComplete)
         #expect(player.lastError?.contains("audio output changed") == true)
         #expect(mockSession.deactivateCount == 2)
+        #expect(events == ["coord-began", "activate", "deactivate", "coord-ended"])
 
         // 3. Media services reset resets player and deactivates session.
+        events.removeAll()
         _ = player.simulateActiveChirpForTesting(
             startTimecode: startTC,
             endTimecode: endTC,
@@ -707,11 +731,14 @@ struct PerformanceAndLifecycleTests {
         )
         player.handleMediaServicesReset()
         #expect(!player.isPlaying)
+        #expect(!coordinator.isLTCPlaybackActive)
         #expect(!player.lastChirpDidComplete)
         #expect(player.lastError?.contains("Audio services reset") == true)
         #expect(mockSession.deactivateCount == 3)
+        #expect(events == ["coord-began", "activate", "deactivate", "coord-ended"])
 
-        // 4. Clean completion marks lastChirpCompletedAt/lastChirpPlayedAt and deactivates session.
+        // 4. Clean completion marks lastChirpCompletedAt/lastChirpPlayedAt and deactivates session before coordinator end.
+        events.removeAll()
         let token = player.simulateActiveChirpForTesting(
             startTimecode: startTC,
             endTimecode: endTC,
@@ -723,11 +750,13 @@ struct PerformanceAndLifecycleTests {
         player.handlePlaybackDidFinish(token: token, succeeded: true, errorDetail: nil)
 
         #expect(!player.isPlaying)
+        #expect(!coordinator.isLTCPlaybackActive)
         #expect(player.lastChirpDidComplete)
         #expect(player.lastChirpCompletedAt == completedDate)
         #expect(player.lastChirpPlayedAt == completedDate)
         #expect(player.lastError == nil)
         #expect(mockSession.deactivateCount == 4)
+        #expect(events == ["coord-began", "activate", "deactivate", "coord-ended"])
     }
 
     @Test("CoreLocationTaggingProvider gates updates strictly to active takes, enforces accuracy/staleness bounds, pauses in background, and surfaces denial")

@@ -57,7 +57,7 @@ INFOPLIST_KEY_NSLocalNetworkUsageDescription = StageCam connects to your cameras
 INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = Optional: StageCam uses When-In-Use Location to detect your current Wi-Fi name when bringing cameras to your active Wi-Fi, and (only if enabled in Preferences) to record venue GPS coordinates in local take sidecars.
 INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = StageCam saves offloaded camera clips and proxies to your Photos library when you choose Save to Photos.
 INFOPLIST_KEY_NSCameraUsageDescription = StageCam uses the iPhone camera strictly for local on-device recording and LAN preview in Camera Node mode.
-INFOPLIST_KEY_NSMicrophoneUsageDescription = StageCam uses the iPhone microphone strictly to record audio alongside video in local Camera Node mode.
+INFOPLIST_KEY_NSMicrophoneUsageDescription = StageCam uses the microphone locally for opt-in iPad Sound Check ambient level measurement (analyzed in memory, never recorded or transmitted) and to record audio alongside video in iPhone Camera Node mode.
 
 // Assets
 ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon

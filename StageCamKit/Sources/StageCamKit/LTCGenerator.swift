@@ -1017,19 +1017,27 @@ public final class LTCAudioPlayer {
     @ObservationIgnored private var delegateBridge: LTCAudioPlayerDelegateBridge?
     @ObservationIgnored private var synthesisTask: Task<Void, Never>?
     @ObservationIgnored private var playbackToken: UInt64 = 0
+    @ObservationIgnored private let audioSessionOwnerID = UUID()
+    @ObservationIgnored private let audioSessionCoordinator: StageCamAudioSessionCoordinator
     #if os(iOS)
     @ObservationIgnored private var sessionObserver: LTCAudioSessionObserverBox?
     #endif
 
-    public convenience init() {
-        self.init(audioSession: SystemLTCAudioSessionManager(), dateNow: Date.init)
+    public convenience init(audioSessionCoordinator: StageCamAudioSessionCoordinator = .shared) {
+        self.init(
+            audioSession: SystemLTCAudioSessionManager(),
+            audioSessionCoordinator: audioSessionCoordinator,
+            dateNow: Date.init
+        )
     }
 
     public init(
         audioSession: any LTCAudioSessionManaging,
+        audioSessionCoordinator: StageCamAudioSessionCoordinator = .shared,
         dateNow: @escaping @Sendable () -> Date = Date.init
     ) {
         self.audioSession = audioSession
+        self.audioSessionCoordinator = audioSessionCoordinator
         self.dateNow = dateNow
         self.activeOutputRouteDescription = audioSession.currentOutputRouteDescription()
         #if os(iOS)
@@ -1099,6 +1107,7 @@ public final class LTCAudioPlayer {
         let token = playbackToken
         isPlaying = true
 
+        audioSessionCoordinator.beginLTCPlayback(ownerID: audioSessionOwnerID)
         configureAudioSessionIfNeeded()
         refreshOutputRoute()
         let isLiveWallClock = (startDate == nil)
@@ -1118,6 +1127,7 @@ public final class LTCAudioPlayer {
                     self.isPlaying = false
                     self.lastError = error.localizedDescription
                     self.deactivateAudioSessionIfNeeded()
+                    self.audioSessionCoordinator.endLTCPlayback(ownerID: self.audioSessionOwnerID)
                 case .success(let payload):
                     _ = self.startPreparedPlayback(
                         payload: payload,
@@ -1147,6 +1157,7 @@ public final class LTCAudioPlayer {
                     self.isPlaying = false
                     self.lastError = error.localizedDescription
                     self.deactivateAudioSessionIfNeeded()
+                    self.audioSessionCoordinator.endLTCPlayback(ownerID: self.audioSessionOwnerID)
                     return
                 case .success(let payload):
                     let outcome = self.startPreparedPlayback(
@@ -1163,6 +1174,7 @@ public final class LTCAudioPlayer {
                             self.isPlaying = false
                             self.lastError = "Audio hardware missed the LTC frame deadline. Tap Play to retry."
                             self.deactivateAudioSessionIfNeeded()
+                            self.audioSessionCoordinator.endLTCPlayback(ownerID: self.audioSessionOwnerID)
                             SessionLogStore.shared.append("ltc", "aborted stale chirp after \(leadTimes.count) scheduling attempts")
                             return
                         }
@@ -1183,6 +1195,7 @@ public final class LTCAudioPlayer {
         delegateBridge = nil
         isPlaying = false
         deactivateAudioSessionIfNeeded()
+        audioSessionCoordinator.endLTCPlayback(ownerID: audioSessionOwnerID)
     }
 
     /// Handles an `AVAudioSession.interruptionNotification` `.began` event cleanly.
@@ -1235,6 +1248,7 @@ public final class LTCAudioPlayer {
         playbackToken &+= 1
         let token = playbackToken
         isPlaying = true
+        audioSessionCoordinator.beginLTCPlayback(ownerID: audioSessionOwnerID)
         configureAudioSessionIfNeeded()
         refreshOutputRoute()
         lastChirpStartTimecode = startTimecode
@@ -1251,6 +1265,7 @@ public final class LTCAudioPlayer {
         audioPlayer = nil
         delegateBridge = nil
         deactivateAudioSessionIfNeeded()
+        audioSessionCoordinator.endLTCPlayback(ownerID: audioSessionOwnerID)
         if succeeded {
             let completed = dateNow()
             lastChirpCompletedAt = completed
@@ -1349,6 +1364,7 @@ public final class LTCAudioPlayer {
                 lastChirpDidComplete = false
                 lastError = "Unable to start LTC audio playback on this device."
                 deactivateAudioSessionIfNeeded()
+                audioSessionCoordinator.endLTCPlayback(ownerID: audioSessionOwnerID)
                 return .failed
             }
             self.delegateBridge = bridge
@@ -1368,6 +1384,7 @@ public final class LTCAudioPlayer {
             lastChirpDidComplete = false
             lastError = "LTC playback error: \(error.localizedDescription)"
             deactivateAudioSessionIfNeeded()
+            audioSessionCoordinator.endLTCPlayback(ownerID: audioSessionOwnerID)
             return .failed
         }
     }

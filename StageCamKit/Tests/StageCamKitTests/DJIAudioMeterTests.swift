@@ -1,4 +1,5 @@
 import Foundation
+import OpenCineCameraVocabulary
 import OpenCineCore
 import OpenCineDJI
 import Testing
@@ -59,6 +60,32 @@ private let openCineLive1Quiet: [UInt8] = [
 /// Real OpenCine `live1.pcap` Pocket capture — louder speech, left=8 right=9 (114 B).
 private let openCineLive1Louder: [UInt8] = [
     0x00, 0x00, 0x00, 0x08, 0x00, 0x03, 0x00, 0x08, 0x00, 0x09, 0x00, 0x64, 0x00, 0x64,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0A,
+    0x08, 0x00, 0x00, 0xF4, 0xFF, 0x0C, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x0A, 0x08, 0x00, 0x00, 0xF4, 0xFF, 0x0C, 0x00, 0x01, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00,
+]
+
+/// Real physical iPad `session.log` Osmo Pocket 3 capture — quiet room, left=32 (0x20) right=32 (0x20) (114 B).
+private let pocket3CaptureRoom0x20: [UInt8] = [
+    0x00, 0x00, 0x00, 0x20, 0x00, 0x03, 0x00, 0x20, 0x00, 0x20, 0x00, 0x64, 0x00, 0x64,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0A,
+    0x08, 0x00, 0x00, 0xF4, 0xFF, 0x0C, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x0A, 0x08, 0x00, 0x00, 0xF4, 0xFF, 0x0C, 0x00, 0x01, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00,
+]
+
+/// Real physical iPad `session.log` Osmo Pocket 3 capture — speech, left=55 (0x37) right=55 (0x37) (114 B).
+private let pocket3CaptureSpeech0x37: [UInt8] = [
+    0x00, 0x00, 0x00, 0x37, 0x00, 0x03, 0x00, 0x37, 0x00, 0x37, 0x00, 0x64, 0x00, 0x64,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0A,
     0x08, 0x00, 0x00, 0xF4, 0xFF, 0x0C, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -465,17 +492,319 @@ struct DJIAudioMeterTests {
         #expect(fresh.leftPeakDBFS == -54.0)
     }
 
+    @Test("Pocket V2 percent scale, model defaults, and segment-range detector match DJI hardware captures")
+    func pocketV2PercentScaleAndModelDefaults() {
+        // Model defaults: Pocket 3 / Xtra Muse -> percent0To100; all others / nil -> segment0To14.
+        #expect(
+            DJIAudioMeterDecoder.defaultPocketV2Scale(
+                for: CameraModel.resolve(modelId: 0x0020, name: "Osmo Pocket 3")
+            ) == .percent0To100
+        )
+        #expect(
+            DJIAudioMeterDecoder.defaultPocketV2Scale(
+                for: CameraModel.resolve(modelId: nil, name: "OsmoPocket3-AB12")
+            ) == .percent0To100
+        )
+        #expect(
+            DJIAudioMeterDecoder.defaultPocketV2Scale(
+                for: CameraModel.resolve(modelId: 0x0020, name: "Xtra Muse", brand: .xtra)
+            ) == .percent0To100
+        )
+        #expect(
+            DJIAudioMeterDecoder.defaultPocketV2Scale(
+                for: CameraModel.resolve(modelId: 0x0022, name: "Osmo Pocket 4 Pro")
+            ) == .segment0To14
+        )
+        #expect(
+            DJIAudioMeterDecoder.defaultPocketV2Scale(
+                for: CameraModel.resolve(modelId: 0x0019, name: "Osmo Nano")
+            ) == .segment0To14
+        )
+        #expect(
+            DJIAudioMeterDecoder.defaultPocketV2Scale(
+                for: CameraModel.resolve(modelId: 0x0018, name: "Osmo Action 6")
+            ) == .segment0To14
+        )
+        #expect(
+            DJIAudioMeterDecoder.defaultPocketV2Scale(
+                for: CameraModel.resolve(modelId: 0x0014, name: "Osmo Action 4")
+            ) == .segment0To14
+        )
+        #expect(
+            DJIAudioMeterDecoder.defaultPocketV2Scale(
+                for: CameraModel.resolve(modelId: 0x0070, name: "Mavic 3")
+            ) == .segment0To14
+        )
+        #expect(DJIAudioMeterDecoder.defaultPocketV2Scale(for: nil) == .segment0To14)
+
+        // Known segment-only models (Action 6, Osmo Nano, Pocket 4 / 4 Pro) never auto-latch to percent.
+        #expect(DJIAudioMeterDecoder.isKnownSegmentPocketV2Model(CameraModel.resolve(modelId: 0x0018, name: "Osmo Action 6")))
+        #expect(DJIAudioMeterDecoder.isKnownSegmentPocketV2Model(CameraModel.resolve(modelId: 0x0019, name: "Osmo Nano")))
+        #expect(DJIAudioMeterDecoder.isKnownSegmentPocketV2Model(CameraModel.resolve(modelId: 0x0022, name: "Osmo Pocket 4 Pro")))
+        #expect(!DJIAudioMeterDecoder.isKnownSegmentPocketV2Model(CameraModel.resolve(modelId: 0x0020, name: "Osmo Pocket 3")))
+        #expect(!DJIAudioMeterDecoder.isKnownSegmentPocketV2Model(CameraModel(name: "DJI Osmo Future")))
+        #expect(!DJIAudioMeterDecoder.isKnownSegmentPocketV2Model(nil))
+
+        // Strictly monotonic across 0...100 on `.percent0To100`.
+        var previous = -Double.infinity
+        for pct in 0...100 {
+            let decoded = DJIAudioMeterDecoder.decode(
+                raw: makePocketV2Payload(left: UInt16(pct), right: UInt16(pct)),
+                pocketV2Scale: .percent0To100
+            )
+            #expect(decoded != nil)
+            let left = decoded?.leftDBFS ?? -999
+            #expect(left > previous)
+            previous = left
+        }
+
+        // Exact captured Pocket 3 frames: 0x20 (32) -> -40.8 dBFS, 0x37 (55) -> -27.0 dBFS.
+        let room32 = DJIAudioMeterDecoder.decode(
+            raw: pocket3CaptureRoom0x20,
+            pocketV2Scale: .percent0To100
+        )
+        let speech55 = DJIAudioMeterDecoder.decode(
+            raw: pocket3CaptureSpeech0x37,
+            pocketV2Scale: .percent0To100
+        )
+        #expect(abs((room32?.leftDBFS ?? 0) - (-40.8)) < 0.001)
+        #expect(abs((room32?.rightDBFS ?? 0) - (-40.8)) < 0.001)
+        #expect(abs((speech55?.leftDBFS ?? 0) - (-27.0)) < 0.001)
+        #expect(abs((speech55?.rightDBFS ?? 0) - (-27.0)) < 0.001)
+
+        // Peak at @6 also decodes in percent scale.
+        let withPeak = DJIAudioMeterDecoder.decode(
+            raw: makePocketV2Payload(left: 32, right: 32, leftPeak: 55),
+            pocketV2Scale: .percent0To100
+        )
+        #expect(abs((withPeak?.leftDBFS ?? 0) - (-40.8)) < 0.001)
+        #expect(abs((withPeak?.leftPeakDBFS ?? 0) - (-27.0)) < 0.001)
+
+        // `pocketV2ExceedsSegmentRange` checks bounds, @10/@12 == 100, and max(L, LPeak, R) > 14.
+        #expect(!DJIAudioMeterDecoder.pocketV2ExceedsSegmentRange(makePocketV2Payload(left: 14, right: 14)))
+        #expect(DJIAudioMeterDecoder.pocketV2ExceedsSegmentRange(makePocketV2Payload(left: 15, right: 0)))
+        #expect(DJIAudioMeterDecoder.pocketV2ExceedsSegmentRange(makePocketV2Payload(left: 0, right: 15)))
+        #expect(DJIAudioMeterDecoder.pocketV2ExceedsSegmentRange(makePocketV2Payload(left: 5, right: 5, leftPeak: 15)))
+        #expect(DJIAudioMeterDecoder.pocketV2ExceedsSegmentRange(pocket3CaptureRoom0x20))
+        #expect(!DJIAudioMeterDecoder.pocketV2ExceedsSegmentRange(makePocketV2Payload(left: 101, right: 10)))
+        #expect(!DJIAudioMeterDecoder.pocketV2ExceedsSegmentRange(makePocketV2Payload(left: 32, right: 32, scaleLeft: 1, scaleRight: 1)))
+        #expect(!DJIAudioMeterDecoder.pocketV2ExceedsSegmentRange([15, 15, 15, 15]))
+    }
+
+    @Test("DJIStationSession decodes Pocket 3 in percent scale from frame 1 and Pocket 4 Pro / Nano / Action 6 in 0...14 segments")
+    @MainActor
+    func sessionHardwareCapturedFramesByModel() async {
+        // 1. Osmo Pocket 3: starts immediately in `.percent0To100` on frame 1 (even for quiet L=8 / L=10).
+        let pocket3LogURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("stagecam-p3-audio-\(UUID().uuidString).log")
+        defer { try? FileManager.default.removeItem(at: pocket3LogURL) }
+        let pocket3LogStore = SessionLogStore(fileURL: pocket3LogURL, hydrateFromDisk: false)
+        let pocket3Transport = AudioTestTransport()
+        let pocket3Clock = AudioTestClock()
+        let pocket3Session = DJIStationSession(
+            camera: KitCamera(
+                nickname: "Pocket 3",
+                role: "Close-up",
+                family: .djiStation,
+                modelName: "Osmo Pocket 3",
+                modelId: 0x0020,
+                lastKnownHost: "192.168.8.203"
+            ),
+            transport: pocket3Transport,
+            timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero),
+            now: { pocket3Clock.now() },
+            logStore: pocket3LogStore
+        )
+        #expect(pocket3Session.resolvedModel.isPocket3)
+        await pocket3Session.connect()
+
+        // Quiet frame 1 (8 / 10) must decode as -55.2 / -54.0 dBFS (never segment -25.7 / -17.1 dBFS).
+        pocket3Transport.lastOnFrame?(makeAudioSubscribeFrame(raw: makePocketV2Payload(left: 8, right: 10), seq: 1))
+        #expect(abs((pocket3Session.audioLevels?.leftDBFS ?? 0) - (-55.2)) < 0.001)
+        #expect(abs((pocket3Session.audioLevels?.rightDBFS ?? 0) - (-54.0)) < 0.001)
+
+        // Exact captured Pocket 3 room frame: 0x20 (32) -> -40.8 dBFS (never pinned red at 0.0 dBFS).
+        pocket3Clock.advance(milliseconds: 50)
+        pocket3Transport.lastOnFrame?(makeAudioSubscribeFrame(raw: pocket3CaptureRoom0x20, seq: 2))
+        #expect(abs((pocket3Session.audioLevels?.leftDBFS ?? 0) - (-40.8)) < 0.001)
+        #expect(abs((pocket3Session.audioLevels?.rightDBFS ?? 0) - (-40.8)) < 0.001)
+
+        // Exact captured Pocket 3 speech frame: 0x37 (55) -> -27.0 dBFS.
+        pocket3Clock.advance(milliseconds: 50)
+        pocket3Transport.lastOnFrame?(makeAudioSubscribeFrame(raw: pocket3CaptureSpeech0x37, seq: 3))
+        #expect(abs((pocket3Session.audioLevels?.leftDBFS ?? 0) - (-27.0)) < 0.001)
+        #expect(abs((pocket3Session.audioLevels?.rightDBFS ?? 0) - (-27.0)) < 0.001)
+
+        let pocket3AudioLogs = pocket3LogStore.currentEntries().filter { $0.rawCategory == "audio" }
+        #expect(pocket3AudioLogs.count == 3)
+        #expect(pocket3AudioLogs.allSatisfy { $0.message.contains("scale=pct100") })
+
+        // 2. Osmo Pocket 4 Pro (L/R 3...5), Osmo Nano (L/R 3...9), Osmo Action 6 (L/R 3...9): all 0...14 segments.
+        let segmentModels: [(nickname: String, modelName: String, modelId: Int, low: UInt16, high: UInt16)] = [
+            ("Pocket 4 Pro", "Osmo Pocket 4 Pro", 0x0022, 3, 5),
+            ("Osmo Nano", "Osmo Nano", 0x0019, 3, 9),
+            ("Action 6", "Osmo Action 6", 0x0018, 3, 9),
+        ]
+        for spec in segmentModels {
+            let logURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("stagecam-seg-audio-\(UUID().uuidString).log")
+            defer { try? FileManager.default.removeItem(at: logURL) }
+            let logStore = SessionLogStore(fileURL: logURL, hydrateFromDisk: false)
+            let transport = AudioTestTransport()
+            let clock = AudioTestClock()
+            let session = DJIStationSession(
+                camera: KitCamera(
+                    nickname: spec.nickname,
+                    role: "Wide",
+                    family: .djiStation,
+                    modelName: spec.modelName,
+                    modelId: spec.modelId,
+                    lastKnownHost: "192.168.8.203"
+                ),
+                transport: transport,
+                timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero),
+                now: { clock.now() },
+                logStore: logStore
+            )
+            await session.connect()
+
+            transport.lastOnFrame?(makeAudioSubscribeFrame(raw: makePocketV2Payload(left: spec.low, right: spec.low), seq: 1))
+            let expectedLow = DJIAudioMeterDecoder.decibels(forSegment: Int(spec.low))
+            #expect(abs((session.audioLevels?.leftDBFS ?? 0) - expectedLow) < 0.001)
+            #expect(abs((session.audioLevels?.rightDBFS ?? 0) - expectedLow) < 0.001)
+
+            clock.advance(milliseconds: 50)
+            transport.lastOnFrame?(makeAudioSubscribeFrame(raw: makePocketV2Payload(left: spec.high, right: spec.high), seq: 2))
+            let expectedHigh = DJIAudioMeterDecoder.decibels(forSegment: Int(spec.high))
+            #expect(abs((session.audioLevels?.leftDBFS ?? 0) - expectedHigh) < 0.001)
+            #expect(abs((session.audioLevels?.rightDBFS ?? 0) - expectedHigh) < 0.001)
+
+            let logs = logStore.currentEntries().filter { $0.rawCategory == "audio" }
+            #expect(logs.count == 2)
+            #expect(logs.allSatisfy { $0.message.contains("scale=seg14") })
+        }
+    }
+
+    @Test("DJIStationSession monotonically latches percent scale for unknown models exceeding 14 and resets on disconnect")
+    @MainActor
+    func sessionMonotonicPercentScaleLatchForUnknownModel() async throws {
+        let logURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("stagecam-latch-audio-\(UUID().uuidString).log")
+        defer { try? FileManager.default.removeItem(at: logURL) }
+        let logStore = SessionLogStore(fileURL: logURL, hydrateFromDisk: false)
+        let transport = AudioTestTransport()
+        let clock = AudioTestClock()
+        let session = DJIStationSession(
+            camera: KitCamera(
+                nickname: "Future Osmo",
+                role: "Stage",
+                family: .djiStation,
+                modelName: "DJI Osmo Future",
+                modelId: nil,
+                lastKnownHost: "192.168.8.203"
+            ),
+            transport: transport,
+            timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero),
+            now: { clock.now() },
+            logStore: logStore
+        )
+        #expect(!session.resolvedModel.isPocket3)
+        await session.connect()
+
+        // Frame 1 (L=14, R=14) starts on default `.segment0To14` (0.0 dBFS).
+        transport.lastOnFrame?(makeAudioSubscribeFrame(raw: makePocketV2Payload(left: 14, right: 14), seq: 1))
+        #expect(session.audioLevels?.leftDBFS == 0.0)
+        #expect(session.audioLevels?.leftPeakDBFS == 0.0)
+
+        // Frame 2 crosses the exact 14 -> 15 boundary: one-time recalibration latches `.percent0To100`,
+        // resets stale segment ballistics (no phantom 0.0 dBFS peak), and decodes -51.0 dBFS cleanly.
+        clock.advance(milliseconds: 50)
+        transport.lastOnFrame?(makeAudioSubscribeFrame(raw: makePocketV2Payload(left: 15, right: 15), seq: 2))
+        #expect(abs((session.audioLevels?.leftDBFS ?? 0) - (-51.0)) < 0.001)
+        #expect(abs((session.audioLevels?.leftPeakDBFS ?? 0) - (-51.0)) < 0.001)
+        #expect(abs((session.audioLevels?.rightDBFS ?? 0) - (-51.0)) < 0.001)
+
+        // Frame 3 jumps to 0x20 (32) -> -40.8 dBFS on the latched `.percent0To100` scale.
+        clock.advance(milliseconds: 50)
+        transport.lastOnFrame?(makeAudioSubscribeFrame(raw: pocket3CaptureRoom0x20, seq: 20))
+        #expect(abs((session.audioLevels?.leftDBFS ?? 0) - (-40.8)) < 0.001)
+        #expect(abs((session.audioLevels?.leftPeakDBFS ?? 0) - (-40.8)) < 0.001)
+
+        // Frame 4 drops back <= 14 (L=14, R=10): MUST stay latched in `.percent0To100`
+        // (-51.6 / -54.0 dBFS decaying smoothly from -40.8), NEVER flipping back to 0.0 dBFS!
+        clock.advance(milliseconds: 100)
+        transport.lastOnFrame?(makeAudioSubscribeFrame(raw: makePocketV2Payload(left: 14, right: 10), seq: 3))
+        // After 0.1 s decay at 26 dB/s: -40.8 - 2.6 = -43.4 dBFS (not 0.0 dBFS!).
+        #expect(abs((session.audioLevels?.leftDBFS ?? 0) - (-43.4)) < 0.001)
+        #expect(abs((session.audioLevels?.leftPeakDBFS ?? 0) - (-40.8)) < 0.001)
+
+        // Malformed frame clears visible levels without forgetting the latched `.percent0To100` scale.
+        clock.advance(milliseconds: 50)
+        transport.lastOnFrame?(makeAudioSubscribeFrame(raw: makePocketV2Payload(left: 101, right: 10), seq: 4))
+        #expect(session.audioLevels == nil)
+
+        clock.advance(milliseconds: 2100)
+        transport.lastOnFrame?(makeAudioSubscribeFrame(raw: makePocketV2Payload(left: 14, right: 10), seq: 5))
+        #expect(abs((session.audioLevels?.leftDBFS ?? 0) - (-51.6)) < 0.001)
+        #expect(abs((session.audioLevels?.rightDBFS ?? 0) - (-54.0)) < 0.001)
+
+        let audioLogs = logStore.currentEntries().filter { $0.rawCategory == "audio" }
+        try #require(audioLogs.count == 6)
+        #expect(audioLogs[0].message.contains("scale=seg14"))
+        #expect(audioLogs[1].message.contains("scale=pct100"))
+        #expect(audioLogs[2].message.contains("scale=pct100"))
+        #expect(audioLogs[3].message.contains("scale=pct100"))
+        #expect(audioLogs[5].message.contains("scale=pct100"))
+
+        // Disconnect + reconnect resets the latched scale back to `.segment0To14`.
+        session.disconnect()
+        await session.connect()
+        clock.advance(milliseconds: 50)
+        transport.lastOnFrame?(makeAudioSubscribeFrame(raw: makePocketV2Payload(left: 8, right: 8), seq: 6))
+        #expect(abs((session.audioLevels?.leftDBFS ?? 0) - (-60.0 * 6.0 / 14.0)) < 0.001)
+
+        // Playback stray >14 frame on an unmapped model must NOT latch `.percent0To100`.
+        clock.advance(milliseconds: 50)
+        transport.lastOnFrame?(makeStatus0280Frame(inPlayback: true, seq: 7))
+        clock.advance(milliseconds: 50)
+        transport.lastOnFrame?(makeAudioSubscribeFrame(raw: pocket3CaptureRoom0x20, seq: 8))
+        #expect(session.audioLevels == nil)
+        clock.advance(milliseconds: 50)
+        transport.lastOnFrame?(makeStatus0280Frame(inPlayback: false, seq: 9))
+        clock.advance(milliseconds: 50)
+        transport.lastOnFrame?(makeAudioSubscribeFrame(raw: makePocketV2Payload(left: 7, right: 7), seq: 10))
+        #expect(abs((session.audioLevels?.leftDBFS ?? 0) - (-30.0)) < 0.001)
+
+        // Metadata update changing the camera model from unmapped (segment 14 -> 0.0 dBFS) to
+        // Osmo Pocket 3 resets stale ballistics and levels so no 0.0 dBFS peak leaks into pct100.
+        clock.advance(milliseconds: 50)
+        transport.lastOnFrame?(makeAudioSubscribeFrame(raw: makePocketV2Payload(left: 14, right: 14), seq: 11))
+        #expect(session.audioLevels?.leftDBFS == 0.0)
+        #expect(session.audioLevels?.leftPeakDBFS == 0.0)
+
+        var updatedCamera = session.camera
+        updatedCamera.modelName = "Osmo Pocket 3"
+        updatedCamera.modelId = 0x0020
+        session.applyMetadataUpdate(updatedCamera)
+        #expect(session.audioLevels == nil)
+
+        clock.advance(milliseconds: 50)
+        transport.lastOnFrame?(makeAudioSubscribeFrame(raw: makePocketV2Payload(left: 14, right: 14), seq: 12))
+        #expect(abs((session.audioLevels?.leftDBFS ?? 0) - (-51.6)) < 0.001)
+        #expect(abs((session.audioLevels?.leftPeakDBFS ?? 0) - (-51.6)) < 0.001)
+    }
+
     @Test("DJIStationSession decodes live Pocket V2 segments cleanly, recovers loud-first Int16 tenthsDB, and resets on disconnect")
     @MainActor
     func sessionLiveAudioMeterDecodingAndReset() async {
         let transport = AudioTestTransport()
         let clock = AudioTestClock()
         let camera = KitCamera(
-            nickname: "Pocket 3",
+            nickname: "Pocket 4 Pro",
             role: "Close-up",
             family: .djiStation,
-            modelName: "Osmo Pocket 3",
-            modelId: 0x0020,
+            modelName: "Osmo Pocket 4 Pro",
+            modelId: 0x0022,
             lastKnownHost: "192.168.8.203"
         )
         let session = DJIStationSession(
@@ -485,7 +814,7 @@ struct DJIAudioMeterTests {
             now: { clock.now() },
             logStore: nil
         )
-        #expect(session.resolvedModel.isPocket3)
+        #expect(session.resolvedModel.isPocket4Pro)
 
         await session.connect()
         #expect(session.audioLevels == nil)
@@ -501,7 +830,8 @@ struct DJIAudioMeterTests {
         #expect(abs((session.audioLevels?.leftDBFS ?? 0) - (-60.0 * 6.0 / 14.0)) < 0.001)
         #expect(abs((session.audioLevels?.rightDBFS ?? 0) - (-60.0 * 5.0 / 14.0)) < 0.001)
 
-        // Full scale 14 -> 0.0 dBFS, and 15 clamps smoothly to 0.0 dBFS (zero drop-off cliff).
+        // Full scale 14 -> 0.0 dBFS on Pocket 4 Pro (known segment-only model), and a stray 15
+        // clamps cleanly to 0.0 dBFS without mis-latching `.percent0To100` (subsequent 14 stays 0.0 dBFS).
         clock.advance(milliseconds: 50)
         transport.lastOnFrame?(makeAudioSubscribeFrame(raw: makePocketV2Payload(left: 14, right: 14), seq: 3))
         #expect(session.audioLevels?.leftDBFS == 0.0)
@@ -509,6 +839,11 @@ struct DJIAudioMeterTests {
 
         clock.advance(milliseconds: 50)
         transport.lastOnFrame?(makeAudioSubscribeFrame(raw: makePocketV2Payload(left: 15, right: 15), seq: 4))
+        #expect(session.audioLevels?.leftDBFS == 0.0)
+        #expect(session.audioLevels?.rightDBFS == 0.0)
+
+        clock.advance(milliseconds: 50)
+        transport.lastOnFrame?(makeAudioSubscribeFrame(raw: makePocketV2Payload(left: 14, right: 14), seq: 40))
         #expect(session.audioLevels?.leftDBFS == 0.0)
         #expect(session.audioLevels?.rightDBFS == 0.0)
 
@@ -594,11 +929,11 @@ struct DJIAudioMeterTests {
         let transport = AudioTestTransport()
         let clock = AudioTestClock()
         let camera = KitCamera(
-            nickname: "Pocket 3",
+            nickname: "Pocket 4 Pro",
             role: "Main",
             family: .djiStation,
-            modelName: "Osmo Pocket 3",
-            modelId: 0x0020,
+            modelName: "Osmo Pocket 4 Pro",
+            modelId: 0x0022,
             lastKnownHost: "192.168.8.203"
         )
         let session = DJIStationSession(
@@ -608,7 +943,7 @@ struct DJIAudioMeterTests {
             now: { clock.now() },
             logStore: nil
         )
-        #expect(session.resolvedModel.isPocket3)
+        #expect(session.resolvedModel.isPocket4Pro)
 
         await session.connect()
         transport.lastOnFrame?(makeAudioSubscribeFrame(raw: makePocketV2Payload(left: 14, right: 12), seq: 1))
@@ -664,9 +999,10 @@ struct DJIAudioMeterTests {
         #expect(session.isInPlaybackMode == true)
         #expect(session.audioLevels == nil)
 
-        // Any stray audio push while still in playback keeps audioLevels nil.
+        // Any stray audio push while still in playback keeps audioLevels nil and must NOT latch
+        // `.percent0To100` on a segment-scale session.
         clock.advance(milliseconds: 100)
-        transport.lastOnFrame?(makeAudioSubscribeFrame(raw: makePocketV2Payload(left: 14, right: 14), seq: 4))
+        transport.lastOnFrame?(makeAudioSubscribeFrame(raw: pocket3CaptureRoom0x20, seq: 4))
         #expect(session.audioLevels == nil)
 
         // Codex P2 regression: a stray signed-Int16 `-180` frame during playback must NOT latch
@@ -676,10 +1012,13 @@ struct DJIAudioMeterTests {
         #expect(session.audioLevels == nil)
 
         // Exiting playback allows subsequent live audio pushes to display cleanly with fresh ballistics
-        // and unpoisoned whole-dB decoding.
+        // and unpoisoned whole-dB + segment-scale decoding.
         clock.advance(milliseconds: 100)
         transport.lastOnFrame?(makeStatus0280Frame(inPlayback: false, seq: 5))
         #expect(session.isInPlaybackMode == false)
+        clock.advance(milliseconds: 100)
+        transport.lastOnFrame?(makeAudioSubscribeFrame(raw: makePocketV2Payload(left: 7, right: 7), seq: 14))
+        #expect(abs((session.audioLevels?.leftDBFS ?? 0) - (-30.0)) < 0.001)
         clock.advance(milliseconds: 100)
         transport.lastOnFrame?(makeAudioSubscribeFrame(raw: makeInt16LEPayload([-20, -24]), seq: 13))
         #expect(session.audioLevels?.leftDBFS == -20.0)
@@ -737,6 +1076,7 @@ struct DJIAudioMeterTests {
         let firstMsg = burstEntries.first?.message ?? ""
         #expect(firstMsg.contains("cam_audio_status_v2"))
         #expect(firstMsg.contains("len=114"))
+        #expect(firstMsg.contains("scale=pct100"))
         #expect(firstMsg.contains("hex=00 00 00 02 00 03 00 02 00 02 00 64 00 64"))
         #expect(!firstMsg.contains("192.168.8.203"))
 
@@ -787,6 +1127,14 @@ struct DJIAudioMeterTests {
         clock.advance(milliseconds: 50)
         transport.lastOnFrame?(makeAudioSubscribeFrame(raw: openCineLive1Quiet, seq: 99))
         #expect(audioEntries().count == DJIStationSession.audioDiagMaxPerConnection + 1)
+
+        // Short (< 14 B) non-Pocket-V2 payloads (e.g. signed Int16) omit the Pocket V2 `scale=` label
+        // so logs never misreport `scale=pct100` on an Int16 tenths-dB frame.
+        clock.advance(milliseconds: 50)
+        transport.lastOnFrame?(makeAudioSubscribeFrame(raw: makeInt16LEPayload([-185, -240]), seq: 100))
+        let shortMsg = audioEntries().last?.message ?? ""
+        #expect(shortMsg.contains("len=4"))
+        #expect(!shortMsg.contains("scale="))
     }
 
     @Test("AudioChannelLevel Codable backward compatibility preserves optional peak fields")
