@@ -9,15 +9,28 @@ Open-source projects and protocol references StageCam builds on or tracks (archi
 | Project | License | Role | Notes / Docs |
 |---|---|---|---|
 | [OpenCine](https://github.com/erik-sutton95/OpenCine) | Apache-2.0 | Pinned SwiftPM dependency: DJI driver, multicam engine, timecode jam, media HTTP, Insta360 Luna | Pinned at `936570cc` |
-| [OpenPocketCine](https://github.com/erik-sutton95/OpenPocketCine) | Apache-2.0 | Reference app built on OpenCine | Read at `8348c1cc` |
+| [OpenPocketCine](https://github.com/erik-sutton95/OpenPocketCine) | Apache-2.0 | Reference app & hardware protocol handbook (`opencapture.org`: Pocket 3, Pocket 4 Pro, Action 6, Pocket 2) | `handbook/src/content/docs/` |
 | [Kaze for DJI](https://github.com/brianmerchant/Kaze-for-DJI) | MIT | Hardware-verified Pocket 3 DUML protocol (`01/01` + `09/A8` live view, `02/02` rec, `04/4C` gimbal, settings) | `docs/POCKET3_DUML_PROTOCOL.md`, `docs/CAMERA_SETTINGS_PROTOCOL.md` |
 | [osmo-pocket-mac](https://github.com/jgalea/osmo-pocket-mac) | Apache-2.0 | Evidence that DJI station mode works over local LAN | — |
 | [osmo-sync](https://github.com/Padomart/osmo-sync) | MIT | Hardware-verified DJI Osmo Wi-Fi media offload / HTTP clip pull without DJI Mimo (useful for `#11`) | `docs/PROTOCOL.md` |
-| [osmosis-DJI](https://github.com/LeveL7LLC/osmosis-DJI) | MIT | Android client for DJI Osmo (Action, Pocket, Nano) BLE and Wi-Fi media offload | `docs/01-protocol-map.md` |
-| [Osmo-GPS-Controller-Demo](https://github.com/dji-sdk/Osmo-GPS-Controller-Demo) | NOASSERTION (DJI sample; ref only) | Official DJI ESP32-C6 BLE remote and real-time GPS injection demo (Action 6 / 5 Pro / 4 / 360) | Reference only |
-| [osmo-action-remote](https://github.com/retweakeverything/osmo-action-remote) | MIT | Open-source Android BLE remote for DJI Osmo Action cameras with wake behavior notes | `docs/PROTOCOL.md` |
+| [Osmosis](https://github.com/KonradIT/osmosis) | MIT | Active upstream Android client for DJI Osmo (Action, Pocket, Nano) BLE, Wi-Fi media offload, clock sync (`00/6A` + Pocket 3 `00/4A`), highlights (`02/FF`), and RTMP | `MEDIA_PROTOCOL.md`, `docs/01-protocol-map.md` |
+| [RB14/dji-vcam](https://github.com/RB14/dji-vcam) | MIT | DJI Mimo 2.12.1 DUML command map, DDS `0x00/0x99` topics, and Action 5 Pro `0x02/0x8E` PID catalog | `docs/camera-controls.md`, `docs/reference/duml-command-map.txt` |
+| [faketap](https://github.com/HumanOffDuty/faketap) | MIT | Hardware-verified Pocket 4 Pro sleeping BLE wake reply (`00/2B`) and folded dark-screen notes | `notes/SLEEP-WAKE.md` |
+| [cabina](https://github.com/Dagel4k/cabina) | MIT | Pocket 4 DUML command table and USB control findings | `docs/DUML_COMMANDS.md`, `docs/STATUS.md` |
+| [osmovision](https://github.com/celebeing/osmovision) | Apache-2.0 | Pocket 4 Pro hardware notes (usable pan limits, 5 GHz DFS dropout findings) | `docs/hardware-notes.md` |
+| [osmo-client](https://github.com/luisreysan/osmo-client) | MIT | Cross-platform Osmo Nano / Pocket 3 / Action 4 Wi-Fi control, `00/99` capability decoding, and ActiveTrack | `docs/PROTOCOL.md` |
+| [nano-dash](https://github.com/levi2m/nano-dash) | Apache-2.0 | Osmo Nano BLE protocol and USB-recording hazard notes | `docs/PROTOCOL.md` |
+| [open-action](https://github.com/longday/open-action) | MIT | Action 6 Android remote (Osmosis downstream): R SDK highlight tagging (`00/11`) and BLE wake advertiser | `EASY-ACTION-PARITY.md` |
+| [lib-osmo-ble](https://github.com/yigitkonur/lib-osmo-ble) | MIT | Node.js Pocket 3 BLE DUML pairing (`fff5` / `fff4`) and gimbal telemetry | `PROTOCOL.md` |
+| [AndroidStreamingCamera](https://github.com/tkleisas/AndroidStreamingCamera) | MIT | Extracted DJI Mimo 2.12.1 DUML request command table | `docs/dji_cmd_base_req_table.txt` |
+| [MicControl-APP](https://github.com/qubik89/MicControl-APP) | Unlicense | Wire-confirmed DJI Mic Mini / Mic 3 `0x5B` USB protocol (including transmitter LED control) | `PROTOCOL.md` |
+| [duml_parser_web_ui](https://github.com/kewl-ua/duml_parser_web_ui) | MIT | Single-file client-side browser DUML v1 frame & `.pcap`/`.pcapng` inspector | `index.html`, `docs/DUML-PROTOCOL.md` |
+| [Osmo-GPS-Controller-Demo](https://github.com/dji-sdk/Osmo-GPS-Controller-Demo) | NOASSERTION (DJI sample; ref only) | Official DJI ESP32-C6 BLE remote (`0xAA` R SDK), thermal state (`1D/02`), and real-time GPS injection demo (Action 6 / 5 Pro / 4 / 360) | `docs/protocol_data_segment.md` |
+| [osmo-action-remote](https://github.com/retweakeverything/osmo-action-remote) | MIT | Open-source Android BLE remote for DJI Osmo Action cameras with sleep/wake and highlight hardware notes | `docs/PROTOCOL.md` |
 | [dji-osmo-ble-protocol](https://github.com/coolboy/dji-osmo-ble-protocol) | MIT | Pocket 3 BLE DUML pairing (`fff5` quirks) and wire specification | `PROTOCOL.md` |
-| [dji-firmware-tools](https://github.com/o-gs/dji-firmware-tools) | GPL-3.0 (ref only) | Wireshark DUML dissector for packet inspection | `comm_dissector/wireshark/dji-dumlv1-proto.lua` |
+| [dji-firmware-tools](https://github.com/o-gs/dji-firmware-tools) | GPL-3.0 (ref only) | Wireshark DUML dissector for packet inspection (legacy drone-era command names) | `comm_dissector/wireshark/dji-dumlv1-proto.lua` |
+| [open-mimo-control](https://github.com/shiye515/open-mimo-control) | Unlicensed (ref only) | Hardware-tested Action 4 physical orientation (`02/8E` PID `0014`) and control-channel captures | `docs/protocol-raw/control-channel.md` |
+| [openMimo](https://github.com/teliking/openMimo) | Unlicensed (ref only) | Public SDK value/enum schema reference (`GuiServiceCmd` for `cmdSet 0x53`) | `mimo/protocol/sdkvalue/schema.json` |
 
 ## Insta360
 
