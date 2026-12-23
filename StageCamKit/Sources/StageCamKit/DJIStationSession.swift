@@ -398,6 +398,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     /// Hook invoked whenever recording state transitions between stopped, recording, and unknown,
     /// or when a camera first connects in `.unknown` state.
     @ObservationIgnored public var onRecordingStateChanged: (@MainActor (RecordingState) -> Void)?
+    /// Invoked whenever live recording telemetry reports an elapsed duration so take trackers can
+    /// record the high-water mark before any unexpected disconnect or telemetry gap.
+    @ObservationIgnored public var onRecordingElapsedObserved: (@MainActor (Int) -> Void)?
     /// Hook invoked when an unexpected link drop tears down the datalink and starts reconnect.
     @ObservationIgnored public var onLinkDropped: (@MainActor () -> Void)?
     /// Hook invoked after an authenticated datalink connects or reconnects.
@@ -6745,6 +6748,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         // split an active take sidecar or invalidate its corner REC timer.
         if !previousRecording.isConfirmedStopped && recording.isConfirmedStopped {
             confirmedStopCount &+= 1
+        }
+        if case .recording(let elapsedSec?) = recording {
+            onRecordingElapsedObserved?(elapsedSec)
         }
         let bucketChanged =
             previousRecording.isConfirmedRecording != recording.isConfirmedRecording

@@ -1327,4 +1327,88 @@ struct LiveSafetyAndTakeIntegrityTests {
 
         session.disconnect()
     }
+
+    @Test("DJI live elapsed tracking catches cue-less offline restart, and corrupt GPS-block store fails closed")
+    @MainActor
+    func djiCueLessOfflineRestartAndCorruptGPSBlockStore() async throws {
+        let baseDate = Date(timeIntervalSince1970: 1_801_800_000)
+        let clock = MutableSafetyClock(baseDate)
+        let djiTransport = SafetyTestDJITransport()
+        let cam = KitCamera(
+            nickname: "Pocket 4P",
+            role: "Wide",
+            family: .djiStation,
+            modelName: "Osmo Pocket 4 Pro",
+            lastKnownHost: "192.168.8.101",
+            capabilities: [.startStopRecording: .confirmed, .recordingState: .confirmed]
+        )
+        let store = StageControllerStore(
+            transport: djiTransport,
+            persistence: InMemoryShowKitStore(initial: ShowKit(showNetworkSSID: "SHOW", cameras: [cam])),
+            secrets: InMemorySecretStore(),
+            takeSidecars: InMemoryShowTakeSidecarStore(),
+            locationProvider: NullLocationTaggingProvider(),
+            dateNow: { clock.now },
+            timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
+        )
+        let session = try #require(store.sessions[cam.id])
+        await session.connect(explicitHost: "192.168.8.101", allowBLEFallback: false)
+        djiTransport.onFrameByHost["192.168.8.101"]?(makeSafetyDJIStatusFrame(recording: false))
+        _ = await store.startAllEligible()
+        let take1ID = try #require(store.activeTake?.id)
+
+        // DJI ticks to 60s WITHOUT any cue tapped, then disconnects and restarts offline at 5s.
+        clock.now = baseDate.addingTimeInterval(60)
+        djiTransport.onFrameByHost["192.168.8.101"]?(makeSafetyDJIStatusFrame(recording: true, elapsedSec: 60))
+        session.disconnect()
+        // Disconnected active-take participant must also block show kit reload/reset.
+        #expect(store.retryLoadShowKit() == false)
+        #expect(store.resetShowKit() == false)
+
+        await session.connect(explicitHost: "192.168.8.101", allowBLEFallback: false)
+        clock.now = baseDate.addingTimeInterval(120)
+        djiTransport.onFrameByHost["192.168.8.101"]?(makeSafetyDJIStatusFrame(recording: true, elapsedSec: 5))
+
+        let cue2 = try #require(store.addCueMarkerWithOutcome(type: .highlight, label: "New Take After Offline Reset"))
+        #expect(cue2.persisted == true)
+        #expect(store.activeTake?.id != take1ID)
+        #expect(abs(cue2.marker.elapsedSeconds - 5.0) < 0.01)
+        session.disconnect()
+
+        // Part 2: Corrupt sibling gps-cleanup-blocked.json fails closed for GPS exports even after Reset Show Kit.
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("stagecam-corrupt-gps-state-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let kitURL = tempDir.appendingPathComponent("show-kit.json")
+        let gpsBlockedURL = tempDir.appendingPathComponent("gps-cleanup-blocked.json")
+        let takesDir = tempDir.appendingPathComponent("Takes", isDirectory: true)
+        let sidecars = FileShowTakeSidecarStore(baseDirectory: takesDir)
+        let fix = try #require(LocationSample(timestampUTC: baseDate, latitude: 37.33, longitude: -122.03))
+        let gpsTake = ShowTakeSidecar(
+            showTitle: "GPS Take",
+            startedAtUTC: baseDate,
+            stoppedAtUTC: baseDate.addingTimeInterval(30),
+            locationTaggingEnabled: true,
+            startLocation: fix,
+            locationTrack: [fix]
+        )
+        _ = try sidecars.save(gpsTake)
+        try Data("{corrupt-kit".utf8).write(to: kitURL, options: .atomic)
+        try Data("{corrupt-gps-blocks".utf8).write(to: gpsBlockedURL, options: .atomic)
+
+        let lockedStore = StageControllerStore(
+            transport: SafetyTestDJITransport(),
+            persistence: JSONFileShowKitStore(fileURL: kitURL),
+            secrets: InMemorySecretStore(),
+            takeSidecars: sidecars,
+            locationProvider: NullLocationTaggingProvider()
+        )
+        #expect(lockedStore.gpsCleanupStateUnreadable == true)
+        #expect(lockedStore.exportURLs(for: gpsTake).isEmpty)
+        #expect(lockedStore.resetShowKit() == true)
+        #expect(lockedStore.gpsCleanupStateUnreadable == true)
+        #expect(lockedStore.exportURLs(for: gpsTake).isEmpty)
+    }
 }

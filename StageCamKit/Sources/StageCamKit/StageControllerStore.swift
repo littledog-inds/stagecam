@@ -234,6 +234,9 @@ public final class StageControllerStore {
     public private(set) var takeSidecarSaveError: String?
     /// Take IDs whose GPS opt-out cleanup rewrite failed on disk; export is blocked until cleanup succeeds.
     public private(set) var gpsCleanupBlockedTakeIDs: Set<UUID> = []
+    /// True when the independent GPS cleanup block file could not be read or written; fails closed
+    /// by blocking GPS take exports until cleanup state is cleanly persisted/recovered.
+    public private(set) var gpsCleanupStateUnreadable = false
     /// Non-nil when disabling GPS failed to rewrite/clean up sidecar files on disk.
     public private(set) var gpsCleanupError: String?
     public var cameraCatalog: CameraCatalog = .bundled
@@ -366,11 +369,20 @@ public final class StageControllerStore {
         self.recentTakes = (try? takeSidecars.loadAll()) ?? []
         // Fail closed: restore all persisted GPS-cleanup export blocks from BOTH `show-kit.json`
         // and the independent sibling store so corrupt-kit recovery or Reset Show Kit never loses them.
-        let persistedBlocked = Set(loadedKit.gpsCleanupBlockedTakeIDs)
-            .union(persistence.loadGPSCleanupBlockedTakeIDs())
+        var persistedBlocked = Set(loadedKit.gpsCleanupBlockedTakeIDs)
+        do {
+            let siblingBlocked = try persistence.loadGPSCleanupBlockedTakeIDs()
+            persistedBlocked.formUnion(siblingBlocked)
+            self.gpsCleanupStateUnreadable = false
+        } catch {
+            self.gpsCleanupStateUnreadable = true
+            self.gpsCleanupError = "Could not load GPS cleanup state (\(error.localizedDescription)). GPS take exports are blocked until cleanup state is recovered."
+        }
         if !persistedBlocked.isEmpty {
             self.gpsCleanupBlockedTakeIDs = persistedBlocked
-            self.gpsCleanupError = "GPS cleanup is still pending for \(persistedBlocked.count) saved take\(persistedBlocked.count == 1 ? "" : "s"). Export is blocked until cleanup succeeds."
+            if self.gpsCleanupError == nil {
+                self.gpsCleanupError = "GPS cleanup is still pending for \(persistedBlocked.count) saved take\(persistedBlocked.count == 1 ? "" : "s"). Export is blocked until cleanup succeeds."
+            }
         }
         self.mediaOffload = MediaOffloadCoordinator(
             transport: mediaOffloadTransport ?? DJIMediaOffloadTransport(),
@@ -959,13 +971,17 @@ public final class StageControllerStore {
             var mergedBlocked = Set(kit.gpsCleanupBlockedTakeIDs)
             mergedBlocked.insert(gpsTake.id)
             kit.gpsCleanupBlockedTakeIDs = mergedBlocked.sorted { $0.uuidString < $1.uuidString }
-            persistence.saveGPSCleanupBlockedTakeIDs(gpsCleanupBlockedTakeIDs.union([gpsTake.id]))
+            do {
+                try persistence.saveGPSCleanupBlockedTakeIDs(gpsCleanupBlockedTakeIDs.union([gpsTake.id]))
+            } catch {
+                gpsCleanupStateUnreadable = true
+            }
         }
 
         guard persistKit() else {
             kit.preferences = previous
             kit.gpsCleanupBlockedTakeIDs = previousBlockedIDs
-            persistence.saveGPSCleanupBlockedTakeIDs(gpsCleanupBlockedTakeIDs)
+            try? persistence.saveGPSCleanupBlockedTakeIDs(gpsCleanupBlockedTakeIDs)
             return false
         }
         if previous.notificationLifespan != next.notificationLifespan {
@@ -995,10 +1011,16 @@ public final class StageControllerStore {
         return true
     }
 
-    /// True when any configured camera is currently confirmed recording, executing a command, or
-    /// connected with unresolved `.unknown` recording state (must not be torn down during recovery).
+    /// True when any configured camera is currently confirmed recording, executing a command,
+    /// connected with unresolved `.unknown` recording state, OR an unresolved (including
+    /// disconnected) participant of the active take.
     private var hasAnyLiveRecordingSession: Bool {
-        allOrderedSessions.contains {
+        if let take = activeTake, take.stoppedAtUTC == nil,
+           hasActiveOrUnresolvedTakeParticipant(in: take)
+        {
+            return true
+        }
+        return allOrderedSessions.contains {
             $0.telemetry.recording.isConfirmedRecording
                 || $0.isCommandInFlight
                 || ($0.linkStatus.isConnected && $0.telemetry.recording == .unknown)
@@ -1058,6 +1080,19 @@ public final class StageControllerStore {
         var freshKit = ShowKit()
         if !gpsCleanupBlockedTakeIDs.isEmpty {
             freshKit.gpsCleanupBlockedTakeIDs = gpsCleanupBlockedTakeIDs.sorted { $0.uuidString < $1.uuidString }
+        }
+        // Fail closed when resetting from a corrupt kit if the sibling GPS-block file was unreadable:
+        // keep `gpsCleanupStateUnreadable = true` so unsanitized GPS takes stay export-blocked.
+        if showKitLoadError != nil {
+            do {
+                let siblingBlocked = try persistence.loadGPSCleanupBlockedTakeIDs()
+                gpsCleanupBlockedTakeIDs.formUnion(siblingBlocked)
+                if !gpsCleanupBlockedTakeIDs.isEmpty {
+                    freshKit.gpsCleanupBlockedTakeIDs = gpsCleanupBlockedTakeIDs.sorted { $0.uuidString < $1.uuidString }
+                }
+            } catch {
+                gpsCleanupStateUnreadable = true
+            }
         }
         do {
             try persistence.save(freshKit)
@@ -1613,32 +1648,63 @@ public final class StageControllerStore {
         )
     }
 
+    /// Updates a rolling DJI camera's elapsed-time high-water mark immediately from live telemetry
+    /// before any disconnect or telemetry gap can clear its recording state.
+    private func recordParticipantElapsedObserved(cameraID: UUID, elapsedSeconds: Int) {
+        guard let take = activeTake, take.stoppedAtUTC == nil,
+              let session = managedSession(for: cameraID),
+              var token = activeTakeParticipantTokens[cameraID],
+              session.sessionObjectID == token.sessionID,
+              session.confirmedStopCount == token.confirmedStopCount
+        else {
+            return
+        }
+        if let prevMax = token.maxObservedElapsedSeconds, elapsedSeconds + 2 < prevMax {
+            // Backward reset indicates a new recording; do not clobber the prior take's max.
+            return
+        }
+        if token.maxObservedElapsedSeconds.map({ elapsedSeconds > $0 }) ?? true {
+            token.maxObservedElapsedSeconds = elapsedSeconds
+            activeTakeParticipantTokens[cameraID] = token
+        }
+    }
+
+    /// Unified continuity predicate for a rolling camera against its active-take participant token.
+    /// Shared by participant reconciliation, newly-rolling classification, and finalization so
+    /// elapsed-time resets and offline phone take-ID switches are classified identically everywhere.
+    private func isParticipantContinuousInActiveTake(session: ManagedCameraSession) -> Bool {
+        guard case .recording(let elapsedSec) = session.telemetry.recording else { return false }
+        guard let token = activeTakeParticipantTokens[session.cameraID] else { return true }
+        guard session.sessionObjectID == token.sessionID,
+              session.confirmedStopCount == token.confirmedStopCount
+        else {
+            return false
+        }
+        if let expectedTakeID = token.phoneTakeID,
+           let liveTakeID = session.activeTakeID,
+           liveTakeID != expectedTakeID
+        {
+            return false
+        }
+        if let elapsed = elapsedSec,
+           let prevMax = token.maxObservedElapsedSeconds,
+           elapsed + 2 < prevMax
+        {
+            return false
+        }
+        return true
+    }
+
     /// Refreshes the observed elapsed-time high-water mark for EVERY active participant in `take`
     /// independently of short-circuiting searches so later cameras also track elapsed maxima.
     private func refreshActiveTakeElapsedHighWaterMarks(for take: ShowTakeSidecar) {
         for record in take.cameras where !record.confirmedStop {
             guard let session = managedSession(for: record.cameraID),
-                  case .recording(let elapsedSec?) = session.telemetry.recording,
-                  var token = activeTakeParticipantTokens[record.cameraID],
-                  session.sessionObjectID == token.sessionID,
-                  session.confirmedStopCount == token.confirmedStopCount
+                  case .recording(let elapsedSec?) = session.telemetry.recording
             else {
                 continue
             }
-            if let expectedTakeID = token.phoneTakeID,
-               let liveTakeID = session.activeTakeID,
-               liveTakeID != expectedTakeID
-            {
-                continue
-            }
-            if let prevMax = token.maxObservedElapsedSeconds, elapsedSec + 2 < prevMax {
-                // Backward reset indicates a new recording; do not overwrite the prior take's max.
-                continue
-            }
-            if token.maxObservedElapsedSeconds.map({ elapsedSec > $0 }) ?? true {
-                token.maxObservedElapsedSeconds = elapsedSec
-                activeTakeParticipantTokens[record.cameraID] = token
-            }
+            recordParticipantElapsedObserved(cameraID: record.cameraID, elapsedSeconds: elapsedSec)
         }
     }
 
@@ -1693,33 +1759,8 @@ public final class StageControllerStore {
                 } else {
                     return true
                 }
-            case .recording(let elapsedSec):
-                if let token = activeTakeParticipantTokens[record.cameraID] {
-                    guard session.sessionObjectID == token.sessionID,
-                          session.confirmedStopCount == token.confirmedStopCount
-                    else {
-                        // Session was replaced or confirmed a stop before restarting a newer take.
-                        continue
-                    }
-                    // For iPhone/Android nodes, an offline stop+restart changes `activeTakeID`
-                    // without bumping `confirmedStopCount` — detect that explicit take-ID change.
-                    if let expectedTakeID = token.phoneTakeID,
-                       let liveTakeID = session.activeTakeID,
-                       liveTakeID != expectedTakeID
-                    {
-                        continue
-                    }
-                    // For DJI cameras, a temporary `.unknown` telemetry gap advances `recordingEpoch`
-                    // without a stop; only treat a genuine elapsed-time reset (backward drop > 2 s)
-                    // as evidence of an unobserved stop+restart on the camera body.
-                    if let elapsed = elapsedSec,
-                       let prevMax = token.maxObservedElapsedSeconds,
-                       elapsed + 2 < prevMax
-                    {
-                        continue
-                    }
-                    return true
-                } else {
+            case .recording:
+                if isParticipantContinuousInActiveTake(session: session) {
                     return true
                 }
             case .stopped:
@@ -1790,6 +1831,10 @@ public final class StageControllerStore {
             let newlyRolling = rollingSessions.filter { session in
                 guard let record = existing.cameras.first(where: { $0.cameraID == session.cameraID }) else {
                     return true
+                }
+                // A camera already tracked as continuously rolling in this take is NOT newly rolling.
+                if isParticipantContinuousInActiveTake(session: session) {
+                    return false
                 }
                 return record.confirmedStop || !record.confirmedStart
             }
@@ -1964,13 +2009,7 @@ public final class StageControllerStore {
                         guard let token = activeTakeParticipantTokens[camID] else { return false }
                         if session.sessionObjectID != token.sessionID { return true }
                         if session.telemetry.recording.isConfirmedRecording {
-                            if session.confirmedStopCount != token.confirmedStopCount { return true }
-                            if let expectedTake = token.phoneTakeID,
-                               let liveTake = session.activeTakeID,
-                               liveTake != expectedTake
-                            {
-                                return true
-                            }
+                            return !isParticipantContinuousInActiveTake(session: session)
                         }
                         return false
                     }()
@@ -1999,7 +2038,15 @@ public final class StageControllerStore {
                 nowDate
             }
             take.stoppedAtUTC = stopDate
-            if let fix = freshOptInLocationSample(at: stopDate) {
+            // Exclude any GPS samples collected after the actual stop timestamp (e.g. between
+            // individual stops and later reconciliation) from both show-take.json and track.gpx.
+            if allCamerasStoppedEarlier {
+                take.locationTrack.removeAll { $0.timestampUTC > stopDate }
+                if let startLoc = take.startLocation, startLoc.timestampUTC > stopDate {
+                    take.startLocation = take.locationTrack.first
+                }
+            }
+            if let fix = freshOptInLocationSample(at: stopDate), fix.timestampUTC <= stopDate {
                 take.appendLocation(fix)
             }
             if let drift = timecodeJam.evaluateTakeDrift(for: take, measuredAtUTC: stopDate) {
@@ -2259,7 +2306,15 @@ public final class StageControllerStore {
     }
 
     private func syncPersistedGPSCleanupBlocks() {
-        persistence.saveGPSCleanupBlockedTakeIDs(gpsCleanupBlockedTakeIDs)
+        do {
+            try persistence.saveGPSCleanupBlockedTakeIDs(gpsCleanupBlockedTakeIDs)
+            gpsCleanupStateUnreadable = false
+        } catch {
+            gpsCleanupStateUnreadable = true
+            let msg = "Failed to persist GPS cleanup block state (\(error.localizedDescription)). GPS exports remain blocked."
+            gpsCleanupError = msg
+            lastError = msg
+        }
         let sortedIDs = gpsCleanupBlockedTakeIDs.sorted { $0.uuidString < $1.uuidString }
         guard kit.gpsCleanupBlockedTakeIDs != sortedIDs else { return }
         let previous = kit.gpsCleanupBlockedTakeIDs
@@ -2276,9 +2331,9 @@ public final class StageControllerStore {
         guard !gpsCleanupBlockedTakeIDs.contains(take.id) else {
             return []
         }
-        // Fail closed when `show-kit.json` could not load: persisted GPS cleanup blocks could not
-        // be restored, so refuse exporting GPS-tagged takes until the kit is recovered.
-        if showKitLoadError != nil,
+        // Fail closed when `show-kit.json` or the sibling GPS cleanup block file could not load:
+        // persisted GPS cleanup blocks could not be verified, so block GPS-tagged take exports.
+        if (showKitLoadError != nil || gpsCleanupStateUnreadable),
            (take.locationTaggingEnabled || take.startLocation != nil || !take.locationTrack.isEmpty)
         {
             return []
@@ -2349,6 +2404,9 @@ public final class StageControllerStore {
                             )
                         }
                         let camStartUTC = perCameraStartUTC[session.cameraID] ?? anchoredStartUTC
+                        // Clear any prior stop snapshot/timecode when this camera rejoins the take
+                        // so its next stop captures a fresh timestamp >= its new start timestamp.
+                        activeTakeObservedStops.removeValue(forKey: session.cameraID)
                         if let idx = existing.cameras.firstIndex(where: { $0.cameraID == session.cameraID }) {
                             existing.cameras[idx].confirmedStart = true
                             existing.cameras[idx].startedAtUTC = camStartUTC
@@ -2358,6 +2416,8 @@ public final class StageControllerStore {
                             existing.cameras[idx].mixedFrameRateOverride = session.camera.allowMixedFrameRateOverride
                             existing.cameras[idx].timecodeAtStart = session.timecode
                             existing.cameras[idx].timecodeAtStartCapturedAtUTC = session.timecode != nil ? tcSampledAt : nil
+                            existing.cameras[idx].timecodeAtStop = nil
+                            existing.cameras[idx].timecodeAtStopCapturedAtUTC = nil
                         } else {
                             existing.cameras.append(
                                 TakeCameraRecord(
@@ -2439,7 +2499,7 @@ public final class StageControllerStore {
                     timecodeAtStart: session.timecode,
                     timecodeAtStartCapturedAtUTC: session.timecode != nil ? tcSampledAt : nil,
                     startedAtUTC: perCameraStartUTC[session.cameraID] ?? anchoredStartUTC,
-                    confirmedStart: confirmedStartIDs.contains(session.cameraID)
+                    confirmedStart: confirmedStartIDs.contains(session.cameraID) || session.telemetry.recording.isConfirmedRecording
                 )
             }
         let takeAudit = FrameRateAudit.evaluate(
@@ -4962,6 +5022,10 @@ public final class StageControllerStore {
             await self.directSoftAP.cancelAndDrainPendingEntryForRecording()
             await self.currentWiFiCommissioning.cancelAndDrainForRecording()
             await self.mediaOffload.cancelAndDrainForRecording()
+        }
+        session.onRecordingElapsedObserved = { [weak self, weak session] elapsedSec in
+            guard let self, let session, self.sessions[saved.id] === session else { return }
+            self.recordParticipantElapsedObserved(cameraID: saved.id, elapsedSeconds: elapsedSec)
         }
         session.onRecordingStateChanged = { [weak self, weak session] nextState in
             guard let self, let session, self.sessions[saved.id] === session else { return }

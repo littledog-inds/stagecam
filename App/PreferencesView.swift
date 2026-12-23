@@ -420,7 +420,7 @@ struct PreferencesView: View {
                         let visibleTakes = showAllTakes ? store.recentTakes : Array(store.recentTakes.prefix(5))
                         ForEach(visibleTakes) { take in
                             let isGPSBlocked = store.isTakeExportBlockedForGPSCleanup(take.id)
-                            let isShowKitLockedGPS = store.showKitLoadError != nil
+                            let isShowKitLockedGPS = (store.showKitLoadError != nil || store.gpsCleanupStateUnreadable)
                                 && (take.locationTaggingEnabled || take.startLocation != nil || !take.locationTrack.isEmpty)
                             let urls = store.exportURLs(for: take)
                             VStack(alignment: .leading, spacing: 4) {
