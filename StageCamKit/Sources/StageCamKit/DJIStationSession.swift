@@ -192,6 +192,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     @ObservationIgnored public var onLinkDropped: (@MainActor () -> Void)?
     /// Hook invoked after an authenticated datalink connects or reconnects.
     @ObservationIgnored public var onLinkConnected: (@MainActor () -> Void)?
+    /// Hook invoked when bounded automatic reconnection exhausts all attempts and returns to `.disconnected`.
+    @ObservationIgnored public var onReconnectExhausted: (@MainActor () -> Void)?
     /// Hook invoked on `0x00/0x27` DUML media manifest chunks while media browse is active (macOS fallback).
     @ObservationIgnored public var onMediaChunkFrame: (@MainActor (Duml.Frame) -> Void)?
     @ObservationIgnored private var trackingBoxSequence: UInt16 = 1
@@ -1841,6 +1843,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             self.controlPort.link = .notLinked
             self.adapter.linkDidChange()
             self.log("reconnect exhausted -> disconnected")
+            self.onReconnectExhausted?()
         }
     }
 

@@ -99,17 +99,13 @@ public enum DirectSoftAPRouteResolver: Sendable {
     }
 
     /// Detects whether any of `localIPv4s` is associated with a known camera SoftAP subnet.
-    /// When `preferredVendor` is supplied, matches that vendor first before checking other vendors.
+    /// When `preferredVendor` is supplied, restricts matching strictly to that vendor (never
+    /// silently connecting to another vendor's camera). Only searches all vendors when `nil`.
     public static func detectRoute(
         localIPv4s: [String],
         preferredVendor: DirectSoftAPVendor? = nil
     ) -> DirectSoftAPRoute? {
-        let vendorOrder: [DirectSoftAPVendor]
-        if let preferredVendor {
-            vendorOrder = [preferredVendor] + DirectSoftAPVendor.allCases.filter { $0 != preferredVendor }
-        } else {
-            vendorOrder = DirectSoftAPVendor.allCases
-        }
+        let vendorOrder: [DirectSoftAPVendor] = preferredVendor.map { [$0] } ?? DirectSoftAPVendor.allCases
         for vendor in vendorOrder {
             if let ip = localIPv4s.first(where: { isAssociatedIPv4($0, for: vendor) }) {
                 return DirectSoftAPRoute(
@@ -122,9 +118,9 @@ public enum DirectSoftAPRouteResolver: Sendable {
         return nil
     }
 
-    /// Resolves a manual-join candidate route. Prefers a detected SoftAP client IP (`192.168.2.x`
-    /// or `192.168.42.x`), or falls back to probing `preferredVendor`'s gateway directly when
-    /// explicitly chosen by the operator.
+    /// Resolves a manual-join candidate route. When `preferredVendor` is specified, stays strictly
+    /// on that vendor (matching its subnet if present, or probing its gateway directly). When
+    /// `preferredVendor` is `nil` (Auto-Detect), requires a detected SoftAP client IP.
     public static func resolveManualRoute(
         localIPv4s: [String],
         preferredVendor: DirectSoftAPVendor? = nil
@@ -145,9 +141,10 @@ public enum DirectSoftAPRouteResolver: Sendable {
 
 /// How the controller joined the camera's Direct SoftAP.
 public enum DirectSoftAPJoinPath: Equatable, Hashable, Sendable {
-    /// Joined automatically over BLE (`07/45` + `53/10` + `07/07` + `07/0E`) + temporary
-    /// `NEHotspotConfiguration` (`joinOnce = true`). Teardown MUST call `removeConfiguration(forSSID:)`.
-    case bleAutoJoin(bleIdentifier: UUID, ssid: String, wpa3: Bool)
+    /// Joined over BLE (`07/45` + `53/10` + `07/07` + `07/0E`). `appliedTemporaryHotspot` records
+    /// whether StageCam actually applied a temporary `NEHotspotConfiguration` (`joinOnce = true`)
+    /// so teardown removes ONLY configurations that StageCam created.
+    case bleAutoJoin(bleIdentifier: UUID, ssid: String, wpa3: Bool, appliedTemporaryHotspot: Bool = true)
     /// Joined manually by the operator in iOS Settings > Wi-Fi (`192.168.2.1` or `192.168.42.1`).
     /// Teardown MUST NOT call `removeConfiguration(forSSID:)`.
     case manualSettings(detectedSSID: String?)
@@ -155,7 +152,8 @@ public enum DirectSoftAPJoinPath: Equatable, Hashable, Sendable {
     /// Non-nil ONLY when StageCam applied a temporary `NEHotspotConfiguration` via BLE Auto-Join.
     public var temporaryHotspotSSID: String? {
         switch self {
-        case .bleAutoJoin(_, let ssid, _):
+        case .bleAutoJoin(_, let ssid, _, let appliedTemporaryHotspot):
+            guard appliedTemporaryHotspot else { return nil }
             let trimmed = ssid.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? nil : trimmed
         case .manualSettings:
@@ -165,7 +163,7 @@ public enum DirectSoftAPJoinPath: Equatable, Hashable, Sendable {
 
     public var displaySSID: String? {
         switch self {
-        case .bleAutoJoin(_, let ssid, _):
+        case .bleAutoJoin(_, let ssid, _, _):
             return ssid.isEmpty ? nil : ssid
         case .manualSettings(let detectedSSID):
             guard let detectedSSID, !detectedSSID.isEmpty else { return nil }
@@ -175,8 +173,10 @@ public enum DirectSoftAPJoinPath: Equatable, Hashable, Sendable {
 
     public var displayLabel: String {
         switch self {
-        case .bleAutoJoin: "BLE Auto-Join (Temporary)"
-        case .manualSettings: "Manual Wi-Fi Settings"
+        case .bleAutoJoin(_, _, _, let applied):
+            applied ? "BLE Auto-Join (Temporary)" : "BLE Direct (Existing Wi-Fi)"
+        case .manualSettings:
+            "Manual Wi-Fi Settings"
         }
     }
 }
@@ -202,6 +202,18 @@ public struct DirectSoftAPCredentials: Equatable, Sendable, CustomStringConverti
 
     public var debugDescription: String {
         description
+    }
+}
+
+/// Outcome of a temporary hotspot join attempt, explicitly reporting whether StageCam applied
+/// a new temporary `NEHotspotConfiguration` (versus reusing an already-active user Wi-Fi join).
+public struct DirectSoftAPHotspotJoinOutcome: Equatable, Sendable {
+    public let localIPv4: String?
+    public let appliedTemporaryConfiguration: Bool
+
+    public init(localIPv4: String?, appliedTemporaryConfiguration: Bool) {
+        self.localIPv4 = localIPv4
+        self.appliedTemporaryConfiguration = appliedTemporaryConfiguration
     }
 }
 
@@ -279,26 +291,39 @@ public enum DirectSoftAPState: Equatable, Sendable {
 
 // MARK: - Hard Active-Recording Guardrail
 
-/// Minimal camera recording snapshot evaluated before allowing Direct SoftAP entry.
+/// Minimal camera recording and command snapshot evaluated before allowing Direct SoftAP entry
+/// or wireless media offload.
 public struct DirectSoftAPCameraSnapshot: Equatable, Hashable, Sendable {
     public let cameraID: UUID
     public let nickname: String
     public let isConnected: Bool
     public let recording: RecordingState
+    public let isCommandInFlight: Bool
 
-    public init(cameraID: UUID, nickname: String, isConnected: Bool, recording: RecordingState) {
+    public init(
+        cameraID: UUID,
+        nickname: String,
+        isConnected: Bool,
+        recording: RecordingState,
+        isCommandInFlight: Bool = false
+    ) {
         self.cameraID = cameraID
         self.nickname = nickname
         self.isConnected = isConnected
         self.recording = recording
+        self.isCommandInFlight = isCommandInFlight
     }
 }
 
 /// Hard safety refusal reason preventing Direct SoftAP entry whenever joining a camera AP would
-/// disconnect the controller from a `SHOW` LAN with active or uncertain recording.
+/// disconnect the controller from a `SHOW` LAN with active, uncertain, or transitioning recording,
+/// or collide with station commissioning.
 public enum DirectSoftAPBlockReason: Equatable, Hashable, LocalizedError, Sendable {
     case recordingInProgress(cameraNames: [String])
     case recordingStateUnknown(cameraNames: [String])
+    case commandInFlight(cameraNames: [String])
+    case groupCommandInFlight
+    case commissioningInProgress
 
     public var errorDescription: String? {
         switch self {
@@ -308,24 +333,37 @@ public enum DirectSoftAPBlockReason: Equatable, Hashable, LocalizedError, Sendab
         case .recordingStateUnknown(let names):
             let list = names.joined(separator: ", ")
             return "Direct Camera Wi-Fi is locked because recording state is unknown (\(list)). Wait for confirmed STOPPED telemetry before leaving the show Wi-Fi network."
+        case .commandInFlight(let names):
+            let list = names.joined(separator: ", ")
+            return "Direct Camera Wi-Fi is locked while a recording or control command is in flight (\(list)). Wait for confirmation first."
+        case .groupCommandInFlight:
+            return "Direct Camera Wi-Fi is locked while a group recording command is in flight."
+        case .commissioningInProgress:
+            return "Direct Camera Wi-Fi is locked while a camera is joining your SHOW Wi-Fi network."
         }
     }
 }
 
 /// Pure safety policy enforcing StageCam's active-recording lock before entering Direct SoftAP mode.
 public enum DirectSoftAPPolicy: Sendable {
-    /// Refuses entry if ANY camera in the kit is confirmed recording OR any connected camera has
-    /// `.unknown` recording state. Offline/disconnected cameras do not block Direct SoftAP mode.
+    /// Refuses entry if ANY camera (saved DJI, iPhone Camera Node, or active Direct session) is
+    /// confirmed recording, connected with `.unknown` recording state, or has a recording/group
+    /// command or station commissioning in flight. Offline/disconnected cameras do not block entry.
     public static func entryBlockReason(
-        cameras: [DirectSoftAPCameraSnapshot]
+        cameras: [DirectSoftAPCameraSnapshot],
+        isGroupCommandInFlight: Bool = false,
+        isCommissioningInProgress: Bool = false
     ) -> DirectSoftAPBlockReason? {
         var recordingNames: [String] = []
         var unknownNames: [String] = []
+        var busyNames: [String] = []
         for camera in cameras {
             if camera.recording.isConfirmedRecording {
                 recordingNames.append(camera.nickname)
             } else if camera.isConnected && camera.recording == .unknown {
                 unknownNames.append(camera.nickname)
+            } else if camera.isCommandInFlight {
+                busyNames.append(camera.nickname)
             }
         }
         if !recordingNames.isEmpty {
@@ -333,6 +371,15 @@ public enum DirectSoftAPPolicy: Sendable {
         }
         if !unknownNames.isEmpty {
             return .recordingStateUnknown(cameraNames: unknownNames)
+        }
+        if !busyNames.isEmpty {
+            return .commandInFlight(cameraNames: busyNames)
+        }
+        if isGroupCommandInFlight {
+            return .groupCommandInFlight
+        }
+        if isCommissioningInProgress {
+            return .commissioningInProgress
         }
         return nil
     }
@@ -382,20 +429,23 @@ public enum DirectSoftAPError: Error, Equatable, LocalizedError, Sendable {
 @MainActor
 public protocol DirectSoftAPTransport: AnyObject {
     /// Pairs over BLE (`07/45`), wakes AP (`53/10`), and reads SoftAP SSID (`07/07`) and passphrase
-    /// (`07/0E`). MUST NEVER push `SHOW` station credentials onto the camera.
+    /// (`07/0E`). MUST NEVER push `SHOW` station credentials onto the camera, and MUST check
+    /// `isEntryAllowed()` before transmitting any AP-reset (`07/48 00`) frame.
     func readSoftAPCredentialsOverBLE(
         camera: DJIDiscoveredCamera,
+        isEntryAllowed: @escaping @MainActor () -> Bool,
         progress: @escaping @MainActor (String) -> Void
     ) async throws -> DirectSoftAPCredentials
 
     /// Joins the camera SoftAP temporarily (`joinOnce = true`) and waits until the camera AP path
-    /// is ready, returning this device's local SoftAP IPv4 address if known.
+    /// is ready, returning the local SoftAP IPv4 and whether a temporary hotspot config was applied.
     func joinTemporaryHotspot(
         ssid: String,
         passphrase: String,
         wpa3: Bool,
+        isAllowedToContinue: @escaping @MainActor @Sendable () -> Bool,
         progress: @escaping @MainActor (String) -> Void
-    ) async throws -> String?
+    ) async throws -> DirectSoftAPHotspotJoinOutcome
 
     /// Removes a temporary `NEHotspotConfiguration` (`removeConfiguration(forSSID:)`) applied by
     /// BLE Auto-Join so iOS rejoins the `SHOW` / home Wi-Fi cleanly.
@@ -411,9 +461,12 @@ public protocol DirectSoftAPTransport: AnyObject {
     func probeDirectGateway(_ host: String, vendor: DirectSoftAPVendor) async -> Bool
 
     /// Opens a direct DJI datalink to `host` (`192.168.2.1`) without station commissioning.
+    /// When `expectedIdentity` is non-empty, verifies `07/07` identity before completing registration
+    /// so a swapped Osmo body at `192.168.2.1` is rejected with `DJIStationError.identityMismatch`.
     func openDirectDJIDatalink(
         host: String,
         model: CameraModel,
+        expectedIdentity: Data?,
         onFrame: @escaping @MainActor (Duml.Frame) -> Void
     ) async throws -> any DJIDatalinkHandle
 }
@@ -425,6 +478,7 @@ public final class UnavailableDirectSoftAPTransport: DirectSoftAPTransport {
 
     public func readSoftAPCredentialsOverBLE(
         camera: DJIDiscoveredCamera,
+        isEntryAllowed: @escaping @MainActor () -> Bool,
         progress: @escaping @MainActor (String) -> Void
     ) async throws -> DirectSoftAPCredentials {
         throw DirectSoftAPError.bluetoothUnavailable("Direct Camera Wi-Fi BLE Auto-Join requires iOS.")
@@ -434,8 +488,9 @@ public final class UnavailableDirectSoftAPTransport: DirectSoftAPTransport {
         ssid: String,
         passphrase: String,
         wpa3: Bool,
+        isAllowedToContinue: @escaping @MainActor @Sendable () -> Bool,
         progress: @escaping @MainActor (String) -> Void
-    ) async throws -> String? {
+    ) async throws -> DirectSoftAPHotspotJoinOutcome {
         throw DirectSoftAPError.hotspotJoinFailed("Temporary HotspotConfiguration requires iOS.")
     }
 
@@ -447,6 +502,7 @@ public final class UnavailableDirectSoftAPTransport: DirectSoftAPTransport {
     public func openDirectDJIDatalink(
         host: String,
         model: CameraModel,
+        expectedIdentity: Data?,
         onFrame: @escaping @MainActor (Duml.Frame) -> Void
     ) async throws -> any DJIDatalinkHandle {
         throw DirectSoftAPError.datalinkFailed("Direct Camera Wi-Fi datalink requires iOS.")
@@ -492,6 +548,7 @@ private final class DirectSoftAPSessionTransport: DJIStationTransport {
         try await directTransport.openDirectDJIDatalink(
             host: host.isEmpty ? gatewayHost : host,
             model: model,
+            expectedIdentity: expectedIdentity,
             onFrame: onFrame
         )
     }
@@ -523,12 +580,14 @@ private final class DirectSoftAPSessionTransport: DJIStationTransport {
 /// Insta360 Luna (`192.168.42.1`) without mutating saved `SHOW` kit credentials.
 ///
 /// Hard safety guarantees:
-/// 1. Refuses entry whenever ANY camera in the kit is actively recording OR connected with `.unknown`
-///    recording state.
-/// 2. Never pushes `SHOW` station credentials onto the camera and never modifies `ShowKit` or Keychain.
-/// 3. Cleanly removes any temporary `NEHotspotConfiguration` applied via BLE Auto-Join on disconnect
-///    (and never calls `removeConfiguration(forSSID:)` for manual Settings joins).
-/// 4. Closing a direct session NEVER sends stop-recording to the camera.
+/// 1. Refuses entry whenever ANY camera (saved DJI, iPhone Camera Node, or active Direct session)
+///    is actively recording, connected with `.unknown` recording state, has a recording/group
+///    command in flight, or while station commissioning is active.
+/// 2. Cancels in-flight entry immediately if recording begins mid-join.
+/// 3. Never pushes `SHOW` station credentials onto the camera and never modifies `ShowKit` or Keychain.
+/// 4. Cleanly drains playback mode before closing the datalink, removes ONLY a temporary
+///    `NEHotspotConfiguration` applied by StageCam (never removing user-created Settings Wi-Fi),
+///    and restores station-mode UI state without ever sending stop-recording.
 @MainActor
 @Observable
 public final class DirectSoftAPCoordinator {
@@ -537,28 +596,39 @@ public final class DirectSoftAPCoordinator {
     /// Ephemeral `DJIStationSession` for an active DJI Direct SoftAP connection (`192.168.2.1`),
     /// feeding directly into `MediaOffloadCoordinator`, `CameraInspectorView`, and live preview.
     public private(set) var activeDJISession: DJIStationSession?
-    /// Tracks ONLY an SSID applied via BLE Auto-Join (`joinOnce = true`) so teardown always removes
-    /// it and manual Settings joins never invoke `removeConfiguration(forSSID:)`.
+    /// Tracks ONLY an SSID for which StageCam applied a temporary `NEHotspotConfiguration` so
+    /// teardown always removes it and manual/already-joined Wi-Fi profiles are never removed.
     public private(set) var temporaryJoinedSSID: String?
 
     @ObservationIgnored private let transport: any DirectSoftAPTransport
     @ObservationIgnored private let cameraSnapshotsProvider: @MainActor () -> [DirectSoftAPCameraSnapshot]
+    @ObservationIgnored private let isGroupCommandInFlightProvider: @MainActor () -> Bool
+    @ObservationIgnored private let isCommissioningProvider: @MainActor () -> Bool
     @ObservationIgnored private let kitCamerasProvider: @MainActor () -> [KitCamera]
     @ObservationIgnored private let bluetoothGate: BluetoothSerialGate
     @ObservationIgnored private let onBeforeEnteringDirectMode: @MainActor () -> Void
     @ObservationIgnored private let onSessionCreated: (@MainActor (DJIStationSession) -> Void)?
+    @ObservationIgnored private let onBeforeDisconnect: (@MainActor (UUID) async -> Void)?
     @ObservationIgnored private let onDisconnected: @MainActor (UUID?) -> Void
     @ObservationIgnored private let timing: DJIStationSession.TimingPolicy
     @ObservationIgnored private let dateNow: @Sendable () -> Date
     @ObservationIgnored private let logStore: SessionLogStore?
 
+    @ObservationIgnored private var activeEntryTask: Task<DirectSoftAPSession?, Never>?
+    @ObservationIgnored private var entryCancelledForRecording = false
+    @ObservationIgnored private var entryToken = UUID()
+    @ObservationIgnored private var isIntentionalTeardown = false
+
     public init(
         transport: any DirectSoftAPTransport,
         cameraSnapshotsProvider: @escaping @MainActor () -> [DirectSoftAPCameraSnapshot],
+        isGroupCommandInFlightProvider: @escaping @MainActor () -> Bool = { false },
+        isCommissioningProvider: @escaping @MainActor () -> Bool = { false },
         kitCamerasProvider: @escaping @MainActor () -> [KitCamera] = { [] },
         bluetoothGate: BluetoothSerialGate = BluetoothSerialGate(),
         onBeforeEnteringDirectMode: @escaping @MainActor () -> Void = {},
         onSessionCreated: (@MainActor (DJIStationSession) -> Void)? = nil,
+        onBeforeDisconnect: (@MainActor (UUID) async -> Void)? = nil,
         onDisconnected: @escaping @MainActor (UUID?) -> Void = { _ in },
         timing: DJIStationSession.TimingPolicy = .init(),
         dateNow: @escaping @Sendable () -> Date = Date.init,
@@ -566,19 +636,41 @@ public final class DirectSoftAPCoordinator {
     ) {
         self.transport = transport
         self.cameraSnapshotsProvider = cameraSnapshotsProvider
+        self.isGroupCommandInFlightProvider = isGroupCommandInFlightProvider
+        self.isCommissioningProvider = isCommissioningProvider
         self.kitCamerasProvider = kitCamerasProvider
         self.bluetoothGate = bluetoothGate
         self.onBeforeEnteringDirectMode = onBeforeEnteringDirectMode
         self.onSessionCreated = onSessionCreated
+        self.onBeforeDisconnect = onBeforeDisconnect
         self.onDisconnected = onDisconnected
         self.timing = timing
         self.dateNow = dateNow
         self.logStore = logStore
     }
 
-    /// Evaluates the hard active-recording guardrail across ALL cameras in the show kit.
+    /// Evaluates the hard active-recording and commissioning guardrail across ALL cameras
+    /// (saved kit cameras AND any active Direct SoftAP session).
     public func entryBlockReason() -> DirectSoftAPBlockReason? {
-        DirectSoftAPPolicy.entryBlockReason(cameras: cameraSnapshotsProvider())
+        var snapshots = cameraSnapshotsProvider()
+        if let direct = activeDJISession,
+           !snapshots.contains(where: { $0.cameraID == direct.cameraID })
+        {
+            snapshots.append(
+                DirectSoftAPCameraSnapshot(
+                    cameraID: direct.cameraID,
+                    nickname: direct.camera.nickname,
+                    isConnected: direct.linkStatus.isConnected,
+                    recording: direct.telemetry.recording,
+                    isCommandInFlight: direct.isCommandInFlight
+                )
+            )
+        }
+        return DirectSoftAPPolicy.entryBlockReason(
+            cameras: snapshots,
+            isGroupCommandInFlight: isGroupCommandInFlightProvider(),
+            isCommissioningInProgress: isCommissioningProvider()
+        )
     }
 
     public var isBlockedByRecording: Bool {
@@ -600,12 +692,30 @@ public final class DirectSoftAPCoordinator {
         }
     }
 
+    /// Immediately cancels any in-flight Direct SoftAP join/detection when recording begins so a
+    /// background Wi-Fi join can never disconnect the controller from `SHOW` while rolling.
+    public func cancelPendingEntryForRecording() {
+        guard let task = activeEntryTask else { return }
+        entryCancelledForRecording = true
+        entryToken = UUID()
+        task.cancel()
+        log("cancelled pending Direct SoftAP entry because recording started")
+    }
+
+    /// Cancels and awaits any in-flight Direct SoftAP entry before transmitting a Start Recording
+    /// command so BLE / Wi-Fi mutations never race with `Start All` or single-camera Start.
+    public func cancelAndDrainPendingEntryForRecording() async {
+        guard let task = activeEntryTask else { return }
+        cancelPendingEntryForRecording()
+        _ = await task.value
+    }
+
     /// One-tap BLE Auto-Join: pairs via BLE (`07/45`), wakes AP (`53/10`), reads camera SoftAP
     /// SSID (`07/07`) and passphrase (`07/0E`), joins temporarily (`joinOnce = true`), and opens a
     /// direct DJI session at `192.168.2.1` without touching `SHOW` credentials.
     @discardableResult
     public func joinViaBLE(camera: DJIDiscoveredCamera) async -> DirectSoftAPSession? {
-        guard !state.isBusy else {
+        guard !state.isBusy, activeEntryTask == nil else {
             return nil
         }
         if let block = entryBlockReason() {
@@ -626,116 +736,19 @@ public final class DirectSoftAPCoordinator {
             return nil
         }
 
-        onBeforeEnteringDirectMode()
-        state = .joiningBLE(cameraName: camera.name)
-        statusDetail = "Connecting to \(camera.name) over Bluetooth…"
-        log("BLE auto-join start camera=\(camera.name) model=\(camera.modelName)")
-
-        var appliedHotspotSSID: String?
-        do {
-            let credentials: DirectSoftAPCredentials = try await bluetoothGate.withExclusiveAccess(
-                onWaiting: { [weak self] in
-                    self?.statusDetail = "Waiting for Bluetooth…"
-                },
-                operation: { [weak self] in
-                    guard let self else { throw CancellationError() }
-                    if let block = self.entryBlockReason() {
-                        throw DirectSoftAPError.blocked(block)
-                    }
-                    return try await self.transport.readSoftAPCredentialsOverBLE(
-                        camera: camera,
-                        progress: { [weak self] step in
-                            self?.statusDetail = step
-                        }
-                    )
-                }
-            )
-            try Task.checkCancellation()
-
-            // Re-verify hard active-recording guardrail right before switching Wi-Fi off SHOW LAN.
-            if let block = entryBlockReason() {
-                throw DirectSoftAPError.blocked(block)
-            }
-
-            let trimmedSSID = credentials.ssid.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmedSSID.isEmpty else {
-                throw DirectSoftAPError.credentialsUnavailable(
-                    "Camera returned an empty SoftAP Wi-Fi name over Bluetooth."
-                )
-            }
-
-            // Track the temporary SSID before applying so any mid-join failure or cancellation
-            // removes the temporary NEHotspotConfiguration cleanly.
-            appliedHotspotSSID = trimmedSSID
-            temporaryJoinedSSID = trimmedSSID
-            statusDetail = "Joining \(trimmedSSID) temporarily…"
-            log("joining temporary SoftAP ssid=\(trimmedSSID) passphraseLen=\(credentials.passphrase.count)")
-
-            let joinedLocalIP = try await transport.joinTemporaryHotspot(
-                ssid: trimmedSSID,
-                passphrase: credentials.passphrase,
-                wpa3: credentials.wpa3,
-                progress: { [weak self] step in
-                    self?.statusDetail = step
-                }
-            )
-            try Task.checkCancellation()
-
-            if let block = entryBlockReason() {
-                throw DirectSoftAPError.blocked(block)
-            }
-
-            let resolvedLocalIP = joinedLocalIP
-                ?? DirectSoftAPRouteResolver.detectRoute(
-                    localIPv4s: transport.currentLocalIPv4Addresses(),
-                    preferredVendor: .djiOsmo
-                )?.localIPv4
-
-            statusDetail = "Opening direct session to \(DirectSoftAPVendor.djiOsmo.gatewayHost)…"
-            let matchedKit = matchingKitCamera(bleID: camera.id, name: camera.name)
-            let displayName = matchedKit?.nickname ?? camera.name
-            let djiSession = try await openDirectDJISession(
-                cameraName: displayName,
-                modelName: camera.modelName,
-                modelId: camera.modelId,
-                gatewayHost: DirectSoftAPVendor.djiOsmo.gatewayHost
-            )
-            try Task.checkCancellation()
-
-            let directSession = DirectSoftAPSession(
-                id: djiSession.cameraID,
-                cameraName: displayName,
-                modelName: camera.modelName,
-                modelId: camera.modelId,
-                vendor: .djiOsmo,
-                gatewayHost: DirectSoftAPVendor.djiOsmo.gatewayHost,
-                localIPv4: resolvedLocalIP,
-                joinPath: .bleAutoJoin(
-                    bleIdentifier: camera.id,
-                    ssid: trimmedSSID,
-                    wpa3: credentials.wpa3
-                ),
-                matchedKitCameraID: matchedKit?.id,
-                connectedAt: dateNow()
-            )
-            activeDJISession = djiSession
-            state = .connected(directSession)
-            statusDetail = nil
-            log("BLE auto-join connected host=\(directSession.gatewayHost) ssid=\(trimmedSSID)")
-            return directSession
-        } catch is CancellationError {
-            await cleanupFailedEntry(appliedHotspotSSID: appliedHotspotSSID)
-            state = .idle
-            statusDetail = nil
-            return nil
-        } catch {
-            await cleanupFailedEntry(appliedHotspotSSID: appliedHotspotSSID)
-            let message = error.localizedDescription
-            state = .failed(message)
-            statusDetail = nil
-            log("BLE auto-join failed: \(message)")
-            return nil
+        let myToken = UUID()
+        entryToken = myToken
+        entryCancelledForRecording = false
+        let task = Task<DirectSoftAPSession?, Never> { @MainActor [weak self] in
+            guard let self else { return nil }
+            return await self.performBLEAutoJoin(camera: camera, token: myToken)
         }
+        activeEntryTask = task
+        let result = await task.value
+        if entryToken == myToken {
+            activeEntryTask = nil
+        }
+        return result
     }
 
     /// Manual-join fallback: detects an already-joined camera SoftAP (`192.168.2.1` DJI Osmo or
@@ -747,7 +760,7 @@ public final class DirectSoftAPCoordinator {
         modelName: String? = nil,
         modelId: Int? = nil
     ) async -> DirectSoftAPSession? {
-        guard !state.isBusy else {
+        guard !state.isBusy, activeEntryTask == nil else {
             return nil
         }
         if let block = entryBlockReason() {
@@ -768,15 +781,241 @@ public final class DirectSoftAPCoordinator {
             return nil
         }
 
+        let myToken = UUID()
+        entryToken = myToken
+        entryCancelledForRecording = false
+        let task = Task<DirectSoftAPSession?, Never> { @MainActor [weak self] in
+            guard let self else { return nil }
+            return await self.performManualSoftAPConnect(
+                preferredVendor: preferredVendor,
+                cameraName: cameraName,
+                modelName: modelName,
+                modelId: modelId,
+                token: myToken
+            )
+        }
+        activeEntryTask = task
+        let result = await task.value
+        if entryToken == myToken {
+            activeEntryTask = nil
+        }
+        return result
+    }
+
+    /// Cleanly drains playback mode, closes any active Direct SoftAP session, removes ONLY a
+    /// temporary `NEHotspotConfiguration` applied by StageCam, and restores station-mode UI state
+    /// without touching saved `SHOW` kit credentials or ever sending stop-recording.
+    public func disconnectDirectSoftAP() async {
+        if let pendingTask = activeEntryTask {
+            entryToken = UUID()
+            pendingTask.cancel()
+            _ = await pendingTask.value
+            activeEntryTask = nil
+        }
+
+        let hadSession = activeDJISession != nil || activeSession != nil
+        let ssidToRemove = temporaryJoinedSSID
+        let disconnectedCameraID = activeDJISession?.cameraID ?? activeSession?.id
+
+        guard hadSession || ssidToRemove != nil || state != .idle else {
+            return
+        }
+
+        isIntentionalTeardown = true
+        defer { isIntentionalTeardown = false }
+
+        state = .disconnecting
+        statusDetail = ssidToRemove != nil
+            ? "Removing temporary camera Wi-Fi configuration…"
+            : "Closing direct camera session…"
+
+        // Drain any in-progress media browse (0x02/0x0C exit-playback) BEFORE closing the datalink.
+        if let disconnectedCameraID {
+            await onBeforeDisconnect?(disconnectedCameraID)
+        }
+
+        if let session = activeDJISession {
+            session.onReconnectExhausted = nil
+            session.onLinkDropped = nil
+            // Hard safety rule: disconnect() closes local sockets only and NEVER sends stop-record.
+            session.disconnect()
+            activeDJISession = nil
+        }
+
+        temporaryJoinedSSID = nil
+        if let ssid = ssidToRemove {
+            log("removing temporary hotspot configuration ssid=\(ssid)")
+            await transport.removeTemporaryHotspot(ssid: ssid)
+        }
+
+        state = .idle
+        statusDetail = nil
+        onDisconnected(disconnectedCameraID)
+        log("direct SoftAP disconnected cleanly (SHOW credentials untouched)")
+    }
+
+    // MARK: - Private Entry Workflows
+
+    private func performBLEAutoJoin(
+        camera: DJIDiscoveredCamera,
+        token myToken: UUID
+    ) async -> DirectSoftAPSession? {
+        onBeforeEnteringDirectMode()
+        state = .joiningBLE(cameraName: camera.name)
+        statusDetail = "Connecting to \(camera.name) over Bluetooth…"
+        log("BLE auto-join start camera=\(camera.name) model=\(camera.modelName)")
+
+        var appliedHotspotSSID: String?
+        var provisionalSession: DJIStationSession?
+        do {
+            let credentials: DirectSoftAPCredentials = try await bluetoothGate.withExclusiveAccess(
+                onWaiting: { [weak self] in
+                    self?.statusDetail = "Waiting for Bluetooth…"
+                },
+                operation: { [weak self] in
+                    guard let self, self.entryToken == myToken else { throw CancellationError() }
+                    if let block = self.entryBlockReason() {
+                        throw DirectSoftAPError.blocked(block)
+                    }
+                    return try await self.transport.readSoftAPCredentialsOverBLE(
+                        camera: camera,
+                        isEntryAllowed: { [weak self] in
+                            guard let self else { return false }
+                            return self.entryToken == myToken
+                                && !self.entryCancelledForRecording
+                                && self.entryBlockReason() == nil
+                        },
+                        progress: { [weak self] step in
+                            guard let self, self.entryToken == myToken else { return }
+                            self.statusDetail = step
+                        }
+                    )
+                }
+            )
+            try checkEntryStillAllowed(token: myToken)
+
+            let trimmedSSID = credentials.ssid.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedSSID.isEmpty else {
+                throw DirectSoftAPError.credentialsUnavailable(
+                    "Camera returned an empty SoftAP Wi-Fi name over Bluetooth."
+                )
+            }
+
+            statusDetail = "Joining \(trimmedSSID) temporarily…"
+            log("joining temporary SoftAP ssid=\(trimmedSSID) passphraseLen=\(credentials.passphrase.count)")
+
+            let joinOutcome = try await transport.joinTemporaryHotspot(
+                ssid: trimmedSSID,
+                passphrase: credentials.passphrase,
+                wpa3: credentials.wpa3,
+                isAllowedToContinue: { [weak self] in
+                    guard let self else { return false }
+                    return self.entryToken == myToken
+                        && !self.entryCancelledForRecording
+                        && self.entryBlockReason() == nil
+                },
+                progress: { [weak self] step in
+                    guard let self, self.entryToken == myToken else { return }
+                    self.statusDetail = step
+                }
+            )
+            if joinOutcome.appliedTemporaryConfiguration {
+                appliedHotspotSSID = trimmedSSID
+                temporaryJoinedSSID = trimmedSSID
+            } else {
+                appliedHotspotSSID = nil
+                temporaryJoinedSSID = nil
+            }
+            try checkEntryStillAllowed(token: myToken)
+
+            let resolvedLocalIP = joinOutcome.localIPv4
+                ?? DirectSoftAPRouteResolver.detectRoute(
+                    localIPv4s: transport.currentLocalIPv4Addresses(),
+                    preferredVendor: .djiOsmo
+                )?.localIPv4
+
+            statusDetail = "Opening direct session to \(DirectSoftAPVendor.djiOsmo.gatewayHost)…"
+            let matchedKit = matchingKitCamera(bleID: camera.id, name: camera.name)
+            let displayName = matchedKit?.nickname ?? camera.name
+            let djiSession = try await openDirectDJISession(
+                cameraName: displayName,
+                modelName: camera.modelName,
+                modelId: camera.modelId,
+                stationIdentity: credentials.stationIdentity,
+                gatewayHost: DirectSoftAPVendor.djiOsmo.gatewayHost
+            )
+            provisionalSession = djiSession
+
+            // Final recording/commissioning check AFTER datalink open and BEFORE publishing `.connected`.
+            try checkEntryStillAllowed(token: myToken)
+
+            let directSession = DirectSoftAPSession(
+                id: djiSession.cameraID,
+                cameraName: displayName,
+                modelName: camera.modelName,
+                modelId: camera.modelId,
+                vendor: .djiOsmo,
+                gatewayHost: DirectSoftAPVendor.djiOsmo.gatewayHost,
+                localIPv4: resolvedLocalIP,
+                joinPath: .bleAutoJoin(
+                    bleIdentifier: camera.id,
+                    ssid: trimmedSSID,
+                    wpa3: credentials.wpa3,
+                    appliedTemporaryHotspot: joinOutcome.appliedTemporaryConfiguration
+                ),
+                matchedKitCameraID: matchedKit?.id,
+                connectedAt: dateNow()
+            )
+            attachLifecycleHandlers(to: djiSession, hasVerifiedIdentity: credentials.stationIdentity?.isEmpty == false)
+            activeDJISession = djiSession
+            provisionalSession = nil
+            state = .connected(directSession)
+            statusDetail = nil
+            log("BLE auto-join connected host=\(directSession.gatewayHost) ssid=\(trimmedSSID) appliedTemp=\(joinOutcome.appliedTemporaryConfiguration)")
+            return directSession
+        } catch is CancellationError {
+            let cancelledByRecording = entryCancelledForRecording
+            await cleanupFailedEntry(
+                provisionalSession: provisionalSession,
+                appliedHotspotSSID: appliedHotspotSSID
+            )
+            if cancelledByRecording {
+                state = .failed("Direct Camera Wi-Fi entry cancelled because recording started.")
+            } else {
+                state = .idle
+            }
+            statusDetail = nil
+            return nil
+        } catch {
+            await cleanupFailedEntry(
+                provisionalSession: provisionalSession,
+                appliedHotspotSSID: appliedHotspotSSID
+            )
+            let message = error.localizedDescription
+            state = .failed(message)
+            statusDetail = nil
+            log("BLE auto-join failed: \(message)")
+            return nil
+        }
+    }
+
+    private func performManualSoftAPConnect(
+        preferredVendor: DirectSoftAPVendor?,
+        cameraName: String?,
+        modelName: String?,
+        modelId: Int?,
+        token myToken: UUID
+    ) async -> DirectSoftAPSession? {
         onBeforeEnteringDirectMode()
         state = .detectingManualSoftAP
         statusDetail = "Checking for direct camera Wi-Fi (192.168.2.1 / 192.168.42.1)…"
         log("manual SoftAP detection start preferredVendor=\(preferredVendor?.rawValue ?? "auto")")
 
+        var provisionalSession: DJIStationSession?
         do {
             let localIPs = transport.currentLocalIPv4Addresses()
             let detectedSSID = await transport.currentWiFiSSID()
-            try Task.checkCancellation()
+            try checkEntryStillAllowed(token: myToken)
 
             guard let route = DirectSoftAPRouteResolver.resolveManualRoute(
                 localIPv4s: localIPs,
@@ -785,19 +1024,11 @@ public final class DirectSoftAPCoordinator {
                 throw DirectSoftAPError.manualSoftAPNotDetected
             }
 
-            if let block = entryBlockReason() {
-                throw DirectSoftAPError.blocked(block)
-            }
-
             statusDetail = "Probing \(route.vendor.displayName) at \(route.gatewayHost)…"
             let reachable = await transport.probeDirectGateway(route.gatewayHost, vendor: route.vendor)
-            try Task.checkCancellation()
+            try checkEntryStillAllowed(token: myToken)
             guard reachable else {
                 throw DirectSoftAPError.gatewayUnreachable(host: route.gatewayHost, vendor: route.vendor)
-            }
-
-            if let block = entryBlockReason() {
-                throw DirectSoftAPError.blocked(block)
             }
 
             let trimmedCustomName = cameraName?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -829,9 +1060,14 @@ public final class DirectSoftAPCoordinator {
                     cameraName: resolvedName,
                     modelName: resolvedModelName,
                     modelId: modelId,
+                    stationIdentity: nil,
                     gatewayHost: route.gatewayHost
                 )
-                try Task.checkCancellation()
+                provisionalSession = djiSession
+
+                // Final recording/commissioning check AFTER datalink open and BEFORE publishing `.connected`.
+                try checkEntryStillAllowed(token: myToken)
+
                 let directSession = DirectSoftAPSession(
                     id: djiSession.cameraID,
                     cameraName: resolvedName,
@@ -844,13 +1080,16 @@ public final class DirectSoftAPCoordinator {
                     matchedKitCameraID: matchingKitCamera(bleID: nil, name: resolvedName)?.id,
                     connectedAt: dateNow()
                 )
+                attachLifecycleHandlers(to: djiSession, hasVerifiedIdentity: false)
                 activeDJISession = djiSession
+                provisionalSession = nil
                 state = .connected(directSession)
                 statusDetail = nil
                 log("manual SoftAP connected vendor=djiOsmo host=\(route.gatewayHost)")
                 return directSession
 
             case .insta360Luna:
+                try checkEntryStillAllowed(token: myToken)
                 let directSession = DirectSoftAPSession(
                     id: UUID(),
                     cameraName: resolvedName,
@@ -870,10 +1109,17 @@ public final class DirectSoftAPCoordinator {
                 return directSession
             }
         } catch is CancellationError {
-            state = .idle
+            let cancelledByRecording = entryCancelledForRecording
+            await cleanupFailedEntry(provisionalSession: provisionalSession, appliedHotspotSSID: nil)
+            if cancelledByRecording {
+                state = .failed("Direct Camera Wi-Fi entry cancelled because recording started.")
+            } else {
+                state = .idle
+            }
             statusDetail = nil
             return nil
         } catch {
+            await cleanupFailedEntry(provisionalSession: provisionalSession, appliedHotspotSSID: nil)
             let message = error.localizedDescription
             state = .failed(message)
             statusDetail = nil
@@ -882,47 +1128,23 @@ public final class DirectSoftAPCoordinator {
         }
     }
 
-    /// Cleanly tears down any active Direct SoftAP session, removes ONLY a temporary
-    /// `NEHotspotConfiguration` applied via BLE Auto-Join, and restores station-mode UI state
-    /// without touching saved `SHOW` kit credentials or ever sending stop-recording.
-    public func disconnectDirectSoftAP() async {
-        let hadSession = activeDJISession != nil || activeSession != nil
-        let ssidToRemove = temporaryJoinedSSID
-        let disconnectedCameraID = activeDJISession?.cameraID ?? activeSession?.id
-
-        guard hadSession || ssidToRemove != nil || state != .idle else {
-            return
-        }
-
-        state = .disconnecting
-        statusDetail = ssidToRemove != nil
-            ? "Removing temporary camera Wi-Fi configuration…"
-            : "Closing direct camera session…"
-
-        if let session = activeDJISession {
-            // Hard safety rule: disconnect() closes local sockets only and NEVER sends stop-record.
-            session.disconnect()
-            activeDJISession = nil
-        }
-
-        temporaryJoinedSSID = nil
-        if let ssid = ssidToRemove {
-            log("removing temporary hotspot configuration ssid=\(ssid)")
-            await transport.removeTemporaryHotspot(ssid: ssid)
-        }
-
-        state = .idle
-        statusDetail = nil
-        onDisconnected(disconnectedCameraID)
-        log("direct SoftAP disconnected cleanly (SHOW credentials untouched)")
-    }
-
     // MARK: - Private Helpers
+
+    private func checkEntryStillAllowed(token: UUID) throws {
+        try Task.checkCancellation()
+        guard entryToken == token, !entryCancelledForRecording else {
+            throw CancellationError()
+        }
+        if let block = entryBlockReason() {
+            throw DirectSoftAPError.blocked(block)
+        }
+    }
 
     private func openDirectDJISession(
         cameraName: String,
         modelName: String,
         modelId: Int?,
+        stationIdentity: Data?,
         gatewayHost: String
     ) async throws -> DJIStationSession {
         let ephemeralCamera = KitCamera(
@@ -933,13 +1155,19 @@ public final class DirectSoftAPCoordinator {
             modelId: modelId,
             bleIdentifier: nil,
             bleAdvertisedName: nil,
-            stationIdentity: nil,
+            stationIdentity: stationIdentity,
             lastKnownHost: gatewayHost
         )
         let sessionTransport = DirectSoftAPSessionTransport(
             directTransport: transport,
             gatewayHost: gatewayHost
         )
+        // Manual joins have no verified BLE `07/07` identity; disable automatic reconnect so a link
+        // drop can never silently reconnect onto a different Osmo body sharing `192.168.2.1`.
+        var effectiveTiming = timing
+        if stationIdentity == nil || stationIdentity?.isEmpty == true {
+            effectiveTiming.reconnectDelays = []
+        }
         // Hard invariant: showNetworkCredentials returns nil and onCameraUpdated is a no-op so
         // Direct SoftAP mode NEVER reads SHOW passwords or mutates ShowKit.
         let session = DJIStationSession(
@@ -949,7 +1177,7 @@ public final class DirectSoftAPCoordinator {
             claimedHosts: { [] },
             showNetworkCredentials: { nil },
             onCameraUpdated: { _ in },
-            timing: timing,
+            timing: effectiveTiming,
             dateNow: dateNow,
             logStore: logStore
         )
@@ -963,8 +1191,63 @@ public final class DirectSoftAPCoordinator {
         return session
     }
 
-    private func cleanupFailedEntry(appliedHotspotSSID: String?) async {
+    private func attachLifecycleHandlers(
+        to session: DJIStationSession,
+        hasVerifiedIdentity: Bool
+    ) {
+        let sessionCameraID = session.cameraID
+        session.onReconnectExhausted = { [weak self] in
+            Task { @MainActor [weak self] in
+                await self?.handlePermanentLinkLoss(for: sessionCameraID)
+            }
+        }
+        if !hasVerifiedIdentity {
+            // Manual sessions disable automatic reconnect (`reconnectDelays: []`), so onLinkDropped
+            // leads straight into reconnect exhaustion -> permanent loss teardown.
+            session.onLinkDropped = { [weak self] in
+                guard let self, !self.isIntentionalTeardown else { return }
+                self.log("manual direct SoftAP link dropped (no verified identity; will tear down on reconnect exhaustion)")
+            }
+        }
+    }
+
+    private func handlePermanentLinkLoss(for cameraID: UUID) async {
+        guard !isIntentionalTeardown else { return }
+        guard let current = activeDJISession, current.cameraID == cameraID else { return }
+
+        log("direct SoftAP link permanently lost for \(current.camera.nickname); cleaning up")
+        await onBeforeDisconnect?(cameraID)
+        guard activeDJISession?.cameraID == cameraID else { return }
+
+        current.onReconnectExhausted = nil
+        current.onLinkDropped = nil
+        current.disconnect()
+        activeDJISession = nil
+
+        let ssidToRemove = temporaryJoinedSSID
+        temporaryJoinedSSID = nil
+        if let ssid = ssidToRemove {
+            log("removing temporary hotspot configuration after permanent link loss ssid=\(ssid)")
+            await transport.removeTemporaryHotspot(ssid: ssid)
+        }
+
+        state = .failed("Direct camera Wi-Fi link lost. Reconnect or return to your SHOW network.")
+        statusDetail = nil
+        onDisconnected(cameraID)
+    }
+
+    private func cleanupFailedEntry(
+        provisionalSession: DJIStationSession?,
+        appliedHotspotSSID: String?
+    ) async {
+        if let provisionalSession {
+            provisionalSession.onReconnectExhausted = nil
+            provisionalSession.onLinkDropped = nil
+            provisionalSession.disconnect()
+        }
         if let session = activeDJISession {
+            session.onReconnectExhausted = nil
+            session.onLinkDropped = nil
             session.disconnect()
             activeDJISession = nil
         }
@@ -974,7 +1257,7 @@ public final class DirectSoftAPCoordinator {
             log("cleaning up temporary hotspot configuration after failed join ssid=\(ssid)")
             await transport.removeTemporaryHotspot(ssid: ssid)
         }
-        onDisconnected(nil)
+        onDisconnected(provisionalSession?.cameraID)
     }
 
     private func matchingKitCamera(bleID: UUID?, name: String) -> KitCamera? {
@@ -1019,6 +1302,7 @@ public final class DJIAppleDirectSoftAPTransport: DirectSoftAPTransport {
 
     public func readSoftAPCredentialsOverBLE(
         camera: DJIDiscoveredCamera,
+        isEntryAllowed: @escaping @MainActor () -> Bool,
         progress: @escaping @MainActor (String) -> Void
     ) async throws -> DirectSoftAPCredentials {
         let model = CameraModel.resolve(modelId: camera.modelId, name: camera.name)
@@ -1031,7 +1315,8 @@ public final class DJIAppleDirectSoftAPTransport: DirectSoftAPTransport {
         let reader = DirectBLECredentialReader(
             sighting: sighting,
             discovered: camera,
-            host: transportHost
+            host: transportHost,
+            isEntryAllowed: isEntryAllowed
         )
         defer { reader.close() }
         return try await reader.readCredentials(progress: progress)
@@ -1041,8 +1326,28 @@ public final class DJIAppleDirectSoftAPTransport: DirectSoftAPTransport {
         ssid: String,
         passphrase: String,
         wpa3: Bool,
+        isAllowedToContinue: @escaping @MainActor @Sendable () -> Bool,
         progress: @escaping @MainActor (String) -> Void
-    ) async throws -> String? {
+    ) async throws -> DirectSoftAPHotspotJoinOutcome {
+        guard isAllowedToContinue() else { throw CancellationError() }
+
+        let current = await DjiAppleWiFiJoiner.currentSSID(host: transportHost)
+        try Task.checkCancellation()
+        guard isAllowedToContinue() else { throw CancellationError() }
+
+        // If the device is already joined to this camera SoftAP (e.g. via Settings), reuse it
+        // without applying or owning a temporary NEHotspotConfiguration.
+        if CameraSoftAPSwitch.isAlreadyJoined(
+            currentSSID: current,
+            target: ssid,
+            pathReady: DjiAppleWiFiJoiner.isCameraPathReady()
+        ) {
+            return DirectSoftAPHotspotJoinOutcome(
+                localIPv4: DjiAppleWiFiJoiner.cameraLocalIPv4(),
+                appliedTemporaryConfiguration: false
+            )
+        }
+
         progress("Joining \(ssid) (temporary SoftAP)…")
         do {
             // `persist: false` sets `NEHotspotConfiguration.joinOnce = true` in OpenCine's
@@ -1053,12 +1358,18 @@ public final class DJIAppleDirectSoftAPTransport: DirectSoftAPTransport {
                 wpa3: wpa3,
                 knownOtherSSIDs: [],
                 persist: false,
-                host: transportHost
+                host: transportHost,
+                isCurrent: isAllowedToContinue
             )
-            return DjiAppleWiFiJoiner.cameraLocalIPv4()
+            return DirectSoftAPHotspotJoinOutcome(
+                localIPv4: DjiAppleWiFiJoiner.cameraLocalIPv4(),
+                appliedTemporaryConfiguration: true
+            )
         } catch is CancellationError {
+            DjiAppleWiFiJoiner.leave(ssid: ssid, host: transportHost)
             throw CancellationError()
         } catch {
+            DjiAppleWiFiJoiner.leave(ssid: ssid, host: transportHost)
             throw DirectSoftAPError.hotspotJoinFailed(error.localizedDescription)
         }
     }
@@ -1099,6 +1410,7 @@ public final class DJIAppleDirectSoftAPTransport: DirectSoftAPTransport {
     public func openDirectDJIDatalink(
         host remoteHost: String,
         model: CameraModel,
+        expectedIdentity: Data?,
         onFrame: @escaping @MainActor (Duml.Frame) -> Void
     ) async throws -> any DJIDatalinkHandle {
         guard DjiAppleSharedWiFiPath.validAddress(remoteHost) else {
@@ -1156,13 +1468,33 @@ public final class DJIAppleDirectSoftAPTransport: DirectSoftAPTransport {
             }
         }
 
-        datalink.onStatusFrame = onFrame
-        do {
-            try await datalink.open(identityOnly: false)
-        } catch {
-            datalink.onAccessUnit = nil
-            datalink.close()
-            throw error
+        if let expectedIdentity, !expectedIdentity.isEmpty {
+            do {
+                let matched = try await verifyDirectIdentity(
+                    datalink: datalink,
+                    expectedIdentity: [UInt8](expectedIdentity)
+                )
+                guard matched else {
+                    datalink.onAccessUnit = nil
+                    datalink.close()
+                    throw DJIStationError.identityMismatch(remoteHost)
+                }
+                datalink.onStatusFrame = onFrame
+                datalink.completeRegistration()
+            } catch {
+                datalink.onAccessUnit = nil
+                datalink.close()
+                throw error
+            }
+        } else {
+            datalink.onStatusFrame = onFrame
+            do {
+                try await datalink.open(identityOnly: false)
+            } catch {
+                datalink.onAccessUnit = nil
+                datalink.close()
+                throw error
+            }
         }
 
         var initialAUs: [[UInt8]] = []
@@ -1175,6 +1507,68 @@ public final class DJIAppleDirectSoftAPTransport: DirectSoftAPTransport {
             datalink: datalink,
             initialAccessUnits: initialAUs
         )
+    }
+
+    @MainActor
+    private final class DirectIdentityWaiter {
+        private var continuation: CheckedContinuation<[UInt8]?, Never>?
+        private var settled = false
+        private var buffered: [UInt8]?
+
+        func finish(_ payload: [UInt8]?) {
+            guard !settled else { return }
+            settled = true
+            if let continuation {
+                self.continuation = nil
+                continuation.resume(returning: payload)
+            } else {
+                buffered = payload
+            }
+        }
+
+        func wait(onStart: @MainActor () -> Void) async -> [UInt8]? {
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { cont in
+                    if settled {
+                        cont.resume(returning: buffered)
+                    } else {
+                        continuation = cont
+                        onStart()
+                    }
+                }
+            } onCancel: {
+                Task { @MainActor [weak self] in self?.finish(nil) }
+            }
+        }
+    }
+
+    /// Verifies `07/07` identity over `identityOnly` datalink before forwarding status frames or
+    /// calling `completeRegistration()`, rejecting another Osmo body sharing `192.168.2.1`.
+    private func verifyDirectIdentity(
+        datalink: DjiAppleDatalink,
+        expectedIdentity: [UInt8]
+    ) async throws -> Bool {
+        let waiter = DirectIdentityWaiter()
+        datalink.onStatusFrame = { frame in
+            if frame.cmdSet == 0x07, frame.cmdId == 0x07 {
+                waiter.finish(frame.payload)
+            }
+        }
+        try await datalink.open(identityOnly: true)
+        let timeoutTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(8))
+            waiter.finish(nil)
+        }
+        defer { timeoutTask.cancel() }
+
+        let payload = await waiter.wait {
+            _ = datalink.send(Commands.getWifiSsid(id: 0))
+        }
+        try Task.checkCancellation()
+        if payload != expectedIdentity {
+            transportHost.journal("direct-softap: 07/07 identity mismatch/timeout on SoftAP reconnect")
+        }
+        return payload == expectedIdentity
     }
 
     private static func probeTCP(host: String, port: UInt16, localIPv4: String?) async -> Bool {
@@ -1206,12 +1600,14 @@ public final class DJIAppleDirectSoftAPTransport: DirectSoftAPTransport {
 
 /// Self-contained BLE SoftAP credential reader built strictly on OpenCine's `DjiAppleBluetoothLink`
 /// and `Commands` (`07/45` pair -> `53/10` wake AP -> `07/07` SSID + `07/0E` passphrase).
-/// Never transmits `SHOW` credentials or `StationJoin` frames, and never logs passphrases.
+/// Never transmits `SHOW` credentials or `StationJoin` frames, checks `isEntryAllowed()` before
+/// any AP-mode reset (`07/48 00`), and never logs passphrases.
 @MainActor
 private final class DirectBLECredentialReader {
     private let sighting: DjiAppleSighting
     private let discovered: DJIDiscoveredCamera
     private let host: DjiAppleTransportHost
+    private let isEntryAllowed: @MainActor () -> Bool
     private let ble: DjiAppleBluetoothLink
     private var wakeResponder: DJIPocket4ProWakeResponder?
     private var router: Task<Void, Never>?
@@ -1229,11 +1625,13 @@ private final class DirectBLECredentialReader {
     init(
         sighting: DjiAppleSighting,
         discovered: DJIDiscoveredCamera,
-        host: DjiAppleTransportHost
+        host: DjiAppleTransportHost,
+        isEntryAllowed: @escaping @MainActor () -> Bool
     ) {
         self.sighting = sighting
         self.discovered = discovered
         self.host = host
+        self.isEntryAllowed = isEntryAllowed
         self.ble = DjiAppleBluetoothLink(allowsConcurrentCameras: true, host: host)
         if DJIPocket4ProWake.isEligible(camera: discovered),
            DJIPocket4ProWake.isEligible(model: sighting.model, modelId: sighting.modelId)
@@ -1248,8 +1646,10 @@ private final class DirectBLECredentialReader {
     func readCredentials(
         progress: @escaping @MainActor (String) -> Void
     ) async throws -> DirectSoftAPCredentials {
+        guard isEntryAllowed() else { throw CancellationError() }
         let poweredOn = await ble.waitUntilPoweredOn(timeout: .seconds(8))
         try Task.checkCancellation()
+        guard isEntryAllowed() else { throw CancellationError() }
         guard poweredOn else {
             throw DirectSoftAPError.bluetoothUnavailable(ble.unavailableReason)
         }
@@ -1269,12 +1669,14 @@ private final class DirectBLECredentialReader {
 
         try await connectGATTWithCancellation()
         try Task.checkCancellation()
+        guard isEntryAllowed() else { throw CancellationError() }
 
         if wakeResponder != nil {
             await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
                 DispatchQueue.main.async { cont.resume() }
             }
             try Task.checkCancellation()
+            guard isEntryAllowed() else { throw CancellationError() }
             let earlyReplies = wakeResponder?.completeHandshakeAndDrain { self.send($0) } ?? []
             for reply in earlyReplies {
                 host.journal("direct-softap: Pocket 4 Pro wake reply 00/2B seq=\(reply.seq) sent")
@@ -1283,6 +1685,7 @@ private final class DirectBLECredentialReader {
 
         progress("Pairing with \(sighting.name) — tap Accept on camera if prompted…")
         try await pairOverBLE(timeout: 60)
+        guard isEntryAllowed() else { throw CancellationError() }
 
         keepalive = Task { [weak self] in
             while !Task.isCancelled {
@@ -1293,6 +1696,7 @@ private final class DirectBLECredentialReader {
         }
 
         progress("Waking camera Wi-Fi SoftAP…")
+        guard isEntryAllowed() else { throw CancellationError() }
         await wakeAccessPoint()
 
         progress("Reading camera Wi-Fi details over Bluetooth…")
@@ -1301,8 +1705,9 @@ private final class DirectBLECredentialReader {
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            // If the camera was still parked in station mode from a previous show, restore its
-            // native SoftAP (07/48 00) without pushing SHOW credentials and retry once.
+            // Hard safety check: NEVER transmit 07/48 00 (stationMode(false)) if any camera started
+            // recording or became uncertain during BLE pairing/query!
+            guard isEntryAllowed() else { throw CancellationError() }
             host.journal("direct-softap: BLE Wi-Fi query failed; restoring camera AP mode (07/48 00) and retrying once")
             progress("Switching camera back to direct SoftAP mode…")
             _ = try? await exchange(
@@ -1310,6 +1715,7 @@ private final class DirectBLECredentialReader {
                 timeout: 6
             )
             try await Task.sleep(for: .seconds(1.5))
+            guard isEntryAllowed() else { throw CancellationError() }
             await wakeAccessPoint()
             return try await fetchSoftAPCredentials()
         }
@@ -1361,7 +1767,7 @@ private final class DirectBLECredentialReader {
         let deadline = Date().addingTimeInterval(timeout)
         while !approved && Date() < deadline {
             try Task.checkCancellation()
-            guard !closed else { throw CancellationError() }
+            guard !closed, isEntryAllowed() else { throw CancellationError() }
             for seq in pendingPairSeqs {
                 if let response = repliesBySeq.removeValue(forKey: seq) {
                     if try MultiviewPairing.acceptsReply(response, sequence: seq) {
@@ -1440,6 +1846,7 @@ private final class DirectBLECredentialReader {
         var lastError: Error = MultiviewFailure.timeout
         for attempt in 1...max(1, attempts) {
             try Task.checkCancellation()
+            guard isEntryAllowed() else { throw CancellationError() }
             do {
                 return try await exchange(build(nextSequence()), timeout: perAttemptTimeout)
             } catch is CancellationError {
@@ -1456,7 +1863,7 @@ private final class DirectBLECredentialReader {
 
     private func exchange(_ frame: Duml.Frame, timeout: TimeInterval) async throws -> Duml.Frame {
         try Task.checkCancellation()
-        guard !closed else { throw CancellationError() }
+        guard !closed, isEntryAllowed() else { throw CancellationError() }
         let opKey = Duml.opcodeKey(set: frame.cmdSet, cmd: frame.cmdId)
         repliesBySeq.removeValue(forKey: frame.seq)
         repliesByOpcode.removeValue(forKey: opKey)
@@ -1464,7 +1871,7 @@ private final class DirectBLECredentialReader {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             try Task.checkCancellation()
-            guard !closed else { throw CancellationError() }
+            guard !closed, isEntryAllowed() else { throw CancellationError() }
             if let reply = repliesBySeq.removeValue(forKey: frame.seq),
                reply.cmdSet == frame.cmdSet,
                reply.cmdId == frame.cmdId

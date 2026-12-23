@@ -50,6 +50,11 @@ struct MediaOffloadView: View {
         return offload.transfers.values.contains { $0.clip.cameraID == id && $0.status.completedFileURL != nil }
     }
 
+    private var orphanedCompletedTransfers: [MediaOffloadTransferRecord] {
+        let activeIDs = Set(availableSessions.map(\.cameraID))
+        return offload.completedTransfersNotIn(cameraIDs: activeIDs)
+    }
+
     private var blockReason: MediaOffloadBlockReason? {
         offload.recordingBlockReason()
     }
@@ -351,19 +356,24 @@ struct MediaOffloadView: View {
 
     @ViewBuilder
     private var clipListContent: some View {
-        if availableSessions.isEmpty {
+        if availableSessions.isEmpty && orphanedCompletedTransfers.isEmpty {
             emptyPlaceholder(
                 icon: "video.slash",
                 title: "No cameras configured",
                 detail: "Add a camera on your show Wi-Fi or tap Direct Wi-Fi above to connect directly to a camera SoftAP."
             )
-        } else if let session = selectedSession, !session.linkStatus.isConnected, currentClips.isEmpty {
+        } else if availableSessions.isEmpty {
+            ScrollView {
+                orphanedCompletedSection
+                    .padding(.bottom, 12)
+            }
+        } else if let session = selectedSession, !session.linkStatus.isConnected, currentClips.isEmpty, orphanedCompletedTransfers.isEmpty {
             emptyPlaceholder(
                 icon: "wifi.slash",
                 title: "\(session.camera.nickname) is offline",
                 detail: "Connect \(session.camera.nickname) on show Wi-Fi to browse and pull recorded takes."
             )
-        } else if currentClips.isEmpty {
+        } else if currentClips.isEmpty && orphanedCompletedTransfers.isEmpty {
             emptyPlaceholder(
                 icon: "film.stack",
                 title: offload.browsingCameraID != nil ? "Loading camera clips…" : "No clips loaded",
@@ -380,6 +390,9 @@ struct MediaOffloadView: View {
                 }
                 ScrollView {
                     LazyVStack(spacing: 8) {
+                        if !orphanedCompletedTransfers.isEmpty {
+                            orphanedCompletedSection
+                        }
                         ForEach(currentClips) { clip in
                             clipRow(clip, cameraOnline: selectedSession?.linkStatus.isConnected == true)
                         }
@@ -387,6 +400,95 @@ struct MediaOffloadView: View {
                     .padding(.bottom, 12)
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private var orphanedCompletedSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+                Text("Downloaded Clips Ready to Export")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+            ForEach(orphanedCompletedTransfers) { record in
+                orphanedCompletedRow(record)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func orphanedCompletedRow(_ record: MediaOffloadTransferRecord) -> some View {
+        if case .completed(let localURL, let tagged) = record.status {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Text(record.clip.fileName)
+                        .font(.subheadline.weight(.semibold).monospaced())
+                        .lineLimit(1)
+                    Text(record.clip.cameraNickname)
+                        .font(.system(size: 10, weight: .semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.white.opacity(0.10), in: Capsule())
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    Button {
+                        offload.cancelTransfer(for: record.clip, quality: record.quality)
+                    } label: {
+                        Image(systemName: "trash")
+                            .frame(minWidth: 36, minHeight: 36)
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityLabel("Remove temporary downloaded copy of \(record.clip.fileName)")
+                }
+
+                HStack(spacing: 8) {
+                    Label(
+                        tagged ? "Ready (tagged)" : "Ready on iPad",
+                        systemImage: "checkmark.circle.fill"
+                    )
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.green)
+
+                    Spacer()
+
+                    Button {
+                        Task { await saveToPhotos(url: localURL, isVideo: record.clip.isVideo, fileName: record.clip.fileName) }
+                    } label: {
+                        Label("Photos", systemImage: "photo.on.rectangle.angled")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.blue)
+                    .controlSize(.small)
+                    .disabled(isSavingToPhotos)
+
+                    Button {
+                        exportingFileURL = localURL
+                    } label: {
+                        Label("Files / SSD", systemImage: "externaldrive.badge.plus")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    ShareLink(item: localURL) {
+                        Label("Share", systemImage: "square.and.arrow.up")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+            .padding(12)
+            .background(Color(white: 0.09), in: RoundedRectangle(cornerRadius: 12))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12)
+                    .strokeBorder(Color.green.opacity(0.30), lineWidth: 1)
+            )
         }
     }
 

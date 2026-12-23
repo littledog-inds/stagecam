@@ -283,6 +283,9 @@ public final class StageControllerStore {
         self.mediaOffload = MediaOffloadCoordinator(
             transport: mediaOffloadTransport ?? DJIMediaOffloadTransport(),
             sessionsProvider: { [weak self] in self?.mediaOffloadSessions ?? [] },
+            recordingSafetySnapshotsProvider: { [weak self] in
+                self?.allRecordingSafetySnapshots() ?? []
+            },
             takesProvider: { [weak self] in
                 guard let self else { return [] }
                 if let active = self.activeTake {
@@ -311,9 +314,16 @@ public final class StageControllerStore {
                         cameraID: managed.cameraID,
                         nickname: managed.camera.nickname,
                         isConnected: managed.linkStatus.isConnected,
-                        recording: managed.telemetry.recording
+                        recording: managed.telemetry.recording,
+                        isCommandInFlight: managed.isCommandInFlight
                     )
                 }
+            },
+            isGroupCommandInFlightProvider: { [weak self] in
+                self?.isGroupCommandInFlight == true
+            },
+            isCommissioningProvider: { [weak self] in
+                self?.isCommissioning == true
             },
             kitCamerasProvider: { [weak self] in
                 self?.kit.cameras ?? []
@@ -324,7 +334,9 @@ public final class StageControllerStore {
             },
             onSessionCreated: { [weak self] directSession in
                 guard let self else { return }
+                let directID = directSession.cameraID
                 directSession.onRecordingWillStart = { [weak self] in
+                    await self?.directSoftAP.cancelAndDrainPendingEntryForRecording()
                     await self?.mediaOffload.cancelAndDrainForRecording()
                 }
                 directSession.onRecordingStateChanged = { [weak self, weak directSession] nextState in
@@ -332,7 +344,21 @@ public final class StageControllerStore {
                     if nextState.isConfirmedRecording
                         || (directSession.linkStatus.isConnected && nextState == .unknown)
                     {
+                        // Only cancel pending Direct entry for an already-committed Direct session
+                        // (or if confirmed recording starts), never on a provisional session's
+                        // initial `.unknown` handshake before its first 02/80 status frame.
+                        if nextState.isConfirmedRecording
+                            || self.directSoftAP.activeDJISession === directSession
+                        {
+                            self.directSoftAP.cancelPendingEntryForRecording()
+                        }
                         self.mediaOffload.cancelActiveTransfersForRecording()
+                    }
+                }
+                directSession.onLinkConnected = { [weak self] in
+                    guard let self else { return }
+                    if self.expandedInlinePreviewCameraID == directID {
+                        self.syncSessionInlinePreview(for: directID)
                     }
                 }
                 directSession.applyPreviewPolicy(
@@ -343,10 +369,13 @@ public final class StageControllerStore {
                     )
                 )
             },
+            onBeforeDisconnect: { [weak self] disconnectingID in
+                await self?.mediaOffload.cancelAndDrain(for: disconnectingID)
+            },
             onDisconnected: { [weak self] disconnectedID in
                 guard let self else { return }
                 if let disconnectedID {
-                    self.mediaOffload.cancelActiveTransfers(for: disconnectedID)
+                    self.mediaOffload.cleanupDisconnectedSession(for: disconnectedID)
                     if self.expandedInlinePreviewCameraID == disconnectedID {
                         self.setExpandedInlinePreviewCamera(nil)
                     }
@@ -523,6 +552,34 @@ public final class StageControllerStore {
             return [direct] + orderedSessions.filter { $0.cameraID != direct.cameraID }
         }
         return orderedSessions
+    }
+
+    /// Unified recording-safety snapshots across saved DJI cameras, iPhone Camera Nodes, and any
+    /// active ephemeral Direct SoftAP camera.
+    private func allRecordingSafetySnapshots() -> [DirectSoftAPCameraSnapshot] {
+        var result = allOrderedSessions.map { managed in
+            DirectSoftAPCameraSnapshot(
+                cameraID: managed.cameraID,
+                nickname: managed.camera.nickname,
+                isConnected: managed.linkStatus.isConnected,
+                recording: managed.telemetry.recording,
+                isCommandInFlight: managed.isCommandInFlight
+            )
+        }
+        if let direct = activeDirectDJISession,
+           !result.contains(where: { $0.cameraID == direct.cameraID })
+        {
+            result.append(
+                DirectSoftAPCameraSnapshot(
+                    cameraID: direct.cameraID,
+                    nickname: direct.camera.nickname,
+                    isConnected: direct.linkStatus.isConnected,
+                    recording: direct.telemetry.recording,
+                    isCommandInFlight: direct.isCommandInFlight
+                )
+            )
+        }
+        return result
     }
 
     /// Resolves any saved or active Direct SoftAP session for single-camera expanded live preview.
@@ -864,8 +921,9 @@ public final class StageControllerStore {
         isGroupCommandInFlight = true
         defer { isGroupCommandInFlight = false }
         lastError = nil
-        // Hard safety rule: cancel active wireless offload and wait for playback exit before
-        // transmitting Start All commands to cameras.
+        // Hard safety rule: cancel any pending Direct SoftAP entry and wireless offload (waiting for
+        // playback exit) BEFORE transmitting Start All commands to cameras.
+        await directSoftAP.cancelAndDrainPendingEntryForRecording()
         await mediaOffload.cancelAndDrainForRecording()
 
         let dispatchedAt = dateNow()
@@ -1567,6 +1625,10 @@ public final class StageControllerStore {
             lastError = "A camera is already being joined to \(kit.showNetworkSSID)."
             return nil
         }
+        guard !directSoftAP.isDirectModeActive && !directSoftAP.state.isBusy else {
+            lastError = "Disconnect Direct Camera Wi-Fi before commissioning cameras onto \(kit.showNetworkSSID)."
+            return nil
+        }
 
         stopBLEScan()
         stopPhoneBonjourBrowse()
@@ -1607,6 +1669,9 @@ public final class StageControllerStore {
                     self?.commissioningStatus = "Waiting for Bluetooth…"
                 },
                 operation: {
+                    guard !self.directSoftAP.isDirectModeActive && !self.directSoftAP.state.isBusy else {
+                        throw DirectSoftAPError.stationCommissioningForbiddenInDirectMode
+                    }
                     let freshSSID = self.kit.showNetworkSSID.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !freshSSID.isEmpty else {
                         throw DJIStationError.noLocalStationNetwork
@@ -3469,6 +3534,17 @@ public final class StageControllerStore {
             },
             timing: phoneTiming
         )
+        session.onRecordingWillStart = { [weak self] in
+            await self?.directSoftAP.cancelAndDrainPendingEntryForRecording()
+            await self?.mediaOffload.cancelAndDrainForRecording()
+        }
+        session.onRecordingStateChanged = { [weak self, weak session] nextState in
+            guard let self, let session else { return }
+            if nextState.isConfirmedRecording || (session.linkStatus.isConnected && nextState == .unknown) {
+                self.directSoftAP.cancelPendingEntryForRecording()
+                self.mediaOffload.cancelActiveTransfersForRecording()
+            }
+        }
         session.onLinkDropped = { [weak self] in
             self?.handleSessionLinkDropped(for: saved.id)
         }
@@ -3493,6 +3569,11 @@ public final class StageControllerStore {
             claimedHosts: { [weak self] in self?.claimedHosts(excludingCameraID: saved.id) ?? [] },
             showNetworkCredentials: { [weak self] in
                 guard let self else { return nil }
+                // Hard Direct SoftAP invariant: never fetch SHOW credentials or BLE-commission any
+                // camera while Direct SoftAP mode is active or entering.
+                guard !self.directSoftAP.isDirectModeActive && !self.directSoftAP.state.isBusy else {
+                    return nil
+                }
                 let ssid = self.kit.showNetworkSSID.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !ssid.isEmpty else { return nil }
                 let password = try self.loadShowNetworkPassword() ?? ""
@@ -3515,11 +3596,13 @@ public final class StageControllerStore {
             stealthWireProfileOverride: stealthWireProfileProvider?(saved)
         )
         session.onRecordingWillStart = { [weak self] in
+            await self?.directSoftAP.cancelAndDrainPendingEntryForRecording()
             await self?.mediaOffload.cancelAndDrainForRecording()
         }
         session.onRecordingStateChanged = { [weak self, weak session] nextState in
             guard let self, let session else { return }
             if nextState.isConfirmedRecording || (session.linkStatus.isConnected && nextState == .unknown) {
+                self.directSoftAP.cancelPendingEntryForRecording()
                 self.mediaOffload.cancelActiveTransfersForRecording()
             }
         }
