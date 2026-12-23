@@ -943,6 +943,7 @@ public final class LiveVideoStreamController {
     public private(set) var hasWarmDecodedOutput: Bool = false
 
     @ObservationIgnored public var onFirstPictureRendered: (@MainActor () -> Void)?
+    @ObservationIgnored public var onStreamRecoveredFromStall: (@MainActor () -> Void)?
     @ObservationIgnored public var onWarmDecoderFirstOutput: (@MainActor (Bool) -> Void)?
     @ObservationIgnored public var onWarmDecoderOutput: (@MainActor () -> Void)?
     @ObservationIgnored public var onWarmDecoderFailure: (@MainActor (Int32) -> Void)?
@@ -1244,6 +1245,29 @@ public final class LiveVideoStreamController {
         }
     }
 
+    /// Resets the parser keyframe gate and any warm VideoToolbox decoder for stall recovery
+    /// without invoking `onWarmDecoderReset` (so automatic stall recovery and manual refresh do
+    /// not race with hidden-decoder warm priming). When `waitingSince` is supplied (manual refresh),
+    /// clears `hasRenderedPicture` and enters `.waitingForKeyframe` with a fresh stall grace window.
+    public func prepareForStallRecovery(resetToWaitingAt waitingSince: MonotonicInstant? = nil) {
+        parser.resetForDiscontinuity()
+        hasWarmDecodedOutput = false
+        warmDecoder?.reset()
+        #if canImport(AVFoundation) && canImport(CoreMedia)
+        formatDescription = nil
+        activeParameterSets = nil
+        _displayLayer?.sampleBufferRenderer.flush(removingDisplayedImage: false)
+        #endif
+        if let waitingSince {
+            hasRenderedPicture = false
+            didNotifyFirstPicture = false
+            lastFrameAt = waitingSince
+            if (active || isPresentationActive) && policy.canPresentVideo {
+                state = .waitingForKeyframe
+            }
+        }
+    }
+
     public func markStalledIfNeeded(now: MonotonicInstant, stallThreshold: Duration = .seconds(5)) -> Bool {
         guard policy.decodeEnabled else { return false }
         if isWarmDecodingActive && (!isPresentationActive || policy.presentationPausedForThermal) {
@@ -1453,6 +1477,7 @@ public final class LiveVideoStreamController {
     }
 
     private func confirmRenderedPicture() {
+        let wasStalled = (state == .stalled)
         hasRenderedPicture = true
         decodedFrames += 1
         if state != .streaming {
@@ -1461,6 +1486,8 @@ public final class LiveVideoStreamController {
         if !didNotifyFirstPicture {
             didNotifyFirstPicture = true
             onFirstPictureRendered?()
+        } else if wasStalled {
+            onStreamRecoveredFromStall?()
         }
     }
 

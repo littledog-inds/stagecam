@@ -257,8 +257,15 @@ struct InlineDJICameraPreviewSection: View {
                     videoGravity: .resizeAspectFill
                 )
 
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture(perform: onExpand)
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityLabel("Expand live preview for \(session.camera.nickname)")
+
                 if session.liveVideo.state != .streaming {
                     djiPlaceholderOverlay
+                        .allowsHitTesting(session.liveVideo.state == .stalled && session.canRefreshLivePreview)
                 }
             }
         }
@@ -290,10 +297,6 @@ struct InlineDJICameraPreviewSection: View {
                 .padding(6)
                 .allowsHitTesting(false)
         }
-        .contentShape(Rectangle())
-        .onTapGesture(perform: onExpand)
-        .accessibilityAddTraits(.isButton)
-        .accessibilityLabel("Expand live preview for \(session.camera.nickname)")
     }
 
     @ViewBuilder
@@ -326,12 +329,14 @@ struct InlineDJICameraPreviewSection: View {
                         .font(.system(size: 9, weight: .bold))
                         .foregroundStyle(.orange)
                 } else if session.liveVideo.state == .stalled {
-                    Text(isRecording ? "· RECONNECTING" : "RECONNECTING")
+                    Text(isRecording ? "· PREVIEW STALLED" : "PREVIEW STALLED")
                         .font(.system(size: 9, weight: .bold))
                         .foregroundStyle(.orange)
                 }
             }
             .foregroundStyle(.white)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, 6)
             .padding(.vertical, 3)
             .background(Color.black.opacity(0.65), in: Capsule())
@@ -354,12 +359,27 @@ struct InlineDJICameraPreviewSection: View {
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 8)
             case .stalled:
-                ProgressView()
-                    .controlSize(.small)
-                    .tint(.secondary)
-                Text("Reconnecting video…")
+                Image(systemName: "video.slash")
+                    .font(.subheadline)
+                    .foregroundStyle(.orange)
+                Text(session.linkStatus.isConnected ? "Preview stalled (camera still connected)" : "Camera offline")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 8)
+                if session.canRefreshLivePreview {
+                    Button {
+                        _ = session.refreshLivePreviewIfSafe()
+                    } label: {
+                        Label("Refresh Preview", systemImage: "arrow.clockwise")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .tint(.orange)
+                    .padding(.top, 2)
+                    .accessibilityLabel("Refresh live preview for \(session.camera.nickname)")
+                }
             case .waitingForKeyframe:
                 ProgressView()
                     .controlSize(.small)
@@ -520,6 +540,8 @@ struct InlinePhoneCameraPreviewSection: View {
                 }
             }
             .foregroundStyle(.white)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, 6)
             .padding(.vertical, 3)
             .background(Color.black.opacity(0.65), in: Capsule())
@@ -639,7 +661,11 @@ struct ExpandedCameraPreviewView: View {
                     Text(sec.map { String(format: "REC %02d:%02d", $0 / 60, $0 % 60) } ?? "REC")
                         .font(.caption.weight(.heavy).monospacedDigit())
                         .foregroundStyle(.red)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
                 .background(Color.red.opacity(0.16), in: Capsule())
@@ -647,6 +673,9 @@ struct ExpandedCameraPreviewView: View {
                 Text("STOPPED")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
                     .background(Color.white.opacity(0.08), in: Capsule())
@@ -654,6 +683,9 @@ struct ExpandedCameraPreviewView: View {
                 Label("UNKNOWN", systemImage: "exclamationmark.triangle.fill")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.orange)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
                     .background(Color.orange.opacity(0.16), in: Capsule())
@@ -718,10 +750,26 @@ struct ExpandedCameraPreviewView: View {
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
             case .stalled:
-                ProgressView().tint(.secondary)
-                Text("Reconnecting video…")
+                Image(systemName: "video.slash")
+                    .font(.title2)
+                    .foregroundStyle(.orange)
+                Text(session.linkStatus.isConnected ? "Preview stalled (camera still connected)" : "Camera offline")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                if session.canRefreshLivePreview {
+                    Button {
+                        _ = session.refreshLivePreviewIfSafe()
+                    } label: {
+                        Label("Refresh Preview", systemImage: "arrow.clockwise")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(minHeight: 44)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                    .padding(.top, 4)
+                    .accessibilityLabel("Refresh live preview for \(session.camera.nickname)")
+                }
             case .waitingForKeyframe:
                 ProgressView().tint(.secondary)
                 Text("Waiting for live video keyframe…")
@@ -776,42 +824,42 @@ struct ExpandedCameraPreviewView: View {
         VStack(spacing: 8) {
             switch managed {
             case .dji(let session):
-                if session.availableOpticalLenses.count > 1 {
+                let lensAndZoom = session.featureProfile.lensAndZoom
+                if lensAndZoom.hasSelectableStops {
                     OpticalLensPillBar(
                         cameraName: session.camera.nickname,
-                        options: session.opticalLensOptions,
-                        activeLens: session.activeOpticalLens,
-                        pendingLensID: session.pendingOpticalLensID,
-                        isZoomBusy: session.isZoomCommandInFlight,
-                        zoomWriteBlockReason: session.opticalLensProfile.zoomWriteBlockReason(in: session.opticalCaptureContext),
+                        lensAndZoom: lensAndZoom,
                         currentZoomFactor: session.currentZoomFactor,
+                        hasReportedZoomFactor: session.hasReportedZoomFactor,
+                        pendingStopID: session.pendingZoomStopID ?? session.pendingOpticalLensID,
+                        isZoomBusy: session.isZoomCommandInFlight,
                         isInteractive: session.linkStatus.isConnected
                             && !session.isInPlaybackMode
                             && !session.isPlaybackExitUncertain,
                         showCameraLabel: false,
-                        onSelect: { lens in
-                            Task { _ = await session.selectOpticalLens(lens) }
+                        showRestrictionCaption: true,
+                        onSelect: { stop in
+                            Task { _ = await session.selectZoomStop(stop) }
                         }
                     )
                 }
             case .phone(let session):
-                if session.availableLenses.count > 1 {
-                    HStack(spacing: 8) {
-                        ForEach(session.availableLenses) { descriptor in
-                            Button(descriptor.displayLabel) {
-                                Task { _ = await session.selectLens(descriptor.lens) }
-                            }
-                            .font(.subheadline.weight(.bold).monospacedDigit())
-                            .buttonStyle(.borderedProminent)
-                            .tint(session.activeLens == descriptor.lens ? .mint.opacity(0.7) : Color(white: 0.18))
-                            .frame(minHeight: 44)
-                            .disabled(
-                                !session.linkStatus.isConnected
-                                    || !session.telemetry.recording.isConfirmedStopped
-                                    || session.isCommandInFlight
-                            )
+                let lensAndZoom = session.featureProfile.lensAndZoom
+                if lensAndZoom.hasSelectableStops {
+                    OpticalLensPillBar(
+                        cameraName: session.camera.nickname,
+                        lensAndZoom: lensAndZoom,
+                        currentZoomFactor: session.currentZoomFactor,
+                        hasReportedZoomFactor: session.hasReportedZoomFactor,
+                        pendingStopID: session.pendingZoomStopID,
+                        isZoomBusy: session.isCommandInFlight || session.isTestingCapabilities,
+                        isInteractive: session.linkStatus.isConnected,
+                        showCameraLabel: false,
+                        showRestrictionCaption: true,
+                        onSelect: { stop in
+                            Task { _ = await session.selectZoomStop(stop) }
                         }
-                    }
+                    )
                 }
             }
 

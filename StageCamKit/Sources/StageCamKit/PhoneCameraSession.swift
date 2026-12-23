@@ -41,8 +41,28 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
     }
 
     public private(set) var camera: KitCamera
-    public private(set) var linkStatus: CameraLinkStatus = .disconnected
-    public private(set) var telemetry: CameraTelemetry = CameraTelemetry()
+    public private(set) var linkStatus: CameraLinkStatus = .disconnected {
+        didSet {
+            // Reset alert latches immediately on disconnect; on connect, wait until `applyStatus`
+            // installs fresh telemetry so stale readings from a prior connection never false-alert.
+            if oldValue.isConnected && !linkStatus.isConnected {
+                onAlertTelemetryChanged?()
+            }
+        }
+    }
+    public private(set) var telemetry: CameraTelemetry = CameraTelemetry() {
+        didSet {
+            if telemetry.batteryPercent != oldValue.batteryPercent
+                || telemetry.isCharging != oldValue.isCharging
+                || telemetry.storageFreeMB != oldValue.storageFreeMB
+                || telemetry.recordRemainingSeconds != oldValue.recordRemainingSeconds
+            {
+                onAlertTelemetryChanged?()
+            }
+        }
+    }
+    /// iPhone and Android Camera Nodes record to on-device internal storage.
+    public var activeStorageMedium: CameraStorageMedium { .internalStorage }
     public private(set) var linkMetrics: CameraLinkMetrics = .offline
     public private(set) var timecode: String?
     public private(set) var audioLevels: AudioChannelLevel?
@@ -50,6 +70,7 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
     public private(set) var recordingAlert: String?
     public private(set) var activeLens: PhoneCameraLens?
     public private(set) var availableLenses: [PhoneLensDescriptor] = []
+    public private(set) var pendingZoomStopID: String?
     public private(set) var activeTakeID: UUID?
     public private(set) var thermalState: PhoneThermalState?
     public private(set) var resolution: PresetResolution?
@@ -87,6 +108,7 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
     @ObservationIgnored public var onLinkConnected: (@MainActor () -> Void)?
     @ObservationIgnored public var onRecordingWillStart: (@MainActor () async -> Void)?
     @ObservationIgnored public var onRecordingStateChanged: (@MainActor (RecordingState) -> Void)?
+    @ObservationIgnored public var onAlertTelemetryChanged: (@MainActor () -> Void)?
     @ObservationIgnored private let transport: any PhoneCameraTransport
     @ObservationIgnored private let controllerID: UUID
     @ObservationIgnored private let controllerName: String
@@ -97,6 +119,7 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
     @ObservationIgnored private let dateNow: @Sendable () -> Date
     @ObservationIgnored private let sleep: @Sendable (Duration) async throws -> Void
     @ObservationIgnored private let logStore: SessionLogStore?
+    @ObservationIgnored public var lastSeenInventoryFirmwareProvider: (@MainActor () -> String?)?
 
     @ObservationIgnored private var handle: (any PhoneCameraConnectionHandle)?
     @ObservationIgnored private var decoder = PhoneCameraFrameDecoder()
@@ -314,8 +337,15 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
 
         let startGen = generation
         let startedAt = now()
+        let selectedDescriptor = availableLenses.first(where: { $0.lens == lens })
+        let rawFactor = selectedDescriptor?.zoomFactor ?? lens.defaultZoomFactor
+        let safeFactor = (rawFactor.isFinite && rawFactor > 0 && rawFactor <= 100.0) ? rawFactor : lens.defaultZoomFactor
+        pendingZoomStopID = OpticalLens.defaultID(forZoomFactor: safeFactor)
         isCommandInFlight = true
-        defer { isCommandInFlight = false }
+        defer {
+            isCommandInFlight = false
+            pendingZoomStopID = nil
+        }
 
         let reqID = UUID()
         guard let reply = await sendCommandAndAwaitReply(
@@ -353,6 +383,62 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
             for: camera,
             phoneAvailableLenses: availableLenses.isEmpty ? nil : availableLenses
         )
+    }
+
+    /// Current reported zoom factor resolved from `activeLens` and live `availableLenses`.
+    public var currentZoomFactor: Double {
+        guard let activeLens else { return 1.0 }
+        return availableLenses.first(where: { $0.lens == activeLens })?.zoomFactor ?? activeLens.defaultZoomFactor
+    }
+
+    public var hasReportedZoomFactor: Bool {
+        activeLens != nil
+    }
+
+    /// Unified, brand-neutral hardware capability profile layering catalog defaults, Phone Node
+    /// driver rules (stopped-only lens switching), and live physical rear lenses reported by the node.
+    /// Cached telemetry is gated on `linkStatus.isConnected` so disconnected sessions never report
+    /// stale observations as live.
+    public var featureProfile: CameraFeatureProfile {
+        let isConnected = linkStatus.isConnected
+        return CameraFeatureProfile.resolve(
+            camera: camera,
+            driver: .phoneNode(
+                platform: nodePlatform,
+                shotRecallCapability: shotRecallCapability
+            ),
+            probe: CameraFeatureRuntimeProbe(
+                telemetryFirmware: isConnected ? telemetry.firmware : nil,
+                lastSeenInventoryFirmware: lastSeenInventoryFirmwareProvider?(),
+                recordingState: isConnected ? telemetry.recording : .unknown,
+                linkStatus: linkStatus,
+                reportedZoomFactor: (isConnected && activeLens != nil) ? currentZoomFactor : nil,
+                phoneLenses: (isConnected && !availableLenses.isEmpty) ? availableLenses : nil,
+                phonePlatform: isConnected ? nodePlatform : nil
+            )
+        )
+    }
+
+    /// Selects a normalized zoom stop from `featureProfile` by resolving it to a physical rear
+    /// lens on this Camera Node (strictly honoring stopped-only lens switching).
+    @discardableResult
+    public func selectZoomStop(_ stop: CameraZoomStopOption) async -> Bool {
+        let zoomCaps = featureProfile.lensAndZoom
+        if let blockReason = zoomCaps.writeBlockReason {
+            lastError = blockReason
+            return false
+        }
+        guard stop.isAvailable else {
+            lastError = stop.unavailableReason ?? "\(stop.displayLabel) is not available on \(camera.nickname)."
+            return false
+        }
+        guard let matched = availableLenses.first(where: {
+            abs($0.zoomFactor - stop.zoomFactor) <= OpticalLensProfile.zoomMatchTolerance
+        }) else {
+            lastError = "\(stop.displayLabel) is not available on \(camera.nickname)."
+            return false
+        }
+        return await selectLens(matched.lens)
     }
 
     public func clearActiveShotPresetIfMatches(_ presetID: UUID? = nil) {
@@ -974,6 +1060,7 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
         }
 
         applyStatus(status)
+        onAlertTelemetryChanged?()
         admissionRevision &+= 1
         log("connected host=\(opened.resolvedHost):\(reportedPort) recording=\(status.isRecording) lens=\(status.activeLens.rawValue)")
 

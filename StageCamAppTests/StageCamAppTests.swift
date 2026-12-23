@@ -134,8 +134,8 @@ struct StageCamAppTests {
         }
     }
 
-    @Test("ControllerLayoutMetrics computes grid columns, asymmetric mosaic eligibility, and storage banners")
-    func controllerLayoutMetricsAndStorageBanners() {
+    @Test("ControllerLayoutMetrics computes grid columns, asymmetric mosaic eligibility, network label, and fragment clamp")
+    func controllerLayoutMetricsAndFragmentClamp() {
         #expect(
             ControllerLayoutMetrics.gridColumnCount(
                 viewportWidth: 1200,
@@ -192,18 +192,6 @@ struct StageCamAppTests {
 
         #expect(ControllerLayoutMetrics.displayNetworkName(rawSSID: "   ") == "Set Show Wi-Fi")
         #expect(ControllerLayoutMetrics.displayNetworkName(rawSSID: " SHOW_5G ") == "SHOW_5G")
-
-        #expect(ControllerLayoutMetrics.criticalStorageBannerMessage(from: []) == nil)
-        let lowMsg = ControllerLayoutMetrics.criticalStorageBannerMessage(from: [
-            (nickname: "Pocket 3", alertLevel: .critical, compactSummary: "8m"),
-        ])
-        #expect(lowMsg == "Low camera storage: Pocket 3 (8m).")
-
-        let fullMsg = ControllerLayoutMetrics.criticalStorageBannerMessage(from: [
-            (nickname: "Wide", alertLevel: .critical, compactSummary: "5m"),
-            (nickname: "Action 6", alertLevel: .full, compactSummary: "0m"),
-        ])
-        #expect(fullMsg == "Action 6: storage full — swap SD card or free space before recording.")
 
         #expect(ControllerLayoutMetrics.clampedFragmentInterval(seconds: .nan) == PhoneCameraProtocol.defaultFragmentIntervalSeconds)
         #expect(ControllerLayoutMetrics.clampedFragmentInterval(seconds: 0.1) == 1.0)

@@ -3,7 +3,9 @@ import Observation
 #if canImport(Network)
 import Network
 #endif
+import OpenCineCameraVocabulary
 import OpenCineCore
+import OpenCineDJI
 import OpenCineMulticam
 
 /// Unified handle for rendering and controlling both DJI station cameras and iPhone Camera Nodes
@@ -40,6 +42,13 @@ public enum ManagedCameraSession: Identifiable {
         switch self {
         case .dji(let s): s.telemetry
         case .phone(let s): s.telemetry
+        }
+    }
+
+    public var activeStorageMedium: CameraStorageMedium {
+        switch self {
+        case .dji(let s): s.activeStorageMedium
+        case .phone(let s): s.activeStorageMedium
         }
     }
 
@@ -134,6 +143,13 @@ public enum ManagedCameraSession: Identifiable {
         }
     }
 
+    public var featureProfile: CameraFeatureProfile {
+        switch self {
+        case .dji(let s): s.featureProfile
+        case .phone(let s): s.featureProfile
+        }
+    }
+
     public var activeShotPresetID: UUID? {
         switch self {
         case .dji(let s): s.activeShotPresetID
@@ -211,6 +227,8 @@ public final class StageControllerStore {
     public private(set) var isApplyingStealthMode = false
     public private(set) var lastVoiceControlSummary: DJIVoiceControlBatchSummary?
     public private(set) var isApplyingVoiceControlKillSwitch = false
+    public private(set) var lastVenueAudioPresetResult: VenueAudioPresetApplyResult?
+    public private(set) var isApplyingVenueAudioPreset = false
     private struct ActiveTakeParticipantToken {
         let sessionID: ObjectIdentifier
         let recordingEpoch: UInt64
@@ -257,11 +275,24 @@ public final class StageControllerStore {
     public private(set) var timecodeJam: TimecodeJamService!
     public private(set) var liveDirector: LiveDirectorService!
     public private(set) var virtualSwitcher: VirtualLiveSwitcherService!
+    public struct CameraAlertHapticEvent: Equatable, Sendable {
+        public let sequence: UInt64
+        public let isCritical: Bool
+
+        public init(sequence: UInt64, isCritical: Bool) {
+            self.sequence = sequence
+            self.isCritical = isCritical
+        }
+    }
+
     public let activityLog: SessionLogStore
     public let notifications: ActivityNotificationController
+    public private(set) var latestCameraAlertHapticEvent: CameraAlertHapticEvent?
 
     @ObservationIgnored private var lastDirectorCuePersisted: Bool = true
     @ObservationIgnored private var activeRecordingPreparationCount: Int = 0
+    @ObservationIgnored private var cameraAlertTransitionTracker = CameraAlertTransitionTracker()
+    @ObservationIgnored private var cameraAlertHapticSequence: UInt64 = 0
 
     @ObservationIgnored private let transport: any DJIStationTransport
     @ObservationIgnored private let phoneTransport: (any PhoneCameraTransport)?
@@ -1011,6 +1042,12 @@ public final class StageControllerStore {
         if previous.notificationLifespan != next.notificationLifespan {
             notifications.updateLifespan(next.notificationLifespan)
         }
+        if previous.lowBatteryWarningPercent != next.lowBatteryWarningPercent
+            || previous.lowBatteryCriticalPercent != next.lowBatteryCriticalPercent
+        {
+            cameraAlertTransitionTracker.rebaseBatteryLevels(snapshots: cameraAlertSnapshots)
+            handleAlertTelemetryChanged()
+        }
         if previous.locationTaggingEnabled != next.locationTaggingEnabled {
             locationEnabledAt = next.locationTaggingEnabled ? dateNow() : nil
             locationProvider.setEnabled(next.locationTaggingEnabled)
@@ -1189,6 +1226,91 @@ public final class StageControllerStore {
         FirmwareCatalog.hasDriftedSinceTest(
             reported: session.telemetry.firmware,
             tested: session.camera.firmwareWhenTested
+        )
+    }
+
+    /// Resolves the unified `CameraFeatureProfile` for any camera in the show kit, layering live
+    /// session probes when active or falling back cleanly to catalog + driver defaults when offline.
+    public func featureProfile(for camera: KitCamera) -> CameraFeatureProfile {
+        if let djiSession = sessions[camera.id] {
+            return djiSession.featureProfile
+        }
+        if let phoneSession = phoneSessions[camera.id] {
+            return phoneSession.featureProfile
+        }
+        return CameraFeatureProfile.resolve(camera: camera, catalog: cameraCatalog)
+    }
+
+    /// Resolves the unified `CameraFeatureProfile` for an owned Gear Inventory unit.
+    /// Prefers live session telemetry when connected; when offline or telemetry firmware is absent,
+    /// distinguishes Gear Inventory `lastSeenFirmware` from `verifiedFirmware` / `firmwareWhenTested`.
+    public func featureProfile(for unit: OwnedCameraUnit) -> CameraFeatureProfile {
+        if let djiSession = sessions[unit.id]
+            ?? (unit.bleIdentifier.flatMap { ble in sessions.values.first(where: { $0.camera.bleIdentifier == ble }) })
+        {
+            if djiSession.linkStatus.isConnected, djiSession.telemetry.firmware != nil {
+                return djiSession.featureProfile
+            }
+            let isConnected = djiSession.linkStatus.isConnected
+            return CameraFeatureProfile.resolve(
+                camera: djiSession.camera,
+                catalog: cameraCatalog,
+                driver: .dji(
+                    model: djiSession.resolvedModel,
+                    modelId: djiSession.camera.modelId,
+                    captureProfile: djiSession.resolvedModel.captureProfile,
+                    controlCapabilities: djiSession.controlCapabilities,
+                    stealthCapability: djiSession.stealthCapability,
+                    voiceControlCapability: djiSession.voiceControlCapability,
+                    shotRecallCapability: djiSession.shotRecallCapability
+                ),
+                probe: CameraFeatureRuntimeProbe(
+                    telemetryFirmware: isConnected ? djiSession.telemetry.firmware : nil,
+                    lastSeenInventoryFirmware: unit.lastSeenFirmware,
+                    captureContext: isConnected ? djiSession.opticalCaptureContext : OpticalCaptureContext(),
+                    recordingState: isConnected ? djiSession.telemetry.recording : .unknown,
+                    linkStatus: djiSession.linkStatus,
+                    isInPlaybackMode: isConnected && (djiSession.isInPlaybackMode || djiSession.isPlaybackExitUncertain || djiSession.isMediaBrowseHoldingCamera),
+                    reportedZoomFactor: isConnected ? djiSession.reportedZoomFactor : nil,
+                    lastAcceptedZoomRequest: isConnected ? djiSession.lastAcceptedZoomRequest : nil
+                )
+            )
+        }
+        if let phoneSession = phoneSessions[unit.id] {
+            if phoneSession.linkStatus.isConnected, phoneSession.telemetry.firmware != nil {
+                return phoneSession.featureProfile
+            }
+            let isConnected = phoneSession.linkStatus.isConnected
+            return CameraFeatureProfile.resolve(
+                camera: phoneSession.camera,
+                catalog: cameraCatalog,
+                driver: .phoneNode(
+                    platform: phoneSession.nodePlatform,
+                    shotRecallCapability: phoneSession.shotRecallCapability
+                ),
+                probe: CameraFeatureRuntimeProbe(
+                    telemetryFirmware: isConnected ? phoneSession.telemetry.firmware : nil,
+                    lastSeenInventoryFirmware: unit.lastSeenFirmware,
+                    recordingState: isConnected ? phoneSession.telemetry.recording : .unknown,
+                    linkStatus: phoneSession.linkStatus,
+                    reportedZoomFactor: (isConnected && phoneSession.activeLens != nil) ? phoneSession.currentZoomFactor : nil,
+                    phoneLenses: (isConnected && !phoneSession.availableLenses.isEmpty) ? phoneSession.availableLenses : nil,
+                    phonePlatform: isConnected ? phoneSession.nodePlatform : nil
+                )
+            )
+        }
+        if let entry = unit.catalogEntry(in: cameraCatalog) {
+            return CameraFeatureProfile.resolve(
+                catalogEntry: entry,
+                lastSeenFirmware: unit.lastSeenFirmware,
+                recordedFirmware: unit.verifiedFirmware
+            )
+        }
+        return CameraFeatureProfile.unlisted(
+            modelID: unit.catalogModelID,
+            modelName: unit.resolvedModelName(in: cameraCatalog),
+            lastSeenFirmware: unit.lastSeenFirmware,
+            verifiedFirmware: unit.verifiedFirmware
         )
     }
 
@@ -3539,6 +3661,7 @@ public final class StageControllerStore {
         timecodeJam.invalidatePreRollJam()
         liveDirector.handleCameraRemoved(id)
         virtualSwitcher.handleCameraRemoved(id)
+        handleAlertTelemetryChanged()
         lastError = nil
         return true
     }
@@ -4379,6 +4502,420 @@ public final class StageControllerStore {
         lastStealthSummary = nil
     }
 
+    public func dismissVenueAudioPresetResult() {
+        lastVenueAudioPresetResult = nil
+    }
+
+    /// Validates a `VenueAudioPreset` candidate without mutating store state or `lastError`.
+    public func validateVenueAudioPreset(_ preset: VenueAudioPreset) -> String? {
+        let trimmed = VenueAudioPreset.cleanedName(preset.name)
+        guard !trimmed.isEmpty else {
+            return "Venue preset name cannot be empty."
+        }
+        guard trimmed.count <= 60 else {
+            return "Venue preset name must be 60 characters or fewer."
+        }
+        let normalizedKey = trimmed.lowercased()
+        if kit.venueAudioPresets.contains(where: {
+            $0.id != preset.id
+                && VenueAudioPreset.cleanedName($0.name).lowercased() == normalizedKey
+        }) {
+            return "A venue audio preset named \"\(trimmed)\" already exists."
+        }
+        return nil
+    }
+
+    /// Saves or updates a named `VenueAudioPreset` inside `ShowKit` with rollback-safe persistence.
+    @discardableResult
+    public func saveVenueAudioPreset(_ preset: VenueAudioPreset) -> Bool {
+        if let validationError = validateVenueAudioPreset(preset) {
+            lastError = validationError
+            return false
+        }
+        let updated = preset.normalized()
+        let previous = kit.venueAudioPresets
+        if let idx = kit.venueAudioPresets.firstIndex(where: { $0.id == updated.id }) {
+            kit.venueAudioPresets[idx] = updated
+        } else {
+            kit.venueAudioPresets.append(updated)
+        }
+        if !persistKit() {
+            kit.venueAudioPresets = previous
+            return false
+        }
+        lastError = nil
+        activityLog.append("audioPreset", "Saved venue audio preset \"\(updated.name)\" (\(updated.dspSummary)).")
+        return true
+    }
+
+    /// Deletes a saved `VenueAudioPreset` from `ShowKit` with rollback-safe persistence.
+    @discardableResult
+    public func deleteVenueAudioPreset(_ id: UUID) -> Bool {
+        guard let target = kit.venueAudioPresets.first(where: { $0.id == id }) else {
+            lastError = "Venue audio preset not found."
+            return false
+        }
+        let previous = kit.venueAudioPresets
+        kit.venueAudioPresets.removeAll { $0.id == id }
+        if !persistKit() {
+            kit.venueAudioPresets = previous
+            return false
+        }
+        lastError = nil
+        activityLog.append("audioPreset", "Deleted venue audio preset \"\(target.name)\".")
+        return true
+    }
+
+    /// Applies ONLY verified DJI pre-roll audio DSP settings (`setAudioChannel`, `setVocalBoost`,
+    /// `setWindNoiseReduction`, `setDirectionalAudio`) from `preset` to idle connected DJI cameras
+    /// with mandatory readback confirmation.
+    ///
+    /// Hard recording-safety invariant: refuses the entire batch before sending any wire packet if
+    /// ANY connected camera in the kit is recording or in unknown recording state, or while a group
+    /// recording command is in flight. Never transmits unverified dB gain wire bytes.
+    @discardableResult
+    public func applyVenueAudioPreset(_ preset: VenueAudioPreset) async -> VenueAudioPresetApplyResult {
+        let displayName = VenueAudioPreset.sanitizedName(preset.name).isEmpty
+            ? "Sound Check Audio"
+            : VenueAudioPreset.sanitizedName(preset.name)
+
+        guard !isApplyingVenueAudioPreset else {
+            return VenueAudioPresetApplyResult(
+                presetName: displayName,
+                refusedReason: "Another venue audio preset apply is already in progress."
+            )
+        }
+
+        guard preset.hasVerifiedDSPSettings else {
+            let result = VenueAudioPresetApplyResult(
+                presetName: displayName,
+                refusedReason: "\"\(displayName)\" contains manual gain notes only — no DJI audio DSP controls to push."
+            )
+            lastVenueAudioPresetResult = result
+            return result
+        }
+
+        // Hard recording-safety invariant: if a group command is active or ANY connected camera
+        // is recording or in unknown recording state, refuse the entire batch immediately.
+        if let safetyBlock = kitWidePreRollAudioSafetyBlockReason(presetDisplayName: displayName) {
+            let result = VenueAudioPresetApplyResult(
+                presetName: displayName,
+                refusedReason: safetyBlock
+            )
+            lastVenueAudioPresetResult = result
+            activityLog.append("audioPreset", safetyBlock, severity: .warning)
+            return result
+        }
+
+        isApplyingVenueAudioPreset = true
+        defer { isApplyingVenueAudioPreset = false }
+
+        var eligible: [DJIStationSession] = []
+        var outcomesByID: [UUID: VenueAudioCameraApplyOutcome] = [:]
+
+        for managed in allOrderedSessions {
+            switch managed {
+            case .phone(let phoneSession):
+                let reason = phoneSession.linkStatus.isConnected
+                    ? "iPhone Camera Node — adjust audio gain on-device"
+                    : "Offline"
+                outcomesByID[phoneSession.cameraID] = VenueAudioCameraApplyOutcome(
+                    cameraID: phoneSession.cameraID,
+                    nickname: phoneSession.camera.nickname,
+                    status: .skipped(reason: reason)
+                )
+            case .dji(let djiSession):
+                guard djiSession.linkStatus.isConnected else {
+                    outcomesByID[djiSession.cameraID] = VenueAudioCameraApplyOutcome(
+                        cameraID: djiSession.cameraID,
+                        nickname: djiSession.camera.nickname,
+                        status: .skipped(reason: "Offline")
+                    )
+                    continue
+                }
+                guard !djiSession.isCommandInFlight,
+                      !djiSession.isControlCommandInFlight,
+                      !djiSession.isTestingCapabilities,
+                      !djiSession.isMediaBrowseHoldingCamera,
+                      !isRestoringCamera(djiSession.cameraID)
+                else {
+                    outcomesByID[djiSession.cameraID] = VenueAudioCameraApplyOutcome(
+                        cameraID: djiSession.cameraID,
+                        nickname: djiSession.camera.nickname,
+                        status: .skipped(reason: "Camera busy")
+                    )
+                    continue
+                }
+                guard djiSession.controls.capabilities.hasAudioControls else {
+                    outcomesByID[djiSession.cameraID] = VenueAudioCameraApplyOutcome(
+                        cameraID: djiSession.cameraID,
+                        nickname: djiSession.camera.nickname,
+                        status: .skipped(reason: "\(djiSession.camera.modelName) has no verified DJI audio DSP controls")
+                    )
+                    continue
+                }
+                eligible.append(djiSession)
+            }
+        }
+
+        let tasks = eligible.map { session in
+            Task { @MainActor () -> VenueAudioCameraApplyOutcome in
+                let status = await self.applyVerifiedAudioDSP(preset, presetDisplayName: displayName, to: session)
+                return VenueAudioCameraApplyOutcome(
+                    cameraID: session.cameraID,
+                    nickname: session.camera.nickname,
+                    status: status
+                )
+            }
+        }
+        for task in tasks {
+            let outcome = await task.value
+            outcomesByID[outcome.cameraID] = outcome
+        }
+
+        let orderedOutcomes = allOrderedSessions.compactMap { outcomesByID[$0.cameraID] }
+        let result = VenueAudioPresetApplyResult(
+            presetName: displayName,
+            refusedReason: nil,
+            outcomes: orderedOutcomes
+        )
+        lastVenueAudioPresetResult = result
+
+        let entryID = UUID()
+        if !result.isFullConfirmedSuccess {
+            notifications.markEntryHandledByDedicatedBanner(entryID)
+            notifications.dismissInfoToast()
+        }
+        activityLog.append(
+            "audioPreset",
+            result.summary,
+            severity: result.isFullConfirmedSuccess ? .info : .warning,
+            id: entryID
+        )
+        if result.isFullConfirmedSuccess {
+            notifications.post(
+                category: "audioPreset",
+                message: result.summary,
+                severity: .info,
+                logToStore: false
+            )
+        }
+        return result
+    }
+
+    private func kitWidePreRollAudioSafetyBlockReason(presetDisplayName: String) -> String? {
+        if isGroupCommandInFlight || activeRecordingPreparationCount > 0 {
+            return "Refused \(presetDisplayName): wait for the active group recording command to finish before applying audio settings."
+        }
+        var recordingNames: [String] = []
+        var unknownNames: [String] = []
+        for managed in allOrderedSessions where managed.linkStatus.isConnected {
+            if managed.telemetry.recording.isConfirmedRecording {
+                recordingNames.append(managed.camera.nickname)
+            } else if !managed.telemetry.recording.isConfirmedStopped {
+                unknownNames.append(managed.camera.nickname)
+            }
+        }
+        if !recordingNames.isEmpty || !unknownNames.isEmpty {
+            var blocks: [String] = []
+            if !recordingNames.isEmpty {
+                blocks.append("recording: \(recordingNames.joined(separator: ", "))")
+            }
+            if !unknownNames.isEmpty {
+                blocks.append("state unknown: \(unknownNames.joined(separator: ", "))")
+            }
+            return "Refused \(presetDisplayName): all connected cameras must be confirmed stopped (\(blocks.joined(separator: "; ")))."
+        }
+        return nil
+    }
+
+    private func applyVerifiedAudioDSP(
+        _ preset: VenueAudioPreset,
+        presetDisplayName: String,
+        to session: DJIStationSession
+    ) async -> VenueAudioCameraApplyStatus {
+        let caps = session.controls.capabilities
+
+        var expectedChannel: AudioChannel?
+        var channelConfirmedDuringWrite = false
+        var channelRevAfterWrite: UInt64 = 0
+
+        var expectedVocal: VocalBoost?
+        var vocalConfirmedDuringWrite = false
+        var vocalRevAfterWrite: UInt64 = 0
+
+        var expectedWind: WindNoiseReduction?
+        var expectedDirectional: DirectionalAudio?
+        var dspConfirmedDuringWrite = false
+        var dspRevAfterWrite: UInt64 = 0
+
+        var appliedControls: [String] = []
+        var notes: [String] = []
+
+        func verifyKitAndCameraSafety() -> String? {
+            if let kitBlock = kitWidePreRollAudioSafetyBlockReason(presetDisplayName: presetDisplayName) {
+                return kitBlock
+            }
+            guard session.linkStatus.isConnected else {
+                return "\(session.camera.nickname) disconnected before audio settings finished."
+            }
+            guard session.telemetry.recording.isConfirmedStopped else {
+                return "\(session.camera.nickname) recording state changed; stopped applying audio settings."
+            }
+            return nil
+        }
+
+        if let channel = preset.audioChannel {
+            if let abort = verifyKitAndCameraSafety() { return .failed(reason: abort) }
+            if caps.supportsAudioChannel {
+                let outcome = await session.controls.setAudioChannel(channel.djiValue)
+                guard outcome.isSuccess else {
+                    return .failed(reason: outcome.userMessage ?? "Audio Channel write failed.")
+                }
+                expectedChannel = channel.djiValue
+                channelConfirmedDuringWrite = (outcome == .confirmed)
+                channelRevAfterWrite = session.readbackRevisions.audioChannel
+                appliedControls.append(channel.label)
+            } else {
+                notes.append("Audio Channel unsupported on \(session.camera.modelName)")
+            }
+        }
+
+        if let vocalBoost = preset.vocalBoostEnabled {
+            if let abort = verifyKitAndCameraSafety() { return .failed(reason: abort) }
+            if caps.supportsVocalBoost {
+                let target: VocalBoost = vocalBoost ? .on : .off
+                let outcome = await session.controls.setVocalBoost(target)
+                guard outcome.isSuccess else {
+                    return .failed(reason: outcome.userMessage ?? "Vocal Boost write failed.")
+                }
+                expectedVocal = target
+                vocalConfirmedDuringWrite = (outcome == .confirmed)
+                vocalRevAfterWrite = session.readbackRevisions.vocalBoost
+                appliedControls.append("Vocal \(vocalBoost ? "On" : "Off")")
+            } else {
+                notes.append("Vocal Boost unsupported on \(session.camera.modelName)")
+            }
+        }
+
+        // DJI couples Wind NR and Directional Mic into byte @2 of the 0x02/0x9F Audio DSP blob:
+        // Wind NR Off clears directional patterns; Directional patterns require Wind NR On.
+        // Capture `dspRevAfterWrite` AFTER the write finishes because `patchAndWriteAudioDSP`
+        // performs a pre-write 0x02/0xA0 GET that increments `readbackRevisions.audioDsp`.
+        if preset.windNoiseReductionEnabled == false {
+            if preset.directionalAudio != nil {
+                notes.append("Directional Mic omitted because Wind NR Off takes precedence on DJI DSP")
+            }
+            if let abort = verifyKitAndCameraSafety() { return .failed(reason: abort) }
+            if caps.supportsWindNoiseReduction {
+                let outcome = await session.controls.setWindNoiseReduction(.off)
+                guard outcome.isSuccess else {
+                    return .failed(reason: outcome.userMessage ?? "Wind NR Off write failed.")
+                }
+                expectedWind = .off
+                dspConfirmedDuringWrite = (outcome == .confirmed)
+                dspRevAfterWrite = session.readbackRevisions.audioDsp
+                appliedControls.append("Wind NR Off")
+            } else {
+                notes.append("Wind NR unsupported on \(session.camera.modelName)")
+            }
+        } else if let directional = preset.directionalAudio {
+            if let abort = verifyKitAndCameraSafety() { return .failed(reason: abort) }
+            if caps.supportsDirectionalAudio || session.controlState.directionalAudio != nil {
+                let outcome = await session.controls.setDirectionalAudio(directional.djiValue)
+                guard outcome.isSuccess else {
+                    return .failed(reason: outcome.userMessage ?? "Directional Mic write failed.")
+                }
+                expectedDirectional = directional.djiValue
+                expectedWind = .on
+                dspConfirmedDuringWrite = (outcome == .confirmed)
+                dspRevAfterWrite = session.readbackRevisions.audioDsp
+                appliedControls.append("Mic \(directional.label)")
+            } else if preset.windNoiseReductionEnabled == true, caps.supportsWindNoiseReduction {
+                notes.append("Directional Mic unsupported on \(session.camera.modelName); applied Wind NR On")
+                let outcome = await session.controls.setWindNoiseReduction(.on)
+                guard outcome.isSuccess else {
+                    return .failed(reason: outcome.userMessage ?? "Wind NR On write failed.")
+                }
+                expectedWind = .on
+                dspConfirmedDuringWrite = (outcome == .confirmed)
+                dspRevAfterWrite = session.readbackRevisions.audioDsp
+                appliedControls.append("Wind NR On")
+            } else {
+                notes.append("Directional Mic unsupported on \(session.camera.modelName)")
+            }
+        } else if preset.windNoiseReductionEnabled == true {
+            if let abort = verifyKitAndCameraSafety() { return .failed(reason: abort) }
+            if caps.supportsWindNoiseReduction {
+                let outcome = await session.controls.setWindNoiseReduction(.on)
+                guard outcome.isSuccess else {
+                    return .failed(reason: outcome.userMessage ?? "Wind NR On write failed.")
+                }
+                expectedWind = .on
+                dspConfirmedDuringWrite = (outcome == .confirmed)
+                dspRevAfterWrite = session.readbackRevisions.audioDsp
+                appliedControls.append("Wind NR On")
+            } else {
+                notes.append("Wind NR unsupported on \(session.camera.modelName)")
+            }
+        }
+
+        guard !appliedControls.isEmpty else {
+            return .skipped(reason: notes.first ?? "No supported audio DSP controls on \(session.camera.modelName).")
+        }
+
+        // Mandatory post-write readback confirmation pass via read-only GET probes.
+        await session.controls.refreshState()
+
+        var allConfirmed = true
+        var mismatches: [String] = []
+
+        if let expectedChannel {
+            let fresh = channelConfirmedDuringWrite || session.readbackRevisions.audioChannel != channelRevAfterWrite
+            if fresh && session.controlState.audioChannel == expectedChannel {
+                // confirmed
+            } else if fresh, let actual = session.controlState.audioChannel {
+                mismatches.append("Audio Channel read back \(actual.label) (expected \(expectedChannel.label))")
+            } else {
+                allConfirmed = false
+            }
+        }
+
+        if let expectedVocal {
+            let fresh = vocalConfirmedDuringWrite || session.readbackRevisions.vocalBoost != vocalRevAfterWrite
+            if fresh && session.controlState.vocalBoost == expectedVocal {
+                // confirmed
+            } else if fresh, let actual = session.controlState.vocalBoost {
+                mismatches.append("Vocal Boost read back \(actual.label) (expected \(expectedVocal.label))")
+            } else {
+                allConfirmed = false
+            }
+        }
+
+        if expectedWind != nil || expectedDirectional != nil {
+            let fresh = dspConfirmedDuringWrite || session.readbackRevisions.audioDsp != dspRevAfterWrite
+            if !fresh {
+                allConfirmed = false
+            } else {
+                if let expectedWind, session.controlState.windNoiseReduction != expectedWind {
+                    let actualLabel = session.controlState.windNoiseReduction?.label ?? "unknown"
+                    mismatches.append("Wind NR read back \(actualLabel) (expected \(expectedWind.label))")
+                }
+                if let expectedDirectional, session.controlState.directionalAudio != expectedDirectional {
+                    let actualLabel = session.controlState.directionalAudio?.label ?? "none"
+                    mismatches.append("Directional Mic read back \(actualLabel) (expected \(expectedDirectional.label))")
+                }
+            }
+        }
+
+        if !mismatches.isEmpty {
+            return .failed(reason: "Readback mismatch: \(mismatches.joined(separator: "; ")).")
+        }
+        return allConfirmed
+            ? .confirmed(appliedControls: appliedControls, notes: notes)
+            : .acceptedAwaitingReadback(appliedControls: appliedControls, notes: notes)
+    }
+
     /// One-tap Auditorium Stealth Mode across all DJI station cameras in the kit.
     ///
     /// Targets only connected, idle, confirmed-stopped cameras that declare hardware-verified
@@ -5048,6 +5585,12 @@ public final class StageControllerStore {
             logStore: activityLog
         )
         ownerRef.value = session
+        session.lastSeenInventoryFirmwareProvider = { [weak self] in
+            guard let self else { return nil }
+            return self.gearInventory.units.first(where: { unit in
+                unit.id == saved.id || (saved.bleIdentifier != nil && unit.bleIdentifier == saved.bleIdentifier)
+            })?.lastSeenFirmware
+        }
         session.onRecordingWillStart = { [weak self] in
             guard let self else { return }
             self.activeRecordingPreparationCount += 1
@@ -5073,6 +5616,10 @@ public final class StageControllerStore {
         session.onLinkConnected = { [weak self, weak session] in
             guard let self, let session, self.phoneSessions[saved.id] === session else { return }
             self.handleSessionLinkConnected(for: saved.id)
+        }
+        session.onAlertTelemetryChanged = { [weak self, weak session] in
+            guard let self, let session, self.phoneSessions[saved.id] === session else { return }
+            self.handleAlertTelemetryChanged()
         }
         let paneIndex = kit.cameras.firstIndex(where: { $0.id == saved.id }) ?? phoneSessions.count
         session.applyPreviewPolicy(
@@ -5126,6 +5673,12 @@ public final class StageControllerStore {
             stealthWireProfileOverride: stealthWireProfileProvider?(saved)
         )
         ownerRef.value = session
+        session.lastSeenInventoryFirmwareProvider = { [weak self] in
+            guard let self else { return nil }
+            return self.gearInventory.units.first(where: { unit in
+                unit.id == saved.id || (saved.bleIdentifier != nil && unit.bleIdentifier == saved.bleIdentifier)
+            })?.lastSeenFirmware
+        }
         session.onRecordingWillStart = { [weak self] in
             guard let self else { return }
             self.activeRecordingPreparationCount += 1
@@ -5160,6 +5713,10 @@ public final class StageControllerStore {
             guard let self, let session, self.sessions[saved.id] === session else { return }
             self.handleSessionLinkConnected(for: saved.id)
         }
+        session.onAlertTelemetryChanged = { [weak self, weak session] in
+            guard let self, let session, self.sessions[saved.id] === session else { return }
+            self.handleAlertTelemetryChanged()
+        }
         let paneIndex = kit.cameras.firstIndex(where: { $0.id == saved.id }) ?? sessions.count
         session.applyPreviewPolicy(
             PreviewThermalPolicy.policy(
@@ -5184,6 +5741,85 @@ public final class StageControllerStore {
             lastError = "Failed to save gear inventory: \(error.localizedDescription)"
             return false
         }
+    }
+
+    /// Current per-camera battery and storage alert snapshots in show-kit display order.
+    public var cameraAlertSnapshots: [CameraAlertSnapshot] {
+        let prefs = kit.preferences
+        return allOrderedSessions.map { session in
+            CameraAlertSnapshot(
+                cameraID: session.cameraID,
+                nickname: session.camera.nickname,
+                role: session.camera.role,
+                isConnected: session.linkStatus.isConnected,
+                telemetry: session.telemetry,
+                preferences: prefs,
+                storageMedium: session.activeStorageMedium
+            )
+        }
+    }
+
+    /// Consumes and clears the latest pending haptic event so subsequent alerts start fresh
+    /// without downgrading an unconsumed critical haptic.
+    @discardableResult
+    public func consumePendingCameraAlertHapticEvent() -> CameraAlertHapticEvent? {
+        guard let event = latestCameraAlertHapticEvent else { return nil }
+        latestCameraAlertHapticEvent = nil
+        return event
+    }
+
+    private func handleAlertTelemetryChanged() {
+        let result = evaluateCameraAlertTransitions()
+        if result.worstNewBatteryAlert > .normal || result.worstNewStorageAlert >= .critical {
+            cameraAlertHapticSequence &+= 1
+            let incomingCritical = result.worstNewBatteryAlert == .critical
+                || result.worstNewStorageAlert >= .critical
+            let preservedCritical = (latestCameraAlertHapticEvent?.isCritical ?? false) || incomingCritical
+            latestCameraAlertHapticEvent = CameraAlertHapticEvent(
+                sequence: cameraAlertHapticSequence,
+                isCritical: preservedCritical
+            )
+        }
+    }
+
+    /// Lightweight transition keys so SwiftUI views only re-evaluate Activity Log transitions
+    /// when connectivity, battery/storage alert thresholds, or recovery hysteresis boundaries change.
+    public var cameraAlertTransitionKeys: [CameraAlertTransitionKey] {
+        cameraAlertSnapshots.map { snapshot in
+            CameraAlertTransitionKey(
+                cameraID: snapshot.cameraID,
+                isConnected: snapshot.isConnected,
+                batteryAlertLevel: snapshot.batteryAlertLevel,
+                storageAlertLevel: snapshot.storageAlertLevel,
+                isBatteryClearOfHysteresis: CameraAlertTransitionTracker.hasBatteryRecoveredClearly(snapshot: snapshot),
+                isStorageClearOfHysteresis: CameraAlertTransitionTracker.hasStorageRecoveredClearly(snapshot: snapshot)
+            )
+        }
+    }
+
+    /// Evaluates battery and storage threshold transitions across all configured cameras, emitting
+    /// deduplicated named `.warning`/`.critical` entries to `activityLog` (and updating
+    /// `notifications.unreadAlertCount`) only when a camera newly escalates.
+    @discardableResult
+    public func evaluateCameraAlertTransitions() -> CameraAlertTransitionTracker.TransitionResult {
+        let result = cameraAlertTransitionTracker.update(snapshots: cameraAlertSnapshots)
+        for event in result.events {
+            let entryID = UUID()
+            if event.severity == .critical {
+                // Dedicated critical battery/storage banners in ControllerView & WoodstockMosaicView
+                // present live aggregate state, so suppress a duplicate pinned banner while still
+                // logging the named event and incrementing `notifications.unreadAlertCount`.
+                notifications.markEntryHandledByDedicatedBanner(entryID)
+                notifications.dismissInfoToast()
+            }
+            activityLog.append(
+                event.rawCategory,
+                event.message,
+                severity: event.severity,
+                id: entryID
+            )
+        }
+        return result
     }
 
     private func claimedHosts(excludingCameraID excludedID: UUID? = nil) -> Set<String> {

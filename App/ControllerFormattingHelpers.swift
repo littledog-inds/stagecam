@@ -42,27 +42,6 @@ enum ControllerLayoutMetrics {
         return trimmed.isEmpty ? "Set Show Wi-Fi" : trimmed
     }
 
-    /// Formats a concise critical-storage alert banner from connected camera storage snapshots.
-    static func criticalStorageBannerMessage(
-        from entries: [(nickname: String, alertLevel: StorageAlertLevel, compactSummary: String?)]
-    ) -> String? {
-        let urgent = entries.filter { $0.alertLevel >= .critical }
-        guard !urgent.isEmpty else { return nil }
-
-        let full = urgent.filter { $0.alertLevel == .full }
-        if !full.isEmpty {
-            let names = full.map(\.nickname).joined(separator: ", ")
-            return "\(names): storage full — swap SD card or free space before recording."
-        }
-        let details = urgent.map { item in
-            if let summary = item.compactSummary, !summary.isEmpty {
-                return "\(item.nickname) (\(summary))"
-            }
-            return item.nickname
-        }.joined(separator: ", ")
-        return "Low camera storage: \(details)."
-    }
-
     /// Clamps user-configured Camera Node movie fragment intervals to `[1.0, 30.0]` seconds so
     /// fragmented QuickTime capture always flushes crash-safe `moof` fragments.
     static func clampedFragmentInterval(seconds: Double) -> Double {
