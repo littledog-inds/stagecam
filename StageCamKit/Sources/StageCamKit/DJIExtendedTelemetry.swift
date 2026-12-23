@@ -74,18 +74,7 @@ public enum DJIStabilizationMode: UInt8, CaseIterable, Hashable, Sendable {
     }
 }
 
-/// Action 6 Voice Control power state (`0x02/0x8E` PID `0x000A`).
-public enum DJIVoiceControlState: UInt8, CaseIterable, Hashable, Sendable {
-    case off = 0x00
-    case on = 0x01
-
-    public var label: String {
-        switch self {
-        case .off: "Off"
-        case .on: "On"
-        }
-    }
-}
+// `DJIVoiceControlState` is canonically defined in `DJIVoiceControlSafety.swift` (`wireByte: UInt8`).
 
 /// Action 6 Voice Control recognition language (`0x02/0x8E` PID `0x000E`).
 public enum DJIVoiceControlLanguage: UInt8, CaseIterable, Hashable, Sendable {
@@ -301,7 +290,7 @@ public enum DJIExtendedTelemetryDecoder {
         guard let value = singleByteValue(from: payload, expectedPID: .voiceControl) else {
             return nil
         }
-        return DJIVoiceControlState(rawValue: value)
+        return DJIVoiceControlState(wireByte: value)
     }
 
     /// Decodes `0x02/0x8E` PID `0x000E` Voice Control language (`00 00 01 0E 00 01 <lang>`).
