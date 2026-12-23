@@ -110,6 +110,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         public var phase: Phase
         public var restoreCommandAcknowledged: Bool
         public var restoreRetryAttempts: Int
+        public let stationIdentity: Data?
+        public let hostAtKick: String?
 
         public init(
             originalFormat: VideoFormat,
@@ -117,7 +119,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             shootingMode: ShootingMode,
             phase: Phase,
             restoreCommandAcknowledged: Bool = false,
-            restoreRetryAttempts: Int = 0
+            restoreRetryAttempts: Int = 0,
+            stationIdentity: Data? = nil,
+            hostAtKick: String? = nil
         ) {
             self.originalFormat = originalFormat
             self.kickFormat = kickFormat
@@ -125,6 +129,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             self.phase = phase
             self.restoreCommandAcknowledged = restoreCommandAcknowledged
             self.restoreRetryAttempts = restoreRetryAttempts
+            self.stationIdentity = stationIdentity
+            self.hostAtKick = hostAtKick
         }
     }
 
@@ -178,6 +184,13 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     public private(set) var lastStationError: DJIStationError?
     public private(set) var commandLog: [CommandTimingEntry] = []
     public private(set) var isCommandInFlight = false
+    /// True ONLY while an explicit Start/Stop recording command is actively executing.
+    /// Pre-roll setting/audio/preset/FPS writes never set this flag so Stop Recording and
+    /// Stop All are never blocked behind a slow pre-roll reply.
+    public private(set) var isRecordingCommandInFlight = false
+    public var isStopBlockedByCommandInFlight: Bool { isRecordingCommandInFlight }
+    private var preRollWriteInFlightCount = 0
+    private var unresolvedFormatPokeRestoreAckedAt: MonotonicInstant?
     public private(set) var isControlCommandInFlight = false
     public private(set) var isTestingCapabilities = false
     public private(set) var isWoodstockPreviewRequested = false
@@ -1738,7 +1751,17 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     /// Updates editable metadata (nickname, role, host) in place without resetting an active link.
     public func applyMetadataUpdate(_ updated: KitCamera) {
         let verifiedChanged = camera.isHardwareVerified != updated.isHardwareVerified
+        let reassignedHostWithoutIdentity = camera.stationIdentity == nil
+            && updated.stationIdentity == nil
+            && camera.lastKnownHost != updated.lastKnownHost
         camera = updated
+        if reassignedHostWithoutIdentity && unresolvedFormatPoke != nil {
+            // Manual-IP host changed without identity verification: never auto-send the previous
+            // camera's format restoration command to an unverified replacement host.
+            unresolvedFormatPoke = nil
+            unresolvedFormatPokeRestoreAckedAt = nil
+            admissionRevision &+= 1
+        }
         if verifiedChanged {
             admissionRevision &+= 1
         }
@@ -2577,11 +2600,17 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             return .rejected(reason)
         }
         guard !isCommandInFlight, !isControlCommandInFlight, !isTestingCapabilities,
-              !isMediaBrowseHoldingCamera, !isFormatPokeInFlight, !hasUnresolvedFormatPoke
+              !isMediaBrowseHoldingCamera, !isInPlaybackMode, !isPlaybackExitUncertain,
+              !isFormatPokeInFlight, !hasUnresolvedFormatPoke
         else {
-            let reason = (hasUnresolvedFormatPoke || isFormatPokeInFlight)
-                ? "\(camera.nickname) preview format recovery is unresolved; wait for format confirmation."
-                : "\(camera.nickname) is busy with another command."
+            let reason: String
+            if hasUnresolvedFormatPoke || isFormatPokeInFlight {
+                reason = "\(camera.nickname) preview format recovery is unresolved; wait for format confirmation."
+            } else if isMediaBrowseHoldingCamera || isInPlaybackMode || isPlaybackExitUncertain {
+                reason = "\(camera.nickname) cannot change preset while in playback mode."
+            } else {
+                reason = "\(camera.nickname) is busy with another command."
+            }
             lastError = reason
             return .rejected(reason)
         }
@@ -2633,9 +2662,10 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             return .rejected(formatRejection)
         }
 
-        // Reserve the session across both format and color writes so Start All, concurrent presets,
-        // and preview recovery cannot interleave mid-change.
-        isCommandInFlight = true
+        // Reserve pre-roll write ownership across both format and color writes so Start All,
+        // concurrent presets, and preview recovery cannot interleave, WITHOUT blocking Stop Recording.
+        beginPreRollWrite()
+        defer { endPreRollWrite() }
 
         let startedAt = now()
         let formatRevBefore = readbackRevisions.videoFormat
@@ -2650,7 +2680,6 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             expectedGeneration: startGen
         )
         guard case .accepted = formatOutcome else {
-            isCommandInFlight = false
             let reason = formatOutcome.description
             appendLog(command: "applyPreset(format)", stage: reason, startedAt: startedAt, detail: preset.name)
             let msg = "\(camera.nickname) rejected format change (\(reason))."
@@ -2658,13 +2687,15 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             return .rejected(msg)
         }
 
-        // Re-check recording/generation guards before sending the second frame (we hold isCommandInFlight).
+        // Re-check recording/playback/generation guards before sending the second frame.
         guard generation == startGen,
               !isTestingCapabilities,
+              !isMediaBrowseHoldingCamera,
+              !isInPlaybackMode,
+              !isPlaybackExitUncertain,
               telemetry.recording.isConfirmedStopped,
               hasOpenDatalink
         else {
-            isCommandInFlight = false
             let msg = "\(camera.nickname) state changed after format change; color profile skipped."
             lastError = msg
             return .rejected(msg)
@@ -2679,7 +2710,6 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             expectedGeneration: startGen
         )
         guard case .accepted = colorOutcome else {
-            isCommandInFlight = false
             let reason = colorOutcome.description
             appendLog(command: "applyPreset(color)", stage: reason, startedAt: startedAt, detail: preset.name)
             let msg = "\(camera.nickname) applied format, but color profile failed (\(reason))."
@@ -2687,7 +2717,6 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             return .rejected(msg)
         }
 
-        isCommandInFlight = false
         let sawFreshFormat = readbackRevisions.videoFormat != formatRevBefore
             && controlPort.rawStatus.videoFormat == targetFormat
         let sawFreshColor = readbackRevisions.colorMode != colorRevBefore
@@ -2741,11 +2770,17 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             return .rejected(reason)
         }
         guard !isCommandInFlight, !isControlCommandInFlight, !isTestingCapabilities,
-              !isMediaBrowseHoldingCamera, !isFormatPokeInFlight, !hasUnresolvedFormatPoke
+              !isMediaBrowseHoldingCamera, !isInPlaybackMode, !isPlaybackExitUncertain,
+              !isFormatPokeInFlight, !hasUnresolvedFormatPoke
         else {
-            let reason = (hasUnresolvedFormatPoke || isFormatPokeInFlight)
-                ? "\(camera.nickname) preview format recovery is unresolved; wait for format confirmation."
-                : "\(camera.nickname) is busy with another command."
+            let reason: String
+            if hasUnresolvedFormatPoke || isFormatPokeInFlight {
+                reason = "\(camera.nickname) preview format recovery is unresolved; wait for format confirmation."
+            } else if isMediaBrowseHoldingCamera || isInPlaybackMode || isPlaybackExitUncertain {
+                reason = "\(camera.nickname) cannot change preset while in playback mode."
+            } else {
+                reason = "\(camera.nickname) is busy with another command."
+            }
             lastError = reason
             return .rejected(reason)
         }
@@ -2778,8 +2813,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             return .rejected(rejection)
         }
 
-        isCommandInFlight = true
-        defer { isCommandInFlight = false }
+        beginPreRollWrite()
+        defer { endPreRollWrite() }
 
         let startedAt = now()
         let formatRevBefore = readbackRevisions.videoFormat
@@ -2955,11 +2990,25 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                 $0.opticalLensID = nil
                 $0.zoomFactor = nil
             }
-            if camera.capabilities[.switchLensOrZoom] != .confirmed {
-                camera.capabilities[.switchLensOrZoom] = .confirmed
-                onCameraUpdated(camera)
+            let matchedTarget = doesReportedZoom(
+                reported,
+                matchTargetFactor: canonicalLens.zoomFactor,
+                targetLens: canonicalLens
+            )
+            if matchedTarget {
+                if camera.capabilities[.switchLensOrZoom] != .confirmed {
+                    camera.capabilities[.switchLensOrZoom] = .confirmed
+                    onCameraUpdated(camera)
+                }
+                appendLog(command: "selectOpticalLens", stage: "confirmed", startedAt: startedAt, detail: canonicalLens.displayLabel)
+            } else {
+                appendLog(
+                    command: "selectOpticalLens",
+                    stage: "readbackMismatch",
+                    startedAt: startedAt,
+                    detail: String(format: "%@ (reported %.1fx)", canonicalLens.displayLabel, reported)
+                )
             }
-            appendLog(command: "selectOpticalLens", stage: "confirmed", startedAt: startedAt, detail: canonicalLens.displayLabel)
         } else {
             // Keep requested lens separate from camera-reported zoom/lens telemetry until fresh
             // `cam_lens_state` / `cam_fov` readback arrives.
@@ -3038,7 +3087,11 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         // tied to live camera feedback (`cam_fov`/`cam_lens_state`) so a `0x00` ACK alone never
         // overwrites observed lens/zoom telemetry before fresh readback arrives.
         let currentMaxAllowed = supportedZoomStops.max()
-        let sawFreshZoomReadback: Bool
+        let zoomLogStage: String
+        let zoomLogDetail: String
+        let requestedLens = opticalLensProfile.isMultiLens
+            ? opticalLensProfile.activeLens(forZoomFactor: clamped)
+            : nil
         if zoomTelemetryRevision != priorZoomRevision,
            let reported = controlPort.rawStatus.zoomFactor,
            let currentMaxAllowed,
@@ -3047,25 +3100,34 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             currentZoomFactor = reported
             reportedZoomFactor = reported
             hasReportedZoomFactor = true
-            sawFreshZoomReadback = true
             updateRequestedControlState {
                 $0.zoomFactor = nil
                 $0.opticalLensID = nil
             }
-            if camera.capabilities[.switchLensOrZoom] != .confirmed {
-                camera.capabilities[.switchLensOrZoom] = .confirmed
-                onCameraUpdated(camera)
+            let matchedTarget = doesReportedZoom(
+                reported,
+                matchTargetFactor: clamped,
+                targetLens: requestedLens
+            )
+            if matchedTarget {
+                if camera.capabilities[.switchLensOrZoom] != .confirmed {
+                    camera.capabilities[.switchLensOrZoom] = .confirmed
+                    onCameraUpdated(camera)
+                }
+                zoomLogStage = "confirmed"
+                zoomLogDetail = String(format: "%.1fx", reported)
+            } else {
+                zoomLogStage = "readbackMismatch"
+                zoomLogDetail = String(format: "requested %.1fx, reported %.1fx", clamped, reported)
             }
         } else {
-            sawFreshZoomReadback = false
             hasPendingZoomCapabilityConfirmation = true
-            let requestedLensID = opticalLensProfile.isMultiLens
-                ? opticalLensProfile.activeLens(forZoomFactor: clamped)?.id
-                : nil
             updateRequestedControlState {
                 $0.zoomFactor = clamped
-                $0.opticalLensID = requestedLensID
+                $0.opticalLensID = requestedLens?.id
             }
+            zoomLogStage = "acceptedAwaitingReadback"
+            zoomLogDetail = String(format: "%.1fx", clamped)
         }
         pendingActiveShotPreset = nil
         activeShotPresetID = nil
@@ -3084,9 +3146,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         lastError = nil
         appendLog(
             command: "setZoom",
-            stage: sawFreshZoomReadback ? "confirmed" : "acceptedAwaitingReadback",
+            stage: zoomLogStage,
             startedAt: startedAt,
-            detail: String(format: "%.1fx", sawFreshZoomReadback ? currentZoomFactor : clamped)
+            detail: zoomLogDetail
         )
         return true
     }
@@ -3138,17 +3200,31 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         isControlCommandInFlight = inFlight
     }
 
+    private func syncCommandInFlightFlag() {
+        isCommandInFlight = isRecordingCommandInFlight || preRollWriteInFlightCount > 0
+    }
+
+    private func beginPreRollWrite() {
+        preRollWriteInFlightCount += 1
+        syncCommandInFlightFlag()
+    }
+
+    private func endPreRollWrite() {
+        preRollWriteInFlightCount = max(0, preRollWriteInFlightCount - 1)
+        syncCommandInFlightFlag()
+    }
+
     internal func beginControlExecution(holdsRecordingLock: Bool) {
         isControlCommandInFlight = true
         if holdsRecordingLock {
-            isCommandInFlight = true
+            beginPreRollWrite()
         }
     }
 
     internal func endControlExecution(holdsRecordingLock: Bool) {
         isControlCommandInFlight = false
         if holdsRecordingLock {
-            isCommandInFlight = false
+            endPreRollWrite()
         }
     }
 
@@ -3999,11 +4075,23 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         expectedGeneration: Int,
         timeout: Duration? = nil
     ) async -> SettingReplyOutcome {
+        await sendSettingAndAwaitReplyTrackingTransmit(
+            frame,
+            expectedGeneration: expectedGeneration,
+            timeout: timeout
+        ).outcome
+    }
+
+    private func sendSettingAndAwaitReplyTrackingTransmit(
+        _ frame: Duml.Frame,
+        expectedGeneration: Int,
+        timeout: Duration? = nil
+    ) async -> (outcome: SettingReplyOutcome, transmitted: Bool) {
         let resolvedTimeout = timeout ?? timing.controlReplyTimeout
         guard generation == expectedGeneration,
               !isMediaBrowseHoldingCamera,
               let seq = datalink?.send(frame)
-        else { return .notSent }
+        else { return (.notSent, false) }
 
         let isTrackingPoll = (frame.cmdSet == 0x02 && frame.cmdId == 0xA5)
         let deadline = now() + resolvedTimeout
@@ -4040,7 +4128,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         if isTrackingPoll {
             activeTrackingPollDeadlines.removeValue(forKey: seq)
         }
-        return result
+        return (result, true)
     }
 
     /// Selects a verified alternative video format strictly from camera-advertised
@@ -4119,9 +4207,17 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         else { return }
 
         let status = controlPort.rawStatus
+        // Reject recovery if latest explicit `videoFormat` carried an invalid/unknown FPS index
+        // (or telemetry cleared frameRate to nil): NEVER fabricate a format from older `status.fps`.
+        guard telemetry.frameRate != nil else {
+            log("livePreview Pocket 3 first-picture poke skipped (latest frame rate unknown)")
+            return
+        }
         guard let original: VideoFormat = {
-            if let vf = status.videoFormat, vf.frameRate.fps > 0 { return vf }
-            if let res = status.videoResolution, let fps = VideoFrameRate.fromFps(status.fps) {
+            if let vf = status.videoFormat {
+                return vf.frameRate.fps > 0 ? vf : nil
+            }
+            if let res = status.videoResolution, let fps = VideoFrameRate.fromFps(status.fps), fps.fps > 0 {
                 return VideoFormat(resolution: res, frameRate: fps)
             }
             return nil
@@ -4141,6 +4237,20 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
 
         didFirstPictureFormatPoke = true
         isFormatPokeInFlight = true
+        let mode = controlPort.currentShootingMode ?? .video
+        // Record unresolved recovery state BEFORE putting the temporary kick format on UDP so a
+        // disconnect before the ACK arrives still preserves the Start-blocking guard across reconnect.
+        unresolvedFormatPoke = UnresolvedFormatPokeState(
+            originalFormat: original,
+            kickFormat: kick,
+            shootingMode: mode,
+            phase: .kickedAwaitingRestore,
+            restoreCommandAcknowledged: false,
+            restoreRetryAttempts: 0,
+            stationIdentity: camera.stationIdentity,
+            hostAtKick: datalink?.host ?? camera.lastKnownHost
+        )
+        unresolvedFormatPokeRestoreAckedAt = nil
         admissionRevision &+= 1
         defer {
             if isFormatPokeInFlight {
@@ -4149,41 +4259,45 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             }
         }
 
-        let mode = controlPort.currentShootingMode ?? .video
-        let kickOutcome = await sendSettingAndAwaitReply(
+        let (kickOutcome, kickTransmitted) = await sendSettingAndAwaitReplyTrackingTransmit(
             Commands.setVideoFormat(kick, shootingMode: mode),
             expectedGeneration: myGen
         )
         switch kickOutcome {
         case .accepted:
             guard generation == myGen else { return }
-            unresolvedFormatPoke = UnresolvedFormatPokeState(
-                originalFormat: original,
-                kickFormat: kick,
-                shootingMode: mode,
-                phase: .kickedAwaitingRestore,
-                restoreCommandAcknowledged: false
-            )
-            admissionRevision &+= 1
             log("livePreview Pocket 3 first-picture format poke accepted (\(kick.chipLabel))")
         case .timedOut:
             // Kick packet went over UDP and may have been applied despite a dropped ACK:
-            // mark unresolved so StageCam blocks Start until fresh telemetry confirms `original`.
-            if generation == myGen {
-                unresolvedFormatPoke = UnresolvedFormatPokeState(
-                    originalFormat: original,
-                    kickFormat: kick,
-                    shootingMode: mode,
-                    phase: .restoreFailed,
-                    restoreCommandAcknowledged: false
-                )
+            // keep unresolved so StageCam blocks Start until fresh telemetry confirms `original`.
+            if generation == myGen, var pending = unresolvedFormatPoke {
+                pending.phase = .restoreFailed
+                pending.restoreCommandAcknowledged = false
+                unresolvedFormatPoke = pending
                 admissionRevision &+= 1
                 let msg = "\(camera.nickname) preview recovery kick to \(kick.chipLabel) timed out; waiting for format confirmation of \(original.chipLabel)."
                 lastError = msg
                 log("livePreview Pocket 3 first-picture poke timed out: \(msg)")
             }
             return
+        case .notSent where kickTransmitted:
+            // Link dropped after the UDP kick packet was transmitted: `teardownDatalink` preserved
+            // `unresolvedFormatPoke` in `.restoreFailed` so reconnect never allows Start at `kick`.
+            if var pending = unresolvedFormatPoke, pending.phase != .restoreFailed {
+                pending.phase = .restoreFailed
+                pending.restoreCommandAcknowledged = false
+                unresolvedFormatPoke = pending
+                admissionRevision &+= 1
+            }
+            log("livePreview Pocket 3 first-picture poke disconnected after transmit; preserving format recovery guard")
+            return
         case .refused, .notSent:
+            // Definite camera refusal or definite pre-transmit failure: camera format never changed.
+            if generation == myGen {
+                unresolvedFormatPoke = nil
+                unresolvedFormatPokeRestoreAckedAt = nil
+                admissionRevision &+= 1
+            }
             log("livePreview Pocket 3 first-picture poke rejected (\(kickOutcome.description))")
             return
         }
@@ -4192,7 +4306,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         await sleepForFormatPoke(settleDuration)
 
         // HARD SAFETY RULE: NEVER attempt format restoration during active recording, expired/unknown
-        // recording telemetry, or unhealthy link.
+        // recording telemetry, playback, shooting-mode change, unadvertised original format, or unhealthy link.
         guard generation == myGen,
               hasHealthyDatalink,
               verifyFreshStoppedRecordingTelemetry(),
@@ -4200,17 +4314,21 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
               !isCommandInFlight,
               !isMediaBrowseHoldingCamera,
               !isInPlaybackMode,
-              !isPlaybackExitUncertain
+              !isPlaybackExitUncertain,
+              controlPort.currentShootingMode == mode,
+              controlPort.rawStatus.availableVideoFormats.contains(original)
         else {
             if generation == myGen, var pending = unresolvedFormatPoke {
                 pending.phase = .restoreFailed
+                pending.restoreCommandAcknowledged = false
                 unresolvedFormatPoke = pending
+                unresolvedFormatPokeRestoreAckedAt = nil
                 admissionRevision &+= 1
                 if telemetry.recording.isConfirmedRecording {
                     lastError = "\(camera.nickname) started recording before preview format recovery could restore \(original.chipLabel)."
                     log("livePreview Pocket 3 format restore suppressed during active recording")
                 } else {
-                    log("livePreview Pocket 3 format restore deferred (recording=\(telemetry.recording))")
+                    log("livePreview Pocket 3 format restore deferred (recording=\(telemetry.recording), mode=\(String(describing: controlPort.currentShootingMode)))")
                 }
             }
             return
@@ -4232,6 +4350,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                     pending.restoreCommandAcknowledged = false
                     pending.restoreRetryAttempts += 1
                     unresolvedFormatPoke = pending
+                    unresolvedFormatPokeRestoreAckedAt = nil
                     admissionRevision &+= 1
                 }
                 let msg = "\(camera.nickname) preview recovery changed format to \(kick.chipLabel) and failed to restore \(original.chipLabel) (\(restoreOutcome.description))."
@@ -4245,6 +4364,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             // Keep `unresolvedFormatPoke` active until fresh `cam_video_param_v2` confirms `original`.
             pending.restoreCommandAcknowledged = true
             unresolvedFormatPoke = pending
+            unresolvedFormatPokeRestoreAckedAt = now()
             admissionRevision &+= 1
         }
 
@@ -4283,6 +4403,17 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
               controlPort.rawStatus.availableVideoFormats.contains(pending.originalFormat)
         else { return }
 
+        let identityMatches: Bool = {
+            if let expectedIdentity = pending.stationIdentity {
+                return camera.stationIdentity == expectedIdentity
+            }
+            if let expectedHost = pending.hostAtKick {
+                return datalink?.host == expectedHost
+            }
+            return false
+        }()
+        guard identityMatches else { return }
+
         isFormatPokeInFlight = true
         admissionRevision &+= 1
         defer {
@@ -4295,6 +4426,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         var updating = pending
         updating.phase = .restoringAwaitingTelemetry
         unresolvedFormatPoke = updating
+        unresolvedFormatPokeRestoreAckedAt = nil
 
         let outcome = await sendSettingAndAwaitReply(
             Commands.setVideoFormat(pending.originalFormat, shootingMode: pending.shootingMode),
@@ -4305,6 +4437,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             if var stillPending = unresolvedFormatPoke {
                 stillPending.restoreCommandAcknowledged = true
                 unresolvedFormatPoke = stillPending
+                unresolvedFormatPokeRestoreAckedAt = now()
                 admissionRevision &+= 1
             }
             log("livePreview Pocket 3 format restore retry ACKed (\(pending.originalFormat.chipLabel)); awaiting cam_video_param_v2")
@@ -4314,6 +4447,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                 stillPending.restoreCommandAcknowledged = false
                 stillPending.restoreRetryAttempts += 1
                 unresolvedFormatPoke = stillPending
+                unresolvedFormatPokeRestoreAckedAt = nil
                 admissionRevision &+= 1
             }
             log("livePreview Pocket 3 format restore retry failed (\(outcome.description))")
@@ -4549,6 +4683,20 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                         }
                     }
                 }
+                if var pendingPoke = self.unresolvedFormatPoke,
+                   pendingPoke.phase == .restoringAwaitingTelemetry,
+                   pendingPoke.restoreCommandAcknowledged,
+                   let ackedAt = self.unresolvedFormatPokeRestoreAckedAt,
+                   (currentNow - ackedAt) >= self.timing.controlReplyTimeout
+                {
+                    pendingPoke.phase = .restoreFailed
+                    pendingPoke.restoreCommandAcknowledged = false
+                    pendingPoke.restoreRetryAttempts += 1
+                    self.unresolvedFormatPoke = pendingPoke
+                    self.unresolvedFormatPokeRestoreAckedAt = nil
+                    self.admissionRevision &+= 1
+                    self.log("livePreview Pocket 3 format restore readback deadline expired; scheduling bounded retry")
+                }
                 if self.unresolvedFormatPoke?.phase == .restoreFailed,
                    self.telemetry.recording.isConfirmedStopped,
                    self.activeRecordAttempt == nil,
@@ -4663,6 +4811,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             pendingPoke.restoreCommandAcknowledged = false
             unresolvedFormatPoke = pendingPoke
         }
+        unresolvedFormatPokeRestoreAckedAt = nil
         if requestedControlState != DJIRequestedControlState() {
             requestedControlState = DJIRequestedControlState()
         }
@@ -4799,7 +4948,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     private func submitRecordingCommand(start: Bool) async -> CameraCommandOutcome {
         let label = start ? "startRecording" : "stopRecording"
         let startedAt = now()
-        guard !isCommandInFlight else {
+        let commandBusy = start ? isCommandInFlight : isRecordingCommandInFlight
+        guard !commandBusy else {
             appendLog(command: label, stage: "notSent", startedAt: startedAt, detail: "command already in flight")
             return .notSent("Another command is already in flight.")
         }
@@ -4865,14 +5015,16 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             )
         }
 
-        isCommandInFlight = true
+        isRecordingCommandInFlight = true
+        syncCommandInFlightFlag()
         lastRecordRefusalReason = nil
         if start {
             lastConfirmedStartTakeEpoch = nil
         }
         commandStatusMessage = start ? "Starting…" : "Stopping…"
         defer {
-            isCommandInFlight = false
+            isRecordingCommandInFlight = false
+            syncCommandInFlightFlag()
             activeRecordAttempt = nil
             retransmitTask?.cancel()
             retransmitTask = nil
@@ -5612,19 +5764,34 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                         updateRequestedControlState { $0.presetName = nil }
                     }
                 }
-                if let pendingPoke = unresolvedFormatPoke,
+                if var pendingPoke = unresolvedFormatPoke,
                    pendingPoke.phase != .kickedAwaitingRestore,
-                   let exactIncomingFormat,
-                   exactIncomingFormat == pendingPoke.originalFormat
+                   let exactIncomingFormat
                 {
-                    unresolvedFormatPoke = nil
-                    if lastError?.contains("preview recovery") == true
-                        || lastError?.contains("format recovery") == true
+                    if exactIncomingFormat == pendingPoke.originalFormat {
+                        unresolvedFormatPoke = nil
+                        unresolvedFormatPokeRestoreAckedAt = nil
+                        if lastError?.contains("preview recovery") == true
+                            || lastError?.contains("format recovery") == true
+                        {
+                            lastError = nil
+                        }
+                        log("livePreview Pocket 3 format restoration confirmed by fresh cam_video_param_v2 (\(pendingPoke.originalFormat.chipLabel))")
+                        admissionRevision &+= 1
+                    } else if pendingPoke.phase == .restoringAwaitingTelemetry,
+                              pendingPoke.restoreCommandAcknowledged
                     {
-                        lastError = nil
+                        // Camera reported a different format (e.g. still on temporary kick format)
+                        // after ACKing restore: transition to `.restoreFailed` so bounded retry runs
+                        // instead of staying stuck in `.restoringAwaitingTelemetry`.
+                        pendingPoke.phase = .restoreFailed
+                        pendingPoke.restoreCommandAcknowledged = false
+                        pendingPoke.restoreRetryAttempts += 1
+                        unresolvedFormatPoke = pendingPoke
+                        unresolvedFormatPokeRestoreAckedAt = nil
+                        admissionRevision &+= 1
+                        log("livePreview Pocket 3 restore readback reported \(exactIncomingFormat.chipLabel) instead of \(pendingPoke.originalFormat.chipLabel); marking retryable")
                     }
-                    log("livePreview Pocket 3 format restoration confirmed by fresh cam_video_param_v2 (\(pendingPoke.originalFormat.chipLabel))")
-                    admissionRevision &+= 1
                 }
             case "cam_lens_state" where !item.value.isEmpty:
                 let decodedFocusMode = OpenCineCameraVocabulary.FocusMode.parseLensState(item.value)
@@ -5894,13 +6061,27 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                     if lensChanged || abs(reportedZoom - currentZoomFactor) >= 0.02 {
                         currentZoomFactor = reportedZoom
                     }
+                    let pendingRequestedFactor = requestedControlState.zoomFactor
+                    let pendingRequestedLens = requestedControlState.opticalLensID.flatMap { id in
+                        opticalLensProfile.lenses.first(where: { $0.id == id })
+                    }
                     updateRequestedControlState {
                         $0.zoomFactor = nil
                         $0.opticalLensID = nil
                     }
                     if hasPendingZoomCapabilityConfirmation {
                         hasPendingZoomCapabilityConfirmation = false
-                        confirmCapability(.switchLensOrZoom)
+                        let matchesPendingRequest: Bool = {
+                            guard let pendingRequestedFactor else { return true }
+                            return doesReportedZoom(
+                                reportedZoom,
+                                matchTargetFactor: pendingRequestedFactor,
+                                targetLens: pendingRequestedLens
+                            )
+                        }()
+                        if matchesPendingRequest {
+                            confirmCapability(.switchLensOrZoom)
+                        }
                     }
                     if let pendingShot = pendingActiveShotPreset {
                         pendingActiveShotPreset = nil
@@ -5938,13 +6119,27 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                     if lensChanged || abs(reportedZoom - currentZoomFactor) >= 0.02 {
                         currentZoomFactor = reportedZoom
                     }
+                    let pendingRequestedFactor = requestedControlState.zoomFactor
+                    let pendingRequestedLens = requestedControlState.opticalLensID.flatMap { id in
+                        opticalLensProfile.lenses.first(where: { $0.id == id })
+                    }
                     updateRequestedControlState {
                         $0.zoomFactor = nil
                         $0.opticalLensID = nil
                     }
                     if hasPendingZoomCapabilityConfirmation {
                         hasPendingZoomCapabilityConfirmation = false
-                        confirmCapability(.switchLensOrZoom)
+                        let matchesPendingRequest: Bool = {
+                            guard let pendingRequestedFactor else { return true }
+                            return doesReportedZoom(
+                                reportedZoom,
+                                matchTargetFactor: pendingRequestedFactor,
+                                targetLens: pendingRequestedLens
+                            )
+                        }()
+                        if matchesPendingRequest {
+                            confirmCapability(.switchLensOrZoom)
+                        }
                     }
                     if let pendingShot = pendingActiveShotPreset {
                         pendingActiveShotPreset = nil

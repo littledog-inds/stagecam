@@ -440,6 +440,31 @@ struct FrameRateAuditTests {
         // Camera truth (25p) MUST remain intact rather than being wiped to nil!
         #expect(session.telemetry.frameRate == 25)
         #expect(session.requestedControlState.frameRate == nil)
+
+        // Unknown FPS index (0xFF) after a previous valid format MUST prevent Pocket 3 format-poke
+        // recovery from fabricating the older numeric FPS — assert ZERO 0x02/0x18 writes!
+        let capBody: [UInt8] = [
+            0x02,
+            VideoResolution.p1080.rawValue, VideoFrameRate.fps25.rawValue, 0x00,
+            VideoResolution.p4K.rawValue, VideoFrameRate.fps30.rawValue, 0x00,
+        ]
+        let capLen = UInt16(capBody.count)
+        let capValue: [UInt8] = [0x01, UInt8(capLen & 0xFF), UInt8(capLen >> 8)] + capBody
+        transport.onFrameByHost["192.168.8.90"]?(Duml.Frame(
+            sender: Duml.rxCamera, receiver: Duml.senderApp, seq: 91, flags: 0x00,
+            cmdSet: 0x00, cmdId: 0x99,
+            payload: SubscribePush.pack(name: CamCapVideoFormat.subscribeKey, value: capValue)
+        ))
+        transport.onFrameByHost["192.168.8.90"]?(makeFPSVideoParamFrame(
+            resolution: .p1080,
+            frameRate: VideoFrameRate(rawValue: 0xFF)
+        ))
+        #expect(session.telemetry.frameRate == nil)
+        handle.sentFrames.removeAll()
+        await session.runPocket3FirstPicturePokeIfSafe(generation: session.currentGeneration)
+        let recoveryFormatWrites = handle.sentFrames.filter { $0.frame.cmdSet == 0x02 && $0.frame.cmdId == 0x18 }
+        #expect(recoveryFormatWrites.isEmpty)
+        #expect(!session.hasUnresolvedFormatPoke)
         session.disconnect()
     }
 }

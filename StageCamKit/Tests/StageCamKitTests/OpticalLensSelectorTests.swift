@@ -811,6 +811,43 @@ struct OpticalLensSelectorTests {
         #expect(session.currentZoomFactor == 12.0)
         #expect(session.requestedControlState.zoomFactor == nil)
 
+        // 2b. Contradictory fresh zoom telemetry arriving during ACK wait (requested 18x, camera reported 12x)
+        // MUST preserve 12x truth, log `readbackMismatch` (never `confirmed`), and NOT promote capability!
+        let transport2 = LensTestTransport()
+        let unconfirmedCam = KitCamera(
+            nickname: "Pocket 4P UnconfirmedZoom",
+            family: .djiStation,
+            modelName: "Osmo Pocket 4 Pro",
+            modelId: 0x0022,
+            lastKnownHost: "192.168.8.128"
+        )
+        let session2 = DJIStationSession(
+            camera: unconfirmedCam,
+            transport: transport2,
+            timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero)
+        )
+        await session2.connect(explicitHost: "192.168.8.128", allowBLEFallback: false)
+        transport2.onFrameByHost["192.168.8.128"]?(makeLensStatusFrame(recording: false))
+        transport2.onFrameByHost["192.168.8.128"]?(makeCamLensStatePushFrame(lensPosition: CamFov.lens12x))
+        let handle2 = transport2.handlesByHost["192.168.8.128"]!
+        let prevOnSend2 = handle2.onSend
+        handle2.onSend = { seq, frame in
+            if frame.cmdSet == 0x02 && frame.cmdId == 0xB8 {
+                // Inject fresh contradictory 12x telemetry BEFORE ACK completes!
+                Task { @MainActor in
+                    transport2.onFrameByHost["192.168.8.128"]?(makeCamLensStatePushFrame(lensPosition: CamFov.lens12x))
+                }
+            }
+            prevOnSend2?(seq, frame)
+        }
+        #expect(await session2.setZoom(factor: 18.0))
+        handle2.onSend = prevOnSend2
+        #expect(session2.currentZoomFactor == 12.0)
+        #expect(session2.camera.capabilities[.switchLensOrZoom] != .confirmed)
+        let lastZoomLog = session2.commandLog.last { $0.command == "setZoom" }
+        #expect(lastZoomLog?.stage == "readbackMismatch")
+        session2.disconnect()
+
         // 3. Retired connection during in-flight lens switch must NOT clobber scheduleReconnect's error.
         transport.autoReply = false
         let handle = transport.handlesByHost["192.168.8.127"]!

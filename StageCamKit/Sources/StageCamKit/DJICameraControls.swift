@@ -1480,10 +1480,12 @@ public struct DJICameraControls {
               !session.isTestingCapabilities,
               !session.isControlCommandInFlight,
               !session.isMediaBrowseHoldingCamera,
+              !session.isInPlaybackMode,
+              !session.isPlaybackExitUncertain,
               !(safety == .preRollOnly && session.isFormatPokeInFlight)
         else {
-            if session.isMediaBrowseHoldingCamera {
-                return .blockedBusy("\(session.camera.nickname) is busy browsing clips.")
+            if session.isMediaBrowseHoldingCamera || session.isInPlaybackMode || session.isPlaybackExitUncertain {
+                return .blockedBusy("\(session.camera.nickname) is busy in playback mode.")
             }
             return .blockedBusy("\(session.camera.nickname) is busy with another command.")
         }

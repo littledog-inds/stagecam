@@ -994,4 +994,262 @@ struct LiveVideoAndPresetsTests {
         #expect(recordFramesSent.isEmpty)
         session3.disconnect()
     }
+
+    @Test("Issue #103 Pass 2 Codex regressions: disconnect before kick ACK, Stop during pre-roll write, mode change during settle, stuck restore retry, playback guard, and manual-IP host reassignment")
+    @MainActor
+    func codexPass2FormatAndStopSafetyRegressions() async {
+        // 1. Disconnect AFTER kick UDP transmission but BEFORE ACK arrives:
+        //    unresolvedFormatPoke MUST survive disconnect/reconnect and block Start until 4K30 readback!
+        let transport = VideoTestTransport()
+        transport.replyStatusByCmdId[0x18] = nil // Hold kick ACK so we disconnect mid-flight!
+        let cam = KitCamera(
+            nickname: "Pocket 3 Drop",
+            family: .djiStation,
+            modelName: "Osmo Pocket 3",
+            modelId: 0x0020,
+            lastKnownHost: "192.168.8.151",
+            capabilities: [.startStopRecording: .confirmed, .recordingState: .confirmed]
+        )
+        let session = DJIStationSession(
+            camera: cam,
+            transport: transport,
+            timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero, controlReplyTimeout: .seconds(2))
+        )
+        await session.connect(explicitHost: "192.168.8.151", allowBLEFallback: false)
+        transport.onFrameByHost["192.168.8.151"]?(makeVideoStatusFrame(recording: false))
+        transport.onFrameByHost["192.168.8.151"]?(makeVideoFormatPushFrame(resolution: .p4K, frameRate: .fps30))
+        transport.onFrameByHost["192.168.8.151"]?(makeCamCapVideoFormatFrame(formats: [
+            VideoFormat(resolution: .p4K, frameRate: .fps30),
+            VideoFormat(resolution: .p1080, frameRate: .fps30),
+        ]))
+        let handle = transport.handlesByHost["192.168.8.151"]!
+        let prevOnSend = handle.onSend
+        handle.onSend = { seq, frame in
+            prevOnSend?(seq, frame)
+            if frame.cmdSet == 0x02 && frame.cmdId == 0x18 {
+                // Simulate link drop right after UDP packet leaves the socket (before any ACK).
+                Task { @MainActor in
+                    session.disconnect()
+                }
+            }
+        }
+        await session.runPocket3FirstPicturePokeIfSafe(generation: session.currentGeneration)
+        #expect(session.hasUnresolvedFormatPoke)
+        #expect(session.unresolvedFormatPoke?.phase == .restoreFailed)
+
+        // Reconnect on same host -> Start MUST still be blocked until fresh 4K30 readback!
+        await session.connect(explicitHost: "192.168.8.151", allowBLEFallback: false)
+        transport.onFrameByHost["192.168.8.151"]?(makeVideoStatusFrame(recording: false))
+        #expect(session.hasUnresolvedFormatPoke)
+        let blockedStart = await session.startRecording()
+        if case .notSent = blockedStart {} else {
+            Issue.record("Expected Start blocked after pre-ACK disconnect, got \(blockedStart)")
+        }
+
+        // PR #113 manual-IP host reassignment without stationIdentity MUST clear recovery state
+        // so automatic restoration never sends 0x02/0x18 to a different camera at the new host!
+        var reassigned = session.camera
+        reassigned.lastKnownHost = "192.168.8.199"
+        session.applyMetadataUpdate(reassigned)
+        #expect(!session.hasUnresolvedFormatPoke)
+        session.disconnect()
+
+        // 2. Direct Stop Recording AND confirmed Stop All MUST execute immediately while a
+        //    pre-roll preset write is awaiting a slow 2s reply!
+        let transport2 = VideoTestTransport()
+        transport2.replyStatusByCmdId[0x18] = nil // Slow/dropped preset ACK (2s timeout)
+        transport2.replyStatusByCmdId[0x02] = 0x00
+        let cam2 = KitCamera(
+            nickname: "Pocket 4P StopPriority",
+            family: .djiStation,
+            modelName: "Osmo Pocket 4 Pro",
+            modelId: 0x0022,
+            lastKnownHost: "192.168.8.152",
+            capabilities: [.startStopRecording: .confirmed, .recordingState: .confirmed]
+        )
+        let session2 = DJIStationSession(
+            camera: cam2,
+            transport: transport2,
+            timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero, controlReplyTimeout: .milliseconds(250))
+        )
+        await session2.connect(explicitHost: "192.168.8.152", allowBLEFallback: false)
+        transport2.onFrameByHost["192.168.8.152"]?(makeVideoStatusFrame(recording: false))
+        transport2.onFrameByHost["192.168.8.152"]?(makeCamCapVideoFormatFrame(formats: [
+            VideoFormat(resolution: .p4K, frameRate: .fps24),
+        ]))
+        let handle2 = transport2.handlesByHost["192.168.8.152"]!
+        let prevOnSend2 = handle2.onSend
+        handle2.onSend = { seq, frame in
+            prevOnSend2?(seq, frame)
+            if frame.cmdSet == 0x02 && frame.cmdId == 0x02, frame.payload.first == 0x00 {
+                Task { @MainActor in
+                    transport2.onFrameByHost["192.168.8.152"]?(makeVideoStatusFrame(recording: false))
+                }
+            }
+        }
+        let presetTask = Task { @MainActor in
+            await session2.applyPresetOutcome(CameraPreset(name: "4K24", resolution: .p4K, frameRate: .fps24, colorMode: .normal))
+        }
+        // Wait until 0x02/0x18 is transmitted and held in flight.
+        for _ in 0..<40 where handle2.sentFrames.filter({ $0.frame.cmdId == 0x18 }).isEmpty {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(session2.isCommandInFlight)
+        #expect(!session2.isStopBlockedByCommandInFlight)
+
+        // Physical REC button starts recording during the pre-roll wait:
+        // (a) Direct stopRecording() MUST succeed immediately!
+        transport2.onFrameByHost["192.168.8.152"]?(makeVideoStatusFrame(recording: true))
+        let directStopOutcome = await session2.stopRecording()
+        #expect(directStopOutcome == .confirmed)
+        #expect(session2.telemetry.recording == .stopped)
+
+        // (b) Re-enter recording while pre-roll write is still awaiting reply -> Stop All MUST prepare AND confirm!
+        transport2.onFrameByHost["192.168.8.152"]?(makeVideoStatusFrame(recording: true))
+        let stopPlan = GroupRecordCoordinator.prepareStopAll(sessions: [session2])
+        #expect(stopPlan != nil)
+        if let stopPlan {
+            let stopResult = await GroupRecordCoordinator.confirmStopAll(stopPlan, sessions: [session2])
+            #expect(stopResult?.confirmedCameraIDs == [cam2.id])
+        }
+        #expect(session2.telemetry.recording == .stopped)
+        _ = await presetTask.value
+
+        // PR #108 playback guard: when camera reports inPlayback (bit 30 of flags @0..3),
+        // preset & FPS writes send zero 0x02/0x18 frames.
+        handle2.sentFrames.removeAll()
+        var playbackPayload = [UInt8](repeating: 0, count: 58)
+        playbackPayload[0] = 0x01
+        playbackPayload[3] = 0x40 // bit 30 = inPlayback
+        playbackPayload[57] = ShootingMode.video.rawValue
+        transport2.onFrameByHost["192.168.8.152"]?(Duml.Frame(
+            sender: Duml.rxCamera, receiver: Duml.senderApp, seq: 88, flags: 0x00,
+            cmdSet: 0x02, cmdId: 0x80, payload: playbackPayload
+        ))
+        #expect(session2.isInPlaybackMode)
+        let playbackPreset = await session2.applyPresetOutcome(CameraPreset(name: "4K24", resolution: .p4K, frameRate: .fps24, colorMode: .normal))
+        if case .rejected = playbackPreset {} else {
+            Issue.record("Expected preset to be rejected in playback mode, got \(playbackPreset)")
+        }
+        #expect(handle2.sentFrames.filter { $0.frame.cmdId == 0x18 }.isEmpty)
+        session2.disconnect()
+
+        // 3. Shooting mode changes during settle -> initial restore deferred (zero restore 0x02/0x18);
+        //    AND persistent temporary format after restore ACK transitions to `.restoreFailed` so retry runs!
+        let transport3 = VideoTestTransport()
+        transport3.replyStatusByCmdId[0x18] = 0x00
+        let cam3 = KitCamera(
+            nickname: "Pocket 3 ModeChange",
+            family: .djiStation,
+            modelName: "Osmo Pocket 3",
+            modelId: 0x0020,
+            lastKnownHost: "192.168.8.153",
+            capabilities: [.startStopRecording: .confirmed, .recordingState: .confirmed]
+        )
+        final class ModeChangeGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var heldOnce = false
+            private var released = false
+            private var enteredWaiter: CheckedContinuation<Void, Never>?
+            private var releaseWaiter: CheckedContinuation<Void, Never>?
+            func enterAndHold() async {
+                let shouldHold: Bool = lock.withLock {
+                    if heldOnce { return false }
+                    heldOnce = true
+                    return true
+                }
+                guard shouldHold else { return }
+                await withTaskCancellationHandler {
+                    await withCheckedContinuation { cont in
+                        let (w, resumeNow): (CheckedContinuation<Void, Never>?, Bool) = lock.withLock {
+                            let existing = enteredWaiter
+                            enteredWaiter = nil
+                            if released || Task.isCancelled {
+                                return (existing, true)
+                            }
+                            releaseWaiter = cont
+                            return (existing, false)
+                        }
+                        w?.resume()
+                        if resumeNow { cont.resume() }
+                    }
+                } onCancel: {
+                    self.release()
+                }
+            }
+            func waitUntilEntered() async {
+                await withCheckedContinuation { cont in
+                    let done: Bool = lock.withLock {
+                        if heldOnce { return true }
+                        enteredWaiter = cont
+                        return false
+                    }
+                    if done { cont.resume() }
+                }
+            }
+            func release() {
+                let c: CheckedContinuation<Void, Never>? = lock.withLock {
+                    released = true
+                    let r = releaseWaiter
+                    releaseWaiter = nil
+                    return r
+                }
+                c?.resume()
+            }
+        }
+        let modeGate = ModeChangeGate()
+        let session3 = DJIStationSession(
+            camera: cam3,
+            transport: transport3,
+            timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero, firstPicturePokeSettleDuration: .seconds(5)),
+            sleep: { _ in await modeGate.enterAndHold() }
+        )
+        await session3.connect(explicitHost: "192.168.8.153", allowBLEFallback: false)
+        transport3.onFrameByHost["192.168.8.153"]?(makeVideoStatusFrame(recording: false))
+        transport3.onFrameByHost["192.168.8.153"]?(makeVideoFormatPushFrame(resolution: .p4K, frameRate: .fps30))
+        transport3.onFrameByHost["192.168.8.153"]?(makeCamCapVideoFormatFrame(formats: [
+            VideoFormat(resolution: .p4K, frameRate: .fps30),
+            VideoFormat(resolution: .p1080, frameRate: .fps30),
+        ]))
+        let handle3 = transport3.handlesByHost["192.168.8.153"]!
+        handle3.sentFrames.removeAll()
+
+        let pokeModeTask = Task { @MainActor in
+            await session3.runPocket3FirstPicturePokeIfSafe(generation: session3.currentGeneration)
+        }
+        await modeGate.waitUntilEntered()
+        // Operator switches camera to SlowMo during settle -> initial restore MUST NOT transmit 4K30!
+        transport3.onFrameByHost["192.168.8.153"]?(makeVideoStatusFrame(
+            recording: false,
+            shootingMode: ShootingMode.slowMo.rawValue
+        ))
+        modeGate.release()
+        await pokeModeTask.value
+        #expect(handle3.sentFrames.filter { $0.frame.cmdId == 0x18 }.count == 1)
+        #expect(session3.unresolvedFormatPoke?.phase == .restoreFailed)
+
+        // Return to Video mode (and camera re-publishes Video mode camcap_video_format after mode switch)
+        // -> bounded retry sends restore 0x02/0x18 (ACKed -> restoringAwaitingTelemetry).
+        transport3.onFrameByHost["192.168.8.153"]?(makeVideoStatusFrame(recording: false))
+        transport3.onFrameByHost["192.168.8.153"]?(makeCamCapVideoFormatFrame(formats: [
+            VideoFormat(resolution: .p4K, frameRate: .fps30),
+            VideoFormat(resolution: .p1080, frameRate: .fps30),
+        ]))
+        await session3.retryPendingFormatPokeRestoreIfSafe()
+        #expect(handle3.sentFrames.filter { $0.frame.cmdId == 0x18 }.count == 2)
+        #expect(session3.unresolvedFormatPoke?.phase == .restoringAwaitingTelemetry)
+
+        // Camera keeps reporting temporary 1080p30 after restore ACK -> MUST transition to .restoreFailed
+        // so bounded retry can run rather than blocking Start forever in .restoringAwaitingTelemetry!
+        transport3.onFrameByHost["192.168.8.153"]?(makeVideoFormatPushFrame(resolution: .p1080, frameRate: .fps30))
+        #expect(session3.unresolvedFormatPoke?.phase == .restoreFailed)
+        #expect(session3.unresolvedFormatPoke?.restoreRetryAttempts == 1)
+        await session3.retryPendingFormatPokeRestoreIfSafe()
+        #expect(handle3.sentFrames.filter { $0.frame.cmdId == 0x18 }.count == 3)
+
+        // Matching 4K30 readback resolves recovery cleanly!
+        transport3.onFrameByHost["192.168.8.153"]?(makeVideoFormatPushFrame(resolution: .p4K, frameRate: .fps30))
+        #expect(!session3.hasUnresolvedFormatPoke)
+        session3.disconnect()
+    }
 }

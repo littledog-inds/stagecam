@@ -825,6 +825,7 @@ public final class StageControllerStore {
         for session in sessionsList {
             _ = session.admissionRevision
             _ = session.isCommandInFlight
+            _ = session.isStopBlockedByCommandInFlight
             _ = session.isTestingCapabilities
             _ = session.linkStatus
             if session.hasUnresolvedFormatPoke || session.isFormatPokeInFlight {
@@ -835,12 +836,11 @@ public final class StageControllerStore {
             sessions: sessionsList,
             busyCameraIDs: restoringCameraIDs.union(unresolvedPokeIDs)
         )
-        let stopContext = unresolvedPokeIDs.isEmpty
-            ? startContext
-            : GroupRecordCoordinator.buildContext(
-                sessions: sessionsList,
-                busyCameraIDs: restoringCameraIDs
-            )
+        let stopContext = GroupRecordCoordinator.buildContext(
+            sessions: sessionsList,
+            busyCameraIDs: restoringCameraIDs,
+            forStop: true
+        )
         let startCount = GroupRecordCoordinator.makePlan(.start, context: startContext).targets.count
         let stopCount = GroupRecordCoordinator.makePlan(.stop, context: stopContext).targets.count
         return (startCount: startCount, stopCount: stopCount)

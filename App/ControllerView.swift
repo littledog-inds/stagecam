@@ -2746,7 +2746,7 @@ private struct WoodstockCameraTile: View {
                         confirmStop = true
                     } label: {
                         Label(
-                            session.isCommandInFlight ? "Stopping…" : "Stop Recording",
+                            session.isStopBlockedByCommandInFlight ? "Stopping…" : "Stop Recording",
                             systemImage: "stop.fill"
                         )
                         .font(.subheadline.weight(.semibold))
@@ -2754,7 +2754,7 @@ private struct WoodstockCameraTile: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(Color(white: isDimmed ? 0.20 : 0.24))
-                    .disabled(isBusy)
+                    .disabled(session.isStopBlockedByCommandInFlight || session.isTestingCapabilities || isRestoring)
                     .accessibilityLabel("Stop recording on \(session.camera.nickname)")
                 } else if isStopped {
                     Button {
