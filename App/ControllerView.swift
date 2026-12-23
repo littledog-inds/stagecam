@@ -54,7 +54,8 @@ struct ControllerView: View {
     @State private var inspectorSession: DJIStationSession?
     @State private var wireLogTarget: WireLogTarget?
     @State private var expandedPreviewTarget: ExpandedCameraPreviewTarget?
-    @State private var lastAlertedBatteryLevels: [UUID: BatteryAlertLevel] = [:]
+    @State private var showingBatteryAlertPopover = false
+    @State private var showingStorageAlertPopover = false
     @State private var mosaicViewportSize: CGSize = .zero
     private let demoMode: Bool
 
@@ -111,40 +112,157 @@ struct ControllerView: View {
         store.allOrderedSessions.filter { $0.linkStatus.isConnected }.count
     }
 
-    private var lowBatteryCount: Int {
-        batteryAlertLevels.values.filter { $0 != .normal }.count
+    private var cameraAlertSnapshots: [CameraAlertSnapshot] {
+        store.cameraAlertSnapshots
     }
 
-    private var batteryAlertLevels: [UUID: BatteryAlertLevel] {
-        Dictionary(uniqueKeysWithValues: store.allOrderedSessions.map { session in
-            let level: BatteryAlertLevel = session.linkStatus.isConnected
-                ? session.telemetry.batteryAlertLevel(preferences: store.kit.preferences)
-                : .normal
-            return (session.cameraID, level)
-        })
+    private var batteryAlertItems: [CameraBatteryAlertItem] {
+        CameraAlertSummaryFormatter.batteryAlertItems(from: cameraAlertSnapshots)
     }
 
-    private var lowStorageSessions: [ManagedCameraSession] {
-        store.allOrderedSessions.filter {
-            $0.linkStatus.isConnected && $0.telemetry.storageAlertLevel != .normal
-        }
+    private var storageAlertItems: [CameraStorageAlertItem] {
+        CameraAlertSummaryFormatter.storageAlertItems(from: cameraAlertSnapshots)
+    }
+
+    private var batteryChipSummary: CameraAlertChipSummary? {
+        CameraAlertSummaryFormatter.formatBatteryChip(batteryAlertItems)
+    }
+
+    private var storageChipSummary: CameraAlertChipSummary? {
+        CameraAlertSummaryFormatter.formatStorageChip(storageAlertItems)
+    }
+
+    private var criticalBatteryBannerMessage: String? {
+        CameraAlertSummaryFormatter.criticalBatteryBannerMessage(from: batteryAlertItems)
     }
 
     private var criticalStorageBannerMessage: String? {
-        let urgent = lowStorageSessions.filter { $0.telemetry.storageAlertLevel >= .critical }
-        guard !urgent.isEmpty else { return nil }
-        let full = urgent.filter { $0.telemetry.storageAlertLevel == .full }
-        if !full.isEmpty {
-            let names = full.map(\.camera.nickname).joined(separator: ", ")
-            return "\(names): storage full — swap SD card or free space before recording."
-        }
-        let details = urgent.map { session in
-            if let summary = session.telemetry.formattedStorageCompact {
-                return "\(session.camera.nickname) (\(summary))"
+        CameraAlertSummaryFormatter.criticalStorageBannerMessage(from: storageAlertItems)
+    }
+
+    private func djiSession(for cameraID: UUID) -> DJIStationSession? {
+        for session in store.allOrderedSessions {
+            if case .dji(let dji) = session, dji.cameraID == cameraID {
+                return dji
             }
-            return session.camera.nickname
-        }.joined(separator: ", ")
-        return "Low camera storage: \(details)."
+        }
+        return nil
+    }
+
+    private func managedSession(for cameraID: UUID) -> ManagedCameraSession? {
+        store.allOrderedSessions.first { $0.cameraID == cameraID }
+    }
+
+    private func canDirectlyInspectCamera(_ cameraID: UUID) -> Bool {
+        djiSession(for: cameraID) != nil && !store.isRestoringCamera(cameraID)
+    }
+
+    private func handleTopBarBatteryChipTap() {
+        if batteryAlertItems.count == 1,
+           let only = batteryAlertItems.first,
+           canDirectlyInspectCamera(only.cameraID),
+           let dji = djiSession(for: only.cameraID)
+        {
+            inspectorSession = dji
+        } else {
+            showingBatteryAlertPopover = true
+        }
+    }
+
+    private func handleTopBarStorageChipTap() {
+        if storageAlertItems.count == 1,
+           let only = storageAlertItems.first,
+           canDirectlyInspectCamera(only.cameraID),
+           let dji = djiSession(for: only.cameraID)
+        {
+            inspectorSession = dji
+        } else {
+            showingStorageAlertPopover = true
+        }
+    }
+
+    private func topBarAlertChipAccessibilityHint(
+        count: Int,
+        singleCameraID: UUID?,
+        singleNickname: String?,
+        alertKindPlural: String
+    ) -> String {
+        if count == 1, let id = singleCameraID, let nickname = singleNickname {
+            if canDirectlyInspectCamera(id) {
+                return "Opens camera inspector for \(nickname)"
+            }
+            return "Shows alert details for \(nickname)"
+        }
+        return "Shows all \(count) cameras with \(alertKindPlural) alerts"
+    }
+
+    private func openCameraFromAlertPopover(_ cameraID: UUID) {
+        guard !store.isRestoringCamera(cameraID) else { return }
+        showingBatteryAlertPopover = false
+        showingStorageAlertPopover = false
+        guard let managed = managedSession(for: cameraID) else { return }
+        switch managed {
+        case .dji(let dji):
+            inspectorSession = dji
+        case .phone(let phone):
+            if phone.linkStatus.isConnected && store.isInlinePreviewSupported(for: phone.cameraID) {
+                expandedPreviewTarget = ExpandedCameraPreviewTarget(id: phone.cameraID)
+            } else {
+                editingCamera = phone.camera
+            }
+        }
+    }
+
+    private func alertPopoverActionMeta(for cameraID: UUID) -> (title: String, icon: String, disabled: Bool) {
+        if store.isRestoringCamera(cameraID) {
+            return ("Restoring…", "wifi.exclamationmark", true)
+        }
+        if djiSession(for: cameraID) != nil {
+            return ("Inspect", "slider.horizontal.3", false)
+        }
+        if let managed = managedSession(for: cameraID),
+           managed.linkStatus.isConnected,
+           store.isInlinePreviewSupported(for: cameraID)
+        {
+            return ("Preview", "video.fill", false)
+        }
+        return ("Edit", "pencil", false)
+    }
+
+    private var batteryPopoverItems: [CameraAlertPopoverItem] {
+        batteryAlertItems.map { item in
+            let meta = alertPopoverActionMeta(for: item.cameraID)
+            return CameraAlertPopoverItem(
+                id: item.cameraID,
+                nickname: item.nickname,
+                role: item.role,
+                severity: item.severity,
+                severityTitle: item.severityTitle,
+                reading: item.detailReadingLabel,
+                actionTitle: meta.title,
+                actionIcon: meta.icon,
+                isActionDisabled: meta.disabled,
+                onAction: { openCameraFromAlertPopover(item.cameraID) }
+            )
+        }
+    }
+
+    private var storagePopoverItems: [CameraAlertPopoverItem] {
+        storageAlertItems.map { item in
+            let meta = alertPopoverActionMeta(for: item.cameraID)
+            return CameraAlertPopoverItem(
+                id: item.cameraID,
+                nickname: item.nickname,
+                role: item.role,
+                severity: item.severity,
+                severityTitle: item.severityTitle,
+                reading: item.detailReadingLabel,
+                actionTitle: meta.title,
+                actionIcon: meta.icon,
+                isActionDisabled: meta.disabled,
+                onAction: { openCameraFromAlertPopover(item.cameraID) }
+            )
+        }
     }
 
     private var displayNetworkName: String {
@@ -179,9 +297,20 @@ struct ControllerView: View {
                         pendingTakeSaveBanner
                     }
                     directSoftAPBanner
+                    if let batteryWarning = criticalBatteryBannerMessage {
+                        criticalAlertBanner(
+                            batteryWarning,
+                            systemImage: "battery.25",
+                            tint: ConsolePalette.crimsonBadge
+                        )
+                    }
                     if let storageWarning = criticalStorageBannerMessage {
-                        let hasFull = lowStorageSessions.contains { $0.telemetry.storageAlertLevel == .full }
-                        statusBanner(storageWarning, tint: hasFull ? ConsolePalette.crimsonBadge : ConsolePalette.amberWarning)
+                        let hasFull = storageAlertItems.contains { $0.level == .full }
+                        criticalAlertBanner(
+                            storageWarning,
+                            systemImage: hasFull ? "internaldrive.fill" : "internaldrive",
+                            tint: ConsolePalette.crimsonBadge
+                        )
                     }
                     priorityNonCriticalBanner
                     ForEach(store.notifications.visiblePinnedAlerts) { alert in
@@ -380,21 +509,20 @@ struct ControllerView: View {
             .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)) { _ in
                 store.applyThermalLevel(.current)
             }
-            .onChange(of: batteryAlertLevels) { _, nextLevels in
-                var worstNewAlert: BatteryAlertLevel = .normal
-                for (id, level) in nextLevels {
-                    let previous = lastAlertedBatteryLevels[id] ?? .normal
-                    if level > previous && level > worstNewAlert {
-                        worstNewAlert = level
-                    }
-                }
-                lastAlertedBatteryLevels = nextLevels
-                if worstNewAlert > .normal && store.kit.preferences.lowBatteryHapticEnabled {
-                    #if canImport(UIKit)
-                    let generator = UINotificationFeedbackGenerator()
-                    generator.notificationOccurred(worstNewAlert == .critical ? .error : .warning)
-                    #endif
-                }
+            .onChange(of: store.latestCameraAlertHapticEvent) { _, _ in
+                guard let event = store.consumePendingCameraAlertHapticEvent(),
+                      store.kit.preferences.lowBatteryHapticEnabled
+                else { return }
+                #if canImport(UIKit)
+                let generator = UINotificationFeedbackGenerator()
+                generator.notificationOccurred(event.isCritical ? .error : .warning)
+                #endif
+            }
+            .onChange(of: batteryAlertItems.isEmpty) { _, isEmpty in
+                if isEmpty { showingBatteryAlertPopover = false }
+            }
+            .onChange(of: storageAlertItems.isEmpty) { _, isEmpty in
+                if isEmpty { showingStorageAlertPopover = false }
             }
         }
         .tint(ConsolePalette.interactiveTint(dimmed: isDimmed))
@@ -1221,111 +1349,175 @@ struct ControllerView: View {
     private var compactTopBar: some View {
         let subnetAudit = store.showSubnetAudit
         let wifiGoodColor: Color = isDimmed ? Color(red: 0.28, green: 0.52, blue: 0.32) : .green
-        return HStack(spacing: 12) {
-            HStack(spacing: 6) {
-                Image(systemName: store.localStationIP == nil ? "wifi.slash" : (subnetAudit.isMismatch ? "wifi.exclamationmark" : "wifi"))
-                    .foregroundStyle(store.localStationIP != nil && !subnetAudit.isMismatch ? wifiGoodColor : .orange)
-                Text(displayNetworkName)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(isDimmed ? .secondary : .primary)
-                if let ip = store.localStationIP {
-                    if !isDimmed || subnetAudit.isMismatch {
-                        Text(ip)
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(subnetAudit.isMismatch ? .orange : .secondary)
+        let hasAlertChips = batteryChipSummary != nil || storageChipSummary != nil
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 10) {
+                HStack(spacing: 6) {
+                    Image(systemName: store.localStationIP == nil ? "wifi.slash" : (subnetAudit.isMismatch ? "wifi.exclamationmark" : "wifi"))
+                        .foregroundStyle(store.localStationIP != nil && !subnetAudit.isMismatch ? wifiGoodColor : .orange)
+                    Text(displayNetworkName)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(isDimmed ? .secondary : .primary)
+                        .lineLimit(1)
+                    if let ip = store.localStationIP {
+                        if !isDimmed || subnetAudit.isMismatch {
+                            Text(ip)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(subnetAudit.isMismatch ? .orange : .secondary)
+                                .lineLimit(1)
+                        }
+                        if subnetAudit.isMismatch {
+                            Text("Wrong Wi-Fi?")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(.orange)
+                                .lineLimit(1)
+                        }
+                    } else {
+                        Text("Not joined")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                            .lineLimit(1)
                     }
-                    if subnetAudit.isMismatch {
-                        Text("Wrong Wi-Fi?")
+                }
+
+                Spacer(minLength: 6)
+
+                HStack(spacing: 8) {
+                    if store.disconnectedCount > 0 || store.isConnectingAll {
+                        Button {
+                            Task { await store.connectAllOffline() }
+                        } label: {
+                            if store.isConnectingAll {
+                                HStack(spacing: 4) {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                    Text("Connecting…")
+                                        .font(.caption2.weight(.semibold))
+                                        .lineLimit(1)
+                                }
+                            } else {
+                                Label("Connect All (\(store.disconnectedCount))", systemImage: "bolt.horizontal.fill")
+                                    .font(.caption2.weight(.semibold).monospacedDigit())
+                                    .lineLimit(1)
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(isDimmed ? Color(red: 0.22, green: 0.38, blue: 0.56) : .blue)
+                        .controlSize(.mini)
+                        .disabled(store.isConnectingAll || store.commissioningStatus != nil)
+                        .accessibilityLabel("Connect all \(store.disconnectedCount) offline cameras")
+                    }
+                    if !isCompactWidth {
+                        topBarAlertChips
+                    }
+                    let audit = store.frameRateAudit
+                    if audit.isWarning {
+                        Label("FPS Mismatch", systemImage: "film.stack")
                             .font(.caption2.weight(.bold))
                             .foregroundStyle(.orange)
+                            .lineLimit(1)
+                    } else if !isDimmed && audit.isInfoNotice {
+                        Label(audit.harmonicBadgeLabel, systemImage: "film.stack")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    } else if !isDimmed && audit.isOverrideActive {
+                        Button {
+                            _ = store.resetAllMixedFrameRateOverrides()
+                        } label: {
+                            Label("Mixed FPS (Override)", systemImage: "film.stack")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Mixed frame rate override active. Tap to reset override.")
                     }
-                } else {
-                    Text("Not joined")
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
+                    if !isDimmed || connectedCount < store.allOrderedSessions.count {
+                        Label("\(connectedCount)/\(store.allOrderedSessions.count) online", systemImage: "antenna.radiowaves.left.and.right")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    if recordingCount > 0 {
+                        Label("\(recordingCount) REC", systemImage: "record.circle.fill")
+                            .font(.caption.weight(.bold).monospacedDigit())
+                            .contentTransition(.numericText(value: Double(recordingCount)))
+                            .foregroundStyle(isDimmed ? AuditoriumPalette.crimsonBadge.opacity(0.78) : AuditoriumPalette.crimsonBadge)
+                            .lineLimit(1)
+                    }
                 }
             }
 
-            Spacer()
-
-            HStack(spacing: 10) {
-                if store.disconnectedCount > 0 || store.isConnectingAll {
-                    Button {
-                        Task { await store.connectAllOffline() }
-                    } label: {
-                        if store.isConnectingAll {
-                            HStack(spacing: 4) {
-                                ProgressView()
-                                    .controlSize(.mini)
-                                Text("Connecting…")
-                                    .font(.caption2.weight(.semibold))
-                            }
-                        } else {
-                            Label("Connect All (\(store.disconnectedCount))", systemImage: "bolt.horizontal.fill")
-                                .font(.caption2.weight(.semibold).monospacedDigit())
-                        }
+            if isCompactWidth && hasAlertChips {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        topBarAlertChips
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(isDimmed ? Color(red: 0.22, green: 0.38, blue: 0.56) : .blue)
-                    .controlSize(.mini)
-                    .disabled(store.isConnectingAll || store.commissioningStatus != nil)
-                    .accessibilityLabel("Connect all \(store.disconnectedCount) offline cameras")
-                }
-                if lowBatteryCount > 0 {
-                    Label("\(lowBatteryCount) low batt", systemImage: "battery.25")
-                        .font(.caption2.weight(.bold).monospacedDigit())
-                        .foregroundStyle(.orange)
-                }
-                if !lowStorageSessions.isEmpty {
-                    let fullCount = lowStorageSessions.filter { $0.telemetry.storageAlertLevel == .full }.count
-                    let lowOnlyCount = lowStorageSessions.count - fullCount
-                    if fullCount > 0 {
-                        Label("\(fullCount) card full", systemImage: "internaldrive.fill")
-                            .font(.caption2.weight(.bold).monospacedDigit())
-                            .foregroundStyle(.red)
-                    }
-                    if lowOnlyCount > 0 {
-                        Label("\(lowOnlyCount) low card", systemImage: "internaldrive")
-                            .font(.caption2.weight(.bold).monospacedDigit())
-                            .foregroundStyle(.orange)
-                    }
-                }
-                let audit = store.frameRateAudit
-                if audit.isWarning {
-                    Label("FPS Mismatch", systemImage: "film.stack")
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(.orange)
-                } else if !isDimmed && audit.isInfoNotice {
-                    Label(audit.harmonicBadgeLabel, systemImage: "film.stack")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.secondary)
-                } else if !isDimmed && audit.isOverrideActive {
-                    Button {
-                        _ = store.resetAllMixedFrameRateOverrides()
-                    } label: {
-                        Label("Mixed FPS (Override)", systemImage: "film.stack")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Mixed frame rate override active. Tap to reset override.")
-                }
-                if !isDimmed || connectedCount < store.allOrderedSessions.count {
-                    Label("\(connectedCount)/\(store.allOrderedSessions.count) online", systemImage: "antenna.radiowaves.left.and.right")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-                if recordingCount > 0 {
-                    Label("\(recordingCount) REC", systemImage: "record.circle.fill")
-                        .font(.caption.weight(.bold).monospacedDigit())
-                        .contentTransition(.numericText(value: Double(recordingCount)))
-                        .foregroundStyle(isDimmed ? AuditoriumPalette.crimsonBadge.opacity(0.78) : AuditoriumPalette.crimsonBadge)
                 }
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.vertical, hasAlertChips && !isCompactWidth ? 2 : 8)
         .background(Color(white: isDimmed ? 0.05 : 0.09), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    @ViewBuilder
+    private var topBarAlertChips: some View {
+        let chipMaxWidth: CGFloat = isCompactWidth ? 260 : 195
+        if let batterySummary = batteryChipSummary {
+            TopBarAlertChipButton(
+                label: batterySummary.chipLabel,
+                systemImage: "battery.25",
+                severity: batterySummary.severity,
+                isDimmed: isDimmed,
+                maxWidth: chipMaxWidth,
+                accessibilityLabelText: batterySummary.accessibilityLabel,
+                accessibilityHintText: topBarAlertChipAccessibilityHint(
+                    count: batteryAlertItems.count,
+                    singleCameraID: batteryAlertItems.first?.cameraID,
+                    singleNickname: batteryAlertItems.first?.nickname,
+                    alertKindPlural: "battery"
+                )
+            ) {
+                handleTopBarBatteryChipTap()
+            }
+            .popover(isPresented: $showingBatteryAlertPopover, arrowEdge: .top) {
+                CameraAlertGroupPopoverView(
+                    title: "Battery Alerts",
+                    systemImage: "battery.25",
+                    worstSeverity: batterySummary.severity,
+                    items: batteryPopoverItems
+                )
+            }
+        }
+
+        if let storageSummary = storageChipSummary {
+            TopBarAlertChipButton(
+                label: storageSummary.chipLabel,
+                systemImage: storageSummary.hasFullStorage ? "internaldrive.fill" : "internaldrive",
+                severity: storageSummary.severity,
+                isDimmed: isDimmed,
+                maxWidth: chipMaxWidth,
+                accessibilityLabelText: storageSummary.accessibilityLabel,
+                accessibilityHintText: topBarAlertChipAccessibilityHint(
+                    count: storageAlertItems.count,
+                    singleCameraID: storageAlertItems.first?.cameraID,
+                    singleNickname: storageAlertItems.first?.nickname,
+                    alertKindPlural: "storage"
+                )
+            ) {
+                handleTopBarStorageChipTap()
+            }
+            .popover(isPresented: $showingStorageAlertPopover, arrowEdge: .top) {
+                CameraAlertGroupPopoverView(
+                    title: "Storage Alerts",
+                    systemImage: storageSummary.hasFullStorage ? "internaldrive.fill" : "internaldrive",
+                    worstSeverity: storageSummary.severity,
+                    items: storagePopoverItems
+                )
+            }
+        }
     }
 
     @ViewBuilder
@@ -1388,6 +1580,26 @@ struct ControllerView: View {
         }
         .padding(10)
         .background(tint.opacity(0.16), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func criticalAlertBanner(_ text: String, systemImage: String, tint: Color) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: systemImage)
+                .font(.caption.weight(.bold))
+                .foregroundStyle(tint)
+            Text(text)
+                .font(.caption.weight(.semibold).monospacedDigit())
+                .foregroundStyle(.primary)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
+        .background(tint.opacity(0.18), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(tint.opacity(0.45), lineWidth: 1)
+        )
+        .accessibilityElement(children: .combine)
     }
 
     private func dismissibleStatusBanner(
@@ -1558,10 +1770,28 @@ private struct WoodstockPhoneCameraTile: View {
     private var isRecording: Bool { session.telemetry.recording.isConfirmedRecording }
     private var isStopped: Bool { session.telemetry.recording.isConfirmedStopped }
     private var isBusy: Bool { session.isCommandInFlight || session.isTestingCapabilities }
-    private var batteryAlert: BatteryAlertLevel {
-        session.linkStatus.isConnected
-            ? session.telemetry.batteryAlertLevel(preferences: store.kit.preferences)
-            : .normal
+    private var isChargingConnected: Bool {
+        session.linkStatus.isConnected && session.telemetry.isCharging == true
+    }
+
+    private var cardAlertSummary: CameraCardAlertSummary {
+        CameraAlertSummaryFormatter.cardAlertSummary(
+            cameraID: session.cameraID,
+            nickname: session.camera.nickname,
+            role: session.camera.role,
+            isConnected: session.linkStatus.isConnected,
+            telemetry: session.telemetry,
+            preferences: store.kit.preferences,
+            storageMedium: .internalStorage
+        )
+    }
+
+    private var cardBorderState: CameraCardBorderState {
+        CameraCardBorderState.resolve(
+            linkStatus: session.linkStatus,
+            telemetry: session.telemetry,
+            preferences: store.kit.preferences
+        )
     }
 
     private var tallyTone: ControlsTallyTone {
@@ -1598,26 +1828,11 @@ private struct WoodstockPhoneCameraTile: View {
     }
 
     private var frameBorderColor: Color {
-        switch tallyTone {
-        case .recording:
-            return isDimmed ? AuditoriumPalette.crimsonBorder.opacity(0.75) : AuditoriumPalette.crimsonBorder
-        case .offline:
-            return Color.white.opacity(0.08)
-        case .unknown:
-            return AuditoriumPalette.amberTally.opacity(0.65)
-        case .stopped:
-            if batteryAlert == .critical { return Color.orange.opacity(0.65) }
-            return Color.white.opacity(isDimmed ? 0.08 : 0.14)
-        }
+        cardBorderState.borderColor(isDimmed: isDimmed)
     }
 
     private var frameBorderWidth: CGFloat {
-        switch tallyTone {
-        case .recording: 1.5
-        case .unknown: 1.25
-        case .stopped: batteryAlert == .critical ? 1.25 : 1
-        case .offline: 1
-        }
+        cardBorderState.borderWidth
     }
 
     var body: some View {
@@ -1726,88 +1941,187 @@ private struct WoodstockPhoneCameraTile: View {
     }
 
     private var phoneTileHeader: some View {
-        HStack(alignment: .center, spacing: 6) {
-            CameraBrandBadge(family: .iPhoneCamera, modelName: session.camera.modelName, dimmed: isDimmed)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 5) {
-                    Text(session.camera.nickname)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(isDimmed ? Color(white: 0.78) : .primary)
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .center, spacing: 4) {
+                CameraBrandBadge(family: .iPhoneCamera, modelName: session.camera.modelName, dimmed: isDimmed)
+                VStack(alignment: .leading, spacing: 2) {
+                    phoneIdentityTitleRow
+                    phoneIdentityStatusRow
+                }
+                .frame(minWidth: 112, maxWidth: .infinity, alignment: .leading)
+
+                HStack(spacing: 4) {
+                    phoneAlertBadgeControl
+                    phoneTitlePrimaryAction
+                    phoneInfoToggleControl
+                    phoneOverflowMenu
+                }
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .center, spacing: 4) {
+                    CameraBrandBadge(family: .iPhoneCamera, modelName: session.camera.modelName, dimmed: isDimmed)
+                    phoneNicknameLabel
+                        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                    HStack(spacing: 4) {
+                        phoneAlertBadgeControl
+                        phoneTitlePrimaryAction
+                        phoneOverflowMenu
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
+                }
+                if case .recording = session.telemetry.recording {
+                    phoneSecondaryHeaderRow
+                } else if !subtitleText.isEmpty || isInlinePreviewVisible || phoneHasHeaderBadges {
+                    phoneSecondaryHeaderRow
+                }
+            }
+        }
+    }
+
+    private var phoneHasHeaderBadges: Bool {
+        (!isDimmed && session.activeLens != nil)
+            || (visibility.showFormatAndZoom && !isDimmed && session.telemetry.formattedFrameRate != nil)
+            || !session.camera.isHardwareVerified
+    }
+
+    private var phoneNicknameLabel: some View {
+        Text(session.camera.nickname)
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(isDimmed ? Color(white: 0.78) : .primary)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .accessibilityLabel(
+                isChargingConnected
+                    ? "\(session.camera.nickname), charging"
+                    : session.camera.nickname
+            )
+    }
+
+    @ViewBuilder
+    private var phoneHeaderMicroBadges: some View {
+        if !isDimmed, let lens = session.activeLens {
+            Text(lens.shortLabel)
+                .font(.system(size: 10, weight: .bold).monospacedDigit())
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 2)
+                .background(Color.mint.opacity(0.18), in: Capsule())
+                .foregroundStyle(.mint)
+        }
+        if visibility.showFormatAndZoom, !isDimmed, let fpsLabel = session.telemetry.formattedFrameRate {
+            Text(session.camera.allowMixedFrameRateOverride ? "\(fpsLabel) OVR" : fpsLabel)
+                .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 2)
+                .background(Color.white.opacity(0.10), in: Capsule())
+                .foregroundStyle(.secondary)
+        }
+        if !session.camera.isHardwareVerified {
+            Button {
+                Task { await session.runCapabilityTest() }
+            } label: {
+                Text(session.isTestingCapabilities ? "Testing…" : "Unverified")
+                    .font(.system(size: 10, weight: .semibold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.orange.opacity(0.22), in: Capsule())
+                    .foregroundStyle(.orange)
+            }
+            .buttonStyle(.plain)
+            .disabled(!session.linkStatus.isConnected || !isStopped || isBusy)
+        }
+    }
+
+    private var phoneIdentityTitleRow: some View {
+        HStack(spacing: 5) {
+            phoneNicknameLabel
+            phoneHeaderMicroBadges
+        }
+    }
+
+    private var phoneIdentityStatusRow: some View {
+        HStack(spacing: 6) {
+            if case .recording(let sec) = session.telemetry.recording {
+                HStack(spacing: 3) {
+                    Circle()
+                        .fill(AuditoriumPalette.crimsonBadge)
+                        .frame(width: 6, height: 6)
+                    Text(sec.map { String(format: "REC %02d:%02d", $0 / 60, $0 % 60) } ?? "REC")
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                        .foregroundStyle(AuditoriumPalette.crimsonBadge)
                         .lineLimit(1)
-                    if !isDimmed, let lens = session.activeLens {
-                        Text(lens.shortLabel)
-                            .font(.system(size: 10, weight: .bold).monospacedDigit())
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 2)
-                            .background(Color.mint.opacity(0.18), in: Capsule())
-                            .foregroundStyle(.mint)
-                    }
-                    if visibility.showFormatAndZoom, !isDimmed, let fpsLabel = session.telemetry.formattedFrameRate {
-                        Text(session.camera.allowMixedFrameRateOverride ? "\(fpsLabel) OVR" : fpsLabel)
-                            .font(.system(size: 10, weight: .semibold).monospacedDigit())
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 2)
-                            .background(Color.white.opacity(0.10), in: Capsule())
-                            .foregroundStyle(.secondary)
-                    }
-                    if !session.camera.isHardwareVerified {
-                        Button {
-                            Task { await session.runCapabilityTest() }
-                        } label: {
-                            Text(session.isTestingCapabilities ? "Testing…" : "Unverified")
-                                .font(.system(size: 10, weight: .semibold))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.orange.opacity(0.22), in: Capsule())
-                                .foregroundStyle(.orange)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!session.linkStatus.isConnected || !isStopped || isBusy)
-                    }
+                        .fixedSize(horizontal: true, vertical: false)
                 }
-                HStack(spacing: 6) {
-                    if case .recording(let sec) = session.telemetry.recording {
-                        HStack(spacing: 3) {
-                            Circle()
-                                .fill(AuditoriumPalette.crimsonBadge)
-                                .frame(width: 6, height: 6)
-                            Text(sec.map { String(format: "REC %02d:%02d", $0 / 60, $0 % 60) } ?? "REC")
-                                .font(.caption2.weight(.bold).monospacedDigit())
-                                .foregroundStyle(AuditoriumPalette.crimsonBadge)
-                        }
-                    }
-                    if !subtitleText.isEmpty {
-                        Text(subtitleText)
-                            .font(.caption2)
-                            .foregroundStyle(isDimmed ? Color(white: 0.42) : .secondary)
-                            .lineLimit(1)
-                    }
-                }
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
             }
-            Spacer(minLength: 4)
-            phoneTitlePrimaryAction
-            if isInlinePreviewVisible {
-                Button {
-                    infoOverlayOverride = !isInfoOverlayExpanded
-                } label: {
-                    Image(systemName: isInfoOverlayExpanded ? "info.circle.fill" : "info.circle")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(
-                            isInfoOverlayExpanded
-                                ? ConsolePalette.steelHighlight
-                                : Color.white.opacity(isDimmed ? 0.45 : 0.72)
-                        )
-                        .frame(width: 36, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(
-                    isInfoOverlayExpanded
-                        ? "Hide camera info overlay for \(session.camera.nickname)"
-                        : "Show camera info overlay for \(session.camera.nickname)"
-                )
+            if !subtitleText.isEmpty {
+                Text(subtitleText)
+                    .font(.caption2)
+                    .foregroundStyle(isDimmed ? Color(white: 0.42) : .secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .layoutPriority(0)
             }
-            phoneOverflowMenu
+        }
+    }
+
+    private var phoneSecondaryHeaderRow: some View {
+        HStack(alignment: .center, spacing: 5) {
+            phoneIdentityStatusRow
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+            phoneHeaderMicroBadges
+            phoneInfoToggleControl
+        }
+    }
+
+    @ViewBuilder
+    private var phoneAlertBadgeControl: some View {
+        if cardAlertSummary.hasAlerts {
+            CameraCardAlertBadgeButton(
+                summary: cardAlertSummary,
+                isDimmed: isDimmed,
+                canRevealInfoOverlay: isInlinePreviewVisible && !isInfoOverlayExpanded && phoneHasVisibleTelemetry,
+                onInspect: nil,
+                onRevealInfoOverlay: {
+                    infoOverlayOverride = true
+                },
+                onEdit: onEdit
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var phoneInfoToggleControl: some View {
+        if isInlinePreviewVisible {
+            Button {
+                infoOverlayOverride = !isInfoOverlayExpanded
+            } label: {
+                Image(systemName: isInfoOverlayExpanded ? "info.circle.fill" : "info.circle")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(
+                        isInfoOverlayExpanded
+                            ? ConsolePalette.steelHighlight
+                            : Color.white.opacity(isDimmed ? 0.45 : 0.72)
+                    )
+                    .frame(width: 36, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(
+                isInfoOverlayExpanded
+                    ? "Hide camera info overlay for \(session.camera.nickname)"
+                    : "Show camera info overlay for \(session.camera.nickname)"
+            )
         }
     }
 
@@ -1842,12 +2156,16 @@ private struct WoodstockPhoneCameraTile: View {
                 HStack(spacing: 4) {
                     Image(systemName: "exclamationmark.triangle.fill")
                     Text("Sync…")
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(.orange)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
                 .background(Color.orange.opacity(0.16), in: Capsule())
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
             }
 
         case .connecting, .reconnecting:
@@ -1856,10 +2174,14 @@ private struct WoodstockPhoneCameraTile: View {
                     .controlSize(.mini)
                 Button("Cancel") { session.disconnect() }
                     .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     .frame(minHeight: 34)
             }
+            .fixedSize(horizontal: true, vertical: false)
+            .layoutPriority(1)
 
         case .disconnected:
             Button {
@@ -1867,13 +2189,17 @@ private struct WoodstockPhoneCameraTile: View {
             } label: {
                 Label("Connect", systemImage: "bolt.fill")
                     .font(.caption.weight(.semibold))
-                    .padding(.horizontal, 8)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     .frame(minHeight: 32)
             }
             .buttonStyle(.borderedProminent)
             .buttonBorderShape(.capsule)
+            .controlSize(.small)
             .tint(isDimmed ? Color(red: 0.22, green: 0.38, blue: 0.56) : ConsolePalette.steelInteractive)
             .frame(minHeight: 44)
+            .fixedSize(horizontal: true, vertical: false)
+            .layoutPriority(1)
             .accessibilityLabel("Connect \(session.camera.nickname)")
         }
     }
@@ -2249,10 +2575,28 @@ private struct WoodstockCameraTile: View {
     private var isStopped: Bool { session.telemetry.recording.isConfirmedStopped }
     private var isRestoring: Bool { store.isRestoringCamera(session.cameraID) }
     private var isBusy: Bool { session.isCommandInFlight || session.isTestingCapabilities || isRestoring }
-    private var batteryAlert: BatteryAlertLevel {
-        session.linkStatus.isConnected
-            ? session.telemetry.batteryAlertLevel(preferences: store.kit.preferences)
-            : .normal
+    private var isChargingConnected: Bool {
+        session.linkStatus.isConnected && session.telemetry.isCharging == true
+    }
+
+    private var cardAlertSummary: CameraCardAlertSummary {
+        CameraAlertSummaryFormatter.cardAlertSummary(
+            cameraID: session.cameraID,
+            nickname: session.camera.nickname,
+            role: session.camera.role,
+            isConnected: session.linkStatus.isConnected,
+            telemetry: session.telemetry,
+            preferences: store.kit.preferences,
+            storageMedium: session.activeStorageMedium
+        )
+    }
+
+    private var cardBorderState: CameraCardBorderState {
+        CameraCardBorderState.resolve(
+            linkStatus: session.linkStatus,
+            telemetry: session.telemetry,
+            preferences: store.kit.preferences
+        )
     }
 
     private var tallyTone: ControlsTallyTone {
@@ -2290,26 +2634,11 @@ private struct WoodstockCameraTile: View {
     }
 
     private var frameBorderColor: Color {
-        switch tallyTone {
-        case .recording:
-            return isDimmed ? AuditoriumPalette.crimsonBorder.opacity(0.75) : AuditoriumPalette.crimsonBorder
-        case .offline:
-            return Color.white.opacity(0.08)
-        case .unknown:
-            return AuditoriumPalette.amberTally.opacity(0.65)
-        case .stopped:
-            if batteryAlert == .critical { return Color.orange.opacity(0.65) }
-            return Color.white.opacity(isDimmed ? 0.08 : 0.14)
-        }
+        cardBorderState.borderColor(isDimmed: isDimmed)
     }
 
     private var frameBorderWidth: CGFloat {
-        switch tallyTone {
-        case .recording: 1.5
-        case .unknown: 1.25
-        case .stopped: batteryAlert == .critical ? 1.25 : 1
-        case .offline: 1
-        }
+        cardBorderState.borderWidth
     }
 
     private var metadataPills: CameraMetadataPillModel {
@@ -2434,86 +2763,171 @@ private struct WoodstockCameraTile: View {
     }
 
     private var tileHeader: some View {
-        HStack(alignment: .center, spacing: 6) {
-            CameraBrandBadge(family: session.camera.family, modelName: session.camera.modelName, dimmed: isDimmed)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 5) {
-                    Text(session.camera.nickname)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(isDimmed ? Color(white: 0.78) : .primary)
-                        .lineLimit(1)
-                    if !session.camera.isHardwareVerified {
-                        Button {
-                            Task { await session.runCapabilityTest() }
-                        } label: {
-                            Text(session.isTestingCapabilities ? "Testing…" : "Unverified")
-                                .font(.system(size: 10, weight: .semibold))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.orange.opacity(0.22), in: Capsule())
-                                .foregroundStyle(.orange)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!session.linkStatus.isConnected || !isStopped || isBusy)
-                        .accessibilityLabel("Verify \(session.camera.nickname) with 3 second test")
-                    }
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .center, spacing: 4) {
+                CameraBrandBadge(family: session.camera.family, modelName: session.camera.modelName, dimmed: isDimmed)
+                VStack(alignment: .leading, spacing: 2) {
+                    djiIdentityTitleRow
+                    djiIdentityStatusRow
                 }
-                HStack(spacing: 6) {
-                    if case .recording(let sec) = session.telemetry.recording {
-                        HStack(spacing: 3) {
-                            Circle()
-                                .fill(AuditoriumPalette.crimsonBadge)
-                                .frame(width: 6, height: 6)
-                            Text(sec.map { String(format: "REC %02d:%02d", $0 / 60, $0 % 60) } ?? "REC")
-                                .font(.caption2.weight(.bold).monospacedDigit())
-                                .foregroundStyle(AuditoriumPalette.crimsonBadge)
-                        }
+                .frame(minWidth: 112, maxWidth: .infinity, alignment: .leading)
+
+                HStack(spacing: 4) {
+                    djiAlertBadgeControl
+                    djiTitlePrimaryAction
+                    djiInfoToggleControl
+                    djiInspectorControl
+                    tileOverflowMenu
+                }
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .center, spacing: 4) {
+                    CameraBrandBadge(family: session.camera.family, modelName: session.camera.modelName, dimmed: isDimmed)
+                    djiIdentityTitleRow
+                        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                    HStack(spacing: 4) {
+                        djiAlertBadgeControl
+                        djiTitlePrimaryAction
+                        tileOverflowMenu
                     }
-                    if !subtitleText.isEmpty {
-                        Text(subtitleText)
-                            .font(.caption2)
-                            .foregroundStyle(isDimmed ? Color(white: 0.42) : .secondary)
-                            .lineLimit(1)
-                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
+                }
+                if case .recording = session.telemetry.recording {
+                    djiSecondaryHeaderRow
+                } else if !subtitleText.isEmpty || isInlinePreviewVisible || (session.linkStatus.isConnected && !isRestoring) {
+                    djiSecondaryHeaderRow
                 }
             }
-            Spacer(minLength: 4)
-            djiTitlePrimaryAction
-            if isInlinePreviewVisible {
-                Button {
-                    infoOverlayOverride = !isInfoOverlayExpanded
-                } label: {
-                    Image(systemName: isInfoOverlayExpanded ? "info.circle.fill" : "info.circle")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(
-                            isInfoOverlayExpanded
-                                ? ConsolePalette.steelHighlight
-                                : Color.white.opacity(isDimmed ? 0.45 : 0.72)
-                        )
-                        .frame(width: 36, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
+        }
+    }
+
+    private var djiIdentityTitleRow: some View {
+        HStack(spacing: 5) {
+            Text(session.camera.nickname)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(isDimmed ? Color(white: 0.78) : .primary)
+                .lineLimit(1)
+                .truncationMode(.tail)
                 .accessibilityLabel(
-                    isInfoOverlayExpanded
-                        ? "Hide camera info overlay for \(session.camera.nickname)"
-                        : "Show camera info overlay for \(session.camera.nickname)"
+                    isChargingConnected
+                        ? "\(session.camera.nickname), charging"
+                        : session.camera.nickname
                 )
-            }
-            if session.linkStatus.isConnected && !isRestoring {
+            if !session.camera.isHardwareVerified {
                 Button {
-                    onInspect()
+                    Task { await session.runCapabilityTest() }
                 } label: {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(isDimmed ? .secondary : ConsolePalette.steelHighlight)
-                        .frame(width: 36, height: 44)
-                        .contentShape(Rectangle())
+                    Text(session.isTestingCapabilities ? "Testing…" : "Unverified")
+                        .font(.system(size: 10, weight: .semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.orange.opacity(0.22), in: Capsule())
+                        .foregroundStyle(.orange)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Open camera controls for \(session.camera.nickname)")
+                .disabled(!session.linkStatus.isConnected || !isStopped || isBusy)
+                .accessibilityLabel("Verify \(session.camera.nickname) with 3 second test")
             }
-            tileOverflowMenu
+        }
+    }
+
+    private var djiIdentityStatusRow: some View {
+        HStack(spacing: 6) {
+            if case .recording(let sec) = session.telemetry.recording {
+                HStack(spacing: 3) {
+                    Circle()
+                        .fill(AuditoriumPalette.crimsonBadge)
+                        .frame(width: 6, height: 6)
+                    Text(sec.map { String(format: "REC %02d:%02d", $0 / 60, $0 % 60) } ?? "REC")
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                        .foregroundStyle(AuditoriumPalette.crimsonBadge)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
+            }
+            if !subtitleText.isEmpty {
+                Text(subtitleText)
+                    .font(.caption2)
+                    .foregroundStyle(isDimmed ? Color(white: 0.42) : .secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .layoutPriority(0)
+            }
+        }
+    }
+
+    private var djiSecondaryHeaderRow: some View {
+        HStack(alignment: .center, spacing: 4) {
+            djiIdentityStatusRow
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+            djiInfoToggleControl
+            djiInspectorControl
+        }
+    }
+
+    @ViewBuilder
+    private var djiAlertBadgeControl: some View {
+        if cardAlertSummary.hasAlerts {
+            CameraCardAlertBadgeButton(
+                summary: cardAlertSummary,
+                isDimmed: isDimmed,
+                canRevealInfoOverlay: isInlinePreviewVisible && !isInfoOverlayExpanded && visibility.hasAnyTelemetryEnabled,
+                onInspect: (session.linkStatus.isConnected && !isRestoring) ? onInspect : nil,
+                onRevealInfoOverlay: {
+                    infoOverlayOverride = true
+                },
+                onEdit: nil
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var djiInfoToggleControl: some View {
+        if isInlinePreviewVisible {
+            Button {
+                infoOverlayOverride = !isInfoOverlayExpanded
+            } label: {
+                Image(systemName: isInfoOverlayExpanded ? "info.circle.fill" : "info.circle")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(
+                        isInfoOverlayExpanded
+                            ? ConsolePalette.steelHighlight
+                            : Color.white.opacity(isDimmed ? 0.45 : 0.72)
+                    )
+                    .frame(width: 36, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(
+                isInfoOverlayExpanded
+                    ? "Hide camera info overlay for \(session.camera.nickname)"
+                    : "Show camera info overlay for \(session.camera.nickname)"
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var djiInspectorControl: some View {
+        if session.linkStatus.isConnected && !isRestoring {
+            Button {
+                onInspect()
+            } label: {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(isDimmed ? .secondary : ConsolePalette.steelHighlight)
+                    .frame(width: 36, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Open camera controls for \(session.camera.nickname)")
         }
     }
 
@@ -2550,12 +2964,16 @@ private struct WoodstockCameraTile: View {
                 HStack(spacing: 4) {
                     Image(systemName: "exclamationmark.triangle.fill")
                     Text("Sync…")
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(.orange)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
                 .background(Color.orange.opacity(0.16), in: Capsule())
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
             }
 
         case .connecting, .reconnecting:
@@ -2564,10 +2982,14 @@ private struct WoodstockCameraTile: View {
                     .controlSize(.mini)
                 Button("Cancel") { session.disconnect() }
                     .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     .frame(minHeight: 34)
             }
+            .fixedSize(horizontal: true, vertical: false)
+            .layoutPriority(1)
 
         case .disconnected:
             Button {
@@ -2575,14 +2997,18 @@ private struct WoodstockCameraTile: View {
             } label: {
                 Label(isRestoring ? "Restoring…" : "Connect", systemImage: "bolt.fill")
                     .font(.caption.weight(.semibold))
-                    .padding(.horizontal, 8)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     .frame(minHeight: 32)
             }
             .buttonStyle(.borderedProminent)
             .buttonBorderShape(.capsule)
+            .controlSize(.small)
             .tint(isDimmed ? Color(red: 0.22, green: 0.38, blue: 0.56) : ConsolePalette.steelInteractive)
             .disabled(isRestoring)
             .frame(minHeight: 44)
+            .fixedSize(horizontal: true, vertical: false)
+            .layoutPriority(1)
             .accessibilityLabel("Connect \(session.camera.nickname)")
         }
     }

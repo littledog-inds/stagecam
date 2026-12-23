@@ -177,8 +177,38 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     }
 
     public private(set) var camera: KitCamera
-    public private(set) var linkStatus: CameraLinkStatus = .disconnected
-    public private(set) var telemetry: CameraTelemetry = CameraTelemetry()
+    public private(set) var linkStatus: CameraLinkStatus = .disconnected {
+        didSet {
+            if linkStatus.isConnected != oldValue.isConnected {
+                onAlertTelemetryChanged?()
+            }
+        }
+    }
+    public private(set) var telemetry: CameraTelemetry = CameraTelemetry() {
+        didSet {
+            if telemetry.batteryPercent != oldValue.batteryPercent
+                || telemetry.isCharging != oldValue.isCharging
+                || telemetry.storageFreeMB != oldValue.storageFreeMB
+                || telemetry.recordRemainingSeconds != oldValue.recordRemainingSeconds
+            {
+                onAlertTelemetryChanged?()
+            }
+        }
+    }
+    /// Active storage medium backing the camera's latest fresh storage readout, matching
+    /// `computeFreshStorageTelemetry()`'s aggregate-first selection rule.
+    public var activeStorageMedium: CameraStorageMedium {
+        if lastAggregateStorageAt != nil {
+            return .unknown
+        }
+        if lastSDStorageAt != nil {
+            return .sdCard
+        }
+        if lastInternalStorageAt != nil {
+            return .internalStorage
+        }
+        return .unknown
+    }
     /// Isolated from `telemetry` so frame-rate updates do not re-render recording controls on A12.
     public private(set) var timecode: String?
     /// Isolated from `telemetry` so 10-30 Hz audio pushes do not re-render cards without meters.
@@ -272,6 +302,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     @ObservationIgnored private let showNetworkCredentials: @MainActor () throws -> (ssid: String, password: String)?
     @ObservationIgnored private let onCameraUpdated: @MainActor (KitCamera) -> Void
     @ObservationIgnored private let onFirmwareObserved: (@MainActor (UUID, String) -> Void)?
+    @ObservationIgnored public var onAlertTelemetryChanged: (@MainActor () -> Void)?
     @ObservationIgnored private let timing: TimingPolicy
     @ObservationIgnored private let now: @Sendable () -> MonotonicInstant
     @ObservationIgnored private let dateNow: @Sendable () -> Date
