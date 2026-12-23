@@ -493,9 +493,7 @@ struct ExpandedCameraPreviewView: View {
     @State private var didActivateExpandedPreview = false
 
     private var managedSession: ManagedCameraSession? {
-        if let dji = store.sessions[cameraID] { return .dji(dji) }
-        if let phone = store.phoneSessions[cameraID] { return .phone(phone) }
-        return nil
+        store.previewSession(for: cameraID)
     }
 
     private var decision: InlinePreviewDecision {

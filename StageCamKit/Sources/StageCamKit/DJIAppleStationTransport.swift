@@ -62,7 +62,7 @@ private final class LocalWiFiStationHostPath: StationHostPath {
 
 /// Real `DJIDatalinkHandle` over OpenCine's `DjiAppleDatalink`.
 @MainActor
-private final class DJIAppleDatalinkHandle: DJIDatalinkHandle {
+final class DJIAppleDatalinkHandle: DJIDatalinkHandle {
     let host: String
     private let datalink: DjiAppleDatalink
     private var initialAccessUnits: [[UInt8]]

@@ -80,6 +80,8 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
     @ObservationIgnored public let multicamSessionID: CameraSessionID
     @ObservationIgnored public var onLinkDropped: (@MainActor () -> Void)?
     @ObservationIgnored public var onLinkConnected: (@MainActor () -> Void)?
+    @ObservationIgnored public var onRecordingWillStart: (@MainActor () async -> Void)?
+    @ObservationIgnored public var onRecordingStateChanged: (@MainActor (RecordingState) -> Void)?
     @ObservationIgnored private let transport: any PhoneCameraTransport
     @ObservationIgnored private let controllerID: UUID
     @ObservationIgnored private let controllerName: String
@@ -962,6 +964,25 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
         }
 
         let boundTakeID: UUID? = start ? nil : (expectedTakeID ?? activeTakeID)
+        let startGen = generation
+
+        if start {
+            await onRecordingWillStart?()
+            guard !Task.isCancelled,
+                  generation == startGen,
+                  linkStatus.isConnected,
+                  let liveHandle = self.handle,
+                  !liveHandle.isClosed
+            else {
+                return .notSent("Camera reconnected or disconnected before recording started.")
+            }
+            guard !isCommandInFlight else {
+                return .notSent("Another command is already in flight.")
+            }
+            if telemetry.recording.isConfirmedRecording {
+                return requireStopped ? .refused("Camera is already recording.") : .confirmed
+            }
+        }
 
         isCommandInFlight = true
         commandStatusMessage = start ? "Starting recording…" : "Stopping recording…"
@@ -985,6 +1006,7 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
                 telemetry.recording = .unknown
                 activeTakeID = nil
                 admissionRevision &+= 1
+                onRecordingStateChanged?(.unknown)
             }
             return .timedOut
         }
@@ -1008,6 +1030,7 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
         telemetry.recording = .unknown
         activeTakeID = nil
         admissionRevision &+= 1
+        onRecordingStateChanged?(.unknown)
         appendLog(command: cmdLabel, stage: "acceptedUnconfirmed", startedAt: startedAt)
         return .acceptedUnconfirmed
     }
@@ -1242,6 +1265,7 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
             at: currentNow
         )
 
+        let previousRecordingForCallback = previousRecording
         telemetry = CameraTelemetry(
             recording: nextRecording,
             batteryPercent: status.batteryPercent,
@@ -1254,6 +1278,9 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
             firmware: status.osVersion,
             frameRate: status.frameRate
         )
+        if nextRecording != previousRecordingForCallback {
+            onRecordingStateChanged?(nextRecording)
+        }
         timecode = status.timecode
         if status.audioLeftDBFS != nil || status.audioRightDBFS != nil {
             audioLevels = AudioChannelLevel(
