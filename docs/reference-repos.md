@@ -8,7 +8,7 @@ Open-source projects and protocol references StageCam builds on or tracks (archi
 
 | Project | License | Role | Notes / Docs |
 |---|---|---|---|
-| [OpenCine](https://github.com/erik-sutton95/OpenCine) | Apache-2.0 | Pinned SwiftPM dependency: DJI driver, multicam engine, timecode jam, media HTTP, Insta360 Luna | Pinned at `936570cc` |
+| [OpenCine](https://github.com/erik-sutton95/OpenCine) | Apache-2.0 | Pinned SwiftPM dependency: DJI driver, multicam engine, timecode jam, media HTTP, Insta360 Luna | Pinned at `eb302d29` |
 | [OpenPocketCine](https://github.com/erik-sutton95/OpenPocketCine) | Apache-2.0 | Reference app & hardware protocol handbook (`opencapture.org`: Pocket 3, Pocket 4 Pro, Action 6, Pocket 2) | `handbook/src/content/docs/` |
 | [Kaze for DJI](https://github.com/brianmerchant/Kaze-for-DJI) | MIT | Hardware-verified Pocket 3 DUML protocol (`01/01` + `09/A8` live view, `02/02` rec, `04/4C` gimbal, settings) | `docs/POCKET3_DUML_PROTOCOL.md`, `docs/CAMERA_SETTINGS_PROTOCOL.md` |
 | [osmo-pocket-mac](https://github.com/jgalea/osmo-pocket-mac) | Apache-2.0 | Evidence that DJI station mode works over local LAN | — |

@@ -450,10 +450,14 @@ public final class DJIAppleStationTransport: DJIStationTransport {
             progress: progress,
             verifyOnNetwork: { [weak self] in
                 guard let self else { return false }
+                // Bound the pre-join LAN verification probe so non-DJI hosts answering TCP 7001
+                // cannot hold BluetoothSerialGate for minutes before Wi-Fi setup starts.
+                let probeDeadline = ContinuousClock.now.advanced(by: .seconds(12))
                 if let host = try await self.probeForIdentity(
                     identity,
                     model: model,
-                    excludingHosts: excludingHosts
+                    excludingHosts: excludingHosts,
+                    deadline: probeDeadline
                 ) {
                     verifiedHost = host
                     return true
@@ -483,7 +487,8 @@ public final class DJIAppleStationTransport: DJIStationTransport {
                     if let host = try await probeForIdentity(
                         identity,
                         model: model,
-                        excludingHosts: excludingHosts
+                        excludingHosts: excludingHosts,
+                        deadline: deadline
                     ) {
                         verifiedHost = host
                         break
@@ -493,7 +498,9 @@ public final class DJIAppleStationTransport: DJIStationTransport {
                 } catch {
                     host.journal("multiview: LAN probe pass=\(pass) error=\(error.localizedDescription)")
                 }
-                try await Task.sleep(for: .seconds(2))
+                let remaining = ContinuousClock.now.duration(to: deadline)
+                guard remaining > .zero else { break }
+                try await Task.sleep(for: min(.seconds(2), remaining))
             }
         }
 
@@ -546,8 +553,12 @@ public final class DJIAppleStationTransport: DJIStationTransport {
     /// NOT call `completeRegistration()`.
     private func verifyIdentity(
         datalink: DjiAppleDatalink,
-        expectedIdentity: [UInt8]
+        expectedIdentity: [UInt8],
+        deadline: ContinuousClock.Instant? = nil
     ) async throws -> Bool {
+        if let deadline, ContinuousClock.now >= deadline {
+            return false
+        }
         let waiter = IdentityWaiter()
 
         datalink.onStatusFrame = { frame in
@@ -556,10 +567,43 @@ public final class DJIAppleStationTransport: DJIStationTransport {
             }
         }
 
-        try await datalink.open(identityOnly: true)
+        var timedOutByBudget = false
+        var openBudgetTask: Task<Void, Never>?
+        if let deadline {
+            let remaining = ContinuousClock.now.duration(to: deadline)
+            guard remaining > .zero else { return false }
+            openBudgetTask = Task { @MainActor [weak datalink] in
+                try? await Task.sleep(for: remaining)
+                guard !Task.isCancelled else { return }
+                timedOutByBudget = true
+                datalink?.close()
+            }
+        }
+        defer { openBudgetTask?.cancel() }
+
+        do {
+            try await datalink.open(identityOnly: true)
+        } catch is CancellationError {
+            try Task.checkCancellation()
+            if timedOutByBudget {
+                return false
+            }
+            throw CancellationError()
+        }
+        openBudgetTask?.cancel()
+        openBudgetTask = nil
+
+        let waitDuration: Duration
+        if let deadline {
+            let remaining = ContinuousClock.now.duration(to: deadline)
+            guard remaining > .zero else { return false }
+            waitDuration = min(.seconds(8), remaining)
+        } else {
+            waitDuration = .seconds(8)
+        }
 
         let timeoutTask = Task { @MainActor in
-            try? await Task.sleep(for: .seconds(8))
+            try? await Task.sleep(for: waitDuration)
             waiter.finish(nil)
         }
         defer { timeoutTask.cancel() }
@@ -580,12 +624,20 @@ public final class DJIAppleStationTransport: DJIStationTransport {
     private func probeForIdentity(
         _ expectedIdentity: [UInt8],
         model: CameraModel,
-        excludingHosts: Set<String>
+        excludingHosts: Set<String>,
+        deadline: ContinuousClock.Instant? = nil
     ) async throws -> String? {
+        if let deadline, ContinuousClock.now >= deadline {
+            return nil
+        }
         let candidates = try await discoverCandidateHosts(excluding: excludingHosts)
         host.journal("station: LAN discovery found \(candidates.count) candidate(s): \(candidates.joined(separator: ", ")) (excluded \(excludingHosts.count))")
         for candidateHost in candidates {
             try Task.checkCancellation()
+            if let deadline, ContinuousClock.now >= deadline {
+                host.journal("station: probe budget exhausted before trying \(candidateHost)")
+                break
+            }
             let probeLink = DjiAppleDatalink(
                 port: UInt16(model.datalinkPort),
                 tcpPoke: model.tcpPoke,
@@ -598,7 +650,11 @@ public final class DJIAppleStationTransport: DJIStationTransport {
             )
             defer { probeLink.close() }
             do {
-                if try await verifyIdentity(datalink: probeLink, expectedIdentity: expectedIdentity) {
+                if try await verifyIdentity(
+                    datalink: probeLink,
+                    expectedIdentity: expectedIdentity,
+                    deadline: deadline
+                ) {
                     host.journal("station: verified \(model.name) at \(candidateHost)")
                     return candidateHost
                 }

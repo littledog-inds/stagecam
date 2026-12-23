@@ -2990,13 +2990,21 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                 await Task.yield()
                 guard self.generation == myGen, !self.intentionallyDisconnected else { return }
                 guard let handle = self.datalink else { return }
-                if handle.isClosed || !handle.isFlowHealthy {
+                if handle.isClosed {
+                    self.scheduleReconnect(reason: "Datalink unhealthy")
+                    return
+                }
+                // Mirror OpenCine PR #575: keep sampling metrics and sending keepalives rather
+                // than replacing the link while a start/stop command awaits telemetry confirmation.
+                let hasPendingRecordConfirmation = self.activeRecordAttempt != nil
+                if !handle.isFlowHealthy, !hasPendingRecordConfirmation {
                     self.scheduleReconnect(reason: "Datalink unhealthy")
                     return
                 }
                 let currentNow = self.now()
                 if let last = self.lastFrameReceivedAt,
-                    (currentNow - last) >= self.timing.staleLinkTimeout
+                    (currentNow - last) >= self.timing.staleLinkTimeout,
+                    !hasPendingRecordConfirmation
                 {
                     self.scheduleReconnect(reason: "Camera status timed out")
                     return
