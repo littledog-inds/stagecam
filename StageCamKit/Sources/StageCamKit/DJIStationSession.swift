@@ -60,6 +60,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         public var trackingAcquireTimeout: Duration
         public var trackingPollInterval: Duration
         public var firstPicturePokeSettleDuration: Duration
+        public var warmPrimeBudgetResetWindow: Duration
+        public var storageTelemetryStaleTimeout: Duration
 
         public init(
             readbackTimeout: Duration = .seconds(6),
@@ -73,7 +75,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             gimbalNudgeDuration: Duration = .milliseconds(250),
             trackingAcquireTimeout: Duration = .milliseconds(1200),
             trackingPollInterval: Duration = .milliseconds(200),
-            firstPicturePokeSettleDuration: Duration = .seconds(CameraSoftAP.firstPictureFormatPokeMinSettle)
+            firstPicturePokeSettleDuration: Duration = .seconds(CameraSoftAP.firstPictureFormatPokeMinSettle),
+            warmPrimeBudgetResetWindow: Duration = .seconds(30),
+            storageTelemetryStaleTimeout: Duration = .seconds(60)
         ) {
             self.readbackTimeout = readbackTimeout
             self.wireTimeout = wireTimeout
@@ -87,6 +91,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             self.trackingAcquireTimeout = trackingAcquireTimeout
             self.trackingPollInterval = trackingPollInterval
             self.firstPicturePokeSettleDuration = firstPicturePokeSettleDuration
+            self.warmPrimeBudgetResetWindow = warmPrimeBudgetResetWindow
+            self.storageTelemetryStaleTimeout = storageTelemetryStaleTimeout
         }
     }
 
@@ -238,7 +244,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     public private(set) var voiceControlState: DJIVoiceControlState?
     /// Inspector-scoped control error message, cleared on successful control writes or disconnect.
     public private(set) var controlError: String?
-    public let liveVideo = LiveVideoStreamController()
+    public let liveVideo: LiveVideoStreamController
     /// Monotonic token bumped on each connection lifecycle change; used to bind Stop dialogs.
     public private(set) var connectionGeneration: UInt64 = 0
     /// Monotonic token bumped each time the camera enters a new recording take.
@@ -303,6 +309,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     @ObservationIgnored private var audioMeterBallistics = AudioMeterBallisticsFilter()
     @ObservationIgnored private var lastFallbackAudioMeters: AudioMeterLevels?
     @ObservationIgnored private var lastBatteryFrameAt: MonotonicInstant?
+    @ObservationIgnored private var observedNanoDockState: Bool?
+    @ObservationIgnored private var lastStorageCapacityAt: MonotonicInstant?
+    @ObservationIgnored private var lastRecordRemainingTimeAt: MonotonicInstant?
     @ObservationIgnored private var lastObservedAdmissionFingerprint: AdmissionFingerprint?
     @ObservationIgnored private var lastObservedZoomStops: [Double] = []
     @ObservationIgnored private var zoomFeedbackSequence: UInt64 = 0
@@ -315,6 +324,13 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     @ObservationIgnored private var didFirstPictureFormatPoke = false
     @ObservationIgnored private var warmNeedsPrime = false
     @ObservationIgnored private var warmPrimeAttempts = 0
+    @ObservationIgnored private var warmHealthyOutputStartedAt: MonotonicInstant?
+
+    /// Last monotonic instant when fresh storage capacity (`0x02/0x80` or `0x02/0xDC`) arrived.
+    public var storageCapacityObservedAt: MonotonicInstant? { lastStorageCapacityAt }
+    /// Last monotonic instant when fresh remaining-record-time (`0x02/0x80 @17`) arrived.
+    public var recordRemainingTimeObservedAt: MonotonicInstant? { lastRecordRemainingTimeAt }
+    internal var currentWarmPrimeAttempts: Int { warmPrimeAttempts }
     @ObservationIgnored private var awaitingSettingKeys: Set<PendingSettingKey> = []
     @ObservationIgnored private var receivedSettingReplies: [PendingSettingKey: PendingSettingReply] = [:]
     @ObservationIgnored private var awaitingMediaReplyKeys: Set<PendingMediaReplyKey> = []
@@ -1370,7 +1386,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             case .accepted:
                 confirmCapability(.gimbalMoves)
                 gimbalStage = .confirmed(detail: "Recentered")
-            case .refused(let reason):
+            case .refused(let reason, _):
                 let msg = "\(camera.nickname) refused gimbal recenter (\(reason))."
                 return finish(
                     outcome: .failed(msg),
@@ -1525,7 +1541,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                         lensOrZoomStage = .acceptedAwaitingReadback(detail: label)
                     }
 
-                case .refused(let reason):
+                case .refused(let reason, _):
                     lensOrZoomStage = .failed(
                         reason: "\(camera.nickname) refused zoom \(OpticalLens.formatZoomLabel(targetFactor)) (\(reason))."
                     )
@@ -1713,7 +1729,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         sleep: @escaping @Sendable (Duration) async throws -> Void = hostSleep(for:),
         logStore: SessionLogStore? = SessionLogStore.shared,
         opticalLensProfileOverride: OpticalLensProfile? = nil,
-        stealthWireProfileOverride: DJIStealthWireProfile? = nil
+        stealthWireProfileOverride: DJIStealthWireProfile? = nil,
+        warmDecoderFactory: (@MainActor () -> any WarmVideoDecoding)? = nil
     ) {
         self.cameraID = camera.id
         self.camera = camera
@@ -1730,6 +1747,10 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         self.logStore = logStore
         self.opticalLensProfileOverride = opticalLensProfileOverride
         self.stealthWireProfileOverride = stealthWireProfileOverride
+        self.liveVideo = LiveVideoStreamController(
+            now: { now() },
+            warmDecoderFactory: warmDecoderFactory
+        )
 
         let bridge = PortBridge(session: self)
         self.controlPort = bridge
@@ -2299,18 +2320,32 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         if usesContinuousWarmPreview {
             warmNeedsPrime = true
             warmPrimeAttempts = 0
+            warmHealthyOutputStartedAt = nil
             liveVideo.onWarmDecoderFirstOutput = { [weak self] usingHardware in
                 guard let self, self.generation == myGen else { return }
                 self.warmNeedsPrime = false
+                if self.warmHealthyOutputStartedAt == nil {
+                    self.warmHealthyOutputStartedAt = self.now()
+                }
                 self.log("livePreview warmVT firstOutput hw=\(usingHardware) codec=\(self.liveVideo.codecLabel ?? "unknown")")
+            }
+            liveVideo.onWarmDecoderOutput = { [weak self] in
+                guard let self, self.generation == myGen else { return }
+                let tickNow = self.now()
+                if self.warmHealthyOutputStartedAt == nil && self.liveVideo.hasWarmDecodedOutput {
+                    self.warmHealthyOutputStartedAt = tickNow
+                }
+                self.maybeResetWarmPrimeBudgetIfSustained(at: tickNow)
             }
             liveVideo.onWarmDecoderFailure = { [weak self] status in
                 guard let self, self.generation == myGen else { return }
+                self.warmHealthyOutputStartedAt = nil
                 self.log("livePreview warmVT decodeError status=\(status) codec=\(self.liveVideo.codecLabel ?? "unknown")")
             }
             liveVideo.onWarmDecoderReset = { [weak self] in
                 guard let self, self.generation == myGen else { return }
                 self.warmNeedsPrime = true
+                self.warmHealthyOutputStartedAt = nil
             }
             liveVideo.startWarmDecoding()
             for au in initialAUs {
@@ -3169,14 +3204,14 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
 
     internal enum SettingReplyOutcome {
         case accepted(payload: [UInt8])
-        case refused(String)
+        case refused(String, statusCode: UInt8? = nil)
         case timedOut
         case notSent
 
         var description: String {
             switch self {
             case .accepted: "accepted"
-            case .refused(let msg): "refused: \(msg)"
+            case .refused(let msg, _): "refused: \(msg)"
             case .timedOut: "timed out"
             case .notSent: "not sent"
             }
@@ -4109,7 +4144,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             if let entry = receivedSettingReplies.removeValue(forKey: key) {
                 result = entry.reply.isSuccess
                     ? .accepted(payload: entry.payload)
-                    : .refused(entry.reply.message)
+                    : .refused(entry.reply.message, statusCode: entry.payload.first)
                 break
             }
             if now() >= deadline {
@@ -4631,6 +4666,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                     }
                 }
                 self.sampleLinkMetrics(handle: handle)
+                self.expireStaleStorageTelemetryIfNeeded(at: currentNow)
                 // Detect silent stalls of a hidden (or presentation-paused) warm decoder so
                 // Pocket 3 re-primes safely before recording starts.
                 if self.usesContinuousWarmPreview,
@@ -4638,12 +4674,13 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                    self.liveVideo.markStalledIfNeeded(now: currentNow)
                 {
                     self.warmNeedsPrime = true
+                    self.warmHealthyOutputStartedAt = nil
                     self.log("livePreview warmVT stalled while hidden -> re-arming prime")
                 }
                 // Prime Pocket 3's warm decoder while confirmed stopped and idle if the handshake
                 // produced no opening IDR or after a thermal/discontinuity/stall reset. Keep
                 // `warmNeedsPrime` armed until real decoded output arrives (bounded to 3 attempts
-                // spaced >= 8 s apart).
+                // spaced >= 8 s apart; budget resets after sustained healthy output).
                 if self.usesContinuousWarmPreview,
                    self.warmNeedsPrime,
                    !self.liveVideo.hasWarmDecodedOutput,
@@ -4665,6 +4702,10 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                 let previewStalled = self.isLivePreviewRequested
                     && self.liveVideo.policy.canPresentVideo
                     && self.liveVideo.markStalledIfNeeded(now: currentNow)
+                if self.liveVideo.state == .stalled {
+                    self.warmHealthyOutputStartedAt = nil
+                }
+                self.maybeResetWarmPrimeBudgetIfSustained(at: currentNow)
                 if previewStalled,
                    self.canSendLiveViewCommand(),
                    self.liveViewRecoveryAttempts < 2
@@ -4823,6 +4864,10 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         lastAppliedPresetName = nil
         warmNeedsPrime = false
         warmPrimeAttempts = 0
+        warmHealthyOutputStartedAt = nil
+        observedNanoDockState = nil
+        lastStorageCapacityAt = nil
+        lastRecordRemainingTimeAt = nil
         awaitingSettingKeys.removeAll()
         receivedSettingReplies.removeAll()
         awaitingMediaReplyKeys.removeAll()
@@ -4872,6 +4917,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         lastGimbalAttitudeAt = nil
         liveVideo.onFirstPictureRendered = nil
         liveVideo.onWarmDecoderFirstOutput = nil
+        liveVideo.onWarmDecoderOutput = nil
         liveVideo.onWarmDecoderFailure = nil
         liveVideo.onWarmDecoderReset = nil
         liveVideo.stopWarmDecoding()
@@ -5399,7 +5445,12 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                     )
                     attempt.onStage?(.acknowledged)
                 } else {
-                    let refusalDetail = Self.describeRecordRefusal(reply)
+                    let refusalDetail = Self.describeRecordRefusal(
+                        reply,
+                        model: resolvedModel,
+                        modelId: camera.modelId,
+                        isStart: attempt.targetRecording
+                    )
                     lastRecordRefusalReason = refusalDetail
                     appendLog(
                         command: label,
@@ -5462,6 +5513,14 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             }
         }
 
+        // Capture pre-decode SD capacity before OpenCine applies 0x02/0xDC so blanked playback
+        // blocks are not misclassified as fresh capacity observations (N36).
+        let previousSDTotalMb = controlPort.rawStatus.sdTotalMb
+        let isStorageCapacityFrame = allowStatusDecode
+            && Self.carriesFreshStorageCapacity(frame, previousSDTotalMb: previousSDTotalMb)
+        let isRecordRemainingTimeFrame = allowStatusDecode
+            && Self.carriesFreshRecordRemainingTime(frame)
+
         // Decode inbound `0x02/0xA0` GET replies via our length-preserving `DJIAudioDspBlobCodec`
         // so 27-byte Pocket 3 / Pocket 4 Pro blobs retain byte `@26` without OpenCine's 26 B truncation.
         // Also decode matched `0x02/0x8E` GET replies for FOV (`0x0009`) when provided.
@@ -5483,6 +5542,24 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             statusApplied = true
         } else {
             statusApplied = allowStatusDecode && CameraStatusDecoder.apply(frame, to: &controlPort.rawStatus, model: resolvedModel)
+        }
+
+        if statusApplied && frame.cmdSet == 0x0D && frame.cmdId == 0x02 {
+            // N35: Gate `0x0D/0x02 @27` dock detection strictly to Osmo Nano (`0x0019`) so
+            // Action 6's constant `0x20` byte never reports a false dock.
+            if let nanoDocked = Self.decodeNanoDockState(
+                fromBatteryFrame: frame,
+                modelId: camera.modelId,
+                model: resolvedModel
+            ) {
+                controlPort.rawStatus.docked = nanoDocked
+                observedNanoDockState = nanoDocked
+            } else {
+                controlPort.rawStatus.docked = false
+                if !Self.isOsmoNano(modelId: camera.modelId, model: resolvedModel) {
+                    observedNanoDockState = nil
+                }
+            }
         }
 
         if statusApplied || clearedStaleSubscribeField {
@@ -5591,6 +5668,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                     isAudioUpdate: isAudioFrame,
                     isZoomUpdate: isZoomFrame,
                     isZoomFeedbackUpdate: isEffectiveZoomFeedback,
+                    isStorageCapacityUpdate: isStorageCapacityFrame,
+                    isRecordRemainingTimeUpdate: isRecordRemainingTimeFrame,
                     at: currentNow
                 )
                 syncControlStateFromRawStatus()
@@ -5718,11 +5797,27 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             case "cam_image_effect" where item.value.count > 2:
                 let decodedColor = ColorMode.parseImageEffect(item.value, model: resolvedModel)
                 let decodedWB = WhiteBalance.parseImageEffect(item.value)
+                let pendingWB = requestedControlState.whiteBalance
                 readbackRevisions.colorMode &+= 1
                 if decodedWB != nil { readbackRevisions.whiteBalance &+= 1 }
                 updateRequestedControlState {
                     $0.colorMode = nil
                     if decodedWB != nil { $0.whiteBalance = nil }
+                }
+                if resolvedModel.isPocket3,
+                   let pendingWB,
+                   pendingWB.tint != 0,
+                   let decodedWB,
+                   decodedWB.tint != pendingWB.tint
+                {
+                    let mismatch = "\(camera.nickname) did not apply WB tint \(pendingWB.tint) (camera reported tint \(decodedWB.tint))."
+                    recordControlError(mismatch)
+                    appendLog(
+                        command: "setWhiteBalance",
+                        stage: "readbackMismatch",
+                        startedAt: now(),
+                        detail: "requested tint \(pendingWB.tint), reported \(decodedWB.tint)"
+                    )
                 }
                 if var pending = pendingPresetConfirmation {
                     if decodedColor == pending.color {
@@ -5891,12 +5986,132 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         }
     }
 
+    private func maybeResetWarmPrimeBudgetIfSustained(at currentNow: MonotonicInstant) {
+        guard usesContinuousWarmPreview,
+              warmPrimeAttempts > 0,
+              liveVideo.hasWarmDecodedOutput,
+              let healthyStart = warmHealthyOutputStartedAt,
+              let lastFrame = liveVideo.lastFrameAt
+        else { return }
+        let requiredWindow = max(Duration.milliseconds(1), timing.warmPrimeBudgetResetWindow)
+        // Require decoded output spanning the full window AND still arriving recently so a single
+        // frame followed by a silent freeze can never reset the warm-prime retry cap.
+        guard (lastFrame - healthyStart) >= requiredWindow,
+              (currentNow - lastFrame) < .seconds(5)
+        else { return }
+        warmPrimeAttempts = 0
+        warmHealthyOutputStartedAt = currentNow
+        log("livePreview warmVT prime budget reset after sustained healthy output")
+    }
+
+    /// True strictly for DJI Osmo Nano (`0x0019`, or `.nano` family when BLE model ID is absent).
+    public nonisolated static func isOsmoNano(modelId: Int?, model: CameraModel) -> Bool {
+        guard !model.isDrone else { return false }
+        if let modelId {
+            return modelId == 0x0019
+        }
+        return model.family == .nano
+    }
+
+    /// Decodes `0x0D/0x02 @27` dock attachment strictly for Osmo Nano (`0x0019`).
+    /// Returns `nil` for non-Nano bodies (e.g. Action 6's constant `0x20` byte) or short frames.
+    public nonisolated static func decodeNanoDockState(
+        fromBatteryFrame frame: Duml.Frame,
+        modelId: Int?,
+        model: CameraModel
+    ) -> Bool? {
+        guard frame.cmdSet == 0x0D,
+              frame.cmdId == 0x02,
+              frame.payload.count >= 34,
+              isOsmoNano(modelId: modelId, model: model)
+        else { return nil }
+        return frame.payload[27] != 0
+    }
+
+    private nonisolated static func u32LE(_ p: [UInt8], _ i: Int) -> UInt32 {
+        UInt32(p[i])
+            | (UInt32(p[i + 1]) << 8)
+            | (UInt32(p[i + 2]) << 16)
+            | (UInt32(p[i + 3]) << 24)
+    }
+
+    private nonisolated static func carriesFreshStorageCapacity(
+        _ frame: Duml.Frame,
+        previousSDTotalMb: Int
+    ) -> Bool {
+        let p = frame.payload
+        switch (frame.cmdSet, frame.cmdId) {
+        case (0x02, 0x80) where p.count >= 13:
+            let total = Int(u32LE(p, 5))
+            let free = Int(u32LE(p, 9))
+            return (1...50_000_000).contains(total) || (1...50_000_000).contains(free)
+        case (0x02, 0xDC) where p.count >= 22:
+            let sdTotal = Int(u32LE(p, 6))
+            let sdFree = Int(u32LE(p, 10))
+            let firstBlockBlanked = sdTotal == 0 && previousSDTotalMb > 0
+            let hasSD = !firstBlockBlanked
+                && ((1...50_000_000).contains(sdTotal) || (1...50_000_000).contains(sdFree))
+            let hasInternal = p.count >= 32 && (1...50_000_000).contains(Int(u32LE(p, 24)))
+            return hasSD || hasInternal
+        default:
+            return false
+        }
+    }
+
+    private nonisolated static func carriesFreshRecordRemainingTime(_ frame: Duml.Frame) -> Bool {
+        let p = frame.payload
+        guard frame.cmdSet == 0x02, frame.cmdId == 0x80, p.count >= 21 else { return false }
+        let remain = Int(u32LE(p, 17))
+        return (1...86_400).contains(remain)
+    }
+
+    private func clearRawStorageCapacity() {
+        controlPort.rawStatus.storageTotalMb = 0
+        controlPort.rawStatus.storageFreeMb = 0
+        controlPort.rawStatus.sdTotalMb = 0
+        controlPort.rawStatus.sdFreeMb = 0
+        controlPort.rawStatus.internalTotalMb = -1
+        controlPort.rawStatus.internalFreeMb = -1
+    }
+
+    private func expireStaleStorageTelemetryIfNeeded(at currentNow: MonotonicInstant) {
+        let timeout = timing.storageTelemetryStaleTimeout
+        var expiredCapacity = false
+        var expiredRemaining = false
+        if let lastCap = lastStorageCapacityAt, (currentNow - lastCap) >= timeout {
+            lastStorageCapacityAt = nil
+            clearRawStorageCapacity()
+            expiredCapacity = true
+        }
+        if let lastRem = lastRecordRemainingTimeAt, (currentNow - lastRem) >= timeout {
+            lastRecordRemainingTimeAt = nil
+            controlPort.rawStatus.recordRemainingSec = 0
+            expiredRemaining = true
+        }
+        guard expiredCapacity || expiredRemaining else { return }
+        var updated = telemetry
+        if expiredCapacity {
+            updated.storageFreeMB = nil
+            updated.storageTotalMB = nil
+        }
+        if expiredRemaining {
+            updated.recordRemainingSeconds = (lastStorageCapacityAt != nil && updated.storageFreeMB == 0) ? 0 : nil
+        }
+        if updated != telemetry {
+            telemetry = updated
+            adapter.sessionDidChange()
+            refreshAdmissionRevision()
+        }
+    }
+
     private func syncTelemetry(
         from status: CameraStatus,
         isBatteryUpdate: Bool,
         isAudioUpdate: Bool,
         isZoomUpdate: Bool,
         isZoomFeedbackUpdate: Bool,
+        isStorageCapacityUpdate: Bool,
+        isRecordRemainingTimeUpdate: Bool,
         at currentNow: MonotonicInstant
     ) {
         let previousRecording = telemetry.recording
@@ -5938,22 +6153,48 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         } else {
             estimatedMinutes = telemetry.batteryEstimatedMinutesRemaining
         }
+        // N36: Track storage capacity freshness and remaining-record-time freshness independently
+        // so capacity-only frames (`0x02/0xDC`) never keep stale remaining-time telemetry alive
+        // and remaining-time-only updates never keep stale capacity telemetry alive.
+        if isStorageCapacityUpdate {
+            lastStorageCapacityAt = currentNow
+        } else if let lastCap = lastStorageCapacityAt,
+                  (currentNow - lastCap) >= timing.storageTelemetryStaleTimeout
+        {
+            lastStorageCapacityAt = nil
+            clearRawStorageCapacity()
+        }
+        if isRecordRemainingTimeUpdate {
+            lastRecordRemainingTimeAt = currentNow
+        } else if let lastRem = lastRecordRemainingTimeAt,
+                  (currentNow - lastRem) >= timing.storageTelemetryStaleTimeout
+        {
+            lastRecordRemainingTimeAt = nil
+            controlPort.rawStatus.recordRemainingSec = 0
+        }
+
+        let liveStatus = controlPort.rawStatus
         let storageFree: Int?
         let storageTotal: Int?
-        if let readout = status.storageReadout {
-            storageFree = Int(readout.freeBytes / 1_048_576)
-            storageTotal = readout.totalBytes.map { Int($0 / 1_048_576) }
-        } else if status.internalTotalMb > 0, status.internalFreeMb >= 0 {
-            storageFree = status.internalFreeMb
-            storageTotal = status.internalTotalMb
+        if lastStorageCapacityAt != nil {
+            if let readout = liveStatus.storageReadout {
+                storageFree = Int(readout.freeBytes / 1_048_576)
+                storageTotal = readout.totalBytes.map { Int($0 / 1_048_576) }
+            } else if liveStatus.internalTotalMb > 0, liveStatus.internalFreeMb >= 0 {
+                storageFree = liveStatus.internalFreeMb
+                storageTotal = liveStatus.internalTotalMb
+            } else {
+                storageFree = nil
+                storageTotal = nil
+            }
         } else {
             storageFree = nil
             storageTotal = nil
         }
 
-        let remainSec: Int? = if status.recordRemainingSec > 0 {
-            status.recordRemainingSec
-        } else if storageFree == 0 {
+        let remainSec: Int? = if lastRecordRemainingTimeAt != nil, liveStatus.recordRemainingSec > 0 {
+            liveStatus.recordRemainingSec
+        } else if lastStorageCapacityAt != nil, storageFree == 0 {
             0
         } else {
             nil
@@ -6030,10 +6271,23 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             }
         }
 
+        // N24: Do NOT clear an active color-based zoom restriction when color profile becomes
+        // unknown (`nil`/unreported); retain the prior restricted color profile until a known
+        // color profile refreshes it (while `telemetry.colorModeLabel` still clears honestly).
+        let effectiveOpticalColorProfile: OpticalColorProfile?
+        if let knownColor = status.colorMode {
+            effectiveOpticalColorProfile = OpticalColorProfile(djiColorMode: knownColor)
+        } else if let priorColor = opticalCaptureContext.colorProfile,
+                  opticalLensProfile.colorRestrictions[priorColor] != nil
+        {
+            effectiveOpticalColorProfile = priorColor
+        } else {
+            effectiveOpticalColorProfile = nil
+        }
         let nextOpticalContext = OpticalCaptureContext(
-            djiRawShootingMode: status.shootingMode,
-            djiResolution: status.videoFormat?.resolution ?? status.videoResolution,
-            djiColorMode: status.colorMode
+            shootingMode: ShootingMode.fromStatus(status.shootingMode).map(OpticalShootingMode.init(djiShootingMode:)),
+            resolution: (status.videoFormat?.resolution ?? status.videoResolution).map(OpticalResolutionKey.init(djiResolution:)),
+            colorProfile: effectiveOpticalColorProfile
         )
         if nextOpticalContext != opticalCaptureContext {
             opticalCaptureContext = nextOpticalContext
@@ -6217,6 +6471,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             recording: recording,
             batteryPercent: battery,
             isCharging: status.chargingReading,
+            isDocked: observedNanoDockState,
             batteryMilliVolts: milliVolts,
             batteryEstimatedMinutesRemaining: estimatedMinutes,
             storageFreeMB: storageFree,
@@ -6294,8 +6549,20 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         }
     }
 
-    public nonisolated static func describeRecordRefusal(_ reply: CameraReply) -> String {
+    public nonisolated static func describeRecordRefusal(
+        _ reply: CameraReply,
+        model: CameraModel? = nil,
+        modelId: Int? = nil,
+        isStart: Bool = true
+    ) -> String {
         switch reply {
+        case .other(0xD6):
+            let isNano = model.map { Self.isOsmoNano(modelId: modelId, model: $0) }
+                ?? (modelId == 0x0019)
+            if isStart && isNano {
+                return "Camera busy — check if USB cable is connected (0xD6)"
+            }
+            return reply.message
         case .other(0xD8):
             return "Storage full or missing SD card (0xD8)"
         case .wrongState:

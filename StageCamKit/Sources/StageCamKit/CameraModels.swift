@@ -331,6 +331,7 @@ public struct CameraTelemetry: Equatable, Hashable, Sendable {
     public var recording: RecordingState
     public var batteryPercent: Int?
     public var isCharging: Bool?
+    public var isDocked: Bool?
     public var batteryMilliVolts: Int?
     public var batteryEstimatedMinutesRemaining: Int?
     public var storageFreeMB: Int?
@@ -348,6 +349,7 @@ public struct CameraTelemetry: Equatable, Hashable, Sendable {
         recording: RecordingState = .unknown,
         batteryPercent: Int? = nil,
         isCharging: Bool? = nil,
+        isDocked: Bool? = nil,
         batteryMilliVolts: Int? = nil,
         batteryEstimatedMinutesRemaining: Int? = nil,
         storageFreeMB: Int? = nil,
@@ -361,6 +363,7 @@ public struct CameraTelemetry: Equatable, Hashable, Sendable {
         self.recording = recording
         self.batteryPercent = batteryPercent
         self.isCharging = isCharging
+        self.isDocked = isDocked
         self.batteryMilliVolts = batteryMilliVolts
         self.batteryEstimatedMinutesRemaining = batteryEstimatedMinutesRemaining
         self.storageFreeMB = storageFreeMB

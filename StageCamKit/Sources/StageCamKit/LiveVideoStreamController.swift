@@ -129,30 +129,58 @@ public struct LiveVideoFrameParser: Sendable {
         awaitingKeyframe = true
     }
 
+    /// Detects an unambiguous codec solely from parameter-set NAL first bytes (`0x40`/`0x42`/`0x44`
+    /// for HEVC, `0x67`/`0x68` for AVC). Returns `nil` when no parameter-set NAL is present OR if
+    /// a corrupt access unit mixes parameter sets from both codecs.
+    private static func detectUnambiguousCodec(in annexB: [UInt8], ranges: [Range<Int>]) -> Codec? {
+        var sawHEVC = false
+        var sawAVC = false
+        for range in ranges {
+            switch LiveVideo.codec(ofNAL: annexB[range.lowerBound]) {
+            case .hevc: sawHEVC = true
+            case .avc: sawAVC = true
+            case nil: break
+            }
+        }
+        if sawHEVC && !sawAVC { return .hevc }
+        if sawAVC && !sawHEVC { return .avc }
+        return nil
+    }
+
+    private static func detectUnambiguousCodec(in nals: [[UInt8]]) -> Codec? {
+        var sawHEVC = false
+        var sawAVC = false
+        for nal in nals where !nal.isEmpty {
+            switch LiveVideo.codec(ofNAL: nal[0]) {
+            case .hevc: sawHEVC = true
+            case .avc: sawAVC = true
+            case nil: break
+            }
+        }
+        if sawHEVC && !sawAVC { return .hevc }
+        if sawAVC && !sawHEVC { return .avc }
+        return nil
+    }
+
     /// Passively extracts and caches codec + parameter sets (`VPS`/`SPS`/`PPS`) from an Annex-B
     /// access unit using zero-copy `Hevc.nalRanges` (never copies slice/picture bytes on A12).
+    /// Resets cached parameter sets and keyframe gating on a genuine AVC <-> HEVC codec switch.
     @discardableResult
     public mutating func latchParameterSets(from annexB: [UInt8]) -> Bool {
         let ranges = Hevc.nalRanges(annexB)
         guard !ranges.isEmpty else { return false }
 
-        if codec == nil {
-            var detected: LiveVideoCodec?
-            for range in ranges {
-                if let candidate = LiveVideo.codec(ofNAL: annexB[range.lowerBound]) {
-                    detected = candidate
-                    break
-                }
-            }
-            switch detected {
-            case .hevc: codec = .hevc
-            case .avc: codec = .avc
-            case nil: return false
+        var changed = false
+        if let detected = Self.detectUnambiguousCodec(in: annexB, ranges: ranges) {
+            if codec == nil {
+                codec = detected
+            } else if codec != detected {
+                resetAll()
+                codec = detected
+                changed = true
             }
         }
         guard let activeCodec = codec else { return false }
-
-        var changed = false
         switch activeCodec {
         case .hevc:
             for range in ranges {
@@ -202,16 +230,18 @@ public struct LiveVideoFrameParser: Sendable {
         let nals = Hevc.nalUnits(annexB)
         guard !nals.isEmpty else { return nil }
 
-        if codec == nil {
-            switch LiveVideo.detect(nals: nals) {
-            case .hevc: codec = .hevc
-            case .avc: codec = .avc
-            case nil: return nil
+        var formatChanged = false
+        if let detected = Self.detectUnambiguousCodec(in: nals) {
+            if codec == nil {
+                codec = detected
+            } else if codec != detected {
+                resetAll()
+                codec = detected
+                formatChanged = true
             }
         }
         guard let activeCodec = codec else { return nil }
 
-        var formatChanged = false
         var isKeyframe = false
         var vclNALs: [[UInt8]] = []
         vclNALs.reserveCapacity(nals.count)
@@ -454,7 +484,7 @@ public protocol WarmVideoDecoding: AnyObject, Sendable {
 /// onward so VideoToolbox retains its internal DPB reference chain even while Woodstock is closed.
 /// Decoded `CVPixelBuffer`s are released immediately while presentation is inactive, and only the
 /// newest decoded frame is delivered to `AVSampleBufferDisplayLayer` when presentation is active.
-private final class WarmHardwareVideoDecoder: WarmVideoDecoding, @unchecked Sendable {
+internal final class WarmHardwareVideoDecoder: WarmVideoDecoding, @unchecked Sendable {
     private static let maxPendingSubmissions = 64
     private static let maxPendingBytes = 8 * 1024 * 1024
 
@@ -574,6 +604,7 @@ private final class WarmHardwareVideoDecoder: WarmVideoDecoding, @unchecked Send
         _ parsed: LiveVideoFrameParser.ParsedAccessUnit,
         generation expectedGen: UInt64
     ) {
+        guard isCurrentGeneration(expectedGen) else { return }
         if session == nil || activeParameterSets != parsed.parameterSets {
             teardownSessionOnQueue()
             guard let format = LiveVideoStreamController.makeFormatDescription(from: parsed.parameterSets) else {
@@ -664,8 +695,10 @@ private final class WarmHardwareVideoDecoder: WarmVideoDecoding, @unchecked Send
         }
 
         if decodeStatus != noErr {
-            teardownSessionOnQueue()
-            notifyError(decodeStatus, generation: expectedGen)
+            if isCurrentGeneration(expectedGen) {
+                teardownSessionOnQueue()
+                notifyError(decodeStatus, generation: expectedGen)
+            }
         }
     }
 
@@ -781,13 +814,33 @@ private final class WarmHardwareVideoDecoder: WarmVideoDecoding, @unchecked Send
         }
     }
 
-    private func takePendingPixelBuffer(expectedGeneration expectedGen: UInt64) -> CVPixelBuffer? {
+    internal func takePendingPixelBuffer(expectedGeneration expectedGen: UInt64) -> CVPixelBuffer? {
         lock.withLock {
-            let stillCurrent = (generation == expectedGen) && presenting
-            let frame = stillCurrent ? latestPendingPixelBuffer : nil
+            // N28: Return immediately BEFORE mutating pending pixel buffer / delivery state
+            // when an async delivery belongs to an older generation.
+            guard generation == expectedGen else {
+                return nil
+            }
+            let frame = presenting ? latestPendingPixelBuffer : nil
             latestPendingPixelBuffer = nil
             pendingDeliveryScheduled = false
             return frame
+        }
+    }
+
+    internal var currentGenerationForTesting: UInt64 {
+        lock.withLock { generation }
+    }
+
+    internal var isPendingDeliveryScheduledForTesting: Bool {
+        lock.withLock { pendingDeliveryScheduled }
+    }
+
+    internal func enqueueDecodedPixelBufferForTesting(_ pixelBuffer: CVPixelBuffer, generation expectedGen: UInt64) {
+        lock.withLock {
+            guard generation == expectedGen, presenting else { return }
+            latestPendingPixelBuffer = pixelBuffer
+            pendingDeliveryScheduled = true
         }
     }
 
@@ -827,6 +880,7 @@ public final class LiveVideoStreamController {
 
     @ObservationIgnored public var onFirstPictureRendered: (@MainActor () -> Void)?
     @ObservationIgnored public var onWarmDecoderFirstOutput: (@MainActor (Bool) -> Void)?
+    @ObservationIgnored public var onWarmDecoderOutput: (@MainActor () -> Void)?
     @ObservationIgnored public var onWarmDecoderFailure: (@MainActor (Int32) -> Void)?
     @ObservationIgnored public var onWarmDecoderReset: (@MainActor () -> Void)?
     @ObservationIgnored private let now: @MainActor () -> MonotonicInstant
@@ -906,11 +960,33 @@ public final class LiveVideoStreamController {
     /// inactive (zero `AVSampleBufferDisplayLayer` allocation or VideoToolbox CPU/GPU work).
     @discardableResult
     public func latchParameterSetsOnly(_ annexB: [UInt8]) -> Bool {
+        let previousCodec = parser.codec
         let changed = parser.latchParameterSets(from: annexB)
-        if let detected = parser.codec?.rawValue, codecLabel != detected {
+        if let previousCodec, let nextCodec = parser.codec, previousCodec != nextCodec {
+            resetDecoderForCodecChange(newCodec: nextCodec)
+        } else if let detected = parser.codec?.rawValue, codecLabel != detected {
             codecLabel = detected
         }
         return changed
+    }
+
+    private func resetDecoderForCodecChange(newCodec: LiveVideoFrameParser.Codec) {
+        codecLabel = newCodec.rawValue
+        hasWarmDecodedOutput = false
+        hasRenderedPicture = false
+        didNotifyFirstPicture = false
+        warmDecoder?.reset()
+        #if canImport(AVFoundation) && canImport(CoreMedia)
+        formatDescription = nil
+        activeParameterSets = nil
+        _displayLayer?.sampleBufferRenderer.flush(removingDisplayedImage: false)
+        #endif
+        if (active || isPresentationActive) && policy.canPresentVideo {
+            state = .waitingForKeyframe
+        }
+        if isWarmDecodingActive {
+            onWarmDecoderReset?()
+        }
     }
 
     public var hasLatchedParameterSets: Bool {
@@ -955,6 +1031,7 @@ public final class LiveVideoStreamController {
                     if presented && self.isPresentationActive && !self.policy.presentationPausedForThermal {
                         self.confirmRenderedPicture()
                     }
+                    self.onWarmDecoderOutput?()
                 }
                 decoder.onDecodeError = { [weak self] status in
                     self?.handleWarmDecodeError(status)
@@ -1090,6 +1167,8 @@ public final class LiveVideoStreamController {
         hasWarmDecodedOutput = false
         warmDecoder?.reset()
         #if canImport(AVFoundation) && canImport(CoreMedia)
+        formatDescription = nil
+        activeParameterSets = nil
         _displayLayer?.sampleBufferRenderer.flush(removingDisplayedImage: false)
         #endif
         if (active || isPresentationActive) && policy.canPresentVideo {
@@ -1137,6 +1216,8 @@ public final class LiveVideoStreamController {
         droppedFrames += 1
         warmDecoder?.reset()
         #if canImport(AVFoundation) && canImport(CoreMedia)
+        formatDescription = nil
+        activeParameterSets = nil
         _displayLayer?.sampleBufferRenderer.flush(removingDisplayedImage: false)
         #endif
         if (active || isPresentationActive) && policy.canPresentVideo {
@@ -1176,7 +1257,12 @@ public final class LiveVideoStreamController {
         }
 
         let effectiveKeyframeOnly = isWarmDecodingActive ? false : policy.keyframeOnly
-        guard let parsed = parser.parse(annexB, keyframeOnly: effectiveKeyframeOnly) else {
+        let previousCodec = parser.codec
+        let parsed = parser.parse(annexB, keyframeOnly: effectiveKeyframeOnly)
+        if let previousCodec, let nextCodec = parser.codec, previousCodec != nextCodec {
+            resetDecoderForCodecChange(newCodec: nextCodec)
+        }
+        guard let parsed else {
             droppedFrames += 1
             return false
         }
@@ -1196,6 +1282,7 @@ public final class LiveVideoStreamController {
             if isPresentationActive && !policy.presentationPausedForThermal {
                 confirmRenderedPicture()
             }
+            onWarmDecoderOutput?()
             return true
         }
 
@@ -1279,6 +1366,7 @@ public final class LiveVideoStreamController {
                 confirmRenderedPicture()
             }
         }
+        onWarmDecoderOutput?()
     }
     #endif
 

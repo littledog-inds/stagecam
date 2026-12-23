@@ -2050,9 +2050,26 @@ public final class StageControllerStore {
 
         let saved: KitCamera
         if var existing = existingMatch {
+            let previousBLEIdentifier = existing.bleIdentifier
+            let modelChanged = existing.modelName != modelName
             if !cleanName.isEmpty { existing.nickname = cleanName }
             if !cleanRole.isEmpty { existing.role = cleanRole }
             existing.modelName = modelName
+            // N14: Manual-IP reuse of a DHCP address does not verify hardware identity;
+            // clear stale capability evidence and prior body identity before reconnecting.
+            existing.modelId = nil
+            existing.bleIdentifier = nil
+            existing.bleAdvertisedName = nil
+            existing.stationIdentity = nil
+            existing.capabilities = [:]
+            existing.lastTestedAt = nil
+            existing.firmwareWhenTested = nil
+            clearGearInventoryVerification(
+                cameraID: existing.id,
+                bleIdentifier: previousBLEIdentifier,
+                clearBLEIdentifier: true,
+                resetCatalogModel: modelChanged
+            )
             saved = existing
         } else {
             saved = KitCamera(
@@ -2236,6 +2253,19 @@ public final class StageControllerStore {
             if !cleanName.isEmpty { existing.nickname = cleanName }
             if !cleanRole.isEmpty { existing.role = cleanRole }
             existing.lastKnownPort = port
+            // N14: Manual-IP reuse of a DHCP address does not verify phone identity;
+            // clear stale capability evidence and prior Bonjour/node identity.
+            existing.phoneNodeID = nil
+            existing.bonjourServiceName = nil
+            existing.capabilities = [:]
+            existing.lastTestedAt = nil
+            existing.firmwareWhenTested = nil
+            clearGearInventoryVerification(
+                cameraID: existing.id,
+                bleIdentifier: existing.bleIdentifier,
+                clearBLEIdentifier: false,
+                resetCatalogModel: false
+            )
             saved = existing
         } else {
             saved = KitCamera(
@@ -2336,15 +2366,13 @@ public final class StageControllerStore {
         }
         sessions[id]?.applyMetadataUpdate(updated)
         phoneSessions[id]?.applyMetadataUpdate(updated)
-        if hostChangedWithoutIdentity,
-           let unitIdx = gearInventory.units.firstIndex(where: {
-               $0.id == id || (updated.bleIdentifier != nil && $0.bleIdentifier == updated.bleIdentifier)
-           })
-        {
-            gearInventory.units[unitIdx].verifiedCapabilities = [:]
-            gearInventory.units[unitIdx].verifiedAt = nil
-            gearInventory.units[unitIdx].verifiedFirmware = nil
-            gearInventory.units[unitIdx].lastSeenFirmware = nil
+        if hostChangedWithoutIdentity {
+            clearGearInventoryVerification(
+                cameraID: id,
+                bleIdentifier: updated.bleIdentifier,
+                clearBLEIdentifier: false,
+                resetCatalogModel: false
+            )
             // Keep the in-memory invalidation even if saving inventory fails so an untested body
             // is never presented as Verified, and surface the persistence error honestly.
             if gearInventoryLoadError == nil, !persistGearInventory() {
@@ -2353,6 +2381,28 @@ public final class StageControllerStore {
         }
         lastError = nil
         return true
+    }
+
+    private func clearGearInventoryVerification(
+        cameraID: UUID,
+        bleIdentifier: UUID?,
+        clearBLEIdentifier: Bool,
+        resetCatalogModel: Bool
+    ) {
+        guard let unitIdx = gearInventory.units.firstIndex(where: {
+            $0.id == cameraID || (bleIdentifier != nil && $0.bleIdentifier == bleIdentifier)
+        }) else { return }
+        gearInventory.units[unitIdx].verifiedCapabilities = [:]
+        gearInventory.units[unitIdx].verifiedAt = nil
+        gearInventory.units[unitIdx].verifiedFirmware = nil
+        gearInventory.units[unitIdx].lastSeenFirmware = nil
+        if clearBLEIdentifier {
+            gearInventory.units[unitIdx].bleIdentifier = nil
+        }
+        if resetCatalogModel {
+            gearInventory.units[unitIdx].catalogModelID = ""
+            gearInventory.units[unitIdx].modelNameFallback = ""
+        }
     }
 
     public func connectCamera(_ id: UUID) async {

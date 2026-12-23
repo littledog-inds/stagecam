@@ -494,6 +494,12 @@ public struct DJICameraControls {
         session.syncControlStateFromRawStatus()
     }
 
+    /// Operator-facing Pro-mode hint when manual exposure writes receive DUML status `0xE3`.
+    public nonisolated static func manualExposureRefusalHint(statusCode: UInt8?) -> String? {
+        guard statusCode == 0xE3 else { return nil }
+        return "enable Pro mode on camera (0xE3)"
+    }
+
     // MARK: - Exposure & Color
 
     /// Switches Auto / Manual exposure (`0x02/0x1E`). Strictly pre-roll only (`recording == .stopped`).
@@ -501,7 +507,10 @@ public struct DJICameraControls {
     /// `cam_expo_param` readback confirms it.
     @discardableResult
     public func setExposureMode(_ mode: ExpoMode) async -> DJICameraControlOutcome {
-        await executeAckedWrite(
+        let refusalHint: ((UInt8?) -> String?)? = mode == .manual
+            ? { Self.manualExposureRefusalHint(statusCode: $0) }
+            : nil
+        return await executeAckedWrite(
             name: "setExposureMode",
             detail: mode.label,
             supported: capabilities.supportsExposureMode,
@@ -511,7 +520,8 @@ public struct DJICameraControls {
             readbackRevision: { session.readbackRevisions.expoMode },
             recordRequest: { $0.expoMode = mode },
             clearRequest: { $0.expoMode = nil },
-            isConfirmedByReadback: { session.controlState.expoMode == mode }
+            isConfirmedByReadback: { session.controlState.expoMode == mode },
+            refusalHint: refusalHint
         )
     }
 
@@ -542,7 +552,8 @@ public struct DJICameraControls {
             readbackRevision: { session.readbackRevisions.shutter },
             recordRequest: { $0.shutterDenom = denom },
             clearRequest: { $0.shutterDenom = nil },
-            isConfirmedByReadback: { session.controlState.shutterDenom == denom }
+            isConfirmedByReadback: { session.controlState.shutterDenom == denom },
+            refusalHint: { Self.manualExposureRefusalHint(statusCode: $0) }
         )
     }
 
@@ -569,7 +580,8 @@ public struct DJICameraControls {
             readbackRevision: { session.readbackRevisions.iso },
             recordRequest: { $0.isoIndex = index },
             clearRequest: { $0.isoIndex = nil },
-            isConfirmedByReadback: { session.controlState.isoIndex == index }
+            isConfirmedByReadback: { session.controlState.isoIndex == index },
+            refusalHint: { Self.manualExposureRefusalHint(statusCode: $0) }
         )
     }
 
@@ -597,7 +609,8 @@ public struct DJICameraControls {
             readbackRevision: { session.readbackRevisions.isoLimit },
             recordRequest: { $0.isoLimit = limit },
             clearRequest: { $0.isoLimit = nil },
-            isConfirmedByReadback: { session.controlState.isoLimit == limit }
+            isConfirmedByReadback: { session.controlState.isoLimit == limit },
+            refusalHint: { Self.manualExposureRefusalHint(statusCode: $0) }
         )
     }
 
@@ -614,7 +627,8 @@ public struct DJICameraControls {
             readbackRevision: { session.readbackRevisions.evComp },
             recordRequest: { $0.evComp = ev },
             clearRequest: { $0.evComp = nil },
-            isConfirmedByReadback: { session.controlState.evComp == ev }
+            isConfirmedByReadback: { session.controlState.evComp == ev },
+            refusalHint: { Self.manualExposureRefusalHint(statusCode: $0) }
         )
     }
 
@@ -660,6 +674,12 @@ public struct DJICameraControls {
             sanitized = .custom(kelvin: clampedK, tint: wb.tint)
             detail = sanitized.tint == 0 ? "\(clampedK)K" : "\(clampedK)K (tint \(sanitized.tint))"
         }
+        // N20: Gate Pocket 3 WB tint writes on camera WB readback so non-zero tint is never
+        // transmitted before readback establishes live WB state, and never confirmed unless fresh
+        // `cam_image_effect` readback echoes the requested tint.
+        if session.resolvedModel.isPocket3 && sanitized.tint != 0 && session.controlState.whiteBalance == nil {
+            return fail(.invalidParameter("Wait for camera white balance readback before adjusting tint on \(session.camera.nickname)."))
+        }
         return await executeAckedWrite(
             name: "setWhiteBalance",
             detail: detail,
@@ -670,7 +690,17 @@ public struct DJICameraControls {
             readbackRevision: { session.readbackRevisions.whiteBalance },
             recordRequest: { $0.whiteBalance = sanitized },
             clearRequest: { $0.whiteBalance = nil },
-            isConfirmedByReadback: { session.controlState.whiteBalance == sanitized }
+            isConfirmedByReadback: { session.controlState.whiteBalance == sanitized },
+            readbackMismatchReason: {
+                guard session.resolvedModel.isPocket3,
+                      sanitized.tint != 0,
+                      let reported = session.controlState.whiteBalance,
+                      reported.mode == sanitized.mode,
+                      (sanitized.mode == .auto || reported.kelvin == sanitized.kelvin),
+                      reported.tint != sanitized.tint
+                else { return nil }
+                return "\(session.camera.nickname) did not apply WB tint \(sanitized.tint) (camera reported tint \(reported.tint))."
+            }
         )
     }
 
@@ -741,7 +771,7 @@ public struct DJICameraControls {
             session.updateRequestedControlState {
                 $0.focusMode = modeConfirmed ? nil : option.focusMode
             }
-        case .refused(let reason):
+        case .refused(let reason, _):
             session.appendControlLog(command: "setFocusOption", stage: "refused", startedAt: startedAt, detail: "\(option.label): \(reason)")
             return fail(.refused("\(session.camera.nickname) refused focus mode (\(reason))."), expectedGeneration: startGen)
         case .timedOut:
@@ -773,7 +803,7 @@ public struct DJICameraControls {
                 session.updateRequestedControlState {
                     $0.focusTrack = trackConfirmed ? nil : track
                 }
-            case .refused(let reason):
+            case .refused(let reason, _):
                 session.appendControlLog(command: "setFocusOption(track)", stage: "refused", startedAt: startedAt, detail: "\(track.label): \(reason)")
                 return fail(.refused("\(session.camera.nickname) refused AF-C mode (\(reason))."), expectedGeneration: startGen)
             case .timedOut:
@@ -839,7 +869,7 @@ public struct DJICameraControls {
         switch pointReply {
         case .accepted:
             break
-        case .refused(let reason):
+        case .refused(let reason, _):
             session.appendControlLog(command: "tapToFocus(point)", stage: "refused", startedAt: startedAt, detail: "\(detail) \(reason)")
             return fail(.refused("\(session.camera.nickname) refused tap focus (\(reason))."), expectedGeneration: startGen)
         case .timedOut:
@@ -888,7 +918,7 @@ public struct DJICameraControls {
                 detail: detail
             )
             return confirmedByReadback ? .confirmed : .acceptedAwaitingReadback
-        case .refused(let reason):
+        case .refused(let reason, _):
             session.appendControlLog(command: "tapToFocus(commit)", stage: "refused", startedAt: startedAt, detail: "\(detail) \(reason)")
             return fail(.refused("\(session.camera.nickname) refused focus commit (\(reason))."), expectedGeneration: startGen)
         case .timedOut:
@@ -944,7 +974,7 @@ public struct DJICameraControls {
         switch setReply {
         case .accepted:
             break
-        case .refused(let reason):
+        case .refused(let reason, _):
             session.markTrackingIdle()
             session.appendControlLog(command: "startSubjectTracking", stage: "refused", startedAt: startedAt, detail: "\(detail): \(reason)")
             return fail(.refused("\(session.camera.nickname) refused subject tracking (\(reason))."), expectedGeneration: startGen)
@@ -1005,7 +1035,7 @@ public struct DJICameraControls {
                     }
                 }
                 lastPollError = nil
-            case .refused(let reason):
+            case .refused(let reason, _):
                 lastPollError = .refused("\(session.camera.nickname) could not confirm subject tracking (\(reason)).")
             case .timedOut:
                 lastPollError = .timedOut
@@ -1219,7 +1249,7 @@ public struct DJICameraControls {
             switch reply {
             case .accepted:
                 continue
-            case .refused(let reason):
+            case .refused(let reason, _):
                 session.appendControlLog(command: "setGimbalMode", stage: "refused", startedAt: startedAt, detail: "\(mode.label) step \(idx + 1): \(reason)")
                 return fail(.refused("\(session.camera.nickname) refused gimbal mode \(mode.label) (\(reason))."), expectedGeneration: startGen)
             case .timedOut:
@@ -1535,7 +1565,7 @@ public struct DJICameraControls {
             session.clearControlError()
             session.appendControlLog(command: name, stage: "confirmed", startedAt: startedAt, detail: detail)
             return .confirmed
-        case .refused(let reason):
+        case .refused(let reason, _):
             session.appendControlLog(command: name, stage: "refused", startedAt: startedAt, detail: "\(detail): \(reason)")
             return fail(.refused("\(session.camera.nickname) refused \(detail) (\(reason))."), expectedGeneration: startGen)
         case .timedOut:
@@ -1557,7 +1587,9 @@ public struct DJICameraControls {
         readbackRevision: () -> UInt64,
         recordRequest: (inout DJIRequestedControlState) -> Void,
         clearRequest: (inout DJIRequestedControlState) -> Void,
-        isConfirmedByReadback: () -> Bool
+        isConfirmedByReadback: () -> Bool,
+        refusalHint: ((UInt8?) -> String?)? = nil,
+        readbackMismatchReason: (() -> String?)? = nil
     ) async -> DJICameraControlOutcome {
         guard supported else {
             return fail(.blockedUnsupported(unsupportedReason))
@@ -1579,7 +1611,20 @@ public struct DJICameraControls {
             guard session.currentGeneration == startGen else {
                 return fail(.notSent("Connection changed before \(name) completed."), expectedGeneration: startGen)
             }
-            let confirmedByReadback = readbackRevision() != readbackBefore && isConfirmedByReadback()
+            let sawFreshReadback = readbackRevision() != readbackBefore
+            let confirmedByReadback = sawFreshReadback && isConfirmedByReadback()
+            if sawFreshReadback && !confirmedByReadback, let mismatch = readbackMismatchReason?() {
+                session.updateRequestedControlState { requested in
+                    clearRequest(&requested)
+                }
+                session.appendControlLog(
+                    command: name,
+                    stage: "readbackMismatch",
+                    startedAt: startedAt,
+                    detail: "\(detail): \(mismatch)"
+                )
+                return fail(.refused(mismatch), expectedGeneration: startGen)
+            }
             session.updateRequestedControlState { requested in
                 if confirmedByReadback {
                     clearRequest(&requested)
@@ -1595,7 +1640,11 @@ public struct DJICameraControls {
                 detail: detail
             )
             return confirmedByReadback ? .confirmed : .acceptedAwaitingReadback
-        case .refused(let reason):
+        case .refused(let reason, let statusCode):
+            if let hint = refusalHint?(statusCode) {
+                session.appendControlLog(command: name, stage: "refused", startedAt: startedAt, detail: "\(detail): \(reason) — \(hint)")
+                return fail(.refused("\(session.camera.nickname) refused \(detail) (\(reason) — \(hint))."), expectedGeneration: startGen)
+            }
             session.appendControlLog(command: name, stage: "refused", startedAt: startedAt, detail: "\(detail): \(reason)")
             return fail(.refused("\(session.camera.nickname) refused \(detail) (\(reason))."), expectedGeneration: startGen)
         case .timedOut:
@@ -1652,7 +1701,7 @@ public struct DJICameraControls {
             baseBlob = parsed
             DJIAudioDspBlobCodec.apply(parsed, to: &session.rawCameraStatus)
             session.syncControlStateFromRawStatus()
-        case .refused(let reason):
+        case .refused(let reason, _):
             session.appendControlLog(command: "\(name)(get)", stage: "refused", startedAt: startedAt, detail: reason)
             return fail(.refused("\(session.camera.nickname) refused audio DSP read (\(reason))."), expectedGeneration: startGen)
         case .timedOut:
@@ -1711,7 +1760,7 @@ public struct DJICameraControls {
                 detail: detail
             )
             return confirmedByReadback ? .confirmed : .acceptedAwaitingReadback
-        case .refused(let reason):
+        case .refused(let reason, _):
             session.appendControlLog(command: name, stage: "refused", startedAt: startedAt, detail: "\(detail): \(reason)")
             return fail(.refused("\(session.camera.nickname) refused \(detail) (\(reason))."), expectedGeneration: startGen)
         case .timedOut:

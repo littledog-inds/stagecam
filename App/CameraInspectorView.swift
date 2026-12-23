@@ -452,6 +452,7 @@ struct CameraInspectorView: View {
                 }
             }
 
+            let canAdjustTint = canLiveSafe && (!session.resolvedModel.isPocket3 || state.whiteBalance != nil)
             HStack {
                 Text("Tint: \(draftTint)")
                     .font(.caption.monospacedDigit())
@@ -459,7 +460,7 @@ struct CameraInspectorView: View {
                 Spacer()
                 Stepper("", value: $draftTint, in: -100...100, step: 5)
                     .labelsHidden()
-                    .disabled(!canLiveSafe)
+                    .disabled(!canAdjustTint)
                 Button("Apply") {
                     let requestedTint = draftTint
                     let confirmedKelvin = state.whiteBalance?.kelvin ?? state.lastCustomKelvin
@@ -476,7 +477,7 @@ struct CameraInspectorView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(!canLiveSafe)
+                .disabled(!canAdjustTint)
             }
         }
     }
