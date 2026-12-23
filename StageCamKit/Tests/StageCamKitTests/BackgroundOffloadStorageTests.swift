@@ -1478,6 +1478,16 @@ struct BackgroundOffloadStorageTests {
         )
         #expect(FileManager.default.fileExists(atPath: validFile.path))
         #expect(safeRecovery.transferRecord(for: emptyTagClip, quality: .proxyLRF)?.status.completedFileURL != nil)
+        // Second consecutive launch MUST also preserve damaged index & valid files without running orphan cleanup!
+        let safeRecovery2 = MediaOffloadCoordinator(
+            transport: mediaTransport,
+            sessionsProvider: { [] },
+            availableStorageProvider: { 32_000_000_000 },
+            stagingDirectory: badPathDir,
+            logStore: nil
+        )
+        #expect(FileManager.default.fileExists(atPath: validFile.path))
+        #expect(safeRecovery2.transferRecord(for: emptyTagClip, quality: .proxyLRF)?.status.completedFileURL != nil)
 
         // 13. If an operator confirms Take A and Take A's sidecar is later deleted, matchingTake MUST NOT
         // silently switch to Take B's GPS coordinates without fresh operator confirmation!
@@ -1496,8 +1506,47 @@ struct BackgroundOffloadStorageTests {
         )
         confirmGuardCoord.confirmTakeMatch(takeA.id, for: clip)
         #expect(confirmGuardCoord.matchingTake(for: clip)?.take.id == takeA.id)
-        // Delete Take A so Take B becomes the sole remaining candidate -> must return nil until reconfirmed!
+        #expect(!confirmGuardCoord.hasStaleConfirmedTake(for: clip))
+        // Delete Take A so Take B becomes the sole remaining candidate -> must return nil & flag stale confirmation!
         takesBox.takes = [takeB]
         #expect(confirmGuardCoord.matchingTake(for: clip) == nil)
+        #expect(confirmGuardCoord.hasStaleConfirmedTake(for: clip))
+
+        // 14. Discarding a paused replacement re-pull restores the prior completed file instead of deleting it!
+        let pauseReplDir = try makeTempDirectory(prefix: "stagecam-pause-repl")
+        defer { try? FileManager.default.removeItem(at: pauseReplDir) }
+        let pauseReplTransport = StorageTestMediaTransport()
+        let pauseReplCoord = MediaOffloadCoordinator(
+            transport: pauseReplTransport,
+            sessionsProvider: { [session] },
+            availableStorageProvider: { 32_000_000_000 },
+            stagingDirectory: pauseReplDir,
+            logStore: nil
+        )
+        let origSavedURL = try #require(await pauseReplCoord.downloadClip(emptyTagClip, quality: .proxyLRF))
+        #expect(FileManager.default.fileExists(atPath: origSavedURL.path))
+        let replStarted = AsyncStream<Void>.makeStream()
+        pauseReplTransport.downloadBehavior = { _, _, _, _ in
+            replStarted.continuation.yield()
+            do {
+                try await hostSleep(for: .seconds(10))
+                throw MediaOffloadError.transferFailed("unexpected")
+            } catch {
+                throw MediaTransferCancelledError(resumeData: Data("part".utf8), bytesWritten: 64, resolvedStorageSlot: 0)
+            }
+        }
+        let replTask = Task { @MainActor in await pauseReplCoord.downloadClip(emptyTagClip, quality: .proxyLRF) }
+        var replIter = replStarted.stream.makeAsyncIterator()
+        _ = await replIter.next()
+        pauseReplCoord.pauseTransfer(for: emptyTagClip, quality: .proxyLRF)
+        _ = await replTask.value
+        // Now discard the paused replacement -> prior completed file MUST be restored, NOT deleted!
+        pauseReplCoord.cancelTransfer(for: emptyTagClip, quality: .proxyLRF)
+        #expect(FileManager.default.fileExists(atPath: origSavedURL.path))
+        if case .completed(let restored, _) = pauseReplCoord.transferRecord(for: emptyTagClip, quality: .proxyLRF)?.status {
+            #expect(restored == origSavedURL)
+        } else {
+            Issue.record("Expected prior completed copy restored after discarding paused replacement")
+        }
     }
 }

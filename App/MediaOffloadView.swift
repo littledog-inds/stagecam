@@ -40,11 +40,6 @@ struct MediaOffloadView: View {
             ?? availableSessions.first
     }
 
-    private var listedClipIDsForSelectedCamera: Set<String> {
-        guard let id = selectedSession?.cameraID else { return [] }
-        return Set((offload.clipsByCameraID[id] ?? []).map(\.id))
-    }
-
     private var currentClips: [CameraMediaClip] {
         guard let id = selectedSession?.cameraID else { return [] }
         let listed = offload.clipsByCameraID[id] ?? []
@@ -459,12 +454,11 @@ struct MediaOffloadView: View {
                         if !orphanedCompletedTransfers.isEmpty {
                             orphanedCompletedSection
                         }
-                        let listedIDs = listedClipIDsForSelectedCamera
                         ForEach(currentClips) { clip in
                             clipRow(
                                 clip,
                                 cameraOnline: selectedSession?.linkStatus.isConnected == true,
-                                inCurrentManifest: listedIDs.contains(clip.id)
+                                inCurrentManifest: offload.isClipInCurrentManifest(clip, session: selectedSession)
                             )
                         }
                     }
@@ -543,6 +537,7 @@ struct MediaOffloadView: View {
         let preflight = offload.cachedPreflightStorage(for: clip, quality: quality)
         let proxyMissing = (quality == .proxyLRF && !clip.hasProxy)
         let canPullFromCamera = cameraOnline && inCurrentManifest && blockReason == nil && !proxyMissing && preflight.severity != .blocked
+        let canRePullTagged = canPullFromCamera && offload.embedTakeMetadata && clip.isVideo
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 8) {
@@ -590,7 +585,8 @@ struct MediaOffloadView: View {
                         completedMetadata: offload.completedMetadata(for: clip, quality: quality),
                         resolution: matchResolution,
                         resolvedMatch: matched,
-                        canRePullTagged: canPullFromCamera
+                        hasStaleConfirmedTake: offload.hasStaleConfirmedTake(for: clip),
+                        canRePullTagged: canRePullTagged
                     )
                 }
 
@@ -926,8 +922,12 @@ struct MediaOffloadView: View {
         completedMetadata: CompletedClipMetadata?,
         resolution: TakeSidecarMatchResolution,
         resolvedMatch: (take: ShowTakeSidecar, camera: TakeCameraRecord?)?,
+        hasStaleConfirmedTake: Bool,
         canRePullTagged: Bool
     ) -> some View {
+        let candidates = resolution.candidates
+        let needsTakeConfirmation = (resolution.isAmbiguous || hasStaleConfirmedTake) && !candidates.isEmpty
+
         if case .completed(_, let tagged) = status {
             if tagged {
                 let title = completedMetadata?.takeTitle ?? "Take metadata"
@@ -947,7 +947,7 @@ struct MediaOffloadView: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
 
-                    if case .ambiguous(let candidates) = resolution {
+                    if needsTakeConfirmation {
                         HStack(spacing: 6) {
                             Menu(resolvedMatch == nil ? "Confirm Take" : "Take: \(resolvedMatch!.take.displayTitle)") {
                                 ForEach(candidates) { candidate in
@@ -957,7 +957,7 @@ struct MediaOffloadView: View {
                                         Text(takeCandidateLabel(candidate))
                                     }
                                 }
-                                if resolvedMatch != nil {
+                                if resolvedMatch != nil || hasStaleConfirmedTake {
                                     Divider()
                                     Button("Clear Take Selection", role: .destructive) {
                                         offload.clearConfirmedTakeMatch(for: clip)
@@ -987,7 +987,7 @@ struct MediaOffloadView: View {
                 .font(.caption2)
                 .foregroundStyle(.blue)
 
-                if case .ambiguous(let candidates) = resolution {
+                if resolution.isAmbiguous {
                     Menu("Change") {
                         ForEach(candidates) { candidate in
                             Button {
@@ -1005,10 +1005,12 @@ struct MediaOffloadView: View {
                     .disabled(status.isInFlight)
                 }
             }
-        } else if case .ambiguous(let candidates) = resolution {
+        } else if needsTakeConfirmation {
             HStack(spacing: 6) {
                 Label(
-                    "Ambiguous take (\(candidates.count) matches) — GPS skipped for next pull",
+                    hasStaleConfirmedTake
+                        ? "Previously confirmed take removed — confirm take to tag"
+                        : "Ambiguous take (\(candidates.count) matches) — GPS skipped for next pull",
                     systemImage: "exclamationmark.triangle.fill"
                 )
                 .font(.caption2)
@@ -1020,6 +1022,12 @@ struct MediaOffloadView: View {
                             offload.confirmTakeMatch(candidate.take.id, for: clip)
                         } label: {
                             Text(takeCandidateLabel(candidate))
+                        }
+                    }
+                    if hasStaleConfirmedTake {
+                        Divider()
+                        Button("Clear Take Selection", role: .destructive) {
+                            offload.clearConfirmedTakeMatch(for: clip)
                         }
                     }
                 }

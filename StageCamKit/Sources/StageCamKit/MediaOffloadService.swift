@@ -899,6 +899,7 @@ public final class MediaOffloadCoordinator {
     public var selectedQuality: OffloadQuality = .proxyLRF
     public var embedTakeMetadata: Bool = true
     public private(set) var clipsByCameraID: [UUID: [CameraMediaClip]] = [:]
+    public private(set) var browseGenerationByCameraID: [UUID: UInt64] = [:]
     public private(set) var browsingCameraID: UUID?
     public private(set) var transfers: [String: MediaOffloadTransferRecord] = [:]
     public private(set) var completedMetadataByKey: [String: CompletedClipMetadata] = [:]
@@ -931,6 +932,7 @@ public final class MediaOffloadCoordinator {
     @ObservationIgnored private var activeReservationsByKey: [String: ActiveStorageReservation] = [:]
     @ObservationIgnored private var previousCompletedByKey: [String: CompletedTransferSnapshot] = [:]
     @ObservationIgnored private var persistedEntriesByKey: [String: PersistedReadyClipEntry] = [:]
+    @ObservationIgnored private var unresolvedPersistedEntries: [PersistedReadyClipEntry] = []
     @ObservationIgnored private var indexLoadFailed: Bool = false
     @ObservationIgnored private var ownedTempFiles: Set<URL> = []
 
@@ -1086,6 +1088,27 @@ public final class MediaOffloadCoordinator {
         confirmedTakeIDByClipID.removeValue(forKey: clip.id)
     }
 
+    /// True when the operator previously confirmed a take for `clip` that is no longer among
+    /// the current matching take candidates (e.g. its sidecar was deleted).
+    public func hasStaleConfirmedTake(for clip: CameraMediaClip) -> Bool {
+        guard let confirmedID = confirmedTakeIDByClipID[clip.id] else { return false }
+        let candidates = sidecarMatchResolution(for: clip).candidates
+        return !candidates.contains(where: { $0.take.id == confirmedID })
+    }
+
+    /// True ONLY when `clip` was listed by a fresh `browseClips` on `session`'s CURRENT
+    /// `connectionGeneration` while connected, preventing stale post-reconnect pulls from
+    /// hitting a swapped SD card at a reused path.
+    public func isClipInCurrentManifest(_ clip: CameraMediaClip, session: DJIStationSession?) -> Bool {
+        guard let session,
+              session.cameraID == clip.cameraID,
+              session.linkStatus.isConnected,
+              browseGenerationByCameraID[session.cameraID] == session.connectionGeneration,
+              let listed = clipsByCameraID[session.cameraID]
+        else { return false }
+        return listed.contains(where: { $0.id == clip.id })
+    }
+
     public func matchingTake(for clip: CameraMediaClip) -> (take: ShowTakeSidecar, camera: TakeCameraRecord?)? {
         let resolution = sidecarMatchResolution(for: clip)
         if let confirmedID = confirmedTakeIDByClipID[clip.id] {
@@ -1207,6 +1230,10 @@ public final class MediaOffloadCoordinator {
         browsingCameraID = cameraID
         priorBrowse?.cancel()
 
+        let initialBrowseGeneration = sessionsProvider()
+            .first(where: { $0.cameraID == cameraID })?
+            .connectionGeneration
+
         let task = Task<[CameraMediaClip], Error> { @MainActor [weak self, transport] in
             defer {
                 if let self, self.browsingTaskOwnerID == opID {
@@ -1269,6 +1296,12 @@ public final class MediaOffloadCoordinator {
                 }
             }
             clipsByCameraID[cameraID] = sorted
+            if let currentSession = sessionsProvider().first(where: { $0.cameraID == cameraID }),
+               currentSession.linkStatus.isConnected,
+               initialBrowseGeneration == nil || currentSession.connectionGeneration == initialBrowseGeneration
+            {
+                browseGenerationByCameraID[cameraID] = currentSession.connectionGeneration
+            }
             let nickname = sessionsProvider().first(where: { $0.cameraID == cameraID })?.camera.nickname ?? "Camera"
             logStore?.append("offload", "listed \(sorted.count) clip(s) from \(nickname)", severity: .info)
             return sorted
@@ -2007,18 +2040,41 @@ public final class MediaOffloadCoordinator {
             cancelReasons[key] = .userCancel
             task.cancel()
         } else {
-            if let existingURL = previousCompletedByKey.removeValue(forKey: key)?.localFileURL
-                ?? transfers[key]?.status.completedFileURL
+            let currentStatus = transfers[key]?.status
+            let isDeletingCompletedRow: Bool = {
+                if case .completed = currentStatus { return true }
+                return false
+            }()
+            // If discarding a paused/failed replacement while a previous completed copy still
+            // exists on disk, restore the prior completed copy instead of deleting it!
+            if !isDeletingCompletedRow,
+               let prev = previousCompletedByKey[key],
+               FileManager.default.fileExists(atPath: prev.localFileURL.path)
             {
-                removeStagedFile(at: existingURL)
+                completedMetadataByKey[key] = prev.metadata
+                transfers[key] = MediaOffloadTransferRecord(
+                    id: key,
+                    clip: clip,
+                    quality: resolvedQuality,
+                    status: .completed(
+                        localFileURL: prev.localFileURL,
+                        metadataTagged: prev.metadataTagged
+                    )
+                )
+            } else {
+                if let existingURL = previousCompletedByKey.removeValue(forKey: key)?.localFileURL
+                    ?? transfers[key]?.status.completedFileURL
+                {
+                    removeStagedFile(at: existingURL)
+                }
+                completedMetadataByKey.removeValue(forKey: key)
+                if persistedEntriesByKey.removeValue(forKey: key) != nil {
+                    try? persistReadyIndex()
+                }
+                transfers[key] = MediaOffloadTransferRecord(
+                    id: key, clip: clip, quality: resolvedQuality, status: .idle
+                )
             }
-            completedMetadataByKey.removeValue(forKey: key)
-            if persistedEntriesByKey.removeValue(forKey: key) != nil {
-                try? persistReadyIndex()
-            }
-            transfers[key] = MediaOffloadTransferRecord(
-                id: key, clip: clip, quality: resolvedQuality, status: .idle
-            )
             refreshAvailableStorage()
         }
     }
@@ -2126,6 +2182,7 @@ public final class MediaOffloadCoordinator {
     /// ephemeral camera session while preserving completed local downloads for Photos/Files/SSD export.
     public func cleanupDisconnectedSession(for cameraID: UUID) {
         clipsByCameraID.removeValue(forKey: cameraID)
+        browseGenerationByCameraID.removeValue(forKey: cameraID)
         for (key, record) in transfers where record.clip.cameraID == cameraID {
             guard record.status.completedFileURL == nil, !record.status.isInFlight else { continue }
             transfers.removeValue(forKey: key)
@@ -2381,12 +2438,15 @@ public final class MediaOffloadCoordinator {
 
         var needsRewrite = false
         var sawUnreadableOrDamagedEntry = false
+        var preservedUnresolved: [PersistedReadyClipEntry] = []
         var truncatedNames: [String] = []
         var referencedReadyItems: Set<String> = []
         for entry in index.entries {
             guard let url = resolvedStagedURL(for: entry.relativePath) else {
+                // Preserve damaged/uninterpretable entry across restarts so subsequent launches
+                // never mistake the index as clean and run destructive orphan cleanup.
                 sawUnreadableOrDamagedEntry = true
-                needsRewrite = true
+                preservedUnresolved.append(entry)
                 continue
             }
 
@@ -2426,10 +2486,10 @@ public final class MediaOffloadCoordinator {
                 continue
             }
             guard fileType == .typeRegular else {
-                // Non-regular item (e.g. unexpected directory): prune index entry only; never recursively delete it.
+                // Non-regular item (e.g. unexpected directory): preserve entry unresolved and never recursively delete it.
                 sawUnreadableOrDamagedEntry = true
+                preservedUnresolved.append(entry)
                 referencedReadyItems.insert(parentCanonical)
-                needsRewrite = true
                 continue
             }
             guard let fileSize = (attrs[.size] as? NSNumber)?.uint64Value else {
@@ -2505,12 +2565,14 @@ public final class MediaOffloadCoordinator {
             }
         }
 
+        unresolvedPersistedEntries = preservedUnresolved
+
         if !truncatedNames.isEmpty {
             let list = truncatedNames.joined(separator: ", ")
             lastNotice = "Removed incomplete staged clip\(truncatedNames.count == 1 ? "" : "s") (\(list)). Download again to export."
         }
 
-        if needsRewrite {
+        if needsRewrite && !sawUnreadableOrDamagedEntry {
             try? persistReadyIndex()
         }
     }
@@ -2543,7 +2605,7 @@ public final class MediaOffloadCoordinator {
                 )
             }
         }
-        let sortedEntries = persistedEntriesByKey.values.sorted { lhs, rhs in
+        let sortedEntries = (Array(persistedEntriesByKey.values) + unresolvedPersistedEntries).sorted { lhs, rhs in
             if lhs.completedAtUTC != rhs.completedAtUTC {
                 return lhs.completedAtUTC > rhs.completedAtUTC
             }
