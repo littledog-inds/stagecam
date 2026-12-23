@@ -31,6 +31,10 @@ One iPad controls multiple cameras from different vendors during live shoots: st
 
 **Out of scope:** live streaming, GoPro and other brands (the base app may already support them; we will not test them), App Store release.
 
+## Why "Woodstock" mode?
+
+StageCam's multi-angle split-screen monitor is named **Woodstock** after Michael Wadleigh's 1970 documentary *Woodstock* (edited by Thelma Schoonmaker and Martin Scorsese). The film pioneered asymmetric multi-panel split-screen storytelling for live music—displaying multiple camera vantage points of the same performance on screen at once, all locked to one synchronized audio track. StageCam brings that same visual model to the iPad live monitor and pairs it with timecode/LTC/waveform alignment in post.
+
 ## Decisions so far
 
 | Decision | Choice | Why |

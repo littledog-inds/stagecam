@@ -930,6 +930,7 @@ struct WoodstockMosaicView: View {
                 }
 
                 HStack(spacing: 10) {
+                    WoodstockWordmarkView(fontSize: 13, isActive: true, isDimmed: false)
                     Text("\(streamingCount)/\(sessions.count) live")
                         .font(.caption.monospacedDigit().weight(.medium))
                         .foregroundStyle(.white.opacity(0.85))
