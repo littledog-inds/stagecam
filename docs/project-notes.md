@@ -1,6 +1,6 @@
 # Project notes: hardware findings, show tips, and test log
 
-Hardware notes, router settings, and live test logs supporting [design.md](design.md). `design.md` stays the architecture source of truth; this file holds field notes and device test outcomes. Last updated 2026-12-22.
+Hardware notes, router settings, and live test logs supporting [design.md](design.md). `design.md` stays the architecture source of truth; this file holds field notes and device test outcomes. Last updated 2026-12-23.
 
 ## Origin and goals
 
@@ -16,7 +16,7 @@ StageCam started because juggling three or four cameras from different vendors (
 
 ## Reference test bench
 
-- Controller: iPad mini 5th generation (A12, iPadOS 26) as the performance baseline, plus an iPhone on iOS 26+ for universal build verification.
+- Controller: iPad mini 5th generation (A12, iPadOS 26) as the performance baseline, iPad mini (A20 Pro, iPadOS 26) as the secondary controller test unit, plus an iPhone on iOS 26+ for universal build verification.
 - Build host: Apple Silicon Mac with Xcode 26+ (verified locally on Xcode 27.3 and in `macos-26` CI on Xcode 26.6).
 - Show Wi-Fi reference profile: any 5 GHz WPA2 router on non-DFS channels 149 to 165 with AP/LAN client isolation and 802.11k/v fast roaming disabled. Verified on a GL.iNet Mudi 7 (`192.168.8.1`, 5 GHz only, channel 149, 80 MHz `802.11ax`, pure `WPA2-Personal`, `random_bssid` off, `ieee80211k=0`, `bss_transition=0`, client isolation off, `br-lan` multicast snooping off, 12h DHCP leases) via `scripts/configure-mudi7.sh`.
 - Hardware-verified DJI cameras: Osmo Pocket 4 Pro, Osmo Pocket 3, Osmo Nano, and Osmo Action 6.
@@ -74,4 +74,10 @@ Besides the protocol repositories listed in [reference-repos.md](reference-repos
 - Verified live on all four physical DJI cameras simultaneously on iPad mini 5 (`session-p3-verified.log`): `startAll targets=4 confirmed=4 failed=0`, Pocket 3 rendered live hardware-decoded AVC in `39 ms` while recording (`warmVT firstOutput hw=true codec=AVC`, zero commands sent while rolling), alongside Pocket 4 Pro (`67 ms`, HEVC), Action 6 (`101 ms`, AVC), and Osmo Nano (`426 ms`, AVC).
 - Observed DUML `0xD8` refusal when Action 6's SD card filled mid-soak; added prominent storage fill bars, `LOW`/`FULL` badges in Controls and Woodstock, and `"Storage full or missing SD card (0xD8)"` mapping, plus persistent `Role · Camera` labels on every Woodstock cell (`#61`).
 - Completed the `v0.5.0` software milestones across 23 merged PRs (`#49`, `#51`, `#53` to `#59`, `#67` to `#71`, `#73`, `#74`, `#76` to `#78`, `#80`, `#82`, `#84`, `#85`): multi-vendor drivers (Insta360 GO 3S & X3/X4/X5/X6 & Luna, iPhone Camera Node, Android Camera2 Companion, Zoom BTA-1 transmit-guarded driver), Controls & Woodstock UX polish (inline live preview, DJI Camera Inspector, Auditorium Stealth `Unverified DUML` gating, multi-lens selector, PPM audio meters, embedded Git/CI build metadata), Broadcast Control Room (Virtual Live Switcher, EVS-style Highlight & Typed Cue Pad, Shot Recall Presets), SMPTE 12M LTC chirp, OpenCine `TimecodeJam`, and local macOS post-production CLIs (`StageCamSync` and `StageCamAI`).
-- Open physical bench gates tracked explicitly: `#14` (sustained A12 4-camera live Woodstock soak telemetry + preset/zoom sign-off), `#29` (two full-length 4-camera endurance rehearsals + iPhone endurance soak), and `#79` (isolated physical DUML packet capture for Osmo tally LED / beep mute).
+- Open physical bench gates tracked explicitly: `#14` (sustained A12 4-camera live Woodstock soak telemetry + preset/zoom sign-off), `#29` (two full-length 4-camera endurance rehearsals + iPhone endurance soak), `#79` (isolated physical DUML packet capture for Osmo tally LED / beep mute), and `#107` (post-`v0.5.0` physical bench checklist).
+
+### 2026-12-23: Action 6 Mimo `rvictl` capture, Osmo Nano LAN audit, and post-`v0.5.0` hardening sweep
+
+- Captured 55,889 CRC-valid DUML frames from DJI Mimo against physical Osmo Action 6 (`ac206`, FW `01.05.0803`) over macOS USB `rvictl` (zero VPN). Confirmed zero `0x02/0x8E` SETs and zero LED, system-beep, or front-screen toggles in DJI Mimo; resolved all 11 polled Action 6 `0x02/0x8E` PIDs and recorded findings in `#79` and `docs/protocols/dji-stealth-duml.md` (`#87` / PR `#93`).
+- Audited live `session.log` from iPad mini (A20 Pro) during an Osmo Nano commissioning session: `OsmoNano-154D` joined `SHOW` cleanly (`-46 dBm`, TCP `7001` reachable from Mac), while 18 iPad LAN discovery sweeps returned `0` candidates with no diagnostic breakdown because probe `.waiting(error)` and Local Network denial states were collapsed into `false`.
+- Landed 15 PRs on `main` (`530bd31`, expanding `StageCamKit` to 439 tests across 43 suites, all reviewed with Codex `gpt-6.3-astra` High): OpenCine `eb302d29` station reuse bump (`#100`), Action 6 Voice Control pre-show kill-switch (`#98`), Pocket 4 Pro sleeping BLE `0x00/0x2B` wake (`#99`), dual-protocol clock sync and R SDK highlight mirror (`#106`), 27-byte Audio DSP and `0x00/0x99` logical-count codecs (`#97`), Direct Camera Wi-Fi SoftAP mode (`#114`), Bring All Cameras to Current Wi-Fi with per-SSID Keychain vault (`#116`), scrollable Activity Log and toast lifespan (`#109`), P0 recording-epoch and 2-bit `0x02/0x80` transition safety (`#112`), structured LAN discovery diagnostics and shared sweeps (`#113`), exclusive playback ownership and HTTP `Content-Range` media offload hardening (`#108`), active 27-byte Audio DSP / `218` degree pan clamp / readback confirmation / format-poke hardening (`#115`), and Pocket 3 warm-prime reset / VideoToolbox / strict Nano dock / operator hints (`#117`).

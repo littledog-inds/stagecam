@@ -30,7 +30,7 @@ Maintainers aim to acknowledge private reports within a few days and coordinate 
 
 StageCam runs locally on your iPad, iPhone, Android companion phone, or Mac and communicates only with cameras on your local Bluetooth and show Wi-Fi network:
 
-- Credentials: Show Wi-Fi passwords stay in the iOS Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, never backed up to other devices) and never appear in `show-kit.json`, `session.log`, or git.
+- Credentials: Show Wi-Fi passwords and per-SSID Current Wi-Fi vault passphrases (keyed by SHA-256 of the SSID) stay in the iOS Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, never backed up to other devices) and never appear in `show-kit.json`, `session.log`, `ActivityLogView`, or git. Raw camera station identities are redacted to length and fingerprint in logs.
 - No cloud network calls: StageCam, `StageCamSync`, `StageCamAI`, and `AndroidCompanion` send no analytics, crash telemetry, location data, or camera footage to external servers. `StageCamAI` rejects remote URLs at runtime and verifies zero network API imports in source tests.
 - Signing and build hygiene: Apple Team IDs and personal bundle-ID prefixes belong only in the gitignored `Config/Local.xcconfig`. `scripts/check-pin.sh --strict` and CI reject any tracked Team ID leak or unpinned OpenCine reference.
 - Third-party code: Upstream `OpenCine` is pinned to an exact 40-character commit SHA verified by `scripts/check-pin.sh --strict`. Proprietary vendor SDKs (such as the private Insta360 iOS SDK or Atomos AirGlu BT SDK) are never committed to this repository.
