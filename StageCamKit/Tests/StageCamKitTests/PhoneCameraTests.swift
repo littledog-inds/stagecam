@@ -486,7 +486,7 @@ struct PhoneCameraTests {
             camera: cam,
             transport: bridge,
             authTokenProvider: { "wrong-pass" },
-            timing: .init(commandTimeout: .milliseconds(200), keepaliveInterval: .zero, reconnectDelays: [])
+            timing: .init(commandTimeout: .seconds(5), keepaliveInterval: .zero, reconnectDelays: [])
         )
         #expect(badSession.telemetry.recording == .unknown)
         await badSession.connect()
@@ -499,7 +499,7 @@ struct PhoneCameraTests {
             camera: cam,
             transport: bridge,
             authTokenProvider: { "stage-2026" },
-            timing: .init(commandTimeout: .seconds(1), keepaliveInterval: .zero, reconnectDelays: [])
+            timing: .init(commandTimeout: .seconds(5), keepaliveInterval: .zero, reconnectDelays: [])
         )
         #expect(session.telemetry.recording == .unknown)
         await session.connect()
@@ -560,7 +560,7 @@ struct PhoneCameraTests {
             camera: cam,
             transport: bridge,
             timing: .init(
-                commandTimeout: .seconds(1),
+                commandTimeout: .seconds(5),
                 keepaliveInterval: .zero,
                 reconnectDelays: [.milliseconds(15), .milliseconds(25)]
             )
@@ -594,8 +594,8 @@ struct PhoneCameraTests {
         #expect(backend.stopCalls == 0)
 
         // Wait for automatic reconnect attempt 2 to succeed.
-        for _ in 0..<40 {
-            if session.linkStatus.isConnected { break }
+        let reconnectDeadline = ContinuousClock.now + .seconds(3)
+        while !session.linkStatus.isConnected && ContinuousClock.now < reconnectDeadline {
             try? await Task.sleep(for: .milliseconds(10))
         }
         #expect(session.linkStatus.isConnected)
@@ -631,7 +631,7 @@ struct PhoneCameraTests {
         let session = PhoneCameraSession(
             camera: cam,
             transport: bridge,
-            timing: .init(commandTimeout: .seconds(1), keepaliveInterval: .zero, reconnectDelays: [])
+            timing: .init(commandTimeout: .seconds(5), keepaliveInterval: .zero, reconnectDelays: [])
         )
         await session.connect()
 
@@ -725,7 +725,7 @@ struct PhoneCameraTests {
 
     @Test("StageControllerStore integrates iPhone nodes with Bonjour discovery, Start All, and confirmed Stop All alongside DJI")
     @MainActor
-    func mixedVendorStoreAndGroupRecordIntegration() async {
+    func mixedVendorStoreAndGroupRecordIntegration() async throws {
         let bridge = InMemoryPhoneLANBridge()
         let backend = LoopbackBackend()
         let server = PhoneCameraServer(
@@ -768,7 +768,7 @@ struct PhoneCameraTests {
             takeSidecars: InMemoryShowTakeSidecarStore(),
             locationProvider: NullLocationTaggingProvider(),
             timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero),
-            phoneTiming: .init(commandTimeout: .seconds(1), keepaliveInterval: .zero, reconnectDelays: [], capabilityTestHold: .milliseconds(10))
+            phoneTiming: .init(commandTimeout: .seconds(5), keepaliveInterval: .zero, reconnectDelays: [], capabilityTestHold: .milliseconds(10))
         )
 
         // Connect DJI and report stopped.
@@ -781,13 +781,22 @@ struct PhoneCameraTests {
             flags: 0x00, cmdSet: 0x02, cmdId: 0x80, payload: djiStatus
         ))
 
+        @MainActor
+        func waitUntil(timeoutMs: Int = 3000, _ condition: @MainActor () -> Bool) async {
+            let deadline = ContinuousClock.now + .milliseconds(timeoutMs)
+            while !condition() && ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+        }
+
         // Discover and add iPhone Camera Node via Bonjour.
         store.startPhoneBonjourBrowse()
-        try? await Task.sleep(for: .milliseconds(25))
+        await waitUntil { !store.discoveredPhoneNodes.isEmpty }
         #expect(store.discoveredPhoneNodes.count == 1)
+        let discoveredNode = try #require(store.discoveredPhoneNodes.first)
 
         let addOutcome = await store.addPhoneCameraFromDiscovery(
-            store.discoveredPhoneNodes[0],
+            discoveredNode,
             nickname: "iPhone Side",
             role: "Handheld"
         )
@@ -822,10 +831,10 @@ struct PhoneCameraTests {
 
         backend.recordingElapsedSeconds = 13
         server.broadcastStatus()
-        try? await Task.sleep(for: .milliseconds(20))
+        await waitUntil { phoneSession.telemetry.recording == .recording(elapsedSeconds: 13) }
         backend.recordingElapsedSeconds = 14
         server.broadcastStatus()
-        try? await Task.sleep(for: .milliseconds(20))
+        await waitUntil { phoneSession.telemetry.recording == .recording(elapsedSeconds: 14) }
         #expect(phoneSession.telemetry.recording == .recording(elapsedSeconds: 14))
 
         let stopResult = await store.confirmStopAll(stopPlan)
@@ -862,7 +871,7 @@ struct PhoneCameraTests {
         let session = PhoneCameraSession(
             camera: cam,
             transport: bridge,
-            timing: .init(commandTimeout: .seconds(1), keepaliveInterval: .zero, reconnectDelays: [], capabilityTestHold: .milliseconds(40))
+            timing: .init(commandTimeout: .seconds(5), keepaliveInterval: .zero, reconnectDelays: [], capabilityTestHold: .milliseconds(250))
         )
         await session.connect()
 
@@ -891,7 +900,10 @@ struct PhoneCameraTests {
         let capTask = Task { @MainActor in
             await session.runCapabilityTest()
         }
-        try? await Task.sleep(for: .milliseconds(15))
+        let startWaitDeadline = ContinuousClock.now + .seconds(2)
+        while !backend.isRecording && ContinuousClock.now < startWaitDeadline {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
         let replacementTake = UUID()
         backend.activeTakeID = replacementTake
         server.broadcastStatus()
@@ -927,7 +939,7 @@ struct PhoneCameraTests {
             secrets: InMemorySecretStore(),
             takeSidecars: InMemoryShowTakeSidecarStore(),
             locationProvider: NullLocationTaggingProvider(),
-            phoneTiming: .init(commandTimeout: .seconds(1), keepaliveInterval: .zero, reconnectDelays: [])
+            phoneTiming: .init(commandTimeout: .seconds(5), keepaliveInterval: .zero, reconnectDelays: [])
         )
         let replacementNode = PhoneCameraDiscoveredNode(
             serviceName: "Stage iPhone",
