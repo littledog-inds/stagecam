@@ -1435,5 +1435,46 @@ struct BackgroundOffloadStorageTests {
         let blockedDownload = await corruptCoord.downloadClip(emptyTagClip, quality: .proxyLRF)
         #expect(blockedDownload == nil)
         #expect(FileManager.default.fileExists(atPath: preservedClipFile.path))
+
+        // 12. Damaged index entry pointing at `Ready` directory MUST NOT recursively delete Ready/ or valid clips!
+        let badPathDir = try makeTempDirectory(prefix: "stagecam-bad-relpath")
+        defer { try? FileManager.default.removeItem(at: badPathDir) }
+        let validUUID = UUID().uuidString
+        let validFolder = badPathDir.appendingPathComponent("Ready/\(validUUID)", isDirectory: true)
+        try FileManager.default.createDirectory(at: validFolder, withIntermediateDirectories: true)
+        let validFile = validFolder.appendingPathComponent("VALID_proxy.mp4")
+        let validBytes = Data(repeating: 0x33, count: 128)
+        try validBytes.write(to: validFile)
+
+        let badEntry = PersistedReadyClipEntry(
+            transferID: "bad:proxyLRF",
+            clip: emptyTagClip,
+            quality: .proxyLRF,
+            relativePath: "Ready", // Malformed directory path!
+            metadataTagged: false,
+            fileSizeBytes: 999
+        )
+        let goodEntry = PersistedReadyClipEntry(
+            transferID: "\(emptyTagClip.id):proxyLRF",
+            clip: emptyTagClip,
+            quality: .proxyLRF,
+            relativePath: "Ready/\(validUUID)/VALID_proxy.mp4",
+            metadataTagged: false,
+            fileSizeBytes: UInt64(validBytes.count)
+        )
+        let badIdxEncoder = JSONEncoder()
+        badIdxEncoder.dateEncodingStrategy = .iso8601
+        let badIdxData = try badIdxEncoder.encode(PersistedOffloadStagingIndex(entries: [badEntry, goodEntry]))
+        try badIdxData.write(to: badPathDir.appendingPathComponent("ready-index.json"))
+
+        let safeRecovery = MediaOffloadCoordinator(
+            transport: mediaTransport,
+            sessionsProvider: { [] },
+            availableStorageProvider: { 32_000_000_000 },
+            stagingDirectory: badPathDir,
+            logStore: nil
+        )
+        #expect(FileManager.default.fileExists(atPath: validFile.path))
+        #expect(safeRecovery.transferRecord(for: emptyTagClip, quality: .proxyLRF)?.status.completedFileURL != nil)
     }
 }

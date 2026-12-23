@@ -1575,13 +1575,32 @@ public final class MediaOffloadCoordinator {
                     )
                 }
 
+                // If startup index recovery previously failed, retry recovery BEFORE promoting any
+                // new file into `Ready/` so reconciliation never deletes the newly staged folder.
+                if self.indexLoadFailed {
+                    self.loadAndReconcilePersistedIndex()
+                    if self.indexLoadFailed {
+                        try? FileManager.default.removeItem(at: outcome.localFileURL)
+                        throw MediaOffloadError.transferFailed(
+                            "Existing offload staging index could not be recovered; refusing to overwrite staged clips."
+                        )
+                    }
+                }
+
+                // Record the actual resolved storage slot (e.g. after dual-mount SD -> Internal fallback)
+                // so persisted ready clips display and reconcile the true source mount after relaunch.
+                var persistedClip = clip
+                if !singleSD && !clip.storageKnown && outcome.resolvedStorageSlot != clip.storageSlot {
+                    persistedClip.storageSlot = outcome.resolvedStorageSlot
+                }
+
                 // At this point the clip is completely downloaded and size-validated on disk.
                 // Immediately promote and durably index the validated untagged clip BEFORE any
                 // asynchronous local metadata remuxing so even a hard iOS termination during
                 // background expiration or remuxing leaves the clip recoverable on next launch.
                 let rawPromoted = try self.promoteCompletedClipToStaging(
                     from: outcome.localFileURL,
-                    clip: clip,
+                    clip: persistedClip,
                     quality: resolvedQuality,
                     metadataTagged: false
                 )
@@ -1592,7 +1611,7 @@ public final class MediaOffloadCoordinator {
                 )
                 let rawEntry = PersistedReadyClipEntry(
                     transferID: key,
-                    clip: clip,
+                    clip: persistedClip,
                     quality: resolvedQuality,
                     relativePath: rawPromoted.relativePath,
                     metadataTagged: false,
@@ -1679,7 +1698,7 @@ public final class MediaOffloadCoordinator {
                                         do {
                                             let taggedPromoted = try self.promoteCompletedClipToStaging(
                                                 from: taggedTempURL,
-                                                clip: clip,
+                                                clip: persistedClip,
                                                 quality: resolvedQuality,
                                                 metadataTagged: true
                                             )
@@ -1692,7 +1711,7 @@ public final class MediaOffloadCoordinator {
                                             )
                                             let taggedEntry = PersistedReadyClipEntry(
                                                 transferID: key,
-                                                clip: clip,
+                                                clip: persistedClip,
                                                 quality: resolvedQuality,
                                                 relativePath: taggedPromoted.relativePath,
                                                 metadataTagged: true,
@@ -1856,7 +1875,7 @@ public final class MediaOffloadCoordinator {
                 self.completedMetadataByKey[key] = activeMetadata
                 self.transfers[key] = MediaOffloadTransferRecord(
                     id: key,
-                    clip: clip,
+                    clip: persistedClip,
                     quality: resolvedQuality,
                     status: .completed(localFileURL: activeURL, metadataTagged: metadataTagged)
                 )
@@ -2156,49 +2175,73 @@ public final class MediaOffloadCoordinator {
         quality: OffloadQuality,
         metadataTagged: Bool
     ) throws -> (url: URL, relativePath: String, fileSizeBytes: UInt64) {
-        try StorageProtection.ensureDirectory(at: stagingDirectory, excludeFromBackup: true, protect: true)
-        try StorageProtection.ensureDirectory(at: readyClipsDirectoryURL, excludeFromBackup: true, protect: true)
-
-        let folderName = UUID().uuidString
-        let destFolder = readyClipsDirectoryURL.appendingPathComponent(folderName, isDirectory: true)
-        try StorageProtection.ensureDirectory(at: destFolder, excludeFromBackup: true, protect: true)
-
-        let exportName = clip.exportFileName(for: quality, taggedAsQuickTime: metadataTagged)
-        let destURL = destFolder.appendingPathComponent(exportName)
         let fm = FileManager.default
-        if fm.fileExists(atPath: destURL.path) {
-            try fm.removeItem(at: destURL)
-        }
-        do {
-            try fm.moveItem(at: sourceURL, to: destURL)
-        } catch {
-            // Cross-volume fallback: copy then remove source.
-            try fm.copyItem(at: sourceURL, to: destURL)
-            try? fm.removeItem(at: sourceURL)
-        }
-
-        try? StorageProtection.applyFileProtection(at: destURL)
-        try? StorageProtection.setExcludedFromBackup(true, at: destURL)
-
-        // Clean up empty per-transfer temp directory if source came from tmp/StageCamOffload.
         let sourceParent = sourceURL.deletingLastPathComponent()
-        if sourceParent.path.contains("StageCamOffload"),
-           let remaining = try? fm.contentsOfDirectory(atPath: sourceParent.path),
-           remaining.isEmpty
-        {
-            try? fm.removeItem(at: sourceParent)
+        func cleanupSourceOnFailure() {
+            if fm.fileExists(atPath: sourceURL.path) {
+                try? fm.removeItem(at: sourceURL)
+            }
+            if sourceParent.path.contains("StageCamOffload"),
+               let remaining = try? fm.contentsOfDirectory(atPath: sourceParent.path),
+               remaining.isEmpty
+            {
+                try? fm.removeItem(at: sourceParent)
+            }
         }
 
-        let attrs = try fm.attributesOfItem(atPath: destURL.path)
-        guard let size = (attrs[.size] as? NSNumber)?.uint64Value, size > 0 else {
-            removeStagedFile(at: destURL)
-            throw MediaOffloadError.transferFailed("Staged clip is empty (0 bytes) or unreadable.")
+        var createdDestFolder: URL?
+        do {
+            try StorageProtection.ensureDirectory(at: stagingDirectory, excludeFromBackup: true, protect: true)
+            try StorageProtection.ensureDirectory(at: readyClipsDirectoryURL, excludeFromBackup: true, protect: true)
+
+            let folderName = UUID().uuidString
+            let destFolder = readyClipsDirectoryURL.appendingPathComponent(folderName, isDirectory: true)
+            try StorageProtection.ensureDirectory(at: destFolder, excludeFromBackup: true, protect: true)
+            createdDestFolder = destFolder
+
+            let exportName = clip.exportFileName(for: quality, taggedAsQuickTime: metadataTagged)
+            let destURL = destFolder.appendingPathComponent(exportName)
+            if fm.fileExists(atPath: destURL.path) {
+                try fm.removeItem(at: destURL)
+            }
+            do {
+                try fm.moveItem(at: sourceURL, to: destURL)
+            } catch {
+                // Cross-volume fallback: copy then remove source.
+                try fm.copyItem(at: sourceURL, to: destURL)
+                try? fm.removeItem(at: sourceURL)
+            }
+
+            try? StorageProtection.applyFileProtection(at: destURL)
+            try? StorageProtection.setExcludedFromBackup(true, at: destURL)
+
+            // Clean up empty per-transfer temp directory if source came from tmp/StageCamOffload.
+            if sourceParent.path.contains("StageCamOffload"),
+               let remaining = try? fm.contentsOfDirectory(atPath: sourceParent.path),
+               remaining.isEmpty
+            {
+                try? fm.removeItem(at: sourceParent)
+            }
+
+            let attrs = try fm.attributesOfItem(atPath: destURL.path)
+            guard (attrs[.type] as? FileAttributeType) == .typeRegular,
+                  let size = (attrs[.size] as? NSNumber)?.uint64Value,
+                  size > 0
+            else {
+                throw MediaOffloadError.transferFailed("Staged clip is empty (0 bytes) or unreadable.")
+            }
+            return (
+                url: destURL,
+                relativePath: "Ready/\(folderName)/\(exportName)",
+                fileSizeBytes: size
+            )
+        } catch {
+            if let createdDestFolder {
+                try? fm.removeItem(at: createdDestFolder)
+            }
+            cleanupSourceOnFailure()
+            throw error
         }
-        return (
-            url: destURL,
-            relativePath: "Ready/\(folderName)/\(exportName)",
-            fileSizeBytes: size
-        )
     }
 
     private func removeStagedFile(at url: URL) {
@@ -2218,10 +2261,26 @@ public final class MediaOffloadCoordinator {
     private func resolvedStagedURL(for relativePath: String) -> URL? {
         let trimmed = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !trimmed.hasPrefix("/") else { return nil }
+        // Require the exact `Ready/<UUID>/<filename>` layout so damaged index entries pointing at
+        // `Ready` or another directory can never trigger recursive folder deletion.
+        let components = trimmed.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard components.count == 3,
+              components[0] == "Ready",
+              UUID(uuidString: components[1]) != nil,
+              !components[2].isEmpty,
+              components[2] != ".",
+              components[2] != ".."
+        else { return nil }
         let root = stagingDirectory.standardizedFileURL.resolvingSymlinksInPath()
-        let candidate = root.appendingPathComponent(trimmed).standardizedFileURL.resolvingSymlinksInPath()
-        let rootPrefix = root.path.hasSuffix("/") ? root.path : root.path + "/"
-        guard candidate.path.hasPrefix(rootPrefix) else { return nil }
+        let candidate = root
+            .appendingPathComponent(components[0], isDirectory: true)
+            .appendingPathComponent(components[1], isDirectory: true)
+            .appendingPathComponent(components[2], isDirectory: false)
+            .standardizedFileURL
+            .resolvingSymlinksInPath()
+        let readyPrefix = root.appendingPathComponent("Ready", isDirectory: true).path
+        let normalizedPrefix = readyPrefix.hasSuffix("/") ? readyPrefix : readyPrefix + "/"
+        guard candidate.path.hasPrefix(normalizedPrefix) else { return nil }
         return candidate
     }
 
@@ -2326,6 +2385,18 @@ public final class MediaOffloadCoordinator {
                 continue
             }
 
+            guard let fileType = attrs[.type] as? FileAttributeType else {
+                referencedReadyItems.insert(parentCanonical)
+                referencedReadyItems.insert(fileCanonical)
+                persistedEntriesByKey[entry.transferID] = entry
+                continue
+            }
+            guard fileType == .typeRegular else {
+                // Non-regular item (e.g. unexpected directory): prune index entry only; never recursively delete it.
+                referencedReadyItems.insert(parentCanonical)
+                needsRewrite = true
+                continue
+            }
             guard let fileSize = (attrs[.size] as? NSNumber)?.uint64Value else {
                 referencedReadyItems.insert(parentCanonical)
                 referencedReadyItems.insert(fileCanonical)
@@ -2368,6 +2439,15 @@ public final class MediaOffloadCoordinator {
                 quality: entry.quality,
                 status: .completed(localFileURL: url, metadataTagged: entry.metadataTagged)
             )
+        }
+
+        // Also protect any files already tracked in `persistedEntriesByKey` (e.g. pending in-flight
+        // entries) before removing unreferenced folders under `Ready/`.
+        for existing in persistedEntriesByKey.values {
+            if let existingURL = resolvedStagedURL(for: existing.relativePath) {
+                referencedReadyItems.insert(existingURL.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath().path)
+                referencedReadyItems.insert(existingURL.standardizedFileURL.resolvingSymlinksInPath().path)
+            }
         }
 
         // Remove any abandoned folders/files under `Ready/` that are no longer referenced by the

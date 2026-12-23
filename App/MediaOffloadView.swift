@@ -187,6 +187,9 @@ struct MediaOffloadView: View {
                     batchPullStoppedByBackground = true
                 }
             }
+            .onDisappear {
+                batchPullStoppedByBackground = true
+            }
             .onChange(of: availableSessions.map(\.cameraID)) { _, ids in
                 if let directID = store.activeDirectDJISession?.cameraID, ids.contains(directID) {
                     selectedCameraID = directID
