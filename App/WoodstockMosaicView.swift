@@ -607,6 +607,7 @@ struct WoodstockMosaicView: View {
                 case .dji(let session):
                     WoodstockVideoPane(
                         session: session,
+                        preferences: store.kit.preferences,
                         paneIndex: paneIndex,
                         showLabel: showSubtleLabels,
                         demoMode: demoMode
@@ -614,6 +615,7 @@ struct WoodstockMosaicView: View {
                 case .phone(let session):
                     WoodstockPhoneVideoPane(
                         session: session,
+                        preferences: store.kit.preferences,
                         paneIndex: paneIndex,
                         showLabel: showSubtleLabels,
                         demoMode: demoMode
@@ -794,83 +796,128 @@ struct WoodstockMosaicView: View {
         return "Stops recording on: \(names)."
     }
 
+    private var woodstockCriticalBatteryMessage: String? {
+        let items = CameraAlertSummaryFormatter.batteryAlertItems(from: store.cameraAlertSnapshots)
+        return CameraAlertSummaryFormatter.criticalBatteryBannerMessage(from: items)
+    }
+
+    private var woodstockCriticalStorageBanner: (message: String, hasFull: Bool)? {
+        let items = CameraAlertSummaryFormatter.storageAlertItems(from: store.cameraAlertSnapshots)
+        guard let message = CameraAlertSummaryFormatter.criticalStorageBannerMessage(from: items) else {
+            return nil
+        }
+        return (message, items.contains { $0.level == .full })
+    }
+
     private var hasPersistentWarningBanner: Bool {
-        (store.lastGroupSummary != nil && !store.lastGroupOutcomeSucceeded)
+        woodstockCriticalBatteryMessage != nil
+            || woodstockCriticalStorageBanner != nil
+            || (store.lastGroupSummary != nil && !store.lastGroupOutcomeSucceeded)
             || (store.lastPresetSummary != nil && !store.lastPresetOutcomeSucceeded)
             || !store.notifications.visiblePinnedAlerts.isEmpty
     }
 
+    private func woodstockCriticalCameraBanner(_ message: String, systemImage: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: systemImage)
+                .foregroundStyle(ConsolePalette.crimsonBadge)
+            Text(message)
+                .font(.caption.weight(.semibold).monospacedDigit())
+                .foregroundStyle(.white)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(ConsolePalette.smokedHUDGlass, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(ConsolePalette.crimsonBadge.opacity(0.75), lineWidth: 1)
+        )
+        .accessibilityElement(children: .combine)
+    }
+
     @ViewBuilder
     private var persistentWarningBannerView: some View {
-        if let alertSummary = store.lastGroupSummary, !store.lastGroupOutcomeSucceeded {
-            HStack(spacing: 8) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(ConsolePalette.amberText)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(alertSummary)
+        VStack(spacing: 6) {
+            if let criticalBattery = woodstockCriticalBatteryMessage {
+                woodstockCriticalCameraBanner(criticalBattery, systemImage: "battery.25")
+            }
+            if let criticalStorage = woodstockCriticalStorageBanner {
+                woodstockCriticalCameraBanner(
+                    criticalStorage.message,
+                    systemImage: criticalStorage.hasFull ? "internaldrive.fill" : "internaldrive"
+                )
+            }
+            if let alertSummary = store.lastGroupSummary, !store.lastGroupOutcomeSucceeded {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(ConsolePalette.amberText)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(alertSummary)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                        if let firstExclusion = store.lastGroupExclusions.first {
+                            Text("\(firstExclusion.nickname): \(firstExclusion.reason)")
+                                .font(.caption2)
+                                .foregroundStyle(.white.opacity(0.8))
+                        }
+                    }
+                    Spacer()
+                    Button("Controls") { dismiss() }
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.bordered)
+                        .tint(ConsolePalette.amberWarning)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(ConsolePalette.smokedHUDGlass, in: RoundedRectangle(cornerRadius: 12))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12)
+                        .strokeBorder(ConsolePalette.amberWarning.opacity(0.75), lineWidth: 1)
+                )
+            } else if let presetSummary = store.lastPresetSummary, !store.lastPresetOutcomeSucceeded {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(ConsolePalette.amberText)
+                    Text(presetSummary)
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.white)
-                    if let firstExclusion = store.lastGroupExclusions.first {
-                        Text("\(firstExclusion.nickname): \(firstExclusion.reason)")
-                            .font(.caption2)
-                            .foregroundStyle(.white.opacity(0.8))
+                        .lineLimit(3)
+                    Spacer()
+                    Button {
+                        store.dismissPresetSummary()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption.weight(.bold))
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                     }
-                }
-                Spacer()
-                Button("Controls") { dismiss() }
-                    .font(.caption.weight(.semibold))
-                    .buttonStyle(.bordered)
-                    .tint(ConsolePalette.amberWarning)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(ConsolePalette.smokedHUDGlass, in: RoundedRectangle(cornerRadius: 12))
-            .overlay(
-                RoundedRectangle(cornerRadius: 12)
-                    .strokeBorder(ConsolePalette.amberWarning.opacity(0.75), lineWidth: 1)
-            )
-        } else if let presetSummary = store.lastPresetSummary, !store.lastPresetOutcomeSucceeded {
-            HStack(spacing: 8) {
-                Image(systemName: "exclamationmark.triangle.fill")
+                    .buttonStyle(.plain)
                     .foregroundStyle(ConsolePalette.amberText)
-                Text(presetSummary)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .lineLimit(3)
-                Spacer()
-                Button {
-                    store.dismissPresetSummary()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.caption.weight(.bold))
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
+                    .accessibilityLabel("Dismiss preset warning")
                 }
-                .buttonStyle(.plain)
-                .foregroundStyle(ConsolePalette.amberText)
-                .accessibilityLabel("Dismiss preset warning")
-            }
-            .padding(.leading, 12)
-            .padding(.trailing, 4)
-            .padding(.vertical, 4)
-            .background(ConsolePalette.smokedHUDGlass, in: RoundedRectangle(cornerRadius: 12))
-            .overlay(
-                RoundedRectangle(cornerRadius: 12)
-                    .strokeBorder(ConsolePalette.amberWarning.opacity(0.75), lineWidth: 1)
-            )
-        } else if let pinnedAlert = store.notifications.visiblePinnedAlerts.first {
-            let overflow = max(0, store.notifications.pinnedAlerts.count - 1)
-            VStack(spacing: 6) {
-                ActivityPinnedAlertBanner(
-                    alert: pinnedAlert,
-                    onOpenLog: { showingActivityLogPage = true },
-                    onDismiss: { store.notifications.dismissPinnedAlert(id: pinnedAlert.id) }
+                .padding(.leading, 12)
+                .padding(.trailing, 4)
+                .padding(.vertical, 4)
+                .background(ConsolePalette.smokedHUDGlass, in: RoundedRectangle(cornerRadius: 12))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12)
+                        .strokeBorder(ConsolePalette.amberWarning.opacity(0.75), lineWidth: 1)
                 )
-                if overflow > 0 {
-                    ActivityHiddenAlertsChip(
-                        hiddenCount: overflow,
-                        onOpenLog: { showingActivityLogPage = true }
+            } else if let pinnedAlert = store.notifications.visiblePinnedAlerts.first {
+                let overflow = max(0, store.notifications.pinnedAlerts.count - 1)
+                VStack(spacing: 6) {
+                    ActivityPinnedAlertBanner(
+                        alert: pinnedAlert,
+                        onOpenLog: { showingActivityLogPage = true },
+                        onDismiss: { store.notifications.dismissPinnedAlert(id: pinnedAlert.id) }
                     )
+                    if overflow > 0 {
+                        ActivityHiddenAlertsChip(
+                            hiddenCount: overflow,
+                            onOpenLog: { showingActivityLogPage = true }
+                        )
+                    }
                 }
             }
         }
@@ -1048,6 +1095,19 @@ struct WoodstockMosaicView: View {
 
     @ViewBuilder
     private var hudStatusBanners: some View {
+        if let criticalBattery = woodstockCriticalBatteryMessage {
+            woodstockCriticalCameraBanner(criticalBattery, systemImage: "battery.25")
+                .padding(.horizontal, 16)
+        }
+
+        if let criticalStorage = woodstockCriticalStorageBanner {
+            woodstockCriticalCameraBanner(
+                criticalStorage.message,
+                systemImage: criticalStorage.hasFull ? "internaldrive.fill" : "internaldrive"
+            )
+            .padding(.horizontal, 16)
+        }
+
         if let alertSummary = store.lastGroupSummary, !store.lastGroupOutcomeSucceeded {
             HStack(spacing: 8) {
                 Image(systemName: "exclamationmark.triangle.fill")
@@ -1644,6 +1704,7 @@ struct WoodstockMosaicView: View {
 /// JPEG preview frames over LAN.
 private struct WoodstockPhoneVideoPane: View {
     let session: PhoneCameraSession
+    let preferences: ControllerPreferences
     let paneIndex: Int
     let showLabel: Bool
     let demoMode: Bool
@@ -1721,24 +1782,48 @@ private struct WoodstockPhoneVideoPane: View {
             .padding(8)
         }
         .overlay(alignment: .topTrailing) {
-            let storageAlert = session.telemetry.storageAlertLevel
+            let batteryAlert = session.linkStatus.isConnected
+                ? session.telemetry.batteryAlertLevel(preferences: preferences)
+                : .normal
+            let storageAlert = session.linkStatus.isConnected
+                ? session.telemetry.storageAlertLevel
+                : .normal
             let shouldShowStorage = session.linkStatus.isConnected
                 && (storageAlert >= .critical || (showLabel && session.telemetry.formattedStorageCompact != nil) || storageAlert == .warning)
-            if shouldShowStorage, let summary = session.telemetry.formattedStorageCompact {
-                let tint: Color = switch storageAlert {
-                case .full, .critical: .red
-                case .warning: .orange
-                case .normal: .white.opacity(0.85)
+            if batteryAlert != .normal || (shouldShowStorage && session.telemetry.formattedStorageCompact != nil) {
+                HStack(spacing: 5) {
+                    if batteryAlert != .normal, let pct = session.telemetry.batteryPercent {
+                        let battTint: Color = batteryAlert == .critical
+                            ? ConsolePalette.crimsonBadge
+                            : ConsolePalette.amberText
+                        HStack(spacing: 3) {
+                            Image(systemName: "battery.25")
+                            Text("\(max(0, pct))%")
+                        }
+                        .font(.caption2.monospacedDigit().weight(.bold))
+                        .foregroundStyle(battTint)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(Color.black.opacity(batteryAlert == .critical ? 0.78 : 0.62), in: Capsule())
+                        .accessibilityLabel("\(session.camera.nickname) \(batteryAlert == .critical ? "critical" : "low") battery \(max(0, pct)) percent")
+                    }
+                    if shouldShowStorage, let summary = session.telemetry.formattedStorageCompact {
+                        let tint: Color = switch storageAlert {
+                        case .full, .critical: ConsolePalette.crimsonBadge
+                        case .warning: ConsolePalette.amberText
+                        case .normal: .white.opacity(0.85)
+                        }
+                        HStack(spacing: 4) {
+                            Image(systemName: storageAlert == .full ? "internaldrive.fill" : "internaldrive")
+                            Text(storageAlert == .full ? "FULL" : summary)
+                        }
+                        .font(.caption2.monospacedDigit().weight(storageAlert >= .warning ? .bold : .medium))
+                        .foregroundStyle(tint)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(Color.black.opacity(storageAlert >= .critical ? 0.78 : 0.55), in: Capsule())
+                    }
                 }
-                HStack(spacing: 4) {
-                    Image(systemName: storageAlert == .full ? "internaldrive.fill" : "internaldrive")
-                    Text(storageAlert == .full ? "FULL" : summary)
-                }
-                .font(.caption2.monospacedDigit().weight(storageAlert >= .warning ? .bold : .medium))
-                .foregroundStyle(tint)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 4)
-                .background(Color.black.opacity(storageAlert >= .critical ? 0.78 : 0.55), in: Capsule())
                 .padding(8)
             }
         }
@@ -1778,6 +1863,7 @@ private struct WoodstockPhoneVideoPane: View {
 /// actively recording, and critical/full storage alerts.
 private struct WoodstockVideoPane: View {
     let session: DJIStationSession
+    let preferences: ControllerPreferences
     let paneIndex: Int
     let showLabel: Bool
     let demoMode: Bool
@@ -1854,24 +1940,48 @@ private struct WoodstockVideoPane: View {
             .padding(8)
         }
         .overlay(alignment: .topTrailing) {
-            let storageAlert = session.telemetry.storageAlertLevel
+            let batteryAlert = session.linkStatus.isConnected
+                ? session.telemetry.batteryAlertLevel(preferences: preferences)
+                : .normal
+            let storageAlert = session.linkStatus.isConnected
+                ? session.telemetry.storageAlertLevel
+                : .normal
             let shouldShowStorage = session.linkStatus.isConnected
                 && (storageAlert >= .critical || (showLabel && session.telemetry.formattedStorageCompact != nil) || storageAlert == .warning)
-            if shouldShowStorage, let summary = session.telemetry.formattedStorageCompact {
-                let tint: Color = switch storageAlert {
-                case .full, .critical: .red
-                case .warning: .orange
-                case .normal: .white.opacity(0.85)
+            if batteryAlert != .normal || (shouldShowStorage && session.telemetry.formattedStorageCompact != nil) {
+                HStack(spacing: 5) {
+                    if batteryAlert != .normal, let pct = session.telemetry.batteryPercent {
+                        let battTint: Color = batteryAlert == .critical
+                            ? ConsolePalette.crimsonBadge
+                            : ConsolePalette.amberText
+                        HStack(spacing: 3) {
+                            Image(systemName: "battery.25")
+                            Text("\(max(0, pct))%")
+                        }
+                        .font(.caption2.monospacedDigit().weight(.bold))
+                        .foregroundStyle(battTint)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(Color.black.opacity(batteryAlert == .critical ? 0.78 : 0.62), in: Capsule())
+                        .accessibilityLabel("\(session.camera.nickname) \(batteryAlert == .critical ? "critical" : "low") battery \(max(0, pct)) percent")
+                    }
+                    if shouldShowStorage, let summary = session.telemetry.formattedStorageCompact {
+                        let tint: Color = switch storageAlert {
+                        case .full, .critical: ConsolePalette.crimsonBadge
+                        case .warning: ConsolePalette.amberText
+                        case .normal: .white.opacity(0.85)
+                        }
+                        HStack(spacing: 4) {
+                            Image(systemName: storageAlert == .full ? "internaldrive.fill" : "internaldrive")
+                            Text(storageAlert == .full ? "FULL" : summary)
+                        }
+                        .font(.caption2.monospacedDigit().weight(storageAlert >= .warning ? .bold : .medium))
+                        .foregroundStyle(tint)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(Color.black.opacity(storageAlert >= .critical ? 0.78 : 0.55), in: Capsule())
+                    }
                 }
-                HStack(spacing: 4) {
-                    Image(systemName: storageAlert == .full ? "internaldrive.fill" : "internaldrive")
-                    Text(storageAlert == .full ? "FULL" : summary)
-                }
-                .font(.caption2.monospacedDigit().weight(storageAlert >= .warning ? .bold : .medium))
-                .foregroundStyle(tint)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 4)
-                .background(Color.black.opacity(storageAlert >= .critical ? 0.78 : 0.55), in: Capsule())
                 .padding(8)
             }
         }
@@ -1889,11 +1999,27 @@ private struct WoodstockVideoPane: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             case .stalled:
-                ProgressView()
-                    .tint(.secondary)
-                Text("Reconnecting video…")
+                Image(systemName: "video.slash")
+                    .font(.title3)
+                    .foregroundStyle(.orange)
+                Text(session.linkStatus.isConnected ? "Preview stalled (camera still connected)" : "\(session.camera.nickname) · Offline")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 8)
+                if session.canRefreshLivePreview {
+                    Button {
+                        _ = session.refreshLivePreviewIfSafe()
+                    } label: {
+                        Label("Refresh Preview", systemImage: "arrow.clockwise")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .tint(.orange)
+                    .padding(.top, 2)
+                    .accessibilityLabel("Refresh live preview for \(session.camera.nickname)")
+                }
             case .waitingForKeyframe:
                 ProgressView()
                     .tint(.secondary)
