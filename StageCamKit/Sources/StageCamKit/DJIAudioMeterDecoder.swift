@@ -9,6 +9,12 @@ import OpenCineMedia
 ///    `15` to `-51 dBFS` (percent of 100).
 /// 2. A `bestU8Window` scan across unknown 114-byte structs that latched onto arbitrary non-audio
 ///    metadata bytes.
+///
+/// Real Pocket hardware captures (`live1.pcap` 487x, `mimo-audio.pcapng` 134x, 114 B) emit
+/// `0...14` (15-segment scale: quiet room tone `2`, loud speech `8...9`, full scale `14`) at
+/// `@2/@6/@8` with `@10/@12 == 100`. No real capture has ever exceeded `14`, so Pocket V2 values
+/// decode monotonically via `decibels(forSegment:)` (`0 -> -60 dBFS`, `14 -> 0 dBFS`), clamping
+/// `15...100` safely to `0 dBFS` with zero `14 -> 15` drop-off cliff and rejecting `> 100`.
 public enum DJIAudioMeterDecoder {
     /// Fixed scale used when decoding small signed little-endian `Int16` dBFS frames.
     /// Keeping the scale fixed per source avoids any `-61 -> -60` scale-flip discontinuity.
@@ -66,6 +72,11 @@ public enum DJIAudioMeterDecoder {
 
     /// Decodes Pocket/Osmo `cam_audio_status_v2` (`count >= 14`, `u16be(@10) == 100`, `u16be(@12) == 100`).
     /// Reads `@2` (left current), `@6` (left peak), and `@8` (right current).
+    ///
+    /// Hardware captures of DJI Pocket bodies (`live1.pcap`, `mimo-audio.pcapng`) emit `0...14`
+    /// (15-segment scale: quiet `2`, loud `8...9`, full scale `14`) despite the `100` scale markers
+    /// at `@10/@12`. Maps `0...14` monotonically onto `-60...0 dBFS` via `decibels(forSegment:)`
+    /// and clamps `15...100` cleanly to `0.0 dBFS` so there is never a `14 -> 15` drop-off cliff.
     /// Rejects non-100 scales and out-of-range readings (`> 100`) by returning `nil`.
     private static func decodePocketV2(_ raw: [UInt8]) -> AudioChannelLevel? {
         guard raw.count >= 14 else { return nil }
@@ -81,10 +92,10 @@ public enum DJIAudioMeterDecoder {
         else { return nil }
         let effectiveLeftPeak = max(left, leftPeak)
         return AudioChannelLevel(
-            leftDBFS: decibels(forPercent: left),
-            rightDBFS: decibels(forPercent: right),
-            leftPeakDBFS: decibels(forPercent: effectiveLeftPeak),
-            rightPeakDBFS: decibels(forPercent: right)
+            leftDBFS: decibels(forSegment: left),
+            rightDBFS: decibels(forSegment: right),
+            leftPeakDBFS: decibels(forSegment: effectiveLeftPeak),
+            rightPeakDBFS: decibels(forSegment: right)
         )
     }
 
@@ -171,9 +182,15 @@ public enum DJIAudioMeterDecoder {
         return value
     }
 
-    /// Stateful per-connection decoder that locks onto a single signed `Int16` scale once
-    /// determined (or explicitly configured for the source), preventing mid-stream `-61 -> -60`
-    /// scale flips in either direction while supporting both whole-dB and tenths-of-dB streams.
+    /// Stateful per-connection decoder for DJI `cam_audio_status_v2` payloads.
+    ///
+    /// For small signed `Int16` streams (`4...8` bytes):
+    /// - When `signedInt16Scale` is explicitly configured, the decoder stays pinned to that scale.
+    /// - When auto-detecting (`signedInt16Scale == nil`), readings in `-60...0` decode on `.wholeDB`
+    ///   tentatively without permanently locking out `.tenthsDB`: if any subsequent frame carries a
+    ///   valid `.tenthsDB` reading in `-600...-61`, the stream upgrades and permanently latches
+    ///   `.tenthsDB` (never flipping back to `.wholeDB`), avoiding both loud-first `.tenthsDB`
+    ///   mis-latches and mid-stream `-61 -> -60` scale-flip cliffs.
     public struct StreamDecoder: Equatable, Sendable {
         private let fixedSignedScale: SignedInt16Scale?
         private var latchedSignedScale: SignedInt16Scale?
@@ -195,8 +212,11 @@ public enum DJIAudioMeterDecoder {
             if let segments = DJIAudioMeterDecoder.decodeFourByteSegments(raw) {
                 return segments
             }
-            if let latchedSignedScale {
-                return DJIAudioMeterDecoder.decode(raw: raw, signedInt16Scale: latchedSignedScale)
+            if let fixedSignedScale {
+                return DJIAudioMeterDecoder.decode(raw: raw, signedInt16Scale: fixedSignedScale)
+            }
+            if latchedSignedScale == .tenthsDB {
+                return DJIAudioMeterDecoder.decode(raw: raw, signedInt16Scale: .tenthsDB)
             }
             // All-zero silence is identical across both signed scales, so do not latch on zeros.
             if raw.allSatisfy({ $0 == 0 }) {
