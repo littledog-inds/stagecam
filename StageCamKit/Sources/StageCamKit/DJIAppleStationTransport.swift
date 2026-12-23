@@ -162,6 +162,262 @@ private final class DJIAppleDatalinkHandle: DJIDatalinkHandle {
     }
 }
 
+/// Pocket 4 Pro (`0x0022`) BLE commissioning link built on OpenCine's public
+/// `DjiAppleBluetoothLink`.
+///
+/// Why this exists alongside `DJIStationCommissioner`:
+/// 1. Pinned OpenCine's `DJIStationCommissioner` hides its internal provisioner and answers only
+///    `0x07/0x46` (leaving a sleeping folded Pocket 4 Pro parked on `0x00/0x2B` `04 00`).
+/// 2. OpenCine's `DjiAppleMultiviewProvisioner.connect(_:)` subscribes to `ble.frames` only *after*
+///    `ble.connect(_:)` returns, which drops any early `0x00/0x2B` notifications emitted between
+///    CCCD notify enable and pairing-arm write completion.
+///
+/// Subscribing to `ble.frames` *before* `ble.connect(_:)` buffers early notifications inside the
+/// `AsyncStream`, and starting the frame router immediately after `ble.connect(_:)` completes drains
+/// every buffered and subsequent `0x00/0x2B` request through `DJIPocket4ProWakeResponder` without
+/// colliding with the in-flight `fff4` pairing-arm `.withResponse` write.
+///
+/// Strictly instantiated ONLY when `DJIPocket4ProWake.isEligible` passes for explicit `0x0022`.
+/// All non-`0x0022` models (Action 6, Pocket 3, Osmo Nano, Pocket 4) continue through
+/// `DJIStationCommissioner` unchanged and never emit `0x00/0x2B` wake replies.
+@MainActor
+private final class Pocket4ProWakeStationCommission: StationCommission {
+    private let camera: DjiAppleSighting
+    private let ble: DjiAppleBluetoothLink
+    private let host: DjiAppleTransportHost
+    private let hostPath: any StationHostPath
+    private var wakeResponder: DJIPocket4ProWakeResponder
+    private var router: Task<Void, Never>?
+    private var keepalive: Task<Void, Never>?
+    private var replies: [UInt16: Duml.Frame] = [:]
+    private var pendingPairSeqs: Set<UInt16> = []
+    private var pairingStarted = false
+    private var sequence: UInt16 = 1200
+    private var approved = false
+    private var closed = false
+    private var connectingBLE = false
+    private var connectCancellation: Task<Void, Never>?
+
+    init(
+        camera: DjiAppleSighting,
+        wakeResponder: DJIPocket4ProWakeResponder,
+        host: DjiAppleTransportHost,
+        hostPath: any StationHostPath
+    ) {
+        self.camera = camera
+        self.ble = DjiAppleBluetoothLink(allowsConcurrentCameras: true, host: host)
+        self.host = host
+        self.hostPath = hostPath
+        self.wakeResponder = wakeResponder
+    }
+
+    private func nextSequence() -> UInt16 {
+        sequence &+= 1
+        return sequence
+    }
+
+    private func send(_ frame: Duml.Frame) {
+        guard !closed else { return }
+        ble.send(frame)
+    }
+
+    private func exchange(_ frame: Duml.Frame, timeout: TimeInterval = 12) async throws -> Duml.Frame {
+        try Task.checkCancellation()
+        guard !closed else { throw CancellationError() }
+        replies.removeValue(forKey: frame.seq)
+        send(frame)
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            try Task.checkCancellation()
+            guard !closed else { throw CancellationError() }
+            if let reply = replies.removeValue(forKey: frame.seq),
+               reply.cmdSet == frame.cmdSet,
+               reply.cmdId == frame.cmdId
+            {
+                return reply
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        throw MultiviewFailure.timeout
+    }
+
+    func connect(pairingTimeout: TimeInterval = 90) async throws {
+        let powerDeadline = Date().addingTimeInterval(8)
+        while !ble.isPoweredOn && Date() < powerDeadline {
+            guard !closed else { throw CancellationError() }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        guard ble.isPoweredOn else { throw MultiviewFailure.unavailable }
+        try Task.checkCancellation()
+        guard !closed else { throw CancellationError() }
+
+        // Subscribe to inbound DUML notifications and start the router BEFORE GATT connect so any
+        // early `0x00/0x2B` sleeping wake request arriving right after CCCD enable is buffered
+        // without transmitting while the `fff4` pairing-arm write is in flight.
+        wakeResponder.beginPreHandshakeBuffering()
+        let frames = ble.frames
+        await withCheckedContinuation { (started: CheckedContinuation<Void, Never>) in
+            router = Task { [weak self] in
+                started.resume()
+                for await frame in frames {
+                    guard let self, !Task.isCancelled, !self.closed else { return }
+                    self.routeInboundFrame(frame)
+                }
+            }
+        }
+
+        connectingBLE = true
+        do {
+            try await withTaskCancellationHandler {
+                try Task.checkCancellation()
+                try await ble.connect(camera)
+            } onCancel: {
+                Task { @MainActor [weak self] in
+                    guard let self, self.connectingBLE else { return }
+                    self.connectCancellation = Task { await self.ble.disconnectAndWait() }
+                }
+            }
+            connectingBLE = false
+        } catch {
+            connectingBLE = false
+            await connectCancellation?.value
+            connectCancellation = nil
+            throw error
+        }
+        await connectCancellation?.value
+        connectCancellation = nil
+        try Task.checkCancellation()
+        guard !closed else { throw CancellationError() }
+
+        // Flush one MainQueue turn so any notification yielded right before `didWriteValueFor fff4`
+        // finishes entering `wakeResponder`'s pre-handshake buffer, then synchronously emit all
+        // buffered `0xC0` wake replies *before* queueing `sessionWake` and `SetPairingPIN`.
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.async { cont.resume() }
+        }
+        try Task.checkCancellation()
+        guard !closed else { throw CancellationError() }
+
+        let earlyReplies = wakeResponder.completeHandshakeAndDrain { self.send($0) }
+        for reply in earlyReplies {
+            host.journal(
+                "multiview: Pocket 4 Pro (0x0022) sleeping BLE wake reply 00/2B seq=\(reply.seq) sent (pre-pairing)"
+            )
+        }
+
+        send(Commands.sessionWake(id: nextSequence()))
+        let pair = Commands.setPairingPin(pin: camera.model.pairingToken, id: nextSequence())
+        pendingPairSeqs.insert(pair.seq)
+        pairingStarted = true
+        send(pair)
+        let deadline = Date().addingTimeInterval(pairingTimeout)
+        while !approved && Date() < deadline {
+            try Task.checkCancellation()
+            guard !closed else { throw CancellationError() }
+            for seq in pendingPairSeqs {
+                if let response = replies.removeValue(forKey: seq) {
+                    if try MultiviewPairing.acceptsReply(response, sequence: seq) {
+                        approved = true
+                        break
+                    }
+                }
+            }
+            if !approved {
+                try await Task.sleep(for: .milliseconds(100))
+            }
+        }
+        guard approved else { throw MultiviewFailure.timeout }
+
+        keepalive = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, !self.closed else { return }
+                self.send(Commands.sessionKeepalive(id: self.nextSequence()))
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            }
+        }
+    }
+
+    private func routeInboundFrame(_ frame: Duml.Frame) {
+        if let reply = wakeResponder.handleIncomingFrame(frame, send: { self.send($0) }) {
+            host.journal(
+                "multiview: Pocket 4 Pro (0x0022) sleeping BLE wake reply 00/2B seq=\(reply.seq) sent"
+            )
+            // If the initial SetPairingPIN was queued before the sleeping camera emitted its
+            // 00/2B wake request, re-send SetPairingPIN right after the wake reply.
+            if pairingStarted, !approved {
+                let retryPair = Commands.setPairingPin(
+                    pin: camera.model.pairingToken,
+                    id: nextSequence()
+                )
+                pendingPairSeqs.insert(retryPair.seq)
+                send(retryPair)
+            }
+        }
+        guard wakeResponder.isHandshakeReady else { return }
+        if frame.cmdSet == 7, frame.cmdId == 0x46, frame.flags & 128 == 0 {
+            send(Commands.pairApprovalAck(seq: frame.seq))
+            approved = true
+        } else if frame.flags & 128 != 0 {
+            if replies.count > 128 { replies.removeAll() }
+            replies[frame.seq] = frame
+        }
+    }
+
+    func identity() async throws -> [UInt8] {
+        try await exchange(Commands.getWifiSsid(id: nextSequence())).payload
+    }
+
+    func join(
+        _ network: StationNetwork,
+        identity: [UInt8],
+        experimental: Bool,
+        progress: @escaping @MainActor (String) -> Void,
+        verifyOnNetwork: @escaping @MainActor () async throws -> Bool
+    ) async throws -> StationCommissionOutcome {
+        var join = StationJoin(
+            model: camera.model,
+            ssid: network.ssid,
+            password: network.password,
+            hotspot: network.hotspot
+        )
+        join.experimental = experimental
+        let outcome = try await join.run(
+            identity: identity,
+            exchange: { [weak self] frame, timeout in
+                guard let self else { throw CancellationError() }
+                return try await self.exchange(frame, timeout: timeout)
+            },
+            send: { [weak self] frame in
+                self?.send(frame)
+            },
+            next: { [weak self] in
+                self?.nextSequence() ?? 0
+            },
+            status: progress,
+            hotspotReady: { [hostPath] in
+                hostPath.address(hotspot: true) != nil
+            },
+            verifyOnNetwork: verifyOnNetwork,
+            log: { [host] line in
+                host.journal("multiview: \(line)")
+            }
+        )
+        return outcome == .verified ? .verified : .joined
+    }
+
+    func close() {
+        closed = true
+        pairingStarted = false
+        pendingPairSeqs.removeAll()
+        keepalive?.cancel()
+        keepalive = nil
+        router?.cancel()
+        router = nil
+        ble.disconnect()
+        replies.removeAll()
+    }
+}
+
 /// Real iOS DJI station transport built strictly on OpenCine's public `OpenCineDJIApple` APIs.
 @MainActor
 public final class DJIAppleStationTransport: DJIStationTransport {
@@ -398,7 +654,11 @@ public final class DJIAppleStationTransport: DJIStationTransport {
         let commission: any StationCommission
         let identity: [UInt8]
         do {
-            let first = try await commissioner.connect(sighting, progress: progress)
+            let first = try await connectStationCommission(
+                sighting,
+                discovered: camera,
+                progress: progress
+            )
             do {
                 identity = try await first.identity()
                 commission = first
@@ -429,7 +689,11 @@ public final class DJIAppleStationTransport: DJIStationTransport {
                 try await Task.sleep(for: .seconds(3))
                 try Task.checkCancellation()
                 progress("Retrying Bluetooth Wi-Fi join…")
-                let retry = try await commissioner.connect(sighting, progress: progress)
+                let retry = try await connectStationCommission(
+                    sighting,
+                    discovered: camera,
+                    progress: progress
+                )
                 do {
                     identity = try await retry.identity()
                     commission = retry
@@ -455,10 +719,14 @@ public final class DJIAppleStationTransport: DJIStationTransport {
             progress: progress,
             verifyOnNetwork: { [weak self] in
                 guard let self else { return false }
+                // Bound the pre-join LAN verification probe so non-DJI hosts answering TCP 7001
+                // cannot hold BluetoothSerialGate for minutes before Wi-Fi setup starts.
+                let probeDeadline = ContinuousClock.now.advanced(by: .seconds(12))
                 if let host = try await self.probeForIdentity(
                     identity,
                     model: model,
-                    excludingHosts: excludingHosts
+                    excludingHosts: excludingHosts,
+                    deadline: probeDeadline
                 ) {
                     verifiedHost = host
                     return true
@@ -488,7 +756,8 @@ public final class DJIAppleStationTransport: DJIStationTransport {
                     if let host = try await probeForIdentity(
                         identity,
                         model: model,
-                        excludingHosts: excludingHosts
+                        excludingHosts: excludingHosts,
+                        deadline: deadline
                     ) {
                         verifiedHost = host
                         break
@@ -498,7 +767,9 @@ public final class DJIAppleStationTransport: DJIStationTransport {
                 } catch {
                     host.journal("multiview: LAN probe pass=\(pass) error=\(error.localizedDescription)")
                 }
-                try await Task.sleep(for: .seconds(2))
+                let remaining = ContinuousClock.now.duration(to: deadline)
+                guard remaining > .zero else { break }
+                try await Task.sleep(for: min(.seconds(2), remaining))
             }
         }
 
@@ -512,6 +783,39 @@ public final class DJIAppleStationTransport: DJIStationTransport {
     }
 
     // MARK: - Private helpers
+
+    /// Connects BLE commissioning for `sighting`. Strictly for verified Osmo Pocket 4 Pro (`0x0022`),
+    /// opens `Pocket4ProWakeStationCommission`, which subscribes to `DjiAppleBluetoothLink.frames`
+    /// before GATT connect and replies to sleeping `0x00/0x2B` (`flags=0x40`, `04 00`) requests via
+    /// `DJIPocket4ProWakeResponder`. All non-`0x0022` models delegate directly to `DJIStationCommissioner`.
+    private func connectStationCommission(
+        _ sighting: DjiAppleSighting,
+        discovered: DJIDiscoveredCamera,
+        progress: @escaping @MainActor (String) -> Void
+    ) async throws -> any StationCommission {
+        guard DJIPocket4ProWake.isEligible(camera: discovered),
+              DJIPocket4ProWake.isEligible(model: sighting.model, modelId: sighting.modelId)
+        else {
+            return try await commissioner.connect(sighting, progress: progress)
+        }
+        let wakeResponder = DJIPocket4ProWakeResponder(
+            model: sighting.model,
+            modelId: sighting.modelId
+        )
+        let commission = Pocket4ProWakeStationCommission(
+            camera: sighting,
+            wakeResponder: wakeResponder,
+            host: host,
+            hostPath: hostPath
+        )
+        do {
+            try await commission.connect()
+        } catch {
+            commission.close()
+            throw error
+        }
+        return commission
+    }
 
     @MainActor
     private final class IdentityWaiter {
@@ -551,8 +855,12 @@ public final class DJIAppleStationTransport: DJIStationTransport {
     /// NOT call `completeRegistration()`.
     private func verifyIdentity(
         datalink: DjiAppleDatalink,
-        expectedIdentity: [UInt8]
+        expectedIdentity: [UInt8],
+        deadline: ContinuousClock.Instant? = nil
     ) async throws -> Bool {
+        if let deadline, ContinuousClock.now >= deadline {
+            return false
+        }
         let waiter = IdentityWaiter()
 
         datalink.onStatusFrame = { frame in
@@ -561,10 +869,43 @@ public final class DJIAppleStationTransport: DJIStationTransport {
             }
         }
 
-        try await datalink.open(identityOnly: true)
+        var timedOutByBudget = false
+        var openBudgetTask: Task<Void, Never>?
+        if let deadline {
+            let remaining = ContinuousClock.now.duration(to: deadline)
+            guard remaining > .zero else { return false }
+            openBudgetTask = Task { @MainActor [weak datalink] in
+                try? await Task.sleep(for: remaining)
+                guard !Task.isCancelled else { return }
+                timedOutByBudget = true
+                datalink?.close()
+            }
+        }
+        defer { openBudgetTask?.cancel() }
+
+        do {
+            try await datalink.open(identityOnly: true)
+        } catch is CancellationError {
+            try Task.checkCancellation()
+            if timedOutByBudget {
+                return false
+            }
+            throw CancellationError()
+        }
+        openBudgetTask?.cancel()
+        openBudgetTask = nil
+
+        let waitDuration: Duration
+        if let deadline {
+            let remaining = ContinuousClock.now.duration(to: deadline)
+            guard remaining > .zero else { return false }
+            waitDuration = min(.seconds(8), remaining)
+        } else {
+            waitDuration = .seconds(8)
+        }
 
         let timeoutTask = Task { @MainActor in
-            try? await Task.sleep(for: .seconds(8))
+            try? await Task.sleep(for: waitDuration)
             waiter.finish(nil)
         }
         defer { timeoutTask.cancel() }
@@ -585,12 +926,20 @@ public final class DJIAppleStationTransport: DJIStationTransport {
     private func probeForIdentity(
         _ expectedIdentity: [UInt8],
         model: CameraModel,
-        excludingHosts: Set<String>
+        excludingHosts: Set<String>,
+        deadline: ContinuousClock.Instant? = nil
     ) async throws -> String? {
+        if let deadline, ContinuousClock.now >= deadline {
+            return nil
+        }
         let candidates = try await discoverCandidateHosts(excluding: excludingHosts)
         host.journal("station: LAN discovery found \(candidates.count) candidate(s): \(candidates.joined(separator: ", ")) (excluded \(excludingHosts.count))")
         for candidateHost in candidates {
             try Task.checkCancellation()
+            if let deadline, ContinuousClock.now >= deadline {
+                host.journal("station: probe budget exhausted before trying \(candidateHost)")
+                break
+            }
             let probeLink = DjiAppleDatalink(
                 port: UInt16(model.datalinkPort),
                 tcpPoke: model.tcpPoke,
@@ -603,7 +952,11 @@ public final class DJIAppleStationTransport: DJIStationTransport {
             )
             defer { probeLink.close() }
             do {
-                if try await verifyIdentity(datalink: probeLink, expectedIdentity: expectedIdentity) {
+                if try await verifyIdentity(
+                    datalink: probeLink,
+                    expectedIdentity: expectedIdentity,
+                    deadline: deadline
+                ) {
                     host.journal("station: verified \(model.name) at \(candidateHost)")
                     return candidateHost
                 }

@@ -123,6 +123,8 @@ public struct PreShowCameraSnapshot: Equatable, Hashable, Sendable {
     public let allowMixedFrameRateOverride: Bool
     public let hasFirmwareDrifted: Bool
     public let lastKnownHost: String?
+    public let supportsVoiceControlKillSwitch: Bool
+    public let voiceControlState: DJIVoiceControlState?
 
     public init(
         cameraID: UUID,
@@ -138,7 +140,9 @@ public struct PreShowCameraSnapshot: Equatable, Hashable, Sendable {
         frameRate: Double? = nil,
         allowMixedFrameRateOverride: Bool = false,
         hasFirmwareDrifted: Bool = false,
-        lastKnownHost: String? = nil
+        lastKnownHost: String? = nil,
+        supportsVoiceControlKillSwitch: Bool = false,
+        voiceControlState: DJIVoiceControlState? = nil
     ) {
         self.cameraID = cameraID
         self.nickname = nickname
@@ -154,6 +158,8 @@ public struct PreShowCameraSnapshot: Equatable, Hashable, Sendable {
         self.allowMixedFrameRateOverride = allowMixedFrameRateOverride
         self.hasFirmwareDrifted = hasFirmwareDrifted
         self.lastKnownHost = lastKnownHost
+        self.supportsVoiceControlKillSwitch = supportsVoiceControlKillSwitch
+        self.voiceControlState = voiceControlState
     }
 }
 
@@ -537,7 +543,12 @@ public enum PreShowChecklistEvaluator {
         // 6. Frame Rate Alignment (also flags connected cameras whose FPS telemetry is missing)
         automated.append(evaluateFrameRateItem(audit: input.frameRateAudit, cameras: input.cameras))
 
-        // 7. Operator Manual Physical Checks
+        // 7. Action 6 Voice Control Pre-Show Safety (separate from LED/beep stealth; shown when Action 6 is in kit)
+        if let voiceControlItem = evaluateAction6VoiceControlItem(cameras: input.cameras) {
+            automated.append(voiceControlItem)
+        }
+
+        // 8. Operator Manual Physical Checks
         let manual: [PreShowCheckItem] = PreShowManualCheck.allCases.map { check in
             let confirmed = input.confirmedManualChecks.contains(check)
             return PreShowCheckItem(
@@ -592,7 +603,9 @@ public enum PreShowChecklistEvaluator {
                 frameRate: session.telemetry.frameRate,
                 allowMixedFrameRateOverride: session.camera.allowMixedFrameRateOverride,
                 hasFirmwareDrifted: store.hasFirmwareChangedSinceTest(for: session),
-                lastKnownHost: session.camera.lastKnownHost
+                lastKnownHost: session.camera.lastKnownHost,
+                supportsVoiceControlKillSwitch: session.voiceControlCapability.isSupported,
+                voiceControlState: session.voiceControlState
             )
         }
         let input = PreShowChecklistInput(
@@ -782,6 +795,17 @@ public enum PreShowChecklistEvaluator {
             {
                 escalate(.notReady, "FPS mismatch (\(FrameRateAudit.formatFPS(fps)))")
             }
+
+            if cam.supportsVoiceControlKillSwitch {
+                switch cam.voiceControlState {
+                case .on:
+                    escalate(.notReady, "Voice Control ON ('Stop Recording'/'Shut Down' risk)")
+                case nil:
+                    escalate(.warning, "Voice Control unverified")
+                case .off:
+                    break
+                }
+            }
         }
 
         if !cam.isHardwareVerified {
@@ -797,6 +821,65 @@ public enum PreShowChecklistEvaluator {
             modelName: cam.modelName,
             status: status,
             issues: issues
+        )
+    }
+
+    private static func evaluateAction6VoiceControlItem(
+        cameras: [PreShowCameraSnapshot]
+    ) -> PreShowCheckItem? {
+        let action6Cameras = cameras.filter(\.supportsVoiceControlKillSwitch)
+        guard !action6Cameras.isEmpty else { return nil }
+
+        let connected = action6Cameras.filter(\.isConnected)
+        let offline = action6Cameras.filter { !$0.isConnected }
+
+        if connected.isEmpty {
+            return PreShowCheckItem(
+                id: "action6-voice-control",
+                title: "Action 6 Voice Control Safety",
+                detail: "Connect Action 6 to verify Voice Control is Off (prevents 'Stop Recording'/'Shut Down' voice triggers).",
+                status: .warning
+            )
+        }
+
+        let enabled = connected.filter { $0.voiceControlState == .on }
+        if !enabled.isEmpty {
+            let names = enabled.map(\.nickname).joined(separator: ", ")
+            return PreShowCheckItem(
+                id: "action6-voice-control",
+                title: "Action 6 Voice Control Safety",
+                detail: "Voice Control ON on \(names) — disable before show to prevent 'Stop Recording'/'Shut Down' voice triggers.",
+                status: .notReady
+            )
+        }
+
+        let unverified = connected.filter { $0.voiceControlState == nil }
+        if !unverified.isEmpty {
+            let names = unverified.map(\.nickname).joined(separator: ", ")
+            return PreShowCheckItem(
+                id: "action6-voice-control",
+                title: "Action 6 Voice Control Safety",
+                detail: "Voice Control unverified on \(names) — check or disable before show (prevents 'Stop Recording'/'Shut Down' voice triggers).",
+                status: .warning
+            )
+        }
+
+        if !offline.isEmpty {
+            let offlineNames = offline.map(\.nickname).joined(separator: ", ")
+            return PreShowCheckItem(
+                id: "action6-voice-control",
+                title: "Action 6 Voice Control Safety",
+                detail: "Connected Action 6 verified Off; offline: \(offlineNames).",
+                status: .warning
+            )
+        }
+
+        let count = action6Cameras.count
+        return PreShowCheckItem(
+            id: "action6-voice-control",
+            title: "Action 6 Voice Control Safety",
+            detail: "Verified Off on all \(count) Action 6 camera\(count == 1 ? "" : "s") (prevents 'Stop Recording'/'Shut Down' voice triggers).",
+            status: .ready
         )
     }
 

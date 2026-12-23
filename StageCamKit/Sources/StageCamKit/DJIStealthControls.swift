@@ -359,7 +359,7 @@ public struct DJIStealthCapability: Equatable, Hashable, Sendable {
     /// Production registry of hardware-verified stealth wire profiles.
     ///
     /// Currently returns `nil` for Pocket 4 Pro, Pocket 3, Osmo Nano, and Action 6 because neither
-    /// pinned/upstream OpenCine (`936570cc` / `eb302d29`) nor public Osmo captures contain verified
+    /// pinned OpenCine (`eb302d29`) nor public Osmo captures contain verified
     /// DUML wire bytes for camera-body LEDs or system beep mute (see `docs/protocols/dji-stealth-duml.md`).
     public static func verifiedProfile(for model: CameraModel) -> DJIStealthWireProfile? {
         _ = model

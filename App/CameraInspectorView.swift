@@ -18,6 +18,8 @@ struct CameraInspectorView: View {
     private var state: DJICameraControlState { session.controlState }
     private var stealthCapability: DJIStealthCapability { session.stealthCapability }
     private var stealthState: DJIStealthState { session.stealthState }
+    private var voiceControlCapability: DJIVoiceControlCapability { session.voiceControlCapability }
+    private var voiceControlState: DJIVoiceControlState? { session.voiceControlState }
     private var isConnected: Bool { session.linkStatus.isConnected }
     private var isRecording: Bool { session.telemetry.recording.isConfirmedRecording }
     private var isStopped: Bool { session.telemetry.recording.isConfirmedStopped }
@@ -57,6 +59,9 @@ struct CameraInspectorView: View {
                             }
                         )
                     }
+                    if voiceControlCapability.isSupported {
+                        action6VoiceControlSection
+                    }
                     auditoriumStealthSection
                 }
             }
@@ -65,7 +70,7 @@ struct CameraInspectorView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
-                        Task { await controls.refreshState() }
+                        Task { await refreshInspectorState() }
                     } label: {
                         Label("Refresh", systemImage: "arrow.clockwise")
                     }
@@ -78,7 +83,7 @@ struct CameraInspectorView: View {
             }
             .task {
                 seedWhiteBalanceDraft()
-                await controls.refreshState()
+                await refreshInspectorState()
                 seedWhiteBalanceDraft()
             }
             .onChange(of: state.whiteBalance) { _, _ in
@@ -811,7 +816,87 @@ struct CameraInspectorView: View {
         .accessibilityLabel(direction.label)
     }
 
-    // MARK: - Section 4: Auditorium Stealth (LEDs & Sounds)
+    // MARK: - Section 4: Action 6 Voice Control Pre-Show Safety (separate from LED/beep stealth)
+
+    @ViewBuilder
+    private var action6VoiceControlSection: some View {
+        Section {
+            action6VoiceControlStatusRow
+            action6VoiceControlActionButtons
+        } header: {
+            Text("Voice Control Pre-Show Safety")
+        } footer: {
+            Text("Action 6 (0x0018) safety kill-switch (0x02/0x8E PID 0x000A = 00). Prevents 'Stop Recording' or 'Shut Down' voice triggers in loud auditoriums. Separate from LED/beep stealth; strictly pre-roll only (requires confirmed STOPPED).")
+        }
+    }
+
+    @ViewBuilder
+    private var action6VoiceControlStatusRow: some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                rowTitle("Voice Control (PID 0x000A)", preRollLocked: true)
+                Text("Prevents 'Stop Recording'/'Shut Down' voice triggers")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 6)
+            voiceControlStatusBadge
+        }
+    }
+
+    @ViewBuilder
+    private var voiceControlStatusBadge: some View {
+        let label: String = switch voiceControlState {
+        case .off: "Off (Safe)"
+        case .on: "On (Risk)"
+        case nil: "Unverified"
+        }
+        let tint: Color = switch voiceControlState {
+        case .off: .green
+        case .on: .red
+        case nil: .orange
+        }
+        Text(label)
+            .font(.caption2.weight(.bold))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(tint.opacity(0.22), in: Capsule())
+            .foregroundStyle(tint)
+    }
+
+    @ViewBuilder
+    private var action6VoiceControlActionButtons: some View {
+        let isVerifiedOff = voiceControlState == .off
+        HStack(spacing: 8) {
+            Button {
+                runVoiceControlDisable()
+            } label: {
+                Label(
+                    isVerifiedOff ? "Voice Control Verified Off" : "Disable Voice Control",
+                    systemImage: isVerifiedOff ? "checkmark.shield.fill" : "mic.slash.fill"
+                )
+                .font(.subheadline.weight(.semibold))
+                .frame(maxWidth: .infinity, minHeight: 38)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(isVerifiedOff ? Color.green.opacity(0.75) : Color.orange.opacity(0.85))
+            .disabled(!canPreRoll)
+            .accessibilityLabel("Disable Action 6 Voice Control on \(session.camera.nickname)")
+
+            Button {
+                runVoiceControlQuery()
+            } label: {
+                Label("Check", systemImage: "magnifyingglass")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(minHeight: 38)
+            }
+            .buttonStyle(.bordered)
+            .disabled(!canPreRoll)
+            .accessibilityLabel("Query Action 6 Voice Control status on \(session.camera.nickname)")
+        }
+    }
+
+    // MARK: - Section 5: Auditorium Stealth (LEDs & Sounds)
 
     @ViewBuilder
     private var auditoriumStealthSection: some View {
@@ -1044,6 +1129,39 @@ struct CameraInspectorView: View {
             } else {
                 // `applyAuditoriumStealthMode()` records partial/unverified/failure explanations
                 // into `session.controlError`, which takes precedence in the status header.
+                lastActionNote = nil
+            }
+        }
+    }
+
+    private func refreshInspectorState() async {
+        await controls.refreshState()
+        if voiceControlCapability.isSupported,
+           session.linkStatus.isConnected,
+           session.telemetry.recording.isConfirmedStopped,
+           !controls.isBusy
+        {
+            _ = await session.queryVoiceControlState()
+        }
+    }
+
+    private func runVoiceControlDisable() {
+        Task {
+            let outcome = await session.disableVoiceControl()
+            if outcome == .confirmedOff {
+                lastActionNote = "Voice Control Verified Off"
+            } else {
+                lastActionNote = nil
+            }
+        }
+    }
+
+    private func runVoiceControlQuery() {
+        Task {
+            let outcome = await session.queryVoiceControlState()
+            if case .readState(let reported) = outcome {
+                lastActionNote = "Voice Control: \(reported.label)"
+            } else {
                 lastActionNote = nil
             }
         }

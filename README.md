@@ -16,8 +16,8 @@ Captured on the iPad mini Simulator with `scripts/screenshots.sh`, which drives 
 
 StageCam `v0.5.0` runs on an iPad mini 5 (`iPadOS 26`) controlling four DJI cameras simultaneously with live multi-angle video previews, and adds multi-vendor camera drivers, broadcast control-room tools, an Android Camera2 companion app, and local macOS post-production CLIs.
 
-Shipped on `main` (`v0.5.0`):
-- Universal iOS/iPadOS 26 Swift 6 app (`StageCam`) and `StageCamKit` package pinned to exact OpenCine commit `936570cc3841`, verified by `macos-26` CI (274 Swift tests across 29 suites on macOS host and iPad Simulator).
+Current on `main` (`v0.5.0` plus unreleased updates):
+- Universal iOS/iPadOS 26 Swift 6 app (`StageCam`) and `StageCamKit` package pinned to exact OpenCine commit `eb302d290a2f` (`v0.5.0` shipped on `936570cc3841`), verified by `macos-26` CI (275 Swift tests across 29 suites on macOS host and iPad Simulator).
 - DJI station-mode cameras (Osmo Pocket 4 Pro, Pocket 3, Osmo Nano, Action 6) with globally serialized BLE commissioning (`BluetoothSerialGate`), automatic BLE-to-Wi-Fi re-join, `0x07/0x48 00` AP-reset recovery, two-phase `Connect All`, Wi-Fi subnet mismatch checks (`ShowSubnetAudit`), capability-gated DJI Camera Inspector (`0x02/0x8E` settings, tap-to-focus, virtual stick, ActiveTrack), robotic gimbal and lens Shot Recall Presets, smooth PPM audio meters, and capability-gated Auditorium Stealth UI (marked `Unverified DUML` with zero bytes transmitted until physical captures complete).
 - Multi-vendor drivers behind `CameraSessionController`: universal iPhone Camera Node mode (fragmented local QuickTime capture + Bonjour/LAN control, wired into the iPad controller), an open-source Kotlin Android Camera2 companion app (`AndroidCompanion/`) speaking the same LAN protocol, plus tested `StageCamKit` library drivers for Insta360 GO 3S, X3/X4/X5/X6 (`CE80` GPS Remote BLE), OpenCine Luna, and Zoom BTA-1 BLE (transmit-guarded until physical GATT capture; controller UI integration and bench verification pending).
 - Pure full-screen Woodstock live HEVC/AVC video mosaic with solo angle expansion, inline pinch/slider zoom, drag-to-swap layout, persistent `Role · Camera` labels, REC timer, Osmo Pocket 3 warm hardware `VTDecompressionSession` decoding, and A12 thermal guardrails (`PreviewThermalPolicy`).
@@ -154,7 +154,7 @@ swift test --package-path StageCamSync
 swift test --package-path StageCamAI
 ```
 
-`scripts/build.sh` resolves Swift packages, verifies the pinned OpenCine commit (`936570cc38416701be5669f7d33c838b574d478f`), builds Debug for the iOS Simulator, builds an unsigned Release binary for `arm64` iOS devices, and checks that `BuildMetadata.json` is embedded in both bundles. `scripts/test.sh` runs the `StageCamKit` Swift Testing suite (274 tests across 29 suites) on macOS and on the newest available iPad simulator running iOS 26 or later.
+`scripts/build.sh` resolves Swift packages, verifies the pinned OpenCine commit (`eb302d290a2f49c6a878e988350ad5c50cf1c9a8`), builds Debug for the iOS Simulator, builds an unsigned Release binary for `arm64` iOS devices, and checks that `BuildMetadata.json` is embedded in both bundles. `scripts/test.sh` runs the `StageCamKit` Swift Testing suite (275 tests across 29 suites) on macOS and on the newest available iPad simulator running iOS 26 or later.
 
 ### Running on a physical iPad or iPhone
 
@@ -205,7 +205,7 @@ StageCamKit/             Local Swift 6 package holding all camera, video, switch
                          LiveVideoStreamController, InlinePreviewPolicy, WoodstockInteractionState, VirtualLiveSwitcherService,
                          LiveDirectorService, TimecodeJamService, OpticalLensSelector, LTCGenerator, PreShowChecklist,
                          MediaOffloadService, GroupRecordCoordinator, ShowTakeMetadata, GearInventoryStore, BuildMetadata
-  Tests/StageCamKitTests/ Swift Testing suites (274 tests across 29 suites; macOS host + iPad Simulator)
+  Tests/StageCamKitTests/ Swift Testing suites (275 tests across 29 suites; macOS host + iPad Simulator)
 StageCamSync/            macOS Swift 6 CLI & library for deterministic LTC/timecode/waveform sync + FCPXML v1.11 (28 tests, 5 suites)
 StageCamAI/              macOS Swift 6 CLI & library for offline Apple Silicon Vision/SoundAnalysis rough cuts (16 tests, 2 suites)
 AndroidCompanion/        Kotlin + Android Camera2 Camera Node companion app (16 unit tests across 5 JUnit 4 suites)
@@ -225,7 +225,7 @@ docs/                    Design doc, development guide, chunk plans, protocol sp
 | `scripts/bump-opencine.sh` | Updates the OpenCine commit SHA across `Package.swift` and `OpenCinePin.swift`, re-resolves packages, and runs build and test checks. |
 | `scripts/generate-build-metadata.sh` | Emits non-secret Git and GitHub Actions provenance into `BuildMetadata.json` during Xcode builds. |
 | `scripts/build.sh` | Runs package resolution, strict pin check, Simulator Debug build, unsigned Device Release build, and embedded `BuildMetadata.json` verification. |
-| `scripts/test.sh` | Runs `check-pin.sh`, macOS host `swift test`, and iPad Simulator `xcodebuild test` (274 tests across 29 suites). |
+| `scripts/test.sh` | Runs `check-pin.sh`, macOS host `swift test`, and iPad Simulator `xcodebuild test` (275 tests across 29 suites). |
 | `scripts/configure-mudi7.sh` | Audits or applies a 5 GHz show Wi-Fi profile on a GL.iNet Mudi 7 over SSH. |
 | `scripts/screenshots.sh` | Builds StageCam (Debug), stages AI-disclosed demo stills into the Simulator sandbox, and captures updated iPad Simulator PNGs into `docs/screenshots/`. |
 
@@ -250,7 +250,7 @@ GitHub Actions (`.github/workflows/ci.yml`) runs `scripts/check-pin.sh --strict`
 
 ## License and third-party code
 
-StageCam is released under the [MIT License](LICENSE). It links [OpenCine](https://github.com/erik-sutton95/OpenCine) (Apache License 2.0) at pinned commit `936570cc38416701be5669f7d33c838b574d478f`; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for binary distribution notice requirements.
+StageCam is released under the [MIT License](LICENSE). It links [OpenCine](https://github.com/erik-sutton95/OpenCine) (Apache License 2.0) at pinned commit `eb302d290a2f49c6a878e988350ad5c50cf1c9a8`; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for binary distribution notice requirements.
 
 StageCam is an independent open-source project and is not affiliated with, endorsed by, or sponsored by DJI, Insta360, Zoom, GL.iNet, Samsung, Google, Blackmagic Design, or Apple. All product names and trademarks belong to their respective owners.
 
