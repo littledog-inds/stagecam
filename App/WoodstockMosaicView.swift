@@ -97,9 +97,11 @@ struct WoodstockMosaicView: View {
 
     private var isStopAllDialogPresented: Binding<Bool> {
         Binding(
-            get: { store.pendingStopAllPlan != nil },
+            get: { store.shouldPresentStopAllDialog(for: .woodstock) },
             set: { presented in
-                if !presented { store.cancelStopAll() }
+                if !presented && store.shouldPresentStopAllDialog(for: .woodstock) {
+                    store.cancelStopAll(for: .woodstock)
+                }
             }
         )
     }
@@ -233,6 +235,7 @@ struct WoodstockMosaicView: View {
         }
         .onDisappear {
             isDismissing = true
+            store.cancelStopAll(for: .woodstock)
             cancelAllTransientTasks()
             if !demoMode {
                 store.setWoodstockSoloCamera(nil)
@@ -263,7 +266,7 @@ struct WoodstockMosaicView: View {
                 scheduleHUDAutoHide()
             }
             Button("Keep Recording", role: .cancel) {
-                store.cancelStopAll()
+                store.cancelStopAll(for: .woodstock)
                 scheduleHUDAutoHide()
             }
         } message: {
@@ -1266,7 +1269,7 @@ struct WoodstockMosaicView: View {
 
     @ViewBuilder
     private var hudTypedCuePad: some View {
-        if recordingCount > 0 || store.activeTake != nil {
+        if recordingCount > 0 || (store.activeTake != nil && store.activeTake?.stoppedAtUTC == nil) {
             TypedCuePadView(
                 style: .woodstockHUD,
                 markerCount: store.activeTake?.markers.count ?? 0,
@@ -1334,7 +1337,7 @@ struct WoodstockMosaicView: View {
 
                 Button {
                     hudAutoHideTask?.cancel()
-                    store.prepareStopAll()
+                    store.prepareStopAll(presenter: .woodstock)
                 } label: {
                     Label("Stop All (\(eligibility.stopCount))", systemImage: "stop.fill")
                         .font(.subheadline.weight(.semibold))

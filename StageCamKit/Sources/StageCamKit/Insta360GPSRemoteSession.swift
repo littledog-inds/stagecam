@@ -266,7 +266,14 @@ public final class Insta360GPSRemoteSession: GroupRecordableSession, Identifiabl
     /// already `.stopped`.
     @discardableResult
     public func stopRecording() async -> CameraCommandOutcome {
-        await submitShutterToggle(targetRecording: false)
+        await submitShutterToggle(targetRecording: false, expectedToken: nil)
+    }
+
+    /// Sends a `CE82` shutter toggle bound to an approved `(connectionGeneration, recordingEpoch)`
+    /// take token, re-validated immediately before dispatch.
+    @discardableResult
+    public func stopRecording(expectedToken: TargetTakeToken?) async -> CameraCommandOutcome {
+        await submitShutterToggle(targetRecording: false, expectedToken: expectedToken)
     }
 
     /// Sends a `CE82` mode-cycle button press ONLY when model-qualified and confirmed `.stopped`.
@@ -579,7 +586,10 @@ public final class Insta360GPSRemoteSession: GroupRecordableSession, Identifiabl
 
     // MARK: - Private Shutter Command Pipeline
 
-    private func submitShutterToggle(targetRecording: Bool) async -> CameraCommandOutcome {
+    private func submitShutterToggle(
+        targetRecording: Bool,
+        expectedToken: TargetTakeToken? = nil
+    ) async -> CameraCommandOutcome {
         let label = targetRecording ? "startRecording" : "stopRecording"
         let startedAt = now()
 
@@ -605,6 +615,17 @@ public final class Insta360GPSRemoteSession: GroupRecordableSession, Identifiabl
         guard linkStatus.isConnected, let centralID = connectedCentralID else {
             appendLog(command: label, stage: "notSent", startedAt: startedAt, detail: "not connected")
             return .notSent("Camera is not connected.")
+        }
+        if !targetRecording, let expectedToken {
+            guard connectionGeneration == expectedToken.connectionGeneration,
+                  recordingEpoch == expectedToken.recordingEpoch,
+                  telemetry.recording.isConfirmedRecording
+            else {
+                let reason = "Recording take or connection changed before Stop dispatch."
+                appendLog(command: label, stage: "notSent", startedAt: startedAt, detail: "stale stop token")
+                commandStatusMessage = "Stop not sent (\(reason))"
+                return .notSent(reason)
+            }
         }
 
         // Enforce cooldown after an uncertain toggle so rapid retries never blind-toggle the camera.

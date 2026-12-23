@@ -771,19 +771,24 @@ public struct ShowKit: Codable, Equatable, Hashable, Sendable {
     /// Saved pane order for Woodstock full-screen mosaic (index 0 is the 62% hero top-left box).
     /// Empty or missing in legacy `show-kit.json` files defaults to `cameras` order.
     public var woodstockPaneOrder: [UUID]
+    /// Take IDs whose GPS opt-out sidecar cleanup failed on disk; persisted across restarts so
+    /// unsanitized takes remain export-blocked until cleanup succeeds or the take is deleted.
+    public var gpsCleanupBlockedTakeIDs: [UUID]
 
     public init(
         showNetworkSSID: String = "",
         cameras: [KitCamera] = [],
         preferences: ControllerPreferences = ControllerPreferences(),
         presets: [CameraPreset] = CameraPreset.defaults,
-        woodstockPaneOrder: [UUID] = []
+        woodstockPaneOrder: [UUID] = [],
+        gpsCleanupBlockedTakeIDs: [UUID] = []
     ) {
         self.showNetworkSSID = showNetworkSSID
         self.cameras = cameras
         self.preferences = preferences.normalized()
         self.presets = presets.isEmpty ? CameraPreset.defaults : presets
         self.woodstockPaneOrder = woodstockPaneOrder
+        self.gpsCleanupBlockedTakeIDs = gpsCleanupBlockedTakeIDs
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -792,6 +797,7 @@ public struct ShowKit: Codable, Equatable, Hashable, Sendable {
         case preferences
         case presets
         case woodstockPaneOrder
+        case gpsCleanupBlockedTakeIDs
     }
 
     public init(from decoder: any Decoder) throws {
@@ -802,6 +808,7 @@ public struct ShowKit: Codable, Equatable, Hashable, Sendable {
         let decodedPresets = try c.decodeIfPresent([CameraPreset].self, forKey: .presets) ?? CameraPreset.defaults
         self.presets = decodedPresets.isEmpty ? CameraPreset.defaults : decodedPresets
         self.woodstockPaneOrder = try c.decodeIfPresent([UUID].self, forKey: .woodstockPaneOrder) ?? []
+        self.gpsCleanupBlockedTakeIDs = try c.decodeIfPresent([UUID].self, forKey: .gpsCleanupBlockedTakeIDs) ?? []
     }
 }
 
@@ -837,6 +844,7 @@ public protocol CameraSessionController: AnyObject {
     func disconnect()
     @discardableResult func startRecording() async -> CameraCommandOutcome
     @discardableResult func stopRecording() async -> CameraCommandOutcome
+    @discardableResult func stopRecording(expectedToken: TargetTakeToken?) async -> CameraCommandOutcome
     @discardableResult func runCapabilityTest() async -> Bool
     /// Switches to a specific optical lens stop, confirming via transport ACK and cleanly rejecting
     /// unsupported stops in the active mode/resolution without disrupting recording.
@@ -859,6 +867,11 @@ public extension CameraSessionController {
     var currentZoomFactor: Double { 1.0 }
     var hasReportedZoomFactor: Bool { false }
     var pendingOpticalLensID: String? { nil }
+
+    @discardableResult
+    func stopRecording(expectedToken: TargetTakeToken?) async -> CameraCommandOutcome {
+        await stopRecording()
+    }
 
     @discardableResult
     func selectOpticalLens(_ lens: OpticalLens) async -> Bool {

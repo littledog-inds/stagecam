@@ -1323,8 +1323,23 @@ public final class FileShowTakeSidecarStore: ShowTakeSidecarPersistence, @unchec
     public func save(_ take: ShowTakeSidecar) throws -> URL {
         // Re-enforce privacy invariant before writing to disk.
         let sanitized = take.sanitizedForPrivacy()
+        let fm = FileManager.default
         let dir = takeDirectory(for: sanitized)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: baseDirectory, withIntermediateDirectories: true)
+
+        // Stage JSON, optional GPX, and FCPXML into a hidden sibling directory first, then
+        // atomically swap/move into place so partial writes never leave mismatched or stale
+        // GPS files alongside an updated manifest.
+        let stagingDir = baseDirectory.appendingPathComponent(
+            ".staging-\(sanitized.folderName)-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        defer {
+            if fm.fileExists(atPath: stagingDir.path) {
+                try? fm.removeItem(at: stagingDir)
+            }
+        }
 
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -1334,25 +1349,28 @@ public final class FileShowTakeSidecarStore: ShowTakeSidecarPersistence, @unchec
             fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
             try container.encode(fmt.string(from: date))
         }
-        let jsonURL = dir.appendingPathComponent("show-take.json")
-        try encoder.encode(sanitized).write(to: jsonURL, options: [.atomic])
+        let stagedJSONURL = stagingDir.appendingPathComponent("show-take.json")
+        try encoder.encode(sanitized).write(to: stagedJSONURL, options: [.atomic])
 
-        let gpxURL = dir.appendingPathComponent("track.gpx")
         if let gpx = GPXTrackExporter.render(sanitized) {
-            try Data(gpx.utf8).write(to: gpxURL, options: [.atomic])
-        } else if FileManager.default.fileExists(atPath: gpxURL.path) {
-            // Propagate cleanup failures so stale GPS tracks never silently survive opt-out.
-            try FileManager.default.removeItem(at: gpxURL)
+            let stagedGPXURL = stagingDir.appendingPathComponent("track.gpx")
+            try Data(gpx.utf8).write(to: stagedGPXURL, options: [.atomic])
         }
 
-        let fcpxmlURL = dir.appendingPathComponent("take.fcpxml")
+        let stagedFCPXMLURL = stagingDir.appendingPathComponent("take.fcpxml")
         let fcpxml = FCPXMLTakeExporter.render(
             sanitized,
             fps: FCPXMLTakeExporter.resolvedFPS(for: sanitized)
         )
-        try Data(fcpxml.utf8).write(to: fcpxmlURL, options: [.atomic])
+        try Data(fcpxml.utf8).write(to: stagedFCPXMLURL, options: [.atomic])
 
-        return jsonURL
+        if fm.fileExists(atPath: dir.path) {
+            _ = try fm.replaceItemAt(dir, withItemAt: stagingDir)
+        } else {
+            try fm.moveItem(at: stagingDir, to: dir)
+        }
+
+        return dir.appendingPathComponent("show-take.json")
     }
 
     public func loadAll() throws -> [ShowTakeSidecar] {
