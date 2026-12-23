@@ -7,6 +7,7 @@ struct CameraInspectorView: View {
     let store: StageControllerStore
     let session: DJIStationSession
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var draftCustomKelvin: Int = 5600
     @State private var draftTint: Int = 0
@@ -432,7 +433,7 @@ struct CameraInspectorView: View {
                         .foregroundStyle(isKelvinDirty ? ConsolePalette.amberText : .secondary)
                         .contentTransition(.numericText(value: Double(draftCustomKelvin)))
                     Spacer()
-                    Stepper("", value: $draftCustomKelvin, in: 2000...10000, step: 100)
+                    Stepper("Kelvin", value: $draftCustomKelvin, in: 2000...10000, step: 100)
                         .labelsHidden()
                         .disabled(!canLiveSafe)
                     Button("Set") {
@@ -462,7 +463,7 @@ struct CameraInspectorView: View {
                     .foregroundStyle(isTintDirty ? ConsolePalette.amberText : .secondary)
                     .contentTransition(.numericText(value: Double(draftTint)))
                 Spacer()
-                Stepper("", value: $draftTint, in: -100...100, step: 5)
+                Stepper("Tint", value: $draftTint, in: -100...100, step: 5)
                     .labelsHidden()
                     .disabled(!canAdjustTint)
                 Button("Apply") {
@@ -712,7 +713,7 @@ struct CameraInspectorView: View {
                             x: pt.x * geo.size.width,
                             y: pt.y * geo.size.height
                         )
-                        .animation(.easeOut(duration: 0.22), value: pt)
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: pt)
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay(
@@ -722,15 +723,14 @@ struct CameraInspectorView: View {
                 .contentShape(Rectangle())
                 .onTapGesture { location in
                     guard canLiveSafe, geo.size.width > 0, geo.size.height > 0 else { return }
-                    #if canImport(UIKit)
-                    UISelectionFeedbackGenerator().selectionChanged()
-                    #endif
                     let nx = min(max(Double(location.x / geo.size.width), 0.0), 1.0)
                     let ny = min(max(Double(location.y / geo.size.height), 0.0), 1.0)
                     runControl(String(format: "Tap Focus (%.0f%%, %.0f%%)", nx * 100, ny * 100)) {
                         await controls.tapToFocus(x: nx, y: ny)
                     }
                 }
+                .sensoryFeedback(.selection, trigger: pt)
+                .accessibilityAddTraits(.isButton)
             }
             .frame(height: session.liveVideo.state == .streaming ? 156 : 112)
             .opacity(canLiveSafe ? 1.0 : 0.45)
@@ -1042,16 +1042,17 @@ struct CameraInspectorView: View {
                 return "Auditorium Stealth"
             }
         }()
-        Button {
-            runCameraStealthPreset()
-        } label: {
-            Label(
-                title,
-                systemImage: fullConfirmed ? "moon.stars.fill" : "moon.fill"
-            )
-            .font(.subheadline.weight(.semibold))
-            .frame(maxWidth: .infinity, minHeight: 42)
-        }
+            Button {
+                runCameraStealthPreset()
+            } label: {
+                Label(
+                    title,
+                    systemImage: fullConfirmed ? "moon.stars.fill" : "moon.fill"
+                )
+                .contentTransition(.symbolEffect(.replace))
+                .font(.subheadline.weight(.semibold))
+                .frame(maxWidth: .infinity, minHeight: 42)
+            }
         .buttonStyle(.borderedProminent)
         .tint(fullConfirmed ? ConsolePalette.emeraldReady : ConsolePalette.steelInteractive)
         .disabled(!canPreRoll)

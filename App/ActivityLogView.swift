@@ -56,11 +56,13 @@ struct ActivityLogPageView: View {
 struct ActivityLogView: View {
     let store: StageControllerStore
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var selectedSeverity: ActivityLogSeverityFilter = .all
     @State private var selectedCategory: ActivityLogCategory?
     @State private var searchText: String = ""
     @State private var didPerformInitialScroll = false
+    @State private var hasPersistedLogFile = false
 
     private let topAnchorID = "activity-log-top"
     private let bottomAnchorID = "activity-log-bottom"
@@ -99,7 +101,7 @@ struct ActivityLogView: View {
             ScrollViewReader { proxy in
                 VStack(spacing: 8) {
                     searchBar
-                    if horizontalSizeClass == .compact {
+                    if horizontalSizeClass != .regular {
                         severityFilterRow
                         categoryFilterRow
                     } else {
@@ -119,6 +121,7 @@ struct ActivityLogView: View {
                     )
                     logScrollContent(entries: entries, proxy: proxy)
                 }
+                .frame(maxWidth: horizontalSizeClass == .regular ? 860 : .infinity)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
             }
@@ -131,6 +134,7 @@ struct ActivityLogView: View {
             }
         }
         .onAppear {
+            hasPersistedLogFile = FileManager.default.fileExists(atPath: store.activityLog.fileURL.path)
             store.notifications.setActivityLogPresented(true)
         }
         .onDisappear {
@@ -141,14 +145,13 @@ struct ActivityLogView: View {
 
     @ViewBuilder
     private var exportLogButton: some View {
-        let hasFile = FileManager.default.fileExists(atPath: store.activityLog.fileURL.path)
         ShareLink(
             item: SanitizedActivityLogExport(logStore: store.activityLog),
             preview: SharePreview("StageCam Activity Log")
         ) {
             Label("Export Log", systemImage: "square.and.arrow.up")
         }
-        .disabled(!hasFile && allEntries.isEmpty)
+        .disabled(!hasPersistedLogFile && allEntries.isEmpty)
         .accessibilityLabel("Share or export sanitized activity log")
     }
 
@@ -190,13 +193,14 @@ struct ActivityLogView: View {
 
     @ViewBuilder
     private var severityFilterRow: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        ScrollView(.horizontal) {
             HStack(spacing: 6) {
                 ForEach(ActivityLogSeverityFilter.allCases) { filter in
                     severityChip(filter)
                 }
             }
         }
+        .scrollIndicators(.hidden)
     }
 
     @ViewBuilder
@@ -252,7 +256,7 @@ struct ActivityLogView: View {
 
     @ViewBuilder
     private var categoryFilterRow: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        ScrollView(.horizontal) {
             HStack(spacing: 6) {
                 categoryChip(title: "All", systemImage: "line.3.horizontal.decrease.circle", category: nil)
                 ForEach(ActivityLogCategory.allCases) { category in
@@ -264,6 +268,7 @@ struct ActivityLogView: View {
                 }
             }
         }
+        .scrollIndicators(.hidden)
     }
 
     @ViewBuilder
@@ -332,8 +337,12 @@ struct ActivityLogView: View {
             Spacer()
 
             Button {
-                withAnimation(.easeInOut(duration: 0.2)) {
+                if reduceMotion {
                     proxy.scrollTo(topAnchorID, anchor: .top)
+                } else {
+                    withAnimation(.snappy(duration: 0.24)) {
+                        proxy.scrollTo(topAnchorID, anchor: .top)
+                    }
                 }
             } label: {
                 Label("Top", systemImage: "arrow.up.to.line")
@@ -349,8 +358,12 @@ struct ActivityLogView: View {
             .accessibilityLabel("Jump to Top")
 
             Button {
-                withAnimation(.easeInOut(duration: 0.2)) {
+                if reduceMotion {
                     proxy.scrollTo(bottomAnchorID, anchor: .bottom)
+                } else {
+                    withAnimation(.snappy(duration: 0.24)) {
+                        proxy.scrollTo(bottomAnchorID, anchor: .bottom)
+                    }
                 }
             } label: {
                 Label("Latest", systemImage: "arrow.down.to.line")
@@ -439,12 +452,12 @@ private struct ActivityLogRowView: View {
     let entry: ActivityLogEntry
     let isDimmed: Bool
 
-    private static let timeFormatter: DateFormatter = {
-        let fmt = DateFormatter()
-        fmt.locale = Locale(identifier: "en_US_POSIX")
-        fmt.dateFormat = "HH:mm:ss.S"
-        return fmt
-    }()
+    private static let timestampFormat = Date.VerbatimFormatStyle(
+        format: "\(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits):\(second: .twoDigits).\(secondFraction: .fractional(1))",
+        locale: Locale(identifier: "en_US_POSIX"),
+        timeZone: .current,
+        calendar: Calendar(identifier: .gregorian)
+    )
 
     private var accentColor: Color {
         switch entry.severity {
@@ -486,7 +499,7 @@ private struct ActivityLogRowView: View {
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(accentColor)
 
-                    Text(Self.timeFormatter.string(from: entry.timestamp))
+                    Text(entry.timestamp, format: Self.timestampFormat)
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
 
@@ -602,7 +615,7 @@ struct ActivityToastPillView: View {
                     if value.translation.height < -20 || abs(value.translation.width) > 48 {
                         onDismiss()
                     } else {
-                        withAnimation(.easeOut(duration: 0.15)) {
+                        withAnimation(.spring(duration: 0.32, bounce: 0.18)) {
                             dragOffset = .zero
                         }
                     }

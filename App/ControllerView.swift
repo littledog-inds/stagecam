@@ -30,6 +30,7 @@ struct ControllerView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private enum PendingPreferencesSheet {
         case showNetwork
         case bringToCurrentWiFi
@@ -72,7 +73,7 @@ struct ControllerView: View {
     }
 
     private var isCompactWidth: Bool {
-        horizontalSizeClass == .compact
+        horizontalSizeClass != .regular
     }
 
     private var gridColumnCount: Int {
@@ -198,7 +199,7 @@ struct ControllerView: View {
                                 store.notifications.dismissInfoToast()
                             }
                         )
-                        .transition(.move(edge: .top).combined(with: .opacity))
+                        .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
                     }
 
                     if store.allOrderedSessions.isEmpty {
@@ -217,14 +218,15 @@ struct ControllerView: View {
                         } action: { newSize in
                             mosaicViewportSize = newSize
                         }
-
-                        globalTransportBar
+                        .safeAreaInset(edge: .bottom, spacing: 8) {
+                            globalTransportBar
+                        }
                     }
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
             }
-            .animation(.easeInOut(duration: 0.2), value: store.notifications.activeInfoToast?.id)
+            .animation(reduceMotion ? nil : .snappy(duration: 0.24), value: store.notifications.activeInfoToast?.id)
             .navigationTitle("StageCam")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -645,7 +647,7 @@ struct ControllerView: View {
     /// Compact-width secondary bar keeping Presets, Stealth, Director, Clips, Preferences, and About
     /// cleanly separated with >= 44 pt hit targets and zero navigation-bar truncation on iPhone widths.
     private var compactUtilityBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        ScrollView(.horizontal) {
             HStack(spacing: 6) {
                 Menu {
                     ForEach(store.kit.presets) { preset in
@@ -716,6 +718,7 @@ struct ControllerView: View {
                 .accessibilityLabel("Preferences")
             }
         }
+        .scrollIndicators(.hidden)
     }
 
     private var activityLogAccessibilityLabel: String {
@@ -795,8 +798,16 @@ struct ControllerView: View {
                 isAccessibilitySize: dynamicTypeSize.isAccessibilitySize
             )
         )
+        struct StableMosaicRow: Identifiable {
+            let index: Int
+            let sessions: [ManagedCameraSession]
+            var id: [UUID] { sessions.map(\.cameraID) }
+        }
+        let stableRows = rows.enumerated().map { StableMosaicRow(index: $0.offset, sessions: $0.element) }
         return VStack(spacing: rowSpacing) {
-            ForEach(Array(rows.enumerated()), id: \.offset) { rowIndex, row in
+            ForEach(stableRows) { stableRow in
+                let rowIndex = stableRow.index
+                let row = stableRow.sessions
                 if row.count == 2 {
                     let leftFraction = CGFloat(
                         ControlsAsymmetricLayoutPolicy.leftColumnFraction(
@@ -1177,6 +1188,7 @@ struct ControllerView: View {
                 if recordingCount > 0 {
                     Label("\(recordingCount) REC", systemImage: "record.circle.fill")
                         .font(.caption.weight(.bold).monospacedDigit())
+                        .contentTransition(.numericText(value: Double(recordingCount)))
                         .foregroundStyle(isDimmed ? AuditoriumPalette.crimsonBadge.opacity(0.78) : AuditoriumPalette.crimsonBadge)
                 }
             }

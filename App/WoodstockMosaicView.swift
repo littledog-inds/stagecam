@@ -17,6 +17,7 @@ struct WoodstockMosaicView: View {
     let store: StageControllerStore
     var demoMode: Bool = false
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var hudVisible = false
     @State private var showSubtleLabels = false
@@ -311,7 +312,7 @@ struct WoodstockMosaicView: View {
                     .allowsHitTesting(false)
                 }
             }
-            .coordinateSpace(name: "woodstockMosaic")
+            .coordinateSpace(.named("woodstockMosaic"))
 
             mosaicOverlays(sessions: sessions, shownSessions: shownSessions)
         }
@@ -769,6 +770,7 @@ struct WoodstockMosaicView: View {
                             .frame(width: 6, height: 6)
                         Text(elapsed.map(WoodstockRecTimerFormatting.formatElapsed) ?? "REC")
                             .font(.caption2.monospacedDigit().weight(.medium))
+                            .contentTransition(.numericText())
                             .foregroundStyle(.white.opacity(0.62))
                     }
                     .padding(.horizontal, 8)
@@ -894,7 +896,7 @@ struct WoodstockMosaicView: View {
 
     @ViewBuilder
     private func hudTopBar(sessions: [ManagedCameraSession]) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        ScrollView(.horizontal) {
             HStack(spacing: 8) {
                 Button {
                     dismiss()
@@ -933,6 +935,7 @@ struct WoodstockMosaicView: View {
                             Circle().fill(ConsolePalette.crimsonBadge).frame(width: 7, height: 7)
                             Text("\(recordingCount) REC")
                                 .font(.caption.weight(.bold).monospacedDigit())
+                                .contentTransition(.numericText(value: Double(recordingCount)))
                                 .foregroundStyle(ConsolePalette.crimsonBadge)
                         }
                     }
@@ -958,6 +961,7 @@ struct WoodstockMosaicView: View {
                             ? "timer.circle.fill"
                             : "timer"
                     )
+                    .contentTransition(.symbolEffect(.replace))
                     .font(.subheadline)
                     .frame(minWidth: 36, minHeight: 36)
                 }
@@ -970,8 +974,12 @@ struct WoodstockMosaicView: View {
                 )
 
                 Button {
-                    withAnimation(.easeInOut(duration: 0.2)) {
+                    if reduceMotion {
                         store.virtualSwitcher.toggleDirectorMode()
+                    } else {
+                        withAnimation(.smooth(duration: 0.28)) {
+                            store.virtualSwitcher.toggleDirectorMode()
+                        }
                     }
                     scheduleHUDAutoHide()
                 } label: {
@@ -981,6 +989,7 @@ struct WoodstockMosaicView: View {
                             ? "rectangle.split.2x1.fill"
                             : "rectangle.split.2x1"
                     )
+                    .contentTransition(.symbolEffect(.replace))
                     .font(.caption.weight(.semibold))
                     .frame(minHeight: 36)
                 }
@@ -997,6 +1006,7 @@ struct WoodstockMosaicView: View {
                     scheduleHUDAutoHide()
                 } label: {
                     Image(systemName: showSubtleLabels ? "tag.fill" : "tag")
+                        .contentTransition(.symbolEffect(.replace))
                         .font(.subheadline)
                         .frame(minWidth: 36, minHeight: 36)
                 }
@@ -1023,6 +1033,7 @@ struct WoodstockMosaicView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
         }
+        .scrollIndicators(.hidden)
         .background(ConsolePalette.smokedHUDGlass, in: Capsule())
         .overlay(
             Capsule().strokeBorder(ConsolePalette.hudHairline, lineWidth: 1)
@@ -1290,7 +1301,7 @@ struct WoodstockMosaicView: View {
         let zoomSessions = shownDJISessions.filter {
             WoodstockZoomGestureMath.isZoomSupported(supportedStops: $0.supportedZoomStops)
         }
-        ScrollView(.horizontal, showsIndicators: false) {
+        ScrollView(.horizontal) {
             HStack(spacing: 8) {
                 if store.disconnectedCount > 0 || store.isConnectingAll {
                     Button {
@@ -1382,6 +1393,7 @@ struct WoodstockMosaicView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
         }
+        .scrollIndicators(.hidden)
         .background(ConsolePalette.smokedHUDGlass, in: Capsule())
         .overlay(
             Capsule().strokeBorder(ConsolePalette.hudHairline, lineWidth: 1)
