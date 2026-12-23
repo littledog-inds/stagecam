@@ -112,7 +112,7 @@ docs/superpowers/
 .worktrees/
 worktrees/
 .tokenade/
-.gitignore.tokenade-original
+*.tokenade-original
 .fastembed_cache/
 
 # Android Companion (Gradle / Android Studio local artifacts)
