@@ -1,34 +1,20 @@
+import Observation
 import StageCamKit
 import SwiftUI
 import UIKit
 
 @main
 struct StageCamApp: App {
-    @Environment(\.scenePhase) private var scenePhase
-    @State private var roleOverride: DeviceRoleOverride
-    @State private var controllerStore: StageControllerStore?
-    @State private var cameraNodeHost: PhoneCameraNodeHost?
+    private let coordinator = StageCamSessionCoordinator.shared
     private let isRunningHostedUnitTests: Bool
     #if DEBUG
     private let demoScene: ScreenshotDemoScene?
     private let demoPopulate: (@MainActor () async -> Void)?
     #endif
 
-    private var isPad: Bool {
-        UIDevice.current.userInterfaceIdiom == .pad
-    }
-
-    private var activeRole: DeviceRole {
-        #if DEBUG
-        if demoScene != nil { return .controller }
-        #endif
-        return roleOverride.resolve(isPad: isPad)
-    }
-
     init() {
         let isPadDevice = UIDevice.current.userInterfaceIdiom == .pad
         let savedOverride = DeviceRoleOverrideStore.load()
-        _roleOverride = State(initialValue: savedOverride)
 
         let runningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
         self.isRunningHostedUnitTests = runningTests
@@ -37,8 +23,6 @@ struct StageCamApp: App {
             self.demoScene = nil
             self.demoPopulate = nil
             #endif
-            _controllerStore = State(initialValue: nil)
-            _cameraNodeHost = State(initialValue: nil)
             return
         }
 
@@ -47,8 +31,7 @@ struct StageCamApp: App {
             let (demoStore, populate) = ScreenshotDemoBootstrap.makeStore(scene: scene)
             self.demoScene = scene
             self.demoPopulate = populate
-            _controllerStore = State(initialValue: demoStore)
-            _cameraNodeHost = State(initialValue: nil)
+            coordinator.configureDemo(store: demoStore, roleOverride: savedOverride)
             return
         }
         self.demoScene = nil
@@ -56,19 +39,7 @@ struct StageCamApp: App {
         #endif
 
         StageCamMetricKitSubscriber.shared.start()
-
-        let resolved = savedOverride.resolve(isPad: isPadDevice)
-        if resolved == .controller {
-            let store = StageControllerStore(transport: DJIAppleStationTransport())
-            if store.showKitLoadError == nil, store.kit.preferences.deviceRoleOverride != savedOverride {
-                _ = store.updatePreferences { $0.deviceRoleOverride = savedOverride }
-            }
-            _controllerStore = State(initialValue: store)
-            _cameraNodeHost = State(initialValue: nil)
-        } else {
-            _controllerStore = State(initialValue: nil)
-            _cameraNodeHost = State(initialValue: PhoneCameraNodeHost())
-        }
+        coordinator.configureIfNeeded(isPad: isPadDevice, savedOverride: savedOverride)
     }
 
     var body: some Scene {
@@ -76,91 +47,83 @@ struct StageCamApp: App {
             if isRunningHostedUnitTests {
                 Color.black.ignoresSafeArea()
             } else {
-            Group {
-                switch activeRole {
-                case .controller:
-                    if let store = controllerStore {
-                        let keepAwake = scenePhase == .active && store.shouldKeepScreenAwake
-                        #if DEBUG
-                        ControllerView(
-                            store: store,
-                            roleOverride: roleOverride,
-                            onRoleOverrideChanged: { applyRoleOverride($0) },
-                            initiallyPresentPreferences: demoScene == .preferences,
-                            initiallyPresentWoodstock: demoScene == .woodstock,
-                            demoMode: demoScene != nil
-                        )
-                        .task {
-                            await demoPopulate?()
-                        }
-                        .onAppear {
-                            UIApplication.shared.isIdleTimerDisabled = keepAwake
-                        }
-                        .onChange(of: keepAwake) { _, next in
-                            UIApplication.shared.isIdleTimerDisabled = next
-                        }
-                        #else
-                        ControllerView(
-                            store: store,
-                            roleOverride: roleOverride,
-                            onRoleOverrideChanged: { applyRoleOverride($0) }
-                        )
-                        .onAppear {
-                            UIApplication.shared.isIdleTimerDisabled = keepAwake
-                        }
-                        .onChange(of: keepAwake) { _, next in
-                            UIApplication.shared.isIdleTimerDisabled = next
-                        }
-                        #endif
-                    } else {
-                        Color.black.ignoresSafeArea()
-                            .onAppear { ensureControllerStore() }
-                    }
-
-                case .camera:
-                    if let host = cameraNodeHost {
-                        let keepAwake = scenePhase == .active
-                        PhoneCameraView(
-                            recorder: host.recorder,
-                            server: host.server,
-                            roleOverride: roleOverride,
-                            onRoleOverrideChanged: { applyRoleOverride($0) }
-                        )
-                        .task {
-                            await host.startIfNeeded()
-                        }
-                        .onChange(of: scenePhase) { _, nextPhase in
-                            if nextPhase == .active {
-                                Task { await host.ensureActiveAfterForeground() }
-                            }
-                        }
-                        .onAppear {
-                            UIApplication.shared.isIdleTimerDisabled = keepAwake
-                        }
-                        .onChange(of: keepAwake) { _, next in
-                            UIApplication.shared.isIdleTimerDisabled = next
-                        }
-                    } else {
-                        Color.black.ignoresSafeArea()
-                            .onAppear { ensureCameraNodeHost() }
-                    }
-                }
-            }
-            .onChange(of: activeRole) { _, nextRole in
-                switch nextRole {
-                case .controller:
-                    cameraNodeHost?.stopIfIdle()
-                    ensureControllerStore()
-                case .camera:
-                    ensureCameraNodeHost()
-                    Task { await cameraNodeHost?.startIfNeeded() }
-                }
-            }
+                #if DEBUG
+                StageCamSceneRoot(
+                    coordinator: coordinator,
+                    demoScene: demoScene,
+                    demoPopulate: demoPopulate
+                )
+                #else
+                StageCamSceneRoot(coordinator: coordinator)
+                #endif
             }
         }
     }
+}
 
-    private func applyRoleOverride(_ next: DeviceRoleOverride) {
+/// Guards a single process-wide `StageControllerStore` / `PhoneCameraNodeHost` lifecycle and
+/// primary window-scene ownership so duplicate scenes never spawn competing Bonjour/UDP/BLE
+/// listeners or `AVCaptureSession` instances.
+@MainActor
+@Observable
+private final class StageCamSessionCoordinator {
+    static let shared = StageCamSessionCoordinator()
+
+    var roleOverride: DeviceRoleOverride = .auto
+    var controllerStore: StageControllerStore?
+    var cameraNodeHost: PhoneCameraNodeHost?
+    private(set) var primarySceneID: UUID?
+    private var activeSceneOrder: [UUID] = []
+    private var configured = false
+
+    private init() {}
+
+    var isPad: Bool {
+        UIDevice.current.userInterfaceIdiom == .pad
+    }
+
+    func configureIfNeeded(isPad: Bool, savedOverride: DeviceRoleOverride) {
+        guard !configured else { return }
+        configured = true
+        roleOverride = savedOverride
+        let resolved = savedOverride.resolve(isPad: isPad)
+        if resolved == .controller {
+            ensureControllerStore()
+        } else {
+            ensureCameraNodeHost()
+        }
+    }
+
+    #if DEBUG
+    func configureDemo(store: StageControllerStore, roleOverride: DeviceRoleOverride) {
+        configured = true
+        self.roleOverride = roleOverride
+        self.controllerStore = store
+        self.cameraNodeHost = nil
+    }
+    #endif
+
+    func isPrimaryOrUnclaimed(_ sceneID: UUID) -> Bool {
+        primarySceneID == nil || primarySceneID == sceneID
+    }
+
+    func registerScene(_ sceneID: UUID) {
+        if !activeSceneOrder.contains(sceneID) {
+            activeSceneOrder.append(sceneID)
+        }
+        if primarySceneID == nil {
+            primarySceneID = sceneID
+        }
+    }
+
+    func unregisterScene(_ sceneID: UUID) {
+        activeSceneOrder.removeAll { $0 == sceneID }
+        if primarySceneID == sceneID {
+            primarySceneID = activeSceneOrder.first
+        }
+    }
+
+    func applyRoleOverride(_ next: DeviceRoleOverride) {
         if let host = cameraNodeHost, host.recorder.isRecordingOrTransitioning, next.resolve(isPad: isPad) != .camera {
             // Hard safety rule: never tear down Camera Node mode while a local recording is active or starting.
             return
@@ -172,7 +135,26 @@ struct StageCamApp: App {
         }
     }
 
-    private func ensureControllerStore() {
+    func handleActiveRoleChange(_ nextRole: DeviceRole) {
+        switch nextRole {
+        case .controller:
+            cameraNodeHost?.stopIfIdle()
+            ensureControllerStore()
+        case .camera:
+            // Suspend optional controller preview demand cleanly before activating local capture
+            // so controller video decoding does not compete with Camera Node AVCaptureSession.
+            controllerStore?.suspendControllerPreviewsForRoleSwitch()
+            ensureCameraNodeHost()
+            Task { await cameraNodeHost?.startIfNeeded() }
+        }
+    }
+
+    func handleMemoryWarning() {
+        _ = controllerStore?.handleMemoryWarning()
+        cameraNodeHost?.handleMemoryWarning()
+    }
+
+    func ensureControllerStore() {
         if controllerStore == nil {
             let store = StageControllerStore(transport: DJIAppleStationTransport())
             if store.showKitLoadError == nil, store.kit.preferences.deviceRoleOverride != roleOverride {
@@ -182,10 +164,152 @@ struct StageCamApp: App {
         }
     }
 
-    private func ensureCameraNodeHost() {
+    func ensureCameraNodeHost() {
         if cameraNodeHost == nil {
             cameraNodeHost = PhoneCameraNodeHost()
         }
+    }
+}
+
+private struct StageCamSceneRoot: View {
+    @Environment(\.scenePhase) private var scenePhase
+    let coordinator: StageCamSessionCoordinator
+    #if DEBUG
+    let demoScene: ScreenshotDemoScene?
+    let demoPopulate: (@MainActor () async -> Void)?
+    #endif
+    @State private var sceneID = UUID()
+
+    private var activeRole: DeviceRole {
+        #if DEBUG
+        if demoScene != nil { return .controller }
+        #endif
+        return coordinator.roleOverride.resolve(isPad: coordinator.isPad)
+    }
+
+    private var isPrimaryScene: Bool {
+        coordinator.isPrimaryOrUnclaimed(sceneID)
+    }
+
+    var body: some View {
+        Group {
+            if isPrimaryScene {
+                primaryContent
+            } else {
+                secondaryWindowNotice
+            }
+        }
+        .onAppear {
+            coordinator.registerScene(sceneID)
+        }
+        .onDisappear {
+            coordinator.unregisterScene(sceneID)
+        }
+    }
+
+    @ViewBuilder
+    private var primaryContent: some View {
+        Group {
+            switch activeRole {
+            case .controller:
+                if let store = coordinator.controllerStore {
+                    let keepAwake = scenePhase == .active && store.shouldKeepScreenAwake
+                    #if DEBUG
+                    ControllerView(
+                        store: store,
+                        roleOverride: coordinator.roleOverride,
+                        onRoleOverrideChanged: { coordinator.applyRoleOverride($0) },
+                        initiallyPresentPreferences: demoScene == .preferences,
+                        initiallyPresentWoodstock: demoScene == .woodstock,
+                        demoMode: demoScene != nil
+                    )
+                    .task {
+                        await demoPopulate?()
+                    }
+                    .onAppear {
+                        UIApplication.shared.isIdleTimerDisabled = keepAwake
+                    }
+                    .onChange(of: keepAwake) { _, next in
+                        UIApplication.shared.isIdleTimerDisabled = next
+                    }
+                    #else
+                    ControllerView(
+                        store: store,
+                        roleOverride: coordinator.roleOverride,
+                        onRoleOverrideChanged: { coordinator.applyRoleOverride($0) }
+                    )
+                    .onAppear {
+                        UIApplication.shared.isIdleTimerDisabled = keepAwake
+                    }
+                    .onChange(of: keepAwake) { _, next in
+                        UIApplication.shared.isIdleTimerDisabled = next
+                    }
+                    #endif
+                } else {
+                    Color.black.ignoresSafeArea()
+                        .onAppear { coordinator.ensureControllerStore() }
+                }
+
+            case .camera:
+                if let host = coordinator.cameraNodeHost {
+                    let keepAwake = scenePhase == .active
+                    PhoneCameraView(
+                        recorder: host.recorder,
+                        server: host.server,
+                        roleOverride: coordinator.roleOverride,
+                        onRoleOverrideChanged: { coordinator.applyRoleOverride($0) }
+                    )
+                    .task {
+                        await host.startIfNeeded()
+                    }
+                    .onChange(of: scenePhase) { _, nextPhase in
+                        if nextPhase == .active {
+                            Task { await host.ensureActiveAfterForeground() }
+                        }
+                    }
+                    .onAppear {
+                        UIApplication.shared.isIdleTimerDisabled = keepAwake
+                    }
+                    .onChange(of: keepAwake) { _, next in
+                        UIApplication.shared.isIdleTimerDisabled = next
+                    }
+                } else {
+                    Color.black.ignoresSafeArea()
+                        .onAppear { coordinator.ensureCameraNodeHost() }
+                }
+            }
+        }
+        .onChange(of: activeRole) { _, nextRole in
+            coordinator.handleActiveRoleChange(nextRole)
+        }
+        .onChange(of: scenePhase) { _, nextPhase in
+            coordinator.controllerStore?.setAppInBackground(nextPhase == .background)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            coordinator.handleMemoryWarning()
+        }
+    }
+
+    private var secondaryWindowNotice: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            VStack(spacing: 14) {
+                Image(systemName: "rectangle.on.rectangle.slash")
+                    .font(.system(size: 40, weight: .semibold))
+                    .foregroundStyle(.orange)
+                Text("StageCam Active in Another Window")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .multilineTextAlignment(.center)
+                Text("Return to the primary StageCam window to control cameras and recordings. Duplicate network listeners and capture sessions are disabled to protect active takes.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 420)
+            }
+            .padding(24)
+        }
+        .preferredColorScheme(.dark)
     }
 }
 
@@ -234,6 +358,10 @@ private final class PhoneCameraNodeHost {
             serviceName: recorder.nodeDisplayName
         )
         await runCoalescedPreparation(foregroundRecovery: true)
+    }
+
+    func handleMemoryWarning() {
+        recorder.handleMemoryWarning()
     }
 
     private func runCoalescedPreparation(foregroundRecovery: Bool) async {

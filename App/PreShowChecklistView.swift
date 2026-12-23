@@ -136,14 +136,24 @@ struct PreShowChecklistView: View {
                 .buttonStyle(.borderedProminent)
                 .tint(ltcPlayer.isPlaying ? .red : .indigo)
 
+                LabeledContent("Audio Output", value: ltcPlayer.activeOutputRouteDescription)
+                    .font(.caption)
+
                 if let start = ltcPlayer.lastChirpStartTimecode,
                    let end = ltcPlayer.lastChirpEndTimecode,
                    let rate = ltcPlayer.lastChirpFrameRate
                 {
-                    LabeledContent("Last Chirp") {
+                    let statusTag: String = if ltcPlayer.isPlaying {
+                        "Playing…"
+                    } else if ltcPlayer.lastChirpDidComplete {
+                        "Completed"
+                    } else {
+                        "Stopped"
+                    }
+                    LabeledContent("Last Chirp (\(statusTag))") {
                         Text("\(start.formatted) → \(end.formatted) (\(rate.displayLabel))")
                             .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(ltcPlayer.lastChirpDidComplete ? Color.secondary : Color.orange)
                     }
                 }
 
@@ -282,6 +292,7 @@ struct PreShowChecklistView: View {
         .navigationTitle("Pre-Show & Sync")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
+            ltcPlayer.refreshOutputRoute()
             if !operatorSelectedFrameRate {
                 selectedFrameRate = LTCFrameRate.recommended(for: store.frameRateAudit)
             }

@@ -516,16 +516,71 @@ public final class SessionLogStore: @unchecked Sendable {
         }
     }
 
+    /// Trims retained in-memory entries down to at most `count` most-recent entries without
+    /// touching the on-disk rolling `session.log` file. Safe to call under iOS memory pressure.
+    /// Returns the number of entries evicted from memory.
+    @discardableResult
+    public func trimInMemoryEntries(keepingLatest count: Int) -> Int {
+        let keepCount = max(0, count)
+        stateLock.lock()
+        let overflow = max(0, ringBuffer.count - keepCount)
+        if overflow > 0 {
+            ringBuffer.removeFirst(overflow)
+        }
+        if pendingMainDelivery.count > keepCount {
+            // Preserve undelivered high-priority alerts while dropping stale info bursts.
+            var infoToDrop = pendingMainDelivery.count - keepCount
+            pendingMainDelivery.removeAll { item in
+                if infoToDrop > 0 && !item.entry.severity.isHighPriority {
+                    infoToDrop -= 1
+                    return true
+                }
+                return false
+            }
+        }
+        stateLock.unlock()
+
+        if overflow > 0 {
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self.drainPendingOnMain()
+                }
+            } else {
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        self?.drainPendingOnMain()
+                    }
+                }
+            }
+        }
+        return overflow
+    }
+
     /// Waits for all queued file writes to finish (primarily for deterministic tests).
     public func flush() {
         queue.sync {}
+    }
+
+    /// Produces a fully secret- and coordinate-redacted plain-text export of the session log
+    /// strictly off `@MainActor` on the log store's serial I/O queue.
+    public func sanitizedExportTextAsync() async -> String {
+        await withCheckedContinuation { continuation in
+            queue.async { [self] in
+                continuation.resume(returning: self.buildSanitizedExportTextOnQueue())
+            }
+        }
     }
 
     /// Produces a fully secret- and coordinate-redacted plain-text export of the session log,
     /// sanitizing even legacy pre-upgrade lines on disk so raw credentials or GPS coordinates
     /// can never leave the device via Share/Export.
     public func sanitizedExportText() -> String {
-        flush()
+        queue.sync {
+            buildSanitizedExportTextOnQueue()
+        }
+    }
+
+    private func buildSanitizedExportTextOnQueue() -> String {
         if FileManager.default.fileExists(atPath: fileURL.path),
            let data = try? Data(contentsOf: fileURL),
            let rawText = String(data: data, encoding: .utf8)
