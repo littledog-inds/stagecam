@@ -215,6 +215,18 @@ struct InlineDJICameraPreviewSection: View {
 
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var tapToAimArmed = false
+    @State private var lastTapReticle: CGPoint?
+    @State private var aimStatusNote: String?
+
+    private var isGimbalAimEligible: Bool {
+        session.featureProfile.supportsMotorizedGimbalAim
+    }
+
+    private var hasUndoAim: Bool {
+        store.gimbalAutoAim.hasUndoSnapshot(for: session.cameraID)
+    }
 
     private var isEnabled: Bool {
         store.isInlinePreviewEnabled(for: session.cameraID)
@@ -246,6 +258,9 @@ struct InlineDJICameraPreviewSection: View {
 
             if isEnabled {
                 djiViewport
+                if isGimbalAimEligible && session.linkStatus.isConnected {
+                    inlineGimbalAutoAimBar
+                }
             }
         }
     }
@@ -269,11 +284,48 @@ struct InlineDJICameraPreviewSection: View {
                     videoGravity: .resizeAspectFill
                 )
 
-                Color.clear
-                    .contentShape(Rectangle())
-                    .onTapGesture(perform: onExpand)
-                    .accessibilityAddTraits(.isButton)
-                    .accessibilityLabel("Expand live preview for \(session.camera.nickname)")
+                GeometryReader { geo in
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture { location in
+                            if tapToAimArmed && isGimbalAimEligible {
+                                guard session.liveVideo.state == .streaming else {
+                                    aimStatusNote = "Preview is not streaming; wait for live video before Tap-to-Aim."
+                                    return
+                                }
+                                guard geo.size.width > 1 && geo.size.height > 1 else { return }
+                                let u = min(max(location.x / geo.size.width, 0.0), 1.0)
+                                let v = min(max(location.y / geo.size.height, 0.0), 1.0)
+                                lastTapReticle = CGPoint(x: u, y: v)
+                                Task {
+                                    let res = await store.gimbalAutoAim.tapToAim(
+                                        cameraID: session.cameraID,
+                                        normalizedX: u,
+                                        normalizedY: v
+                                    )
+                                    aimStatusNote = res.outcome.message
+                                }
+                            } else {
+                                onExpand()
+                            }
+                        }
+                        .overlay {
+                            if tapToAimArmed, session.liveVideo.state == .streaming, let reticle = lastTapReticle {
+                                Circle()
+                                    .strokeBorder(ConsolePalette.steelHighlight, lineWidth: 1.5)
+                                    .frame(width: 26, height: 26)
+                                    .position(x: reticle.x * geo.size.width, y: reticle.y * geo.size.height)
+                                    .allowsHitTesting(false)
+                                    .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: reticle)
+                            }
+                        }
+                        .accessibilityAddTraits(.isButton)
+                        .accessibilityLabel(
+                            tapToAimArmed
+                                ? "Tap preview to aim \(session.camera.nickname) gimbal"
+                                : "Expand live preview for \(session.camera.nickname)"
+                        )
+                }
 
                 if session.liveVideo.state != .streaming {
                     djiPlaceholderOverlay
@@ -308,6 +360,64 @@ struct InlineDJICameraPreviewSection: View {
                 .background(ConsolePalette.pillSurface(reduceTransparency: reduceTransparency, opacity: 0.55), in: RoundedRectangle(cornerRadius: 6))
                 .padding(6)
                 .allowsHitTesting(false)
+        }
+    }
+
+    @ViewBuilder
+    private var inlineGimbalAutoAimBar: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Button {
+                    tapToAimArmed.toggle()
+                    if !tapToAimArmed { lastTapReticle = nil }
+                } label: {
+                    Label(tapToAimArmed ? "Tap Video to Aim" : "Tap-to-Aim", systemImage: "scope")
+                        .font(.caption2.weight(.semibold))
+                        .consoleSingleLinePill()
+                        .foregroundStyle(tapToAimArmed ? .white : ConsolePalette.steelHighlight)
+                        .padding(.horizontal, 9)
+                        .frame(minHeight: 32)
+                        .background(
+                            tapToAimArmed ? ConsolePalette.steelInteractive : ConsolePalette.steelInteractive.opacity(0.18),
+                            in: Capsule()
+                        )
+                        .consoleAccessibleHitTarget()
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(
+                    tapToAimArmed
+                        ? "Disable Tap-to-Aim on \(session.camera.nickname)"
+                        : "Enable Tap-to-Aim on \(session.camera.nickname)"
+                )
+
+                if hasUndoAim {
+                    Button {
+                        Task {
+                            let res = await store.gimbalAutoAim.undoLastAim(for: session.cameraID)
+                            aimStatusNote = res.summary
+                        }
+                    } label: {
+                        Label("Undo Aim", systemImage: "arrow.uturn.backward")
+                            .font(.caption2.weight(.semibold))
+                            .consoleSingleLinePill()
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 9)
+                            .frame(minHeight: 32)
+                            .background(Color.white.opacity(0.12), in: Capsule())
+                            .consoleAccessibleHitTarget()
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Undo last gimbal aim on \(session.camera.nickname)")
+                }
+
+                Spacer(minLength: 4)
+            }
+            if let note = aimStatusNote {
+                Text(note)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
         }
     }
 
@@ -430,6 +540,18 @@ struct InlinePhoneCameraPreviewSection: View {
 
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var tapToAimArmed = false
+    @State private var lastTapReticle: CGPoint?
+    @State private var aimStatusNote: String?
+
+    private var isGimbalAimEligible: Bool {
+        session.featureProfile.supportsMotorizedGimbalAim
+    }
+
+    private var hasUndoAim: Bool {
+        store.gimbalAutoAim.hasUndoSnapshot(for: session.cameraID)
+    }
 
     private var isEnabled: Bool {
         store.isInlinePreviewEnabled(for: session.cameraID)
@@ -584,7 +706,11 @@ struct ExpandedCameraPreviewView: View {
     let store: StageControllerStore
     let cameraID: UUID
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var didActivateExpandedPreview = false
+    @State private var tapToAimEnabled = false
+    @State private var lastTapReticle: CGPoint?
+    @State private var aimFeedbackMessage: String?
 
     private var managedSession: ManagedCameraSession? {
         store.previewSession(for: cameraID)
@@ -699,6 +825,51 @@ struct ExpandedCameraPreviewView: View {
                     displayLayer: session.liveVideo.displayLayer,
                     videoGravity: .resizeAspect
                 )
+                if session.featureProfile.supportsMotorizedGimbalAim && tapToAimEnabled {
+                    GeometryReader { geo in
+                        let videoRect = Self.aspectFitRect(
+                            aspectRatio: 16.0 / 9.0,
+                            inside: geo.size
+                        )
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .onTapGesture { location in
+                                guard session.liveVideo.state == .streaming else {
+                                    aimFeedbackMessage = "Preview is not streaming; wait for live video before Tap-to-Aim."
+                                    return
+                                }
+                                guard videoRect.width > 1, videoRect.height > 1, videoRect.contains(location) else {
+                                    return
+                                }
+                                let u = min(max((location.x - videoRect.minX) / videoRect.width, 0.0), 1.0)
+                                let v = min(max((location.y - videoRect.minY) / videoRect.height, 0.0), 1.0)
+                                lastTapReticle = CGPoint(x: u, y: v)
+                                Task {
+                                    let res = await store.gimbalAutoAim.tapToAim(
+                                        cameraID: session.cameraID,
+                                        normalizedX: u,
+                                        normalizedY: v
+                                    )
+                                    aimFeedbackMessage = res.outcome.message
+                                }
+                            }
+                            .overlay {
+                                if session.liveVideo.state == .streaming, let reticle = lastTapReticle {
+                                    Circle()
+                                        .strokeBorder(ConsolePalette.steelHighlight, lineWidth: 2)
+                                        .frame(width: 36, height: 36)
+                                        .position(
+                                            x: videoRect.minX + reticle.x * videoRect.width,
+                                            y: videoRect.minY + reticle.y * videoRect.height
+                                        )
+                                        .allowsHitTesting(false)
+                                        .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: reticle)
+                                }
+                            }
+                            .accessibilityAddTraits(.isButton)
+                            .accessibilityLabel("Tap video to aim \(session.camera.nickname) gimbal")
+                    }
+                }
                 if session.liveVideo.state != .streaming {
                     expandedDJIPlaceholder(for: session)
                 }
@@ -817,6 +988,9 @@ struct ExpandedCameraPreviewView: View {
         VStack(spacing: 8) {
             switch managed {
             case .dji(let session):
+                if session.featureProfile.supportsMotorizedGimbalAim && session.linkStatus.isConnected {
+                    expandedGimbalAutoAimStrip(for: session)
+                }
                 let lensAndZoom = session.featureProfile.lensAndZoom
                 if lensAndZoom.hasSelectableStops {
                     OpticalLensPillBar(
@@ -857,7 +1031,12 @@ struct ExpandedCameraPreviewView: View {
             }
 
             HStack(spacing: 12) {
-                if let reason = decision.statusReason {
+                if let aimFeedbackMessage {
+                    Text(aimFeedbackMessage)
+                        .font(.caption2)
+                        .foregroundStyle(ConsolePalette.steelHighlight)
+                        .lineLimit(2)
+                } else if let reason = decision.statusReason {
                     Text(reason)
                         .font(.caption2)
                         .foregroundStyle(.orange)
@@ -873,6 +1052,85 @@ struct ExpandedCameraPreviewView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
             .background(Color(white: 0.09), in: RoundedRectangle(cornerRadius: 10))
+        }
+    }
+
+    private func expandedGimbalAutoAimStrip(for session: DJIStationSession) -> some View {
+        let hasUndo = store.gimbalAutoAim.hasUndoSnapshot(for: session.cameraID)
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                Button {
+                    tapToAimEnabled.toggle()
+                    if !tapToAimEnabled { lastTapReticle = nil }
+                } label: {
+                    Label(tapToAimEnabled ? "Tap-to-Aim Active" : "Tap-to-Aim", systemImage: "scope")
+                        .font(.caption.weight(.semibold))
+                        .consoleSingleLinePill()
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                        .background(
+                            tapToAimEnabled ? ConsolePalette.steelInteractive : Color.white.opacity(0.12),
+                            in: Capsule()
+                        )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(tapToAimEnabled ? "Disable Tap-to-Aim" : "Enable Tap-to-Aim")
+
+                Button {
+                    Task {
+                        let res = await store.gimbalAutoAim.aimCameraWithVision(cameraID: session.cameraID)
+                        aimFeedbackMessage = res.outcome.message
+                    }
+                } label: {
+                    Label("Vision Auto-Aim", systemImage: "sparkles")
+                        .font(.caption.weight(.semibold))
+                        .consoleSingleLinePill()
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                        .background(ConsolePalette.steelInteractive.opacity(0.32), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(store.gimbalAutoAim.isAiming)
+                .accessibilityLabel("Run Vision Auto-Aim on \(session.camera.nickname)")
+
+                Button {
+                    Task {
+                        let res = await store.gimbalAutoAim.undoLastAim(for: session.cameraID)
+                        aimFeedbackMessage = res.summary
+                    }
+                } label: {
+                    Label("Undo Aim", systemImage: "arrow.uturn.backward")
+                        .font(.caption.weight(.semibold))
+                        .consoleSingleLinePill()
+                        .foregroundStyle(hasUndo ? .white : .secondary)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                        .background(Color.white.opacity(hasUndo ? 0.14 : 0.05), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(!hasUndo || store.gimbalAutoAim.isAiming)
+                .accessibilityLabel("Undo last gimbal aim on \(session.camera.nickname)")
+            }
+        }
+    }
+
+    /// Computes the displayed `.resizeAspect` video rectangle centered inside `containerSize`
+    /// so Tap-to-Aim ignores black letterbox/pillarbox bars and maps taps strictly to active video.
+    private static func aspectFitRect(aspectRatio: CGFloat, inside containerSize: CGSize) -> CGRect {
+        guard containerSize.width > 0, containerSize.height > 0, aspectRatio > 0 else {
+            return .zero
+        }
+        let containerAspect = containerSize.width / containerSize.height
+        if containerAspect > aspectRatio {
+            let width = containerSize.height * aspectRatio
+            let originX = (containerSize.width - width) * 0.5
+            return CGRect(x: originX, y: 0, width: width, height: containerSize.height)
+        } else {
+            let height = containerSize.width / aspectRatio
+            let originY = (containerSize.height - height) * 0.5
+            return CGRect(x: 0, y: originY, width: containerSize.width, height: height)
         }
     }
 }

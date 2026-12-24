@@ -321,6 +321,14 @@ struct PreferencesView: View {
                     Text("Frame-rate warnings are always advisory and never block recording; intentional overrides are recorded in show-take.json.")
                 }
 
+                Section {
+                    Toggle("Allow Auto-Aim While Recording", isOn: preferenceBinding(\.allowAutoAimWhileRecording))
+                } header: {
+                    Text("Stage Plot & Gimbal Auto-Aim")
+                } footer: {
+                    Text("Off by default so Tap-to-Aim, Vision Auto-Aim, and Stage Plot aiming never move a rolling camera during a live show. Enable only if you intentionally want live framing moves while cameras are recording.")
+                }
+
                 if store.hasPendingTakeSaveRetries {
                     Section("Pending Take Sidecar Saves") {
                         VStack(alignment: .leading, spacing: 6) {
@@ -473,6 +481,7 @@ struct PreferencesView: View {
         store.activityLog.flush()
         let report = StageCamDataEraser.eraseAllLocalData()
         store.mediaOffload.resetAfterDataErasure()
+        store.resetStagePlotAndAutoAimAfterDataErasure()
         store.activityLog.clearInMemoryEntries()
         hasSessionLogFileOnDisk = false
         if report.succeeded {

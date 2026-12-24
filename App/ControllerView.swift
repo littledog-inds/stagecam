@@ -11,6 +11,7 @@ enum ControllerSheetRoute: Identifiable {
     case liveDirector
     case preShowChecklist
     case venueSoundCheck
+    case stagePlot
     case editCamera(KitCamera)
     case cameraInspector(DJIStationSession)
     case wireLog(WireLogTarget)
@@ -26,6 +27,7 @@ enum ControllerSheetRoute: Identifiable {
         case .liveDirector: "liveDirector"
         case .preShowChecklist: "preShowChecklist"
         case .venueSoundCheck: "venueSoundCheck"
+        case .stagePlot: "stagePlot"
         case .editCamera(let camera): "editCamera-\(camera.id.uuidString)"
         case .cameraInspector(let session): "cameraInspector-\(session.cameraID.uuidString)"
         case .wireLog(let target): "wireLog-\(target.id.uuidString)"
@@ -396,6 +398,8 @@ struct ControllerView: View {
             .preferredColorScheme(.dark)
         case .venueSoundCheck:
             VenueSoundCheckView(store: store)
+        case .stagePlot:
+            StagePlotView(store: store)
         case .editCamera(let camera):
             EditCameraSheet(store: store, camera: camera)
         case .cameraInspector(let session):

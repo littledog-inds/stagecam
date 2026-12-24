@@ -329,6 +329,9 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
     /// Grouped video & show metadata preferences (profiles, offload mode, sidecar exports, and
     /// strictly opt-in sensitive gates).
     public var videoMetadata: VideoMetadataPreferences
+    /// Strictly opt-in (default `false`). When `false`, Tap-to-Aim, Vision Auto-Aim, and Stage Plot
+    /// aiming refuse to move any camera whose recording state is not confirmed `.stopped`.
+    public var allowAutoAimWhileRecording: Bool
 
     /// Typed Controls screen layout style backed by `woodstockAsymmetricLayout` for backward compatibility.
     public var controlsLayout: ControlsLayoutStyle {
@@ -352,7 +355,8 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
         rememberInlinePreviewPerCamera: Bool = false,
         notificationLifespan: NotificationLifespan = .off,
         cardTelemetryVisibility: CameraCardTelemetryVisibility = .default,
-        videoMetadata: VideoMetadataPreferences = VideoMetadataPreferences()
+        videoMetadata: VideoMetadataPreferences = VideoMetadataPreferences(),
+        allowAutoAimWhileRecording: Bool = false
     ) {
         self.lowBatteryWarningPercent = lowBatteryWarningPercent
         self.lowBatteryCriticalPercent = lowBatteryCriticalPercent
@@ -370,6 +374,7 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
         self.notificationLifespan = notificationLifespan
         self.cardTelemetryVisibility = cardTelemetryVisibility
         self.videoMetadata = videoMetadata
+        self.allowAutoAimWhileRecording = allowAutoAimWhileRecording
         self.normalize()
     }
 
@@ -404,6 +409,7 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
         case notificationLifespan
         case cardTelemetryVisibility
         case videoMetadata
+        case allowAutoAimWhileRecording
     }
 
     public init(from decoder: any Decoder) throws {
@@ -424,6 +430,7 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
         let notificationLifespan = try c.decodeIfPresent(NotificationLifespan.self, forKey: .notificationLifespan) ?? .off
         let cardTelemetryVisibility = try c.decodeIfPresent(CameraCardTelemetryVisibility.self, forKey: .cardTelemetryVisibility) ?? .default
         let videoMetadata = try c.decodeIfPresent(VideoMetadataPreferences.self, forKey: .videoMetadata) ?? VideoMetadataPreferences()
+        let allowAutoAimWhileRecording = try c.decodeIfPresent(Bool.self, forKey: .allowAutoAimWhileRecording) ?? false
         self.init(
             lowBatteryWarningPercent: warn,
             lowBatteryCriticalPercent: crit,
@@ -440,7 +447,8 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
             rememberInlinePreviewPerCamera: rememberInline,
             notificationLifespan: notificationLifespan,
             cardTelemetryVisibility: cardTelemetryVisibility,
-            videoMetadata: videoMetadata
+            videoMetadata: videoMetadata,
+            allowAutoAimWhileRecording: allowAutoAimWhileRecording
         )
     }
 }
@@ -948,6 +956,8 @@ public struct ShowKit: Codable, Equatable, Hashable, Sendable {
     public var nextTakeNumber: Int
     /// Stable show-scoped camera aliases (`CAM-A`, `CAM-B`, ...) mapped by `KitCamera.id`.
     public var cameraAliases: [UUID: String]
+    /// Saved top-down Stage Plot layout (venue bounds, named stage markers, and camera placements).
+    public var stagePlot: StagePlotLayout
 
     public init(
         showNetworkSSID: String = "",
@@ -959,7 +969,8 @@ public struct ShowKit: Codable, Equatable, Hashable, Sendable {
         venueAudioPresets: [VenueAudioPreset] = [],
         showID: UUID? = nil,
         nextTakeNumber: Int = 1,
-        cameraAliases: [UUID: String] = [:]
+        cameraAliases: [UUID: String] = [:],
+        stagePlot: StagePlotLayout = StagePlotLayout()
     ) {
         self.showNetworkSSID = showNetworkSSID
         self.cameras = cameras
@@ -971,6 +982,7 @@ public struct ShowKit: Codable, Equatable, Hashable, Sendable {
         self.showID = showID
         self.nextTakeNumber = max(1, nextTakeNumber)
         self.cameraAliases = cameraAliases
+        self.stagePlot = stagePlot.normalized()
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -984,6 +996,7 @@ public struct ShowKit: Codable, Equatable, Hashable, Sendable {
         case showID
         case nextTakeNumber
         case cameraAliases
+        case stagePlot
     }
 
     public init(from decoder: any Decoder) throws {
@@ -1000,6 +1013,7 @@ public struct ShowKit: Codable, Equatable, Hashable, Sendable {
         self.showID = try c.decodeIfPresent(UUID.self, forKey: .showID)
         self.nextTakeNumber = max(1, try c.decodeIfPresent(Int.self, forKey: .nextTakeNumber) ?? 1)
         self.cameraAliases = try c.decodeIfPresent([UUID: String].self, forKey: .cameraAliases) ?? [:]
+        self.stagePlot = (try c.decodeIfPresent(StagePlotLayout.self, forKey: .stagePlot) ?? StagePlotLayout()).normalized()
     }
 }
 
