@@ -261,6 +261,10 @@ public struct TakeCameraRecord: Codable, Equatable, Hashable, Identifiable, Send
     public var stoppedAtUTC: Date?
     public var confirmedStart: Bool
     public var confirmedStop: Bool
+    public var cameraAlias: String?
+    public var timecodeSource: String?
+    public var timecodeUncertaintyMs: Double?
+    public var originalFileName: String?
 
     public init(
         cameraID: UUID,
@@ -275,7 +279,11 @@ public struct TakeCameraRecord: Codable, Equatable, Hashable, Identifiable, Send
         startedAtUTC: Date? = nil,
         stoppedAtUTC: Date? = nil,
         confirmedStart: Bool = false,
-        confirmedStop: Bool = false
+        confirmedStop: Bool = false,
+        cameraAlias: String? = nil,
+        timecodeSource: String? = nil,
+        timecodeUncertaintyMs: Double? = nil,
+        originalFileName: String? = nil
     ) {
         self.cameraID = cameraID
         self.nickname = nickname
@@ -290,6 +298,10 @@ public struct TakeCameraRecord: Codable, Equatable, Hashable, Identifiable, Send
         self.stoppedAtUTC = stoppedAtUTC
         self.confirmedStart = confirmedStart
         self.confirmedStop = confirmedStop
+        self.cameraAlias = cameraAlias
+        self.timecodeSource = timecodeSource
+        self.timecodeUncertaintyMs = timecodeUncertaintyMs
+        self.originalFileName = originalFileName
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -297,6 +309,7 @@ public struct TakeCameraRecord: Codable, Equatable, Hashable, Identifiable, Send
         case frameRate, mixedFrameRateOverride
         case timecodeAtStart, timecodeAtStop, startedAtUTC, stoppedAtUTC
         case confirmedStart, confirmedStop
+        case cameraAlias, timecodeSource, timecodeUncertaintyMs, originalFileName
     }
 
     public init(from decoder: any Decoder) throws {
@@ -314,6 +327,10 @@ public struct TakeCameraRecord: Codable, Equatable, Hashable, Identifiable, Send
         self.stoppedAtUTC = try c.decodeIfPresent(Date.self, forKey: .stoppedAtUTC)
         self.confirmedStart = try c.decodeIfPresent(Bool.self, forKey: .confirmedStart) ?? false
         self.confirmedStop = try c.decodeIfPresent(Bool.self, forKey: .confirmedStop) ?? false
+        self.cameraAlias = try c.decodeIfPresent(String.self, forKey: .cameraAlias)
+        self.timecodeSource = try c.decodeIfPresent(String.self, forKey: .timecodeSource)
+        self.timecodeUncertaintyMs = try c.decodeIfPresent(Double.self, forKey: .timecodeUncertaintyMs)
+        self.originalFileName = try c.decodeIfPresent(String.self, forKey: .originalFileName)
     }
 
     public var angleDisplayName: String {
@@ -339,6 +356,9 @@ public struct ShowTakeSidecar: Codable, Equatable, Identifiable, Sendable {
     public var frameRateAuditStatus: String?
     public var mixedFrameRateOverrideActive: Bool
     public var directorCues: [LiveDirectorCue]?
+    public var showID: UUID?
+    public var takeNumber: Int?
+    public var scene: String?
 
     public init(
         schemaVersion: Int = ShowTakeSidecar.currentSchemaVersion,
@@ -353,7 +373,10 @@ public struct ShowTakeSidecar: Codable, Equatable, Identifiable, Sendable {
         markers: [ShowCueMarker] = [],
         frameRateAuditStatus: String? = nil,
         mixedFrameRateOverrideActive: Bool = false,
-        directorCues: [LiveDirectorCue]? = nil
+        directorCues: [LiveDirectorCue]? = nil,
+        showID: UUID? = nil,
+        takeNumber: Int? = nil,
+        scene: String? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.id = id
@@ -373,13 +396,16 @@ public struct ShowTakeSidecar: Codable, Equatable, Identifiable, Sendable {
         self.frameRateAuditStatus = frameRateAuditStatus
         self.mixedFrameRateOverrideActive = mixedFrameRateOverrideActive
         self.directorCues = directorCues
+        self.showID = showID
+        self.takeNumber = takeNumber
+        self.scene = scene
     }
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, id, showTitle, startedAtUTC, stoppedAtUTC
         case locationTaggingEnabled, startLocation, locationTrack
         case cameras, markers, frameRateAuditStatus, mixedFrameRateOverrideActive
-        case directorCues
+        case directorCues, showID, takeNumber, scene
     }
 
     public init(from decoder: any Decoder) throws {
@@ -397,6 +423,9 @@ public struct ShowTakeSidecar: Codable, Equatable, Identifiable, Sendable {
         let frameRateAuditStatus = try c.decodeIfPresent(String.self, forKey: .frameRateAuditStatus)
         let mixedFrameRateOverrideActive = try c.decodeIfPresent(Bool.self, forKey: .mixedFrameRateOverrideActive) ?? false
         let directorCues = try c.decodeIfPresent([LiveDirectorCue].self, forKey: .directorCues)
+        let showID = try c.decodeIfPresent(UUID.self, forKey: .showID)
+        let takeNumber = try c.decodeIfPresent(Int.self, forKey: .takeNumber)
+        let scene = try c.decodeIfPresent(String.self, forKey: .scene)
         self.init(
             schemaVersion: schemaVersion,
             id: id,
@@ -410,7 +439,10 @@ public struct ShowTakeSidecar: Codable, Equatable, Identifiable, Sendable {
             markers: markers,
             frameRateAuditStatus: frameRateAuditStatus,
             mixedFrameRateOverrideActive: mixedFrameRateOverrideActive,
-            directorCues: directorCues
+            directorCues: directorCues,
+            showID: showID,
+            takeNumber: takeNumber,
+            scene: scene
         )
     }
 

@@ -790,4 +790,59 @@ struct FCPXMLMulticamAndCLITests {
         let decodedLegacyPlan = try JSONDecoder().decode(SyncPlan.self, from: legacyData)
         #expect(decodedLegacyPlan.directorCuts.isEmpty)
     }
+
+    @Test("Issue #167 FCPXMLMulticamExporter emits ProApps Studio metadata keys passing strict XMLDTD validation and never leaks raw UUIDs")
+    func fcpxmlEmitsProAppsStudioKeysPassingDTD() async throws {
+        let dir = try TestMediaFixtureFactory.makeTempDirectory(prefix: "fcpxml-studio-keys")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let clipURL = dir.appendingPathComponent("DJI_Wide_2997.MOV")
+        try await TestMediaFixtureFactory.writeQuickTimeMOV(
+            to: clipURL,
+            durationSeconds: 2.0,
+            fps: 30,
+            embeddedStartTC: try SMPTETimecode(hours: 1, minutes: 0, seconds: 0, frames: 0, frameRate: .fps2997DropFrame),
+            embeddedTCFrameRate: .fps2997DropFrame,
+            make: "DJI",
+            model: "Osmo Pocket 4 Pro"
+        )
+
+        let camID = UUID()
+        let takeStart = ISO8601DateFormatter().date(from: "2026-12-24T01:00:00Z")!
+        let sidecar = ShowTakeSidecar(
+            showTitle: "Winter Gala",
+            startedAtUTC: takeStart,
+            stoppedAtUTC: takeStart.addingTimeInterval(2.0),
+            cameras: [
+                TakeCameraRecord(
+                    cameraID: camID,
+                    nickname: "Pocket 4P",
+                    role: "Wide",
+                    modelName: "Osmo Pocket 4 Pro",
+                    frameRate: 29.97,
+                    timecodeAtStart: "01:00:00;00",
+                    startedAtUTC: takeStart,
+                    cameraAlias: "CAM-A",
+                    timecodeSource: "hardware_verified",
+                    timecodeUncertaintyMs: 5.0,
+                    originalFileName: "DJI_Wide_2997.MOV"
+                ),
+            ],
+            takeNumber: 4,
+            scene: "Act I"
+        )
+
+        let plan = try await SyncEngine.synchronize(clipURLs: [clipURL], takeSidecar: sidecar)
+        let xml = FCPXMLMulticamExporter.render(plan)
+
+        // Passes strict XMLDocument + XMLDTD validation including <metadata><md .../></metadata>!
+        try FCPXMLValidator.validate(xml)
+        #expect(xml.contains(#"tcFormat="DF""#))
+        #expect(xml.contains(#"frameDuration="1001/30000s""#))
+        #expect(xml.contains(#"key="com.apple.proapps.studio.reel""#))
+        #expect(xml.contains(#"key="com.apple.proapps.studio.angle""#))
+        #expect(xml.contains(#"key="com.apple.proapps.mio.cameraName""#))
+        // Raw camera UUID must NEVER appear in studio metadata keys.
+        #expect(!xml.contains(camID.uuidString))
+    }
 }

@@ -157,6 +157,14 @@ public enum FCPXMLMulticamExporter {
                 let srcURL = seg.clip.url.standardizedFileURL.absoluteString
                 assetLines.append("    <asset \(attrs.joined(separator: " "))>")
                 assetLines.append(#"      <media-rep kind="original-media" src="\#(xmlEscape(srcURL))"/>"#)
+                let studioEntries = studioMetadataEntries(for: seg.clip, angle: angle, plan: plan)
+                if !studioEntries.isEmpty {
+                    assetLines.append("      <metadata>")
+                    for entry in studioEntries {
+                        assetLines.append(#"        <md key="\#(xmlEscape(entry.key))" value="\#(xmlEscape(entry.value))"/>"#)
+                    }
+                    assetLines.append("      </metadata>")
+                }
                 assetLines.append("    </asset>")
             }
         }
@@ -227,10 +235,20 @@ public enum FCPXMLMulticamExporter {
                 if seg.clip.hasAudio {
                     clipAttrs.append(#"audioRole="dialogue""#)
                 }
-                if options.includeSyncMetadataNotes {
-                    let summary = "sync=\(seg.method.rawValue) offset=\(seg.offsetFrames)f tc=\(seg.syncedStartTimecode.formatted) vendor=\(seg.clip.vendor.rawValue)"
+                let studioEntries = studioMetadataEntries(for: seg.clip, angle: angle, plan: plan)
+                if options.includeSyncMetadataNotes || !studioEntries.isEmpty {
                     lines.append("          <asset-clip \(clipAttrs.joined(separator: " "))>")
-                    lines.append("            <note>\(xmlEscape(summary))</note>")
+                    if options.includeSyncMetadataNotes {
+                        let summary = "sync=\(seg.method.rawValue) offset=\(seg.offsetFrames)f tc=\(seg.syncedStartTimecode.formatted) vendor=\(seg.clip.vendor.rawValue)"
+                        lines.append("            <note>\(xmlEscape(summary))</note>")
+                    }
+                    if !studioEntries.isEmpty {
+                        lines.append("            <metadata>")
+                        for entry in studioEntries {
+                            lines.append(#"              <md key="\#(xmlEscape(entry.key))" value="\#(xmlEscape(entry.value))"/>"#)
+                        }
+                        lines.append("            </metadata>")
+                    }
                     lines.append("          </asset-clip>")
                 } else {
                     lines.append("          <asset-clip \(clipAttrs.joined(separator: " "))/>")
@@ -652,6 +670,41 @@ public enum FCPXMLMulticamExporter {
         return String(format: "%016llX%016llX", h1, h2)
     }
 
+    private static func studioMetadataEntries(
+        for clip: InspectedMediaClip,
+        angle: SyncedAngle,
+        plan: SyncPlan
+    ) -> [(key: String, value: String)] {
+        var entries: [(String, String)] = []
+        let rawCameraName = clip.studioCameraName ?? clip.model ?? angle.name
+        let humanCamName = (UUID(uuidString: rawCameraName) == nil) ? rawCameraName : angle.name
+        let reel: String
+        if let stampedReel = clip.studioReel, !stampedReel.isEmpty {
+            reel = stampedReel
+        } else {
+            let showSlug = plan.showTitle
+                .unicodeScalars
+                .map { CharacterSet.alphanumerics.contains($0) ? Character($0) : "_" }
+            let cleanShow = String(showSlug)
+                .split(separator: "_", omittingEmptySubsequences: true)
+                .joined(separator: "_")
+                .prefix(24)
+            let camSlug = (clip.cameraIdentifier ?? angle.angleID)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            reel = cleanShow.isEmpty ? camSlug : "\(cleanShow)_\(camSlug)"
+        }
+        entries.append(("com.apple.proapps.studio.reel", reel))
+        if let scene = clip.studioScene, !scene.isEmpty {
+            entries.append(("com.apple.proapps.studio.scene", scene))
+        }
+        if let shot = clip.studioShot, !shot.isEmpty {
+            entries.append(("com.apple.proapps.studio.shot", shot))
+        }
+        entries.append(("com.apple.proapps.studio.angle", clip.studioAngle ?? angle.name))
+        entries.append(("com.apple.proapps.mio.cameraName", humanCamName))
+        return entries
+    }
+
     private static func xmlEscape(_ raw: String) -> String {
         raw
             .replacingOccurrences(of: "&", with: "&amp;")
@@ -687,7 +740,7 @@ public enum FCPXMLValidator {
         name CDATA #IMPLIED
         uid CDATA #REQUIRED>
 
-    <!ELEMENT asset (media-rep)>
+    <!ELEMENT asset (media-rep, metadata?)>
     <!ATTLIST asset
         id ID #REQUIRED
         name CDATA #IMPLIED
@@ -705,6 +758,12 @@ public enum FCPXMLValidator {
     <!ATTLIST media-rep
         kind (original-media|proxy-media) #REQUIRED
         src CDATA #REQUIRED>
+
+    <!ELEMENT metadata (md*)>
+    <!ELEMENT md EMPTY>
+    <!ATTLIST md
+        key CDATA #REQUIRED
+        value CDATA #REQUIRED>
 
     <!ELEMENT media (multicam)>
     <!ATTLIST media
@@ -731,7 +790,7 @@ public enum FCPXMLValidator {
         duration CDATA #REQUIRED
         start CDATA #IMPLIED>
 
-    <!ELEMENT asset-clip (note?)>
+    <!ELEMENT asset-clip (note?, metadata?)>
     <!ATTLIST asset-clip
         ref IDREF #REQUIRED
         offset CDATA #REQUIRED
