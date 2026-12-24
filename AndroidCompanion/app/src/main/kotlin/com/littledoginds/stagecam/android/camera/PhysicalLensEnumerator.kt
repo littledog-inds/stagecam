@@ -31,6 +31,9 @@ data class EnumeratedPhysicalLens(
     val descriptor: PhoneLensDescriptor,
     val logicalCameraId: String,
     val physicalCameraId: String?,
+    val focalLengthMm: Double? = null,
+    val sensorWidthMm: Double? = null,
+    val sensorHeightMm: Double? = null,
 )
 
 /**
@@ -126,6 +129,9 @@ object PhysicalLensClassifier {
                 ),
                 logicalCameraId = sensor.logicalCameraId,
                 physicalCameraId = sensor.physicalCameraId,
+                focalLengthMm = sensor.focalLengthMm.toDouble(),
+                sensorWidthMm = sensor.sensorWidthMm.toDouble(),
+                sensorHeightMm = sensor.sensorHeightMm.toDouble(),
             )
 
             val existing = bestPerBucket[bucket]

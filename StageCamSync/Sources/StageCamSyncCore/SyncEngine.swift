@@ -1080,6 +1080,9 @@ public enum SyncEngine {
         if lower.contains("iphone") || lower.contains("ipad") || lower.contains("apple") {
             return .apple
         }
+        if lower.contains("android") || lower.contains("samsung") || lower.contains("galaxy") || lower.contains("pixel") {
+            return .android
+        }
         if lower.contains("zoom") || lower.contains("h4") || lower.contains("h6") || lower.contains("f3") || lower.contains("f6") || lower.contains("q8") {
             return .zoom
         }

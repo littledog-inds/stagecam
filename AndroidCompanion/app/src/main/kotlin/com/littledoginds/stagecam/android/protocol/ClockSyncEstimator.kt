@@ -13,7 +13,54 @@ data class ClockSyncEstimate(
     val roundTripMs: Long,
     val uncertaintyMs: Double,
     val sampleCount: Int,
-)
+    val source: String = SOURCE_LAN_NTP,
+    val observedAtUtcMs: Long = 0L,
+) {
+    fun toObservation(fallbackObservedAtUtcMs: Long): ClockSyncObservation =
+        ClockSyncObservation(
+            source = source,
+            offsetMs = offsetMs,
+            uncertaintyMs = uncertaintyMs,
+            observedAtUtcMs = if (observedAtUtcMs > 0L) observedAtUtcMs else fallbackObservedAtUtcMs,
+            roundTripMs = roundTripMs,
+            sampleCount = sampleCount,
+        )
+
+    companion object {
+        const val SOURCE_LAN_NTP: String = "lan_ntp"
+        const val SOURCE_ONE_WAY_ESTIMATE: String = "controller_one_way_estimate"
+        const val SOURCE_LOCAL_CLOCK: String = "local_device_clock"
+        const val MAX_UNCERTAINTY_MS: Double = 60_000.0
+
+        /**
+         * Validates and normalizes an inbound clock-sync estimate from the LAN protocol.
+         * Returns `null` if offset or uncertainty is non-finite or negative.
+         */
+        fun validated(
+            source: String?,
+            offsetMs: Double,
+            uncertaintyMs: Double,
+            observedAtUtcMs: Long,
+            roundTripMs: Long? = null,
+            sampleCount: Int? = null,
+        ): ClockSyncEstimate? {
+            if (!offsetMs.isFinite() || !uncertaintyMs.isFinite() || uncertaintyMs < 0.0) {
+                return null
+            }
+            val cleanSource = source?.trim()?.takeIf { it.isNotEmpty() } ?: SOURCE_LAN_NTP
+            val clampedUncertainty = uncertaintyMs.coerceIn(0.0, MAX_UNCERTAINTY_MS)
+            val resolvedRtt = (roundTripMs ?: (clampedUncertainty * 2.0).toLong()).coerceIn(0L, 120_000L)
+            return ClockSyncEstimate(
+                offsetMs = offsetMs,
+                roundTripMs = resolvedRtt,
+                uncertaintyMs = clampedUncertainty,
+                sampleCount = (sampleCount ?: 1).coerceAtLeast(1),
+                source = cleanSource,
+                observedAtUtcMs = observedAtUtcMs,
+            )
+        }
+    }
+}
 
 /**
  * Sliding-window minimum-RTT LAN clock offset estimator.
@@ -27,6 +74,7 @@ class ClockSyncEstimator(
     private data class Sample(
         val offsetMs: Double,
         val roundTripMs: Long,
+        val observedAtUtcMs: Long,
     )
 
     private val windowSize: Int = max(1, maxSamples)
@@ -56,7 +104,7 @@ class ClockSyncEstimator(
         val offset = ((t2NodeReceiveMs - t1ControllerSendMs).toDouble() +
             (t3NodeTransmitMs - t4ControllerReceiveMs).toDouble()) / 2.0
 
-        samples.addLast(Sample(offsetMs = offset, roundTripMs = rtt))
+        samples.addLast(Sample(offsetMs = offset, roundTripMs = rtt, observedAtUtcMs = t3NodeTransmitMs))
         while (samples.size > windowSize) {
             samples.removeFirst()
         }
@@ -71,10 +119,30 @@ class ClockSyncEstimator(
             roundTripMs = best.roundTripMs,
             uncertaintyMs = best.roundTripMs / 2.0,
             sampleCount = samples.size,
+            source = ClockSyncEstimate.SOURCE_LAN_NTP,
+            observedAtUtcMs = best.observedAtUtcMs,
         )
     }
 
     companion object {
+        /**
+         * Computes crystal drift in parts per million between Start and Stop clock-sync
+         * observations when both exist and the take lasted at least [minDurationSeconds].
+         */
+        fun computeDriftPpm(
+            start: ClockSyncObservation?,
+            stop: ClockSyncObservation?,
+            minDurationSeconds: Double = 5.0,
+        ): Double? {
+            if (start == null || stop == null) return null
+            if (!start.offsetMs.isFinite() || !stop.offsetMs.isFinite()) return null
+            val elapsedMs = stop.observedAtUtcMs - start.observedAtUtcMs
+            val elapsedSeconds = elapsedMs / 1000.0
+            if (elapsedSeconds < minDurationSeconds) return null
+            val deltaOffsetMs = stop.offsetMs - start.offsetMs
+            val ppm = (deltaOffsetMs / elapsedMs.toDouble()) * 1_000_000.0
+            return if (ppm.isFinite()) ppm else null
+        }
         /**
          * Creates a `pong` reply stamping node receive (`t2`) and transmit (`t3`) epoch ms.
          */
