@@ -485,6 +485,26 @@ public final class StageControllerStore {
                 }
                 return self.recentTakes.map(sanitizeIfBlocked)
             },
+            locationTaggingEnabledProvider: { [weak self] in
+                guard let self else { return false }
+                let failClosed = self.showKitLoadError != nil
+                    || self.gpsCleanupStateUnreadable
+                    || self.gpsCleanupStateSaveFailed
+                if failClosed { return false }
+                return self.kit.preferences.locationTaggingEnabled
+            },
+            metadataPreferencesProvider: { [weak self] in
+                self?.kit.preferences.videoMetadata ?? VideoMetadataPreferences()
+            },
+            onOffloadModeChanged: { [weak self] mode in
+                guard let self else { return }
+                let saved = self.updatePreferences { prefs in
+                    prefs.videoMetadata.output.offloadMode = mode
+                }
+                if !saved {
+                    self.mediaOffload.syncFromPreferences(self.kit.preferences.videoMetadata)
+                }
+            },
             availableStorageProvider: availableStorageProvider,
             logStore: activityLog
         )
@@ -1091,6 +1111,9 @@ public final class StageControllerStore {
         if previous.notificationLifespan != next.notificationLifespan {
             notifications.updateLifespan(next.notificationLifespan)
         }
+        if previous.videoMetadata.output.offloadMode != next.videoMetadata.output.offloadMode {
+            mediaOffload.syncFromPreferences(next.videoMetadata)
+        }
         if previous.lowBatteryWarningPercent != next.lowBatteryWarningPercent
             || previous.lowBatteryCriticalPercent != next.lowBatteryCriticalPercent
         {
@@ -1296,6 +1319,7 @@ public final class StageControllerStore {
 
         kit = nextKit
         notifications.updateLifespan(nextKit.preferences.notificationLifespan)
+        mediaOffload.syncFromPreferences(nextKit.preferences.videoMetadata)
         locationEnabledAt = nextKit.preferences.locationTaggingEnabled ? dateNow() : nil
         locationProvider.setEnabled(nextKit.preferences.locationTaggingEnabled)
         syncLocationProviderTakeState()
@@ -2634,6 +2658,34 @@ public final class StageControllerStore {
         }
     }
 
+    /// Starts a fresh show session (new `showID`, resets `nextTakeNumber` to 1, clears show-scoped
+    /// camera aliases). Refuses while an active take or live recording is in progress.
+    @discardableResult
+    public func resetShowTakeNumbering() -> Bool {
+        guard activeTake == nil && !hasAnyLiveRecordingSession else {
+            lastError = "Stop active recordings before starting a new show numbering session."
+            return false
+        }
+        if let loadError = showKitLoadError {
+            lastError = "\(loadError) Retry loading or explicitly reset Show Kit before saving changes."
+            return false
+        }
+        let previousShowID = kit.showID
+        let previousNextTake = kit.nextTakeNumber
+        let previousAliases = kit.cameraAliases
+        kit.showID = UUID()
+        kit.nextTakeNumber = 1
+        kit.cameraAliases = [:]
+        guard persistKit() else {
+            kit.showID = previousShowID
+            kit.nextTakeNumber = previousNextTake
+            kit.cameraAliases = previousAliases
+            return false
+        }
+        lastError = nil
+        return true
+    }
+
     public func exportURLs(for take: ShowTakeSidecar) -> [URL] {
         guard !gpsCleanupBlockedTakeIDs.contains(take.id) else {
             return []
@@ -2645,7 +2697,25 @@ public final class StageControllerStore {
         {
             return []
         }
-        return takeSidecars.exportURLs(for: take)
+        let rawURLs = takeSidecars.exportURLs(for: take)
+        let output = kit.preferences.videoMetadata.output
+        let allowGPX = VideoMetadataEffectivePolicy.allowsGPXExport(
+            take: take,
+            currentLocationTaggingEnabled: kit.preferences.locationTaggingEnabled,
+            currentPreferences: kit.preferences.videoMetadata
+        )
+        return rawURLs.filter { url in
+            switch url.lastPathComponent {
+            case "show-take.json":
+                return output.exportJSON
+            case "take.fcpxml":
+                return output.exportFCPXML
+            case "track.gpx":
+                return allowGPX
+            default:
+                return true
+            }
+        }
     }
 
     public func deleteTake(_ take: ShowTakeSidecar) {
@@ -2726,6 +2796,15 @@ public final class StageControllerStore {
                         // Clear any prior stop snapshot/timecode when this camera rejoins the take
                         // so its next stop captures a fresh timestamp >= its new start timestamp.
                         activeTakeObservedStops.removeValue(forKey: session.cameraID)
+                        let previousAliasCount = kit.cameraAliases.count
+                        let resolvedAlias = ShowCameraAliasGenerator.resolveOrAssign(
+                            for: session.cameraID,
+                            in: &kit.cameraAliases
+                        )
+                        if kit.cameraAliases.count != previousAliasCount && showKitLoadError == nil {
+                            kitSaveRevision &+= 1
+                            try? persistence.save(kit)
+                        }
                         if let idx = existing.cameras.firstIndex(where: { $0.cameraID == session.cameraID }) {
                             existing.cameras[idx].confirmedStart = true
                             existing.cameras[idx].startedAtUTC = camStartUTC
@@ -2737,6 +2816,9 @@ public final class StageControllerStore {
                             existing.cameras[idx].timecodeAtStartCapturedAtUTC = session.timecode != nil ? tcSampledAt : nil
                             existing.cameras[idx].timecodeAtStop = nil
                             existing.cameras[idx].timecodeAtStopCapturedAtUTC = nil
+                            if existing.cameras[idx].cameraAlias == nil {
+                                existing.cameras[idx].cameraAlias = resolvedAlias
+                            }
                         } else {
                             existing.cameras.append(
                                 TakeCameraRecord(
@@ -2750,7 +2832,8 @@ public final class StageControllerStore {
                                     timecodeAtStart: session.timecode,
                                     timecodeAtStartCapturedAtUTC: session.timecode != nil ? tcSampledAt : nil,
                                     startedAtUTC: camStartUTC,
-                                    confirmedStart: true
+                                    confirmedStart: true,
+                                    cameraAlias: resolvedAlias
                                 )
                             )
                         }
@@ -2792,7 +2875,26 @@ public final class StageControllerStore {
         let participatingSessions = allOrderedSessions.filter {
             confirmedStartIDs.contains($0.cameraID) || $0.telemetry.recording.isConfirmedRecording
         }
+        // Ensure a stable showID, monotonic persistent takeNumber, and stable show-scoped camera aliases.
+        let activeShowID: UUID
+        if let existingShowID = kit.showID {
+            activeShowID = existingShowID
+        } else {
+            activeShowID = UUID()
+            kit.showID = activeShowID
+        }
+        let maxExistingTakeForShow = recentTakes
+            .filter { $0.showID == activeShowID }
+            .compactMap(\.takeNumber)
+            .max() ?? 0
+        let assignedTakeNumber = max(1, max(kit.nextTakeNumber, maxExistingTakeForShow + 1))
+        kit.nextTakeNumber = assignedTakeNumber + 1
+        var aliasesByCameraID: [UUID: String] = [:]
         for session in participatingSessions {
+            aliasesByCameraID[session.cameraID] = ShowCameraAliasGenerator.resolveOrAssign(
+                for: session.cameraID,
+                in: &kit.cameraAliases
+            )
             let expectedStops = stopCountsAtDispatch[session.cameraID] ?? session.confirmedStopCount
             if session.telemetry.recording.isConfirmedRecording && session.confirmedStopCount == expectedStops {
                 let initialElapsed: Int? = if case .recording(let sec) = session.telemetry.recording { sec } else { nil }
@@ -2804,6 +2906,10 @@ public final class StageControllerStore {
                     maxObservedElapsedSeconds: initialElapsed
                 )
             }
+        }
+        if showKitLoadError == nil {
+            kitSaveRevision &+= 1
+            try? persistence.save(kit)
         }
         let cameraRecords: [TakeCameraRecord] = participatingSessions
             .map { session in
@@ -2818,7 +2924,8 @@ public final class StageControllerStore {
                     timecodeAtStart: session.timecode,
                     timecodeAtStartCapturedAtUTC: session.timecode != nil ? tcSampledAt : nil,
                     startedAtUTC: perCameraStartUTC[session.cameraID] ?? anchoredStartUTC,
-                    confirmedStart: confirmedStartIDs.contains(session.cameraID) || session.telemetry.recording.isConfirmedRecording
+                    confirmedStart: confirmedStartIDs.contains(session.cameraID) || session.telemetry.recording.isConfirmedRecording,
+                    cameraAlias: aliasesByCameraID[session.cameraID]
                 )
             }
         let takeAudit = FrameRateAudit.evaluate(
@@ -2833,6 +2940,10 @@ public final class StageControllerStore {
             },
             globalOverrideEnabled: kit.preferences.allowMixedFrameRates
         )
+        let policySnapshot = TakeMetadataPolicySnapshot.capture(
+            from: kit.preferences,
+            at: anchoredStartUTC
+        )
         let take = ShowTakeSidecar(
             showTitle: kit.preferences.showTitle,
             startedAtUTC: anchoredStartUTC,
@@ -2843,7 +2954,11 @@ public final class StageControllerStore {
             markers: [],
             frameRateAuditStatus: takeAudit.sidecarStatusTag,
             mixedFrameRateOverrideActive: takeAudit.isOverrideActive,
-            timecodeJam: timecodeJam.activePreRollJamRecord
+            timecodeJam: timecodeJam.activePreRollJamRecord,
+            showID: activeShowID,
+            takeNumber: assignedTakeNumber,
+            scene: kit.preferences.videoMetadata.trimmedScene,
+            metadataPolicy: policySnapshot
         )
         activeTake = take
         _ = persistActiveTake()
