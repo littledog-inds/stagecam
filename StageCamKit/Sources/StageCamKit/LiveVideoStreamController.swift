@@ -1668,7 +1668,8 @@ public final class LiveVideoStreamController {
     /// not race with hidden-decoder warm priming). When `waitingSince` is supplied (manual refresh),
     /// clears `hasRenderedPicture` and enters `.waitingForKeyframe` with a fresh stall grace window.
     public func prepareForStallRecovery(resetToWaitingAt waitingSince: MonotonicInstant? = nil) {
-        parser.resetForDiscontinuity()
+        parserState.lock.withLock { parserState.parser.resetForDiscontinuity() }
+        syncParserState(invalidateQueuedAUs: true)
         hasWarmDecodedOutput = false
         warmDecoder?.reset()
         #if canImport(AVFoundation) && canImport(CoreMedia)

@@ -19,9 +19,11 @@ struct OpticalLensPillBar: View {
     let isInteractive: Bool
     var showCameraLabel: Bool = false
     var showRestrictionCaption: Bool = true
+    var isDimmed: Bool = false
     let onSelect: (CameraZoomStopOption) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var selectionFeedbackTrigger = 0
 
     private var activeDiscreteStop: CameraZoomStopOption? {
         guard hasReportedZoomFactor else { return nil }
@@ -98,16 +100,14 @@ struct OpticalLensPillBar: View {
                 }
                 .padding(.horizontal, showCameraLabel ? 10 : 8)
                 .padding(.vertical, showCameraLabel ? 4 : 3)
-                .background(
-                    showCameraLabel ? Color.black.opacity(0.78) : Color.black.opacity(0.55),
-                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(Color.white.opacity(showCameraLabel ? 0.16 : 0.09), lineWidth: 1)
+                .modifier(
+                    OpticalLensBarBackdropModifier(
+                        isFloatingHUD: showCameraLabel,
+                        isDimmed: isDimmed
+                    )
                 )
                 .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: selectedAnimationKey)
-                .sensoryFeedback(.selection, trigger: selectedAnimationKey)
+                .sensoryFeedback(.selection, trigger: selectionFeedbackTrigger)
 
                 if showRestrictionCaption, let caption = restrictionCaption {
                     HStack(spacing: 4) {
@@ -189,6 +189,7 @@ struct OpticalLensPillBar: View {
         let isEnabled = canWriteAnyStop && stop.isAvailable
 
         Button {
+            selectionFeedbackTrigger &+= 1
             onSelect(stop)
         } label: {
             stopChipContent(
@@ -201,6 +202,13 @@ struct OpticalLensPillBar: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .contentShape(
+            .hoverEffect,
+            stop.isOpticalNative
+                ? AnyShape(Capsule())
+                : AnyShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        )
+        .hoverEffect(.highlight)
         .disabled(!isEnabled)
         .accessibilityLabel(accessibilityLabel(for: stop, isSelected: isSelected))
         .accessibilityHint(accessibilityHint(for: stop, isSelected: isSelected))
@@ -342,5 +350,30 @@ struct OpticalLensPillBar: View {
         }
         let kind = stop.isOpticalNative ? "optical lens" : "digital zoom"
         return isSelected ? "Active \(kind)" : "Switch to \(stop.displayLabel) \(kind)"
+    }
+}
+
+private struct OpticalLensBarBackdropModifier: ViewModifier {
+    let isFloatingHUD: Bool
+    let isDimmed: Bool
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        if isFloatingHUD {
+            content
+                .consoleHUDGlass(
+                    in: shape,
+                    dimmed: isDimmed,
+                    strokeColor: Color.white.opacity(0.16),
+                    strokeWidth: 1
+                )
+        } else {
+            content
+                .background(Color.black.opacity(0.55), in: shape)
+                .overlay(
+                    shape
+                        .strokeBorder(Color.white.opacity(0.09), lineWidth: 1)
+                )
+        }
     }
 }

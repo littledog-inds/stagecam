@@ -130,6 +130,8 @@ struct RecordShutterButton: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(ShutterPressStyle(reduceMotion: reduceMotion))
+        .contentShape(.hoverEffect, Circle())
+        .hoverEffect(.lift)
         .disabled(isDisabled || isBusy)
         .sensoryFeedback(.impact(weight: .medium), trigger: startFeedbackTrigger)
         .sensoryFeedback(.impact(weight: .light), trigger: stopFeedbackTrigger)
