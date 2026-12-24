@@ -102,6 +102,7 @@ struct TopBarAlertChipButton: View {
         .sensoryFeedback(.selection, trigger: tapTrigger)
         .accessibilityLabel(accessibilityLabelText)
         .accessibilityHint(accessibilityHintText)
+        .accessibilityIdentifier(systemImage.hasPrefix("battery") ? "topbar.alert.battery" : "topbar.alert.storage")
     }
 }
 
@@ -290,6 +291,7 @@ struct CameraCardAlertBadgeButton: View {
         .sensoryFeedback(.selection, trigger: showingPopover)
         .accessibilityLabel(summary.accessibilityLabel)
         .accessibilityHint(summary.accessibilityHint)
+        .accessibilityIdentifier("camera-alert-badge.\(summary.nickname)")
         .popover(isPresented: $showingPopover, arrowEdge: .top) {
             CameraCardAlertPopoverView(
                 summary: summary,
@@ -386,6 +388,7 @@ private struct CameraCardAlertPopoverView: View {
                         .buttonStyle(.borderedProminent)
                         .tint(ConsolePalette.steelInteractive)
                         .frame(minHeight: 44)
+                        .accessibilityIdentifier("camera-alert-popover.inspect")
                     }
 
                     if canRevealInfoOverlay, let onRevealInfoOverlay {

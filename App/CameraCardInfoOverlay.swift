@@ -66,6 +66,7 @@ struct CameraCardPreviewWithInfoOverlay<Preview: View, InfoContent: View>: View 
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Slide camera info away for \(cameraNickname)")
+                .accessibilityIdentifier("camera-info-dismiss.\(cameraNickname)")
             }
 
             Rectangle()
@@ -192,5 +193,6 @@ struct CameraCardPreviewWithInfoOverlay<Preview: View, InfoContent: View>: View 
                 }
         )
         .accessibilityLabel("Show camera info overlay for \(cameraNickname)")
+        .accessibilityIdentifier("camera-info-grab-tab.\(cameraNickname)")
     }
 }

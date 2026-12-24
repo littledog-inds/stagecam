@@ -18,6 +18,13 @@
 			remoteGlobalIDString = 4D1C0A000000000000000101;
 			remoteInfo = StageCam;
 		};
+		4D1C0A000000000000000403 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 4D1C0A000000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 4D1C0A000000000000000101;
+			remoteInfo = StageCam;
+		};
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
@@ -27,6 +34,7 @@
 		4D1C0A0000000000000000C4 /* Release.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Release.xcconfig; sourceTree = "<group>"; };
 		4D1C0A0000000000000000C5 /* StageCamKit */ = {isa = PBXFileReference; lastKnownFileType = wrapper; path = StageCamKit; sourceTree = "<group>"; };
 		4D1C0A0000000000000000C6 /* StageCamAppTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = StageCamAppTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		4D1C0A0000000000000000C7 /* StageCamUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = StageCamUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
@@ -38,6 +46,11 @@
 		4D1C0A0000000000000000D2 /* StageCamAppTests */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
 			path = StageCamAppTests;
+			sourceTree = "<group>";
+		};
+		4D1C0A0000000000000000D3 /* StageCamUITests */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = StageCamUITests;
 			sourceTree = "<group>";
 		};
 /* End PBXFileSystemSynchronizedRootGroup section */
@@ -58,6 +71,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		4D1C0A0000000000000000E3 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -66,6 +86,7 @@
 			children = (
 				4D1C0A0000000000000000D1 /* App */,
 				4D1C0A0000000000000000D2 /* StageCamAppTests */,
+				4D1C0A0000000000000000D3 /* StageCamUITests */,
 				4D1C0A0000000000000000F3 /* Config */,
 				4D1C0A0000000000000000C5 /* StageCamKit */,
 				4D1C0A0000000000000000F2 /* Products */,
@@ -77,6 +98,7 @@
 			children = (
 				4D1C0A0000000000000000C1 /* StageCam.app */,
 				4D1C0A0000000000000000C6 /* StageCamAppTests.xctest */,
+				4D1C0A0000000000000000C7 /* StageCamUITests.xctest */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -139,6 +161,27 @@
 			productReference = 4D1C0A0000000000000000C6 /* StageCamAppTests.xctest */;
 			productType = "com.apple.product-type.bundle.unit-test";
 		};
+		4D1C0A000000000000000103 /* StageCamUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 4D1C0A000000000000000304 /* Build configuration list for PBXNativeTarget "StageCamUITests" */;
+			buildPhases = (
+				4D1C0A000000000000000206 /* Sources */,
+				4D1C0A0000000000000000E3 /* Frameworks */,
+				4D1C0A000000000000000207 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				4D1C0A000000000000000404 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				4D1C0A0000000000000000D3 /* StageCamUITests */,
+			);
+			name = StageCamUITests;
+			productName = StageCamUITests;
+			productReference = 4D1C0A0000000000000000C7 /* StageCamUITests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -153,6 +196,10 @@
 						CreatedOnToolsVersion = 26.0;
 					};
 					4D1C0A000000000000000102 = {
+						CreatedOnToolsVersion = 26.0;
+						TestTargetID = 4D1C0A000000000000000101;
+					};
+					4D1C0A000000000000000103 = {
 						CreatedOnToolsVersion = 26.0;
 						TestTargetID = 4D1C0A000000000000000101;
 					};
@@ -174,6 +221,7 @@
 			targets = (
 				4D1C0A000000000000000101 /* StageCam */,
 				4D1C0A000000000000000102 /* StageCamAppTests */,
+				4D1C0A000000000000000103 /* StageCamUITests */,
 			);
 		};
 /* End PBXProject section */
@@ -187,6 +235,13 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		4D1C0A000000000000000205 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		4D1C0A000000000000000207 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -236,6 +291,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		4D1C0A000000000000000206 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -243,6 +305,11 @@
 			isa = PBXTargetDependency;
 			target = 4D1C0A000000000000000101 /* StageCam */;
 			targetProxy = 4D1C0A000000000000000401 /* PBXContainerItemProxy */;
+		};
+		4D1C0A000000000000000404 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 4D1C0A000000000000000101 /* StageCam */;
+			targetProxy = 4D1C0A000000000000000403 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -301,6 +368,32 @@
 			};
 			name = Release;
 		};
+		4D1C0A000000000000000325 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = "";
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = "";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(BUNDLE_ID_PREFIX).stagecam.uitests";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				TEST_TARGET_NAME = StageCam;
+			};
+			name = Debug;
+		};
+		4D1C0A000000000000000326 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = "";
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = "";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(BUNDLE_ID_PREFIX).stagecam.uitests";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				TEST_TARGET_NAME = StageCam;
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -327,6 +420,15 @@
 			buildConfigurations = (
 				4D1C0A000000000000000323 /* Debug */,
 				4D1C0A000000000000000324 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		4D1C0A000000000000000304 /* Build configuration list for PBXNativeTarget "StageCamUITests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				4D1C0A000000000000000325 /* Debug */,
+				4D1C0A000000000000000326 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

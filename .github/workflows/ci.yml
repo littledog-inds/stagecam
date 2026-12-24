@@ -82,6 +82,66 @@ jobs:
         shell: bash
         run: bash scripts/test.sh
 
+  ui-qa:
+    name: UI & Layout QA (XCUITest / iPad mini & iPhone)
+    runs-on: macos-26
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Select newest Xcode 26+
+        shell: bash
+        run: |
+          set -euo pipefail
+          best=""
+          best_ver="0.0"
+          for app in /Applications/Xcode*.app; do
+            [[ -d "$app" ]] || continue
+            ver=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$app/Contents/Info.plist" 2>/dev/null || echo "0.0")
+            major="${ver%%.*}"
+            if [[ "$major" =~ ^[0-9]+$ ]] && (( major >= 26 )); then
+              if [[ -z "$best" ]] || [[ "$(printf '%s\n%s\n' "$best_ver" "$ver" | sort -V | tail -n 1)" == "$ver" ]]; then
+                best="$app"
+                best_ver="$ver"
+              fi
+            fi
+          done
+          if [[ -z "$best" ]]; then
+            echo "No Xcode >= 26 found under /Applications" >&2
+            ls -la /Applications >&2
+            exit 1
+          fi
+          sudo xcode-select -s "$best/Contents/Developer"
+          xcodebuild -version
+
+      - name: Verify OpenCine pin (strict)
+        shell: bash
+        run: bash scripts/check-pin.sh --strict
+
+      - name: Run full StageCamUITests suite (iPad mini Simulator)
+        shell: bash
+        run: bash scripts/ui-qa.sh --device ipad --output /tmp/stagecam-ui-qa-screenshots
+
+      - name: Run compact layout geometry QA (iPhone Simulator)
+        shell: bash
+        run: bash scripts/ui-qa.sh --device iphone --output /tmp/stagecam-ui-qa-screenshots --only StageCamUITests/StageCamLayoutGeometryUITests
+
+      - name: Upload UI QA screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stagecam-ui-qa-screenshots
+          path: /tmp/stagecam-ui-qa-screenshots
+          retention-days: 14
+          if-no-files-found: error
+
   macos-packages:
     name: Build & Test (StageCamSync & StageCamAI)
     runs-on: macos-26

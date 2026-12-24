@@ -213,6 +213,7 @@ struct OpticalLensPillBar: View {
         .accessibilityLabel(accessibilityLabel(for: stop, isSelected: isSelected))
         .accessibilityHint(accessibilityHint(for: stop, isSelected: isSelected))
         .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .accessibilityIdentifier("zoom-stop.\(cameraName).\(stop.id)")
     }
 
     @ViewBuilder
