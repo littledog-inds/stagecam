@@ -370,10 +370,19 @@ final class StageCamLayoutGeometryUITests: StageCamUITestCase {
         attachScreenshot(named: "layout-09-woodstock-mosaic")
 
         // Tap screen to reveal floating HUD and verify Controls exit button geometry.
-        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         let controlsBtn = app.buttons["Controls"].firstMatch
-        XCTAssertTrue(controlsBtn.waitForExistence(timeout: 6), "Expected Controls button in Woodstock HUD")
-        let controlsFrame = controlsBtn.frame
+        for _ in 0 ..< 2 where !(controlsBtn.exists && controlsBtn.isHittable) {
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+            _ = controlsBtn.waitForExistence(timeout: 5)
+        }
+        XCTAssertTrue(controlsBtn.exists && controlsBtn.isHittable, "Expected hittable Controls button in Woodstock HUD")
+        var controlsFrame = controlsBtn.frame
+        if controlsFrame.isEmpty || controlsFrame.isNull {
+            // Re-tap once if the HUD auto-hide timer dismissed between waitForExistence and frame query.
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+            XCTAssertTrue(controlsBtn.waitForExistence(timeout: 5), "Expected Controls button after HUD re-reveal")
+            controlsFrame = controlsBtn.frame
+        }
         assertWithinViewport(frame: controlsFrame, viewport: viewport, description: "Woodstock HUD Controls button")
         assertMinimumHitTarget(frame: controlsFrame, minWidth: 44, minHeight: 44, description: "Woodstock HUD Controls button")
         attachScreenshot(named: "layout-10-woodstock-hud")

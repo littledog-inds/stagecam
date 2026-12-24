@@ -125,13 +125,13 @@ jobs:
         shell: bash
         run: bash scripts/check-pin.sh --strict
 
-      - name: Run full StageCamUITests suite (iPad mini Simulator)
+      - name: Run StageCamUITests (build once, iPad mini full + iPhone layout geometry)
         shell: bash
-        run: bash scripts/ui-qa.sh --device ipad --output /tmp/stagecam-ui-qa-screenshots
-
-      - name: Run compact layout geometry QA (iPhone Simulator)
-        shell: bash
-        run: bash scripts/ui-qa.sh --device iphone --output /tmp/stagecam-ui-qa-screenshots --only StageCamUITests/StageCamLayoutGeometryUITests
+        run: >-
+          bash scripts/ui-qa.sh
+          --device both
+          --output /tmp/stagecam-ui-qa-screenshots
+          --iphone-only StageCamUITests/StageCamLayoutGeometryUITests
 
       - name: Upload UI QA screenshots
         if: always()

@@ -1,16 +1,20 @@
 #!/usr/bin/env bash
 # Runs StageCam's automated XCUITest layout geometry, clipping, accessibility, and functional
-# interface QA suite (`StageCamUITests`) on iPad mini (and optionally iPhone) Simulator,
-# exporting captured XCTAttachment PNG screenshots into a structured bundle directory.
+# interface QA suite (`StageCamUITests`) on iPad mini and/or iPhone Simulator, compiling once
+# via `build-for-testing` and executing `test-without-building` per isolated simulator.
 #
 # Usage:
-#   scripts/ui-qa.sh [--device ipad|iphone|both] [--output /tmp/stagecam-ui-qa-screenshots] [--only StageCamUITests/...]
+#   scripts/ui-qa.sh [--device ipad|iphone|both] [--output /tmp/stagecam-ui-qa-screenshots]
+#                    [--only StageCamUITests/...] [--iphone-only StageCamUITests/...]
+#                    [--derived-data /path/to/DerivedData]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 device_mode="${STAGECAM_UI_QA_DEVICE:-ipad}"
 out_dir="${STAGECAM_UI_QA_OUT:-/tmp/stagecam-ui-qa-screenshots}"
 only_testing="${STAGECAM_UI_QA_ONLY:-StageCamUITests}"
+iphone_only_testing="${STAGECAM_UI_QA_IPHONE_ONLY:-}"
+derived_data_dir="${STAGECAM_UI_QA_DERIVED_DATA:-}"
 
 while (( $# > 0 )); do
   case "$1" in
@@ -26,8 +30,16 @@ while (( $# > 0 )); do
       only_testing="${2:?--only requires a test identifier}"
       shift 2
       ;;
+    --iphone-only)
+      iphone_only_testing="${2:?--iphone-only requires a test identifier}"
+      shift 2
+      ;;
+    --derived-data)
+      derived_data_dir="${2:?--derived-data requires a directory path}"
+      shift 2
+      ;;
     -h|--help)
-      sed -n '2,8p' "$0"
+      sed -n '2,9p' "$0"
       exit 0
       ;;
     *)
@@ -87,6 +99,45 @@ elif kind == "iphone":
 if choice:
     print(f"{choice[1]}\t{choice[2]}")
 ' "$kind"
+}
+
+is_only_target_booted() {
+  local target_udid="$1"
+  xcrun simctl list devices booted -j | python3 -c '
+import json, sys
+target = sys.argv[1]
+booted = [
+    d["udid"]
+    for devices in json.load(sys.stdin)["devices"].values()
+    for d in devices
+    if d.get("state") == "Booted"
+]
+sys.exit(0 if booted == [target] else 1)
+' "$target_udid"
+}
+
+prepare_simulator() {
+  local udid="$1"
+  local sim_name="$2"
+  local force_reboot="${3:-0}"
+
+  local cold_boot=0
+  if (( force_reboot == 1 )) || ! is_only_target_booted "$udid"; then
+    # Shut down any other booted simulators first so SpringBoard & Accessibility daemons
+    # never contend for CPU/RAM on headless CI runners.
+    xcrun simctl shutdown all >/dev/null 2>&1 || true
+    sleep 2
+    cold_boot=1
+  fi
+
+  echo "== Booting $sim_name ($udid)"
+  xcrun simctl boot "$udid" >/dev/null 2>&1 || true
+  xcrun simctl bootstatus "$udid" -b >/dev/null
+  xcrun simctl ui "$udid" appearance dark >/dev/null 2>&1 || true
+  if (( cold_boot == 1 )); then
+    # Allow SpringBoard & Accessibility services to finish post-boot initialization.
+    sleep 4
+  fi
 }
 
 # Extracts PNG attachments from $xcresult into $staging_dir (created inside parent's $run_dir so
@@ -172,7 +223,8 @@ PY
 }
 
 suite_expects_screenshots() {
-  case "$only_testing" in
+  local target_spec="$1"
+  case "$target_spec" in
     StageCamUITests|StageCamUITests/StageCamLayoutGeometryUITests|StageCamUITests/StageCamFunctionalUITests)
       return 0
       ;;
@@ -182,15 +234,39 @@ suite_expects_screenshots() {
   esac
 }
 
-run_for_device() {
-  local kind="$1"
-  local resolved udid sim_name
-  resolved=$(resolve_simulator "$kind")
-  if [[ -z "$resolved" ]]; then
-    echo "ui-qa.sh: no available $kind simulator on iOS 26 or later." >&2
+build_once() {
+  local build_udid="$1"
+  local build_log_dir build_log
+  build_log_dir=$(mktemp -d "${TMPDIR:-/tmp}/stagecam-ui-qa-build.XXXXXX")
+  cleanup_dirs+=("$build_log_dir")
+  build_log="$build_log_dir/build-for-testing.log"
+
+  local dd_args=()
+  if [[ -n "$derived_data_dir" ]]; then
+    dd_args=(-derivedDataPath "$derived_data_dir")
+  fi
+
+  echo "== Building StageCam + StageCamUITests once for iOS Simulator"
+  if ! xcodebuild \
+    -project StageCam.xcodeproj \
+    -scheme StageCam \
+    -configuration Debug \
+    -destination "id=$build_udid" \
+    ${dd_args[@]+"${dd_args[@]}"} \
+    -parallel-testing-enabled NO \
+    build-for-testing >"$build_log" 2>&1; then
+    echo "ui-qa.sh: build-for-testing failed." >&2
+    grep -E "error:" "$build_log" | head -n 60 >&2 || true
+    tail -n 80 "$build_log" >&2
     exit 1
   fi
-  IFS=$'\t' read -r udid sim_name <<<"$resolved"
+}
+
+run_for_device() {
+  local kind="$1"
+  local udid="$2"
+  local sim_name="$3"
+  local target_spec="$4"
 
   local run_dir xcresult log_file staging_dir export_err_log
   run_dir=$(mktemp -d "${TMPDIR:-/tmp}/stagecam-ui-qa-run.XXXXXX")
@@ -200,21 +276,44 @@ run_for_device() {
   staging_dir="$run_dir/attachments"
   export_err_log="$run_dir/xcresulttool.log"
 
-  echo "== StageCam UI QA on $sim_name ($udid) [$only_testing]"
-  xcrun simctl boot "$udid" >/dev/null 2>&1 || true
-  xcrun simctl bootstatus "$udid" -b >/dev/null
-  xcrun simctl ui "$udid" appearance dark >/dev/null 2>&1 || true
+  local dd_args=()
+  if [[ -n "$derived_data_dir" ]]; then
+    dd_args=(-derivedDataPath "$derived_data_dir")
+  fi
 
+  local attempt=1
+  local max_attempts=2
   local status=0
-  xcodebuild \
-    -project StageCam.xcodeproj \
-    -scheme StageCam \
-    -configuration Debug \
-    -destination "id=$udid" \
-    -parallel-testing-enabled NO \
-    -resultBundlePath "$xcresult" \
-    "-only-testing:${only_testing}" \
-    test >"$log_file" 2>&1 || status=$?
+
+  while (( attempt <= max_attempts )); do
+    prepare_simulator "$udid" "$sim_name" $(( attempt > 1 ? 1 : 0 ))
+    rm -rf "$xcresult"
+
+    echo "== StageCam UI QA on $sim_name ($udid) [$target_spec] (attempt $attempt/$max_attempts)"
+    status=0
+    xcodebuild \
+      -project StageCam.xcodeproj \
+      -scheme StageCam \
+      -configuration Debug \
+      -destination "id=$udid" \
+      ${dd_args[@]+"${dd_args[@]}"} \
+      -parallel-testing-enabled NO \
+      -resultBundlePath "$xcresult" \
+      "-only-testing:${target_spec}" \
+      test-without-building >"$log_file" 2>&1 || status=$?
+
+    if (( status == 0 )); then
+      break
+    fi
+
+    # Retry once if headless simulator Accessibility daemon timed out before tests initialized.
+    if (( attempt < max_attempts )) && grep -q "Timed out while loading Accessibility" "$log_file"; then
+      echo "ui-qa.sh: transient 'Timed out while loading Accessibility' on $sim_name; rebooting simulator and retrying once..." >&2
+      attempt=$((attempt + 1))
+      continue
+    fi
+    break
+  done
 
   local screenshot_dir="$out_dir/$kind"
   local count=0
@@ -233,7 +332,7 @@ run_for_device() {
 
   if (( status != 0 )); then
     echo "ui-qa.sh: StageCamUITests failed on $sim_name ($kind)." >&2
-    grep -E "Assertion Failure|failed \(|error:" "$log_file" | head -n 60 >&2 || true
+    grep -E "Assertion Failure|failed \(|error:|Timed out while loading Accessibility" "$log_file" | head -n 60 >&2 || true
     tail -n 60 "$log_file" >&2
     if (( count > 0 )); then
       echo "ui-qa.sh: failure screenshots exported to $screenshot_dir ($count PNGs)" >&2
@@ -246,8 +345,8 @@ run_for_device() {
     exit 1
   fi
 
-  if (( count == 0 )) && suite_expects_screenshots; then
-    echo "ui-qa.sh: expected captured PNG screenshots for '$only_testing' on $sim_name ($kind), found 0." >&2
+  if (( count == 0 )) && suite_expects_screenshots "$target_spec"; then
+    echo "ui-qa.sh: expected captured PNG screenshots for '$target_spec' on $sim_name ($kind), found 0." >&2
     exit 1
   fi
 
@@ -259,16 +358,44 @@ run_for_device() {
 
 mkdir -p "$out_dir"
 
+ipad_udid=""
+ipad_name=""
+iphone_udid=""
+iphone_name=""
+
+if [[ "$device_mode" == "ipad" || "$device_mode" == "both" ]]; then
+  resolved=$(resolve_simulator ipad)
+  if [[ -z "$resolved" ]]; then
+    echo "ui-qa.sh: no available iPad simulator on iOS 26 or later." >&2
+    exit 1
+  fi
+  IFS=$'\t' read -r ipad_udid ipad_name <<<"$resolved"
+fi
+
+if [[ "$device_mode" == "iphone" || "$device_mode" == "both" ]]; then
+  resolved=$(resolve_simulator iphone)
+  if [[ -z "$resolved" ]]; then
+    echo "ui-qa.sh: no available iPhone simulator on iOS 26 or later." >&2
+    exit 1
+  fi
+  IFS=$'\t' read -r iphone_udid iphone_name <<<"$resolved"
+fi
+
+build_udid="${ipad_udid:-$iphone_udid}"
+build_once "$build_udid"
+
 case "$device_mode" in
   ipad)
-    run_for_device ipad
+    run_for_device ipad "$ipad_udid" "$ipad_name" "$only_testing"
     ;;
   iphone)
-    run_for_device iphone
+    run_for_device iphone "$iphone_udid" "$iphone_name" "${iphone_only_testing:-$only_testing}"
     ;;
   both)
-    run_for_device ipad
-    run_for_device iphone
+    run_for_device ipad "$ipad_udid" "$ipad_name" "$only_testing"
+    # Shut down iPad simulator explicitly before booting iPhone simulator to free CPU/RAM.
+    xcrun simctl shutdown "$ipad_udid" >/dev/null 2>&1 || true
+    run_for_device iphone "$iphone_udid" "$iphone_name" "${iphone_only_testing:-$only_testing}"
     ;;
 esac
 
