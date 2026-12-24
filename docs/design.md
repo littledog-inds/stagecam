@@ -1,8 +1,10 @@
-<!-- StageCam design document (source of truth; update alongside code changes). -->
+<!-- StageCam original design document (Dec 20, 2026); see ROADMAP.md and docs/plans/README.md for current shipped implementation status. -->
 
 # StageCam — design
 
 Dec 20, 2026
+
+> **Implementation note:** This document preserves the original pre-build architecture plan. For current shipped status (including pure-Swift LTC with zero GPL/LGPL dependencies, DJI station-mode live preview on Osmo Action 6 and Osmo Nano, Zoom BTA-1 clean-room driver, Stage Plot, Venue Sound Check, and verified QuickTime `.mov` stamping), see [README.md](../README.md), [ROADMAP.md](../ROADMAP.md), and [docs/plans/README.md](plans/README.md).
 
 ## Goals and scope
 

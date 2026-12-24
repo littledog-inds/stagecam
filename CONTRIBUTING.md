@@ -40,7 +40,12 @@ Run the full verification suite before opening or updating a PR:
 scripts/check-pin.sh --strict
 scripts/build.sh
 scripts/test.sh
+scripts/ui-qa.sh
+swift test --package-path StageCamSync
+swift test --package-path StageCamAI
 ```
+
+If you touch `AndroidCompanion/`, also run `gradle testDebugUnitTest` and `gradle assembleDebug` inside `AndroidCompanion/` (JDK 17 + Android SDK 35).
 
 If your change updates visible UI screens, refresh the documentation screenshots and inspect them:
 

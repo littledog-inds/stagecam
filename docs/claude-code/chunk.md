@@ -6,7 +6,7 @@ argument-hint: "[phase-chunk, e.g. 1-2]  (default: the next chunk in docs/plans/
 Work on chunk $ARGUMENTS of the StageCam app (if no argument, the first chunk in
 `docs/plans/README.md` that is not "Done").
 
-Follow the process in `docs/development.md` › "How we work" exactly:
+Follow the process in `docs/development.md` › "Engineering workflow" exactly:
 
 1. Read `docs/development.md`, `docs/design.md`, `docs/plans/README.md`, `docs/future-work.md` (items
    owned by this chunk), and the previous chunk's plan file.
