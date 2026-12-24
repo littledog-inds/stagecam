@@ -120,15 +120,19 @@ All JSON messages are flat UTF-8 JSON objects discriminated by `"type"`. Unknown
 
 | `type` | Fields | Notes |
 |---|---|---|
-| `"hello"` | `protocolVersion: Int`, `controllerID: UUID`, `controllerName: String`, `authToken: String?` | Must be the first message on every connection. |
+| `"probeIdentity"` | `requestID: UUID` | Pre-auth non-sensitive identity probe allowed before `hello`; returns only node identity without exposing recording or storage state. |
+| `"hello"` | `protocolVersion: Int`, `controllerID: UUID`, `controllerName: String`, `authToken: String?` | Must precede all authenticated commands on every connection. |
 | `"identifyStatus"` | `requestID: UUID` | Requests immediate `commandReply` with fresh `status`. Does not mutate state. |
-| `"startRecording"` | `requestID: UUID`, `requireStopped: Bool?` (default `false`) | Explicit idempotent start. If already recording: returns `accepted: true` when `requireStopped == false`, or `accepted: false, errorCode: "already_recording"` when `requireStopped == true`. |
-| `"stopRecording"` | `requestID: UUID`, `expectedTakeID: UUID?` | Explicit idempotent stop. If already stopped: returns `accepted: true`. If recording and `expectedTakeID != nil && expectedTakeID != activeTakeID`: MUST reject with `accepted: false, errorCode: "take_mismatch"`. |
+| `"startRecording"` | `requestID: UUID`, `requireStopped: Bool?` (default `false`), `takeContext: PhoneNodeTakeContext?` | Explicit idempotent start. Optional `takeContext` carries show/take editorial metadata; metadata decode errors never prevent recording from starting. If already recording: returns `accepted: true` when `requireStopped == false`, or `accepted: false, errorCode: "already_recording"` when `requireStopped == true`. |
+| `"stopRecording"` | `requestID: UUID`, `expectedTakeID: UUID?`, `clockObservation: PhoneClockObservation?` | Explicit idempotent stop with optional final LAN clock observation. If already stopped: returns `accepted: true`. If recording and `expectedTakeID != nil && expectedTakeID != activeTakeID`: MUST reject with `accepted: false, errorCode: "take_mismatch"`. |
 | `"selectLens"` | `requestID: UUID`, `lens: PhoneCameraLens` | Rejected with `"recording_active"` while recording, or `"lens_unavailable"` if not in `availableLenses`. |
 | `"setFormat"` | `requestID: UUID`, `resolution: "1080p" \| "4K"`, `frameRate: Int` | Rejected with `"recording_active"` while recording or `"unsupported_format"` if hardware rejects it. |
-| `"startPreview"` | `requestID: UUID`, `maxFPS: Int`, `maxWidth: Int`, `jpegQuality: Double` | Clamped by node to safe bounds (`1..15` fps, `240..960` px, `0.2..0.8` quality). |
+| `"startPreview"` | `requestID: UUID`, `maxFPS: Int`, `maxWidth: Int`, `jpegQuality: Double` | Clamped by node to safe bounds (`1..15` fps, `240..960` px, `0.2..0.8` quality). Android nodes return `"preview_deferred"` honestly when preview is deferred during recording. |
 | `"stopPreview"` | `requestID: UUID` | Disables preview delivery for this client without touching recording. |
 | `"ping"` | `timestampMs: Int64` | Keepalive and LAN clock-sync request (`t1`, controller epoch ms). |
+| `"syncTakeContext"` | `requestID: UUID`, `takeContext: PhoneNodeTakeContext`, `cues: [PhoneNodeCuePayload]?`, `expectedTakeID: UUID?` | Optional metadata extension: reconciles take identity and idempotent UUID cues across controller reconnects. |
+| `"recordCue"` | `requestID: UUID`, `cue: PhoneNodeCuePayload`, `expectedTakeID: UUID?` | Optional metadata extension: delivers one idempotent UUID song/highlight/mark cue while recording. |
+| `"clockSync"` | `requestID: UUID`, `observation: PhoneClockObservation`, `expectedTakeID: UUID?` | Optional metadata extension: delivers a controller LAN clock offset + uncertainty observation. |
 
 ### 6.2 Camera Node -> Controller (`PhoneCameraEvent`)
 
@@ -172,6 +176,12 @@ All JSON messages are flat UTF-8 JSON objects discriminated by `"type"`. Unknown
 | `clockUncertaintyMs` | Double? | Optional | Clock alignment uncertainty bound (`RTT / 2`) in ms |
 | `containerFormat` | String? | Optional | Local recording container (e.g. `"mov"`, `"fmp4"`, `"mp4-segmented"`) |
 | `videoCodec` | String? | Optional | Hardware video codec (e.g. `"hevc"`, `"h264"`) |
+| `isAudioAvailable` | Bool? | Optional | Whether microphone capture is available on the node |
+| `recordingAlert` | String? | Optional | Non-fatal or early-stop recording alert surfaced to the controller |
+| `metadataExtensionVersion` | Int? | Optional | Supported optional metadata extension version (`1`) |
+| `optics` | `PhoneNodeOpticsSnapshot?` | Optional | Reported active device optics, focal length, aperture, and color metadata |
+| `audioRoute` | `PhoneNodeAudioRouteSnapshot?` | Optional | Reported active audio input route, sample rate, and channel count |
+| `pendingStampCount` | Int? | Optional | Count of completed clips queued for post-stop QuickTime `.mov` stamping |
 
 ### 6.4 Multi-Lens Descriptors (`PhoneCameraLens` & `PhoneLensDescriptor`)
 

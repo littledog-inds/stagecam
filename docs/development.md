@@ -29,12 +29,13 @@ StageCam requires macOS with Xcode 26 or later (verified on Xcode 27.3 locally a
 ```sh
 scripts/check-pin.sh --strict            # Exact OpenCine pin and zero Team ID leaks
 scripts/build.sh                         # iOS Simulator Debug + unsigned arm64 Device Release + BuildMetadata.json check
-scripts/test.sh                          # macOS host swift test + iPad Simulator xcodebuild test (439 tests, 43 suites)
-swift test --package-path StageCamSync   # macOS post-production sync & FCPXML v1.11 tests (28 tests, 5 suites)
-swift test --package-path StageCamAI     # macOS offline AI editor tests (16 tests, 2 suites)
+scripts/test.sh                          # macOS host swift test + iPad Simulator xcodebuild test (639 StageCamKit + 7 StageCamAppTests)
+scripts/ui-qa.sh                         # Automated XCUITest layout, clipping, accessibility & functional QA (16 tests, iPad mini + iPhone)
+swift test --package-path StageCamSync   # macOS post-production sync & FCPXML v1.11 tests (35 tests, 8 suites)
+swift test --package-path StageCamAI     # macOS offline AI editor tests (20 tests, 4 suites)
 ```
 
-For `AndroidCompanion/` (16 Kotlin unit tests across 5 JUnit 4 suites), run `gradle testDebugUnitTest` and `gradle assembleDebug` with JDK 17 and Android SDK 35.
+For `AndroidCompanion/` (`34` Kotlin unit tests across `8` test files), run `gradle testDebugUnitTest` and `gradle assembleDebug` with JDK 17 and Android SDK 35.
 
 Physical device deployment requires `Config/Local.xcconfig` (copied from `Config/Local.xcconfig.example`, gitignored) containing your `DEVELOPMENT_TEAM` and `BUNDLE_ID_PREFIX`. Set the team only in `Config/Local.xcconfig`, never in Xcode's Signing & Capabilities pane, which writes `DEVELOPMENT_TEAM` into `project.pbxproj` and fails `scripts/check-pin.sh`.
 
@@ -45,7 +46,9 @@ Reference hardware: iPad mini 5th gen (A12, iPadOS 26) as the performance baseli
 ## Project layout
 
 - `StageCam.xcodeproj`: thin app target. `App/` is a synchronized folder, so new files appear automatically without `.pbxproj` edits.
-- `StageCamKit/`: local Swift 6 package holding all iOS app logic, transport adapters, video parsing, switcher/cue/shot-recall state, presets, metadata export, and tests. Keep new iOS logic here so `swift test` covers it on macOS.
+- `StageCamAppTests/`: app-target unit tests (`7` tests in `1` suite).
+- `StageCamUITests/`: dual-Simulator XCUITest geometry, clipping, accessibility, and functional UI QA (`16` tests across `2` classes, driven by `scripts/ui-qa.sh`).
+- `StageCamKit/`: local Swift 6 package holding all iOS app logic, transport adapters, video parsing, metadata stamping, switcher/cue/shot-recall state, Stage Plot/Auto-Aim, Venue Sound Check, presets, and tests (`639` tests across `68` suites). Keep new iOS logic here so `swift test` covers it on macOS.
 - `StageCamSync/`: macOS Swift 6 CLI and library (`stagecam-sync`) for deterministic timecode, LTC, and waveform multicam sync + FCPXML v1.11 export.
 - `StageCamAI/`: macOS Swift 6 CLI and library (`stagecam-edit`) for 100% offline Apple Silicon Vision and SoundAnalysis rough cuts.
 - `AndroidCompanion/`: Kotlin + Android Camera2 Camera Node companion app.
@@ -73,7 +76,7 @@ Reference hardware: iPad mini 5th gen (A12, iPadOS 26) as the performance baseli
 - Never run live-view stall recovery or `reRegister()` while a camera is recording.
 - Keep `Start All` and `Stop All` separate (never use OpenCine's `RecordAll` toggle helper directly). Bind `Stop All` confirmation to exact active takes (`connectionGeneration` and `recordingEpoch`), skip cameras already in the target state, and isolate unknown or failed cameras.
 - Unknown recording state stays unknown. Never guess stopped or recording when telemetry is absent.
-- Keep show devices awake while armed or recording (`StageCamApp` owns `isIdleTimerDisabled`), and write fragmented QuickTime movies (`movieFragmentInterval`) in iPhone Camera Node mode (and rolling IDR-aligned MP4 segments in `AndroidCompanion/`).
+- Keep show devices awake while armed or recording (`StageCamApp` owns `isIdleTimerDisabled`), write fragmented QuickTime movies (`movieFragmentInterval`) in iPhone Camera Node mode, and write crash-safe IDR-aligned segments consolidated into a single playable fMP4 (`Mp4SegmentConsolidator`) in `AndroidCompanion/`.
 - Gate capabilities on real hardware verification rather than model names, and never transmit unverified wire bytes (DJI stealth DUML and Zoom BTA-1 remain blocked until isolated hardware captures confirm opcodes).
 - Keep GPS location tagging strictly opt-in (default off) and never log Wi-Fi passwords or coordinates.
 - Respect third-party licenses (`THIRD_PARTY_NOTICES.md`) and never commit proprietary vendor SDKs (Insta360 iOS SDK, Atomos AirGlu BT SDK).
