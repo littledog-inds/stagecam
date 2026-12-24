@@ -16,6 +16,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.littledoginds.stagecam.android.R
 import com.littledoginds.stagecam.android.camera.Camera2CaptureEngine
+import com.littledoginds.stagecam.android.camera.PreviewApplyResult
 import com.littledoginds.stagecam.android.camera.PreviewDemand
 import com.littledoginds.stagecam.android.camera.RecordingSafetyStateMachine
 import com.littledoginds.stagecam.android.protocol.PhoneCameraLens
@@ -70,6 +71,11 @@ class StageCamNodeRuntime(private val appContext: Context) {
         outputRootDir = recordingRootDir,
         onPreviewFrame = { frame -> server.broadcastPreviewFrame(frame) },
         onAudioLevelDb = { db -> latestAudioDb = db },
+        onCaptureSessionLost = {
+            // Dispatch asynchronously to avoid any lock-order inversion between Camera2 sessionLock
+            // and StageCamNodeServer previewSyncLock.
+            scope.launch { server.onCaptureSessionLost() }
+        },
     )
 
     private val deviceDisplayName =
@@ -115,9 +121,8 @@ class StageCamNodeRuntime(private val appContext: Context) {
             override fun onSetFormat(resolution: PresetResolution, frameRate: Int): Result<Unit> =
                 captureEngine.setFormat(resolution, frameRate)
 
-            override fun onPreviewDemandChanged(demand: PreviewDemand) {
+            override fun onPreviewDemandChanged(demand: PreviewDemand): PreviewApplyResult =
                 captureEngine.updatePreviewDemand(demand)
-            }
 
             override fun onConnectedControllersChanged(controllerNames: List<String>) {
                 _uiState.update { it.copy(connectedControllers = controllerNames) }
@@ -148,7 +153,9 @@ class StageCamNodeRuntime(private val appContext: Context) {
         if (!started.compareAndSet(false, true)) return
 
         scope.launch {
-            captureEngine.openCamera().onFailure { err ->
+            captureEngine.openCamera().onSuccess {
+                server.resyncPreviewDemand()
+            }.onFailure { err ->
                 _uiState.update { it.copy(lastError = err.message) }
             }
             val boundPort = server.start(StageCamProtocol.DEFAULT_PORT)
@@ -234,17 +241,20 @@ class StageCamNodeRuntime(private val appContext: Context) {
                 captureEngine.stopRecording()
             }
             if (outcome.accepted) {
-                server.broadcastStatus(outcome.status)
+                server.resyncPreviewDemand()
+                val latestStatus = stateMachine.currentStatus()
+                server.broadcastStatus(latestStatus)
             }
+            val latestStatus = stateMachine.currentStatus()
             _uiState.update {
                 it.copy(
-                    status = outcome.status,
+                    status = latestStatus,
                     lastError = if (outcome.accepted) null else outcome.message,
                 )
             }
             NodeSessionService.refreshNotification(
                 appContext,
-                isRecording = outcome.status.isRecording,
+                isRecording = latestStatus.isRecording,
                 address = "${_uiState.value.localIpAddress ?: "No Wi-Fi"}:${_uiState.value.boundPort}",
             )
         }
@@ -288,7 +298,7 @@ class StageCamNodeRuntime(private val appContext: Context) {
                 frameRate = current.frameRate.toInt(),
                 audioLeftDBFS = latestAudioDb,
             )
-            stateMachine.updateTelemetry(sample)
+            server.updateTelemetry(sample)
             val refreshed = stateMachine.currentStatus()
             val ip = NetworkAddressHelper.findLocalWifiIPv4()
             _uiState.update {

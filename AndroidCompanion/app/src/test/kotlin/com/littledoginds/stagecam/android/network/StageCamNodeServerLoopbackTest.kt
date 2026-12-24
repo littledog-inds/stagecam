@@ -1,10 +1,14 @@
 package com.littledoginds.stagecam.android.network
 
+import com.littledoginds.stagecam.android.camera.PreviewApplyResult
+import com.littledoginds.stagecam.android.camera.PreviewDemand
 import com.littledoginds.stagecam.android.camera.RecordingSafetyStateMachine
+import com.littledoginds.stagecam.android.camera.TelemetrySnapshot
 import com.littledoginds.stagecam.android.protocol.ClockSyncEstimator
 import com.littledoginds.stagecam.android.protocol.IncrementalFrameDecoder
 import com.littledoginds.stagecam.android.protocol.PhoneCameraLens
 import com.littledoginds.stagecam.android.protocol.PhoneLensDescriptor
+import com.littledoginds.stagecam.android.protocol.PhoneThermalState
 import com.littledoginds.stagecam.android.protocol.PreviewFrame
 import com.littledoginds.stagecam.android.protocol.StageCamCommand
 import com.littledoginds.stagecam.android.protocol.StageCamEvent
@@ -18,8 +22,11 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.net.Socket
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 class StageCamNodeServerLoopbackTest {
 
@@ -362,6 +369,463 @@ class StageCamNodeServerLoopbackTest {
             }
         } finally {
             server.stop()
+        }
+    }
+
+    @Test
+    fun midRecordingPreviewDeferralRepliesHonestlyAndResumesAfterStop() {
+        val sm = RecordingSafetyStateMachine(
+            nodeID = "7F3C2E10-9B41-4A12-9C7A-1234567890AC",
+            deviceName = "Pixel 9 Pro",
+            modelName = "Google Pixel 9 Pro",
+            osVersion = "Android 15 (API 35)",
+            availableLenses = listOf(PhoneLensDescriptor(PhoneCameraLens.WIDE, "1x", 1.0, "0", 24)),
+        )
+        val previewSurfaceAttached = AtomicBoolean(false)
+        val observedDemands = CopyOnWriteArrayList<PreviewDemand>()
+        val server = StageCamNodeServer(
+            stateMachine = sm,
+            hooks = object : NodeHardwareHooks {
+                override fun onPreviewDemandChanged(demand: PreviewDemand): PreviewApplyResult {
+                    observedDemands += demand
+                    if (!demand.enabled) {
+                        if (!sm.currentStatus().isRecording) {
+                            previewSurfaceAttached.set(false)
+                        }
+                        return PreviewApplyResult.STOPPED
+                    }
+                    return if (sm.currentStatus().isRecording && !previewSurfaceAttached.get()) {
+                        PreviewApplyResult.DEFERRED_WHILE_RECORDING
+                    } else {
+                        previewSurfaceAttached.set(true)
+                        PreviewApplyResult.ACTIVE
+                    }
+                }
+            },
+            telemetryIntervalMs = 0L,
+        )
+
+        val port = server.start(preferredPort = 0)
+        try {
+            Socket("127.0.0.1", port).use { sock ->
+                sock.soTimeout = 3_000
+                val reader = TestFrameReader(sock)
+                val out = sock.getOutputStream()
+
+                out.write(
+                    StageCamFrameCodec.encodeCommand(
+                        StageCamCommand.Hello(1, "11111111-2222-4333-8444-555555555555", "iPad", null)
+                    )
+                )
+                out.flush()
+                reader.nextEvent() as StageCamEvent.Welcome
+
+                // Start recording with no preview surface attached.
+                out.write(
+                    StageCamFrameCodec.encodeCommand(
+                        StageCamCommand.StartRecording(requestID = "AAAA1111-2222-4333-8444-555555555555")
+                    )
+                )
+                out.flush()
+                var startReply: StageCamEvent.CommandReply? = null
+                while (startReply == null) {
+                    val ev = reader.nextEvent()
+                    if (ev is StageCamEvent.CommandReply && ev.command == "startRecording") {
+                        startReply = ev
+                    }
+                }
+                assertTrue(startReply.accepted)
+                assertTrue(sm.currentStatus().isRecording)
+
+                // Requesting preview mid-recording without attached surface MUST reply accepted=false (preview_deferred).
+                out.write(
+                    StageCamFrameCodec.encodeCommand(
+                        StageCamCommand.StartPreview(
+                            requestID = "BBBB1111-2222-4333-8444-555555555555",
+                            maxFPS = 5,
+                            maxWidth = 640,
+                            jpegQuality = 0.45,
+                        )
+                    )
+                )
+                out.flush()
+                var previewReply: StageCamEvent.CommandReply? = null
+                while (previewReply == null) {
+                    val ev = reader.nextEvent()
+                    if (ev is StageCamEvent.CommandReply && ev.command == "startPreview") {
+                        previewReply = ev
+                    }
+                }
+                assertFalse(previewReply.accepted)
+                assertEquals("preview_deferred", previewReply.errorCode)
+                assertFalse(previewReply.status!!.isPreviewStreaming)
+                assertTrue(sm.currentStatus().isRecording)
+
+                // Once recording stops, StopReply arrives immediately and deferred preview resumes cleanly via Status.
+                out.write(
+                    StageCamFrameCodec.encodeCommand(
+                        StageCamCommand.StopRecording(requestID = "CCCC1111-2222-4333-8444-555555555555")
+                    )
+                )
+                out.flush()
+                var stopReply: StageCamEvent.CommandReply? = null
+                while (stopReply == null) {
+                    val ev = reader.nextEvent()
+                    if (ev is StageCamEvent.CommandReply && ev.command == "stopRecording") {
+                        stopReply = ev
+                    }
+                }
+                assertTrue(stopReply.accepted)
+                assertFalse(stopReply.status!!.isRecording)
+
+                var restoredStreaming = stopReply.status!!.isPreviewStreaming
+                while (!restoredStreaming) {
+                    val ev = reader.nextEvent()
+                    if (ev is StageCamEvent.Status && ev.status.isPreviewStreaming) {
+                        restoredStreaming = true
+                    }
+                }
+                assertTrue(restoredStreaming)
+                assertTrue(previewSurfaceAttached.get())
+            }
+        } finally {
+            server.stop()
+        }
+    }
+
+    @Test
+    fun unavailablePreviewRetriesAfterCameraRecoveryWithoutStaleCacheLockout() {
+        val sm = RecordingSafetyStateMachine(
+            nodeID = "7F3C2E10-9B41-4A12-9C7A-1234567890AE",
+            deviceName = "Pixel 9 Pro",
+            modelName = "Google Pixel 9 Pro",
+            osVersion = "Android 15 (API 35)",
+            availableLenses = listOf(PhoneLensDescriptor(PhoneCameraLens.WIDE, "1x", 1.0, "0", 24)),
+        )
+        val cameraOpen = AtomicBoolean(false)
+        val server = StageCamNodeServer(
+            stateMachine = sm,
+            hooks = object : NodeHardwareHooks {
+                override fun onPreviewDemandChanged(demand: PreviewDemand): PreviewApplyResult {
+                    if (!demand.enabled) return PreviewApplyResult.STOPPED
+                    return if (cameraOpen.get()) PreviewApplyResult.ACTIVE else PreviewApplyResult.UNAVAILABLE
+                }
+            },
+            telemetryIntervalMs = 0L,
+        )
+
+        val port = server.start(preferredPort = 0)
+        try {
+            Socket("127.0.0.1", port).use { sock ->
+                sock.soTimeout = 3_000
+                val reader = TestFrameReader(sock)
+                val out = sock.getOutputStream()
+
+                out.write(
+                    StageCamFrameCodec.encodeCommand(
+                        StageCamCommand.Hello(1, "11111111-2222-4333-8444-555555555555", "iPad", null)
+                    )
+                )
+                out.flush()
+                reader.nextEvent() as StageCamEvent.Welcome
+
+                out.write(
+                    StageCamFrameCodec.encodeCommand(
+                        StageCamCommand.StartPreview("12341111-2222-4333-8444-555555555555", 5, 640, 0.45)
+                    )
+                )
+                out.flush()
+                val reply = reader.nextEvent() as StageCamEvent.CommandReply
+                assertFalse(reply.accepted)
+                assertEquals("preview_unavailable", reply.errorCode)
+                assertFalse(sm.currentStatus().isPreviewStreaming)
+
+                // Once Camera2 opens, unchanged NOMINAL telemetry MUST retry hardware and restore streaming.
+                cameraOpen.set(true)
+                server.updateTelemetry(TelemetrySnapshot(thermalState = PhoneThermalState.NOMINAL))
+                assertTrue(sm.currentStatus().isPreviewStreaming)
+
+                // If Camera2 later loses its session, cached preview success is invalidated immediately
+                // and unchanged telemetry retries recovery once camera is healthy again.
+                cameraOpen.set(false)
+                server.onCaptureSessionLost()
+                assertFalse(sm.currentStatus().isPreviewStreaming)
+                cameraOpen.set(true)
+                server.updateTelemetry(TelemetrySnapshot(thermalState = PhoneThermalState.NOMINAL))
+                assertTrue(sm.currentStatus().isPreviewStreaming)
+            }
+        } finally {
+            server.stop()
+        }
+    }
+
+    @Test
+    fun criticalHeatHaltsHardwarePreviewWithoutStoppingRecordingAndRestoresOnCoolDown() {
+        val sm = RecordingSafetyStateMachine(
+            nodeID = "7F3C2E10-9B41-4A12-9C7A-1234567890AD",
+            deviceName = "Galaxy S25 Ultra",
+            modelName = "Samsung SM-S938U",
+            osVersion = "Android 15 (API 35)",
+            availableLenses = listOf(PhoneLensDescriptor(PhoneCameraLens.WIDE, "1x", 1.0, "0", 24)),
+        )
+        val hardwareDemands = CopyOnWriteArrayList<PreviewDemand>()
+        val server = StageCamNodeServer(
+            stateMachine = sm,
+            hooks = object : NodeHardwareHooks {
+                override fun onPreviewDemandChanged(demand: PreviewDemand): PreviewApplyResult {
+                    hardwareDemands += demand
+                    return if (demand.enabled) PreviewApplyResult.ACTIVE else PreviewApplyResult.STOPPED
+                }
+            },
+            telemetryIntervalMs = 0L,
+        )
+
+        val port = server.start(preferredPort = 0)
+        try {
+            Socket("127.0.0.1", port).use { sock ->
+                sock.soTimeout = 3_000
+                val reader = TestFrameReader(sock)
+                val out = sock.getOutputStream()
+
+                out.write(
+                    StageCamFrameCodec.encodeCommand(
+                        StageCamCommand.Hello(1, "11111111-2222-4333-8444-555555555555", "iPad", null)
+                    )
+                )
+                out.flush()
+                reader.nextEvent() as StageCamEvent.Welcome
+
+                // Start preview, then start recording.
+                out.write(
+                    StageCamFrameCodec.encodeCommand(
+                        StageCamCommand.StartPreview("DDDD1111-2222-4333-8444-555555555555", 5, 640, 0.45)
+                    )
+                )
+                out.flush()
+                while (true) {
+                    val ev = reader.nextEvent()
+                    if (ev is StageCamEvent.CommandReply && ev.command == "startPreview") {
+                        assertTrue(ev.accepted)
+                        break
+                    }
+                }
+                out.write(
+                    StageCamFrameCodec.encodeCommand(
+                        StageCamCommand.StartRecording("EEEE1111-2222-4333-8444-555555555555")
+                    )
+                )
+                out.flush()
+                while (true) {
+                    val ev = reader.nextEvent()
+                    if (ev is StageCamEvent.CommandReply && ev.command == "startRecording") {
+                        assertTrue(ev.accepted)
+                        break
+                    }
+                }
+
+                // Trigger CRITICAL heat: hardware MUST receive enabled=false, recording MUST stay active.
+                hardwareDemands.clear()
+                server.updateTelemetry(TelemetrySnapshot(thermalState = PhoneThermalState.CRITICAL))
+                assertEquals(listOf(PreviewDemand(enabled = false)), hardwareDemands.toList())
+                assertTrue(sm.currentStatus().isRecording)
+                assertFalse(sm.currentStatus().isPreviewStreaming)
+
+                // Even if an in-flight preview frame reaches broadcastPreviewFrame, it is dropped while CRITICAL.
+                val jpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x42, 0xFF.toByte(), 0xD9.toByte())
+                server.broadcastPreviewFrame(
+                    PreviewFrame(1L, 640, 360, StageCamProtocol.PreviewCodec.JPEG, jpeg)
+                )
+
+                // A new StartPreview under CRITICAL heat honestly returns thermal_critical, AND
+                // inspecting raw wire frames proves sequence 1 was NEVER transmitted over TCP.
+                out.write(
+                    StageCamFrameCodec.encodeCommand(
+                        StageCamCommand.StartPreview("FFFF1111-2222-4333-8444-555555555555", 5, 640, 0.45)
+                    )
+                )
+                out.flush()
+                var criticalReply: StageCamEvent.CommandReply? = null
+                while (criticalReply == null) {
+                    val raw = reader.nextWireFrame()
+                    assertFalse("Preview frame must not be delivered during CRITICAL heat", raw is WireFrame.Preview)
+                    if (raw is WireFrame.ControlJson) {
+                        val ev = StageCamFrameCodec.decodeEvent(raw.payload)
+                        if (ev is StageCamEvent.CommandReply && ev.requestID == "FFFF1111-2222-4333-8444-555555555555") {
+                            criticalReply = ev
+                        }
+                    }
+                }
+                assertFalse(criticalReply.accepted)
+                assertEquals("thermal_critical", criticalReply.errorCode)
+
+                // Cool-down to NOMINAL cleanly restores hardware preview demand and frame delivery.
+                hardwareDemands.clear()
+                server.updateTelemetry(TelemetrySnapshot(thermalState = PhoneThermalState.NOMINAL))
+                assertEquals(1, hardwareDemands.size)
+                assertTrue(hardwareDemands[0].enabled)
+                assertEquals(5, hardwareDemands[0].maxFPS)
+                assertTrue(sm.currentStatus().isPreviewStreaming)
+                assertTrue(sm.currentStatus().isRecording)
+
+                server.broadcastPreviewFrame(
+                    PreviewFrame(2L, 640, 360, StageCamProtocol.PreviewCodec.JPEG, jpeg)
+                )
+                val restoredFrame = reader.nextPreview()
+                assertEquals(2L, restoredFrame.sequence)
+                assertArrayEquals(jpeg, restoredFrame.data)
+            }
+        } finally {
+            server.stop()
+        }
+    }
+
+    @Test
+    fun slowClientOutboundQueueBoundsTelemetryDropsStalePreReplyStatusAndDropsPausedPreview() {
+        val executor = Executors.newSingleThreadExecutor()
+        val firstWriteStarted = CountDownLatch(1)
+        val allowWritesToProceed = CountDownLatch(1)
+        val previewAllowed = AtomicBoolean(true)
+        val delivered = CopyOnWriteArrayList<String>()
+        val allDelivered = CountDownLatch(7) // 1 blocker + 2 critical replies + 4 newest post-reply telemetry
+
+        val queue = ClientOutboundQueue(
+            maxTelemetryQueueDepth = 4,
+            writeExecutor = executor,
+            writeFrame = { bytes ->
+                val label = bytes.toString(Charsets.UTF_8)
+                if (label == "blocker") {
+                    firstWriteStarted.countDown()
+                    allowWritesToProceed.await(3, TimeUnit.SECONDS)
+                }
+                delivered += label
+                allDelivered.countDown()
+                true
+            },
+            canSendPreview = { previewAllowed.get() },
+        )
+
+        try {
+            // Stall writer on the first frame to simulate a slow TCP socket.
+            queue.enqueueTelemetry("blocker".toByteArray(Charsets.UTF_8), revision = 0L)
+            assertTrue(firstWriteStarted.await(2, TimeUnit.SECONDS))
+
+            // Flood 50 periodic telemetry snapshots (revisions 1..50): bounded to 4, 46 oldest dropped.
+            for (i in 1..50) {
+                queue.enqueueTelemetry("telemetry-old-$i".toByteArray(Charsets.UTF_8), revision = i.toLong())
+            }
+            assertEquals(4, queue.pendingTelemetryCount)
+            assertEquals(46L, queue.droppedTelemetryCount)
+
+            // Queue a preview frame, then simulate thermal pause / stopPreview -> stale preview MUST NOT transmit.
+            queue.enqueuePreview("stale-preview".toByteArray(Charsets.UTF_8))
+            previewAllowed.set(false)
+            queue.clearPendingPreview()
+
+            // Enqueue critical recording replies at revision 50: discards ONLY older/equal telemetry (<= 50)
+            // while preserving any newer telemetry (> 50) that arrives after the reply snapshot!
+            queue.enqueueControl("reply-startRecording".toByteArray(Charsets.UTF_8), statusRevision = 50L)
+            assertEquals(0, queue.pendingTelemetryCount)
+            assertEquals(50L, queue.droppedTelemetryCount)
+
+            // Late-arriving stale telemetry (revision 49 < 50) is discarded immediately.
+            queue.enqueueTelemetry("telemetry-stale-49".toByteArray(Charsets.UTF_8), revision = 49L)
+            assertEquals(0, queue.pendingTelemetryCount)
+            assertEquals(51L, queue.droppedTelemetryCount)
+
+            queue.enqueueControl("reply-stopRecording".toByteArray(Charsets.UTF_8), statusRevision = 50L)
+            assertEquals(2, queue.pendingControlCount)
+
+            // Newer post-reply telemetry (revisions 51..56) is preserved and bounded at 4 (dropping oldest 2 of 6).
+            for (i in 51..56) {
+                queue.enqueueTelemetry("telemetry-new-$i".toByteArray(Charsets.UTF_8), revision = i.toLong())
+            }
+            assertEquals(4, queue.pendingTelemetryCount)
+            assertEquals(53L, queue.droppedTelemetryCount)
+
+            // Unblock slow socket and verify ordering, zero dropped replies, and zero stale preview frames.
+            allowWritesToProceed.countDown()
+            assertTrue(allDelivered.await(3, TimeUnit.SECONDS))
+
+            assertEquals(
+                listOf(
+                    "blocker",
+                    "reply-startRecording",
+                    "reply-stopRecording",
+                    "telemetry-new-53",
+                    "telemetry-new-54",
+                    "telemetry-new-55",
+                    "telemetry-new-56",
+                ),
+                delivered.toList(),
+            )
+            assertFalse(delivered.contains("stale-preview"))
+
+            // Verify control queue overflow closes a stalled rogue client without unbounded growth.
+            val overflowClosed = AtomicBoolean(false)
+            val overflowStart = CountDownLatch(1)
+            val releaseOverflow = CountDownLatch(1)
+            val boundedControlQueue = ClientOutboundQueue(
+                maxTelemetryQueueDepth = 2,
+                maxControlQueueDepth = 3,
+                writeExecutor = executor,
+                writeFrame = { bytes ->
+                    if (bytes.toString(Charsets.UTF_8) == "hold") {
+                        overflowStart.countDown()
+                        releaseOverflow.await(3, TimeUnit.SECONDS)
+                    }
+                    true
+                },
+                onWriteFailed = { overflowClosed.set(true) },
+            )
+            try {
+                boundedControlQueue.enqueueControl("hold".toByteArray(Charsets.UTF_8))
+                assertTrue(overflowStart.await(2, TimeUnit.SECONDS))
+                boundedControlQueue.enqueueControl("c1".toByteArray(Charsets.UTF_8))
+                boundedControlQueue.enqueueControl("c2".toByteArray(Charsets.UTF_8))
+                boundedControlQueue.enqueueControl("c3".toByteArray(Charsets.UTF_8))
+                assertFalse(overflowClosed.get())
+                boundedControlQueue.enqueueControl("c4-overflow".toByteArray(Charsets.UTF_8))
+                assertTrue(overflowClosed.get())
+                assertTrue(boundedControlQueue.isClosed)
+            } finally {
+                releaseOverflow.countDown()
+                boundedControlQueue.close()
+            }
+
+            // Verify preview frames arriving while a preview write is actively in flight are dropped immediately.
+            previewAllowed.set(true)
+            val previewInFlightStarted = CountDownLatch(1)
+            val releasePreviewWrite = CountDownLatch(1)
+            val previewDelivered = CopyOnWriteArrayList<String>()
+            val previewDone = CountDownLatch(1)
+            val previewQueue = ClientOutboundQueue(
+                maxTelemetryQueueDepth = 4,
+                writeExecutor = executor,
+                writeFrame = { bytes ->
+                    val label = bytes.toString(Charsets.UTF_8)
+                    if (label == "preview-1") {
+                        previewInFlightStarted.countDown()
+                        releasePreviewWrite.await(3, TimeUnit.SECONDS)
+                    }
+                    previewDelivered += label
+                    previewDone.countDown()
+                    true
+                },
+            )
+            try {
+                previewQueue.enqueuePreview("preview-1".toByteArray(Charsets.UTF_8))
+                assertTrue(previewInFlightStarted.await(2, TimeUnit.SECONDS))
+                previewQueue.enqueuePreview("preview-2-dropped".toByteArray(Charsets.UTF_8))
+                assertEquals(1L, previewQueue.droppedPreviewCount)
+                releasePreviewWrite.countDown()
+                assertTrue(previewDone.await(2, TimeUnit.SECONDS))
+                assertEquals(listOf("preview-1"), previewDelivered.toList())
+            } finally {
+                previewQueue.close()
+            }
+        } finally {
+            queue.close()
+            executor.shutdownNow()
         }
     }
 }

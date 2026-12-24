@@ -77,6 +77,12 @@ data class CommandOutcome(
     val errorCode: String? = null,
     val message: String? = null,
     val status: PhoneCameraStatus,
+    val statusRevision: Long = 0L,
+)
+
+data class VersionedStatus(
+    val status: PhoneCameraStatus,
+    val revision: Long,
 )
 
 data class TelemetrySnapshot(
@@ -96,6 +102,20 @@ data class PreviewDemand(
     val maxWidth: Int = 0,
     val jpegQuality: Double = 0.45,
 )
+
+enum class PreviewApplyResult {
+    /** Preview frames are actively produced by the capture pipeline. */
+    ACTIVE,
+    /** Preview delivery is stopped (no active demand or paused). */
+    STOPPED,
+    /**
+     * Cannot attach a new preview surface mid-recording without disrupting capture;
+     * preview is deferred until recording stops.
+     */
+    DEFERRED_WHILE_RECORDING,
+    /** Camera hardware is unavailable or failed to configure preview output. */
+    UNAVAILABLE,
+}
 
 /**
  * Pure-Kotlin Camera Node state machine enforcing all StageCam hard safety invariants:
@@ -140,29 +160,83 @@ class RecordingSafetyStateMachine(
     private var telemetry: TelemetrySnapshot = TelemetrySnapshot()
     private var clockSyncEstimate: ClockSyncEstimate? = null
     private var isPreviewStreaming: Boolean = false
+    private var previewHardwareBlocked: Boolean = false
+    private var requireHardwarePreviewConfirmation: Boolean = false
+    private var statusRevision: Long = 0L
     private val clientPreviewRequests = LinkedHashMap<String, PreviewDemand>()
 
+    /**
+     * When enabled (used by [com.littledoginds.stagecam.android.network.StageCamNodeServer]),
+     * [isPreviewStreaming] only transitions to `true` after [applyPreviewHardwareResult] receives
+     * [PreviewApplyResult.ACTIVE], so periodic telemetry can never falsely claim live preview
+     * during slow or failed Camera2 session configuration.
+     */
+    fun setRequireHardwarePreviewConfirmation(required: Boolean) = synchronized(lock) {
+        requireHardwarePreviewConfirmation = required
+        if (required && !isPreviewStreaming) {
+            previewHardwareBlocked = true
+        }
+    }
+
     fun updateServerPort(port: Int) = synchronized(lock) {
-        if (port > 0) serverPort = port
+        if (port > 0) {
+            serverPort = port
+            statusRevision += 1L
+        }
     }
 
     fun updateVideoCodec(codecLabel: String) = synchronized(lock) {
-        if (codecLabel.isNotBlank()) videoCodec = codecLabel
+        if (codecLabel.isNotBlank()) {
+            videoCodec = codecLabel
+            statusRevision += 1L
+        }
     }
 
-    fun updateTelemetry(snapshot: TelemetrySnapshot) = synchronized(lock) {
+    fun updateTelemetry(snapshot: TelemetrySnapshot): PreviewDemand = synchronized(lock) {
         telemetry = snapshot
-        if (snapshot.thermalState == PhoneThermalState.CRITICAL) {
-            isPreviewStreaming = false
+        statusRevision += 1L
+        recomputePreviewDemandLocked()
+    }
+
+    fun currentPreviewDemand(): PreviewDemand = synchronized(lock) {
+        recomputePreviewDemandLocked()
+    }
+
+    fun isPreviewStreamingNow(): Boolean = synchronized(lock) {
+        isPreviewStreaming && telemetry.thermalState != PhoneThermalState.CRITICAL
+    }
+
+    fun applyPreviewHardwareResult(result: PreviewApplyResult) = synchronized(lock) {
+        when (result) {
+            PreviewApplyResult.ACTIVE -> {
+                previewHardwareBlocked = false
+                isPreviewStreaming = clientPreviewRequests.isNotEmpty() &&
+                    telemetry.thermalState != PhoneThermalState.CRITICAL
+            }
+            PreviewApplyResult.STOPPED -> {
+                previewHardwareBlocked = false
+                isPreviewStreaming = false
+            }
+            PreviewApplyResult.DEFERRED_WHILE_RECORDING,
+            PreviewApplyResult.UNAVAILABLE -> {
+                previewHardwareBlocked = true
+                isPreviewStreaming = false
+            }
         }
+        statusRevision += 1L
     }
 
     fun updateClockSyncEstimate(estimate: ClockSyncEstimate?) = synchronized(lock) {
         clockSyncEstimate = estimate
+        statusRevision += 1L
     }
 
     fun currentStatus(): PhoneCameraStatus = synchronized(lock) {
         currentStatusLocked()
+    }
+
+    fun currentVersionedStatus(): VersionedStatus = synchronized(lock) {
+        VersionedStatus(status = currentStatusLocked(), revision = statusRevision)
     }
 
     private fun currentStatusLocked(): PhoneCameraStatus {
@@ -218,6 +292,7 @@ class RecordingSafetyStateMachine(
                     errorCode = "busy",
                     message = "Recording transition in progress.",
                     status = currentStatusLocked(),
+                    statusRevision = statusRevision,
                 )
             }
             if (isRecording) {
@@ -227,12 +302,14 @@ class RecordingSafetyStateMachine(
                         errorCode = "already_recording",
                         message = "Camera is already recording.",
                         status = currentStatusLocked(),
+                        statusRevision = statusRevision,
                     )
                 } else {
                     CommandOutcome(
                         accepted = true,
                         message = "Already recording.",
                         status = currentStatusLocked(),
+                        statusRevision = statusRevision,
                     )
                 }
             }
@@ -250,7 +327,8 @@ class RecordingSafetyStateMachine(
                     isRecording = true
                     activeTakeID = newTakeID
                     recordingStartedAtMs = clockNowMs()
-                    CommandOutcome(accepted = true, status = currentStatusLocked())
+                    statusRevision += 1L
+                    CommandOutcome(accepted = true, status = currentStatusLocked(), statusRevision = statusRevision)
                 },
                 onFailure = { error ->
                     CommandOutcome(
@@ -258,6 +336,7 @@ class RecordingSafetyStateMachine(
                         errorCode = "recorder_start_failed",
                         message = error.message ?: "Failed to start local recording.",
                         status = currentStatusLocked(),
+                        statusRevision = statusRevision,
                     )
                 },
             )
@@ -279,6 +358,7 @@ class RecordingSafetyStateMachine(
                     errorCode = "busy",
                     message = "Recording transition in progress.",
                     status = currentStatusLocked(),
+                    statusRevision = statusRevision,
                 )
             }
             if (!isRecording) {
@@ -286,6 +366,7 @@ class RecordingSafetyStateMachine(
                     accepted = true,
                     message = "Already stopped.",
                     status = currentStatusLocked(),
+                    statusRevision = statusRevision,
                 )
             }
             if (expectedTakeID != null && !expectedTakeID.equals(activeTakeID, ignoreCase = true)) {
@@ -294,6 +375,7 @@ class RecordingSafetyStateMachine(
                     errorCode = "take_mismatch",
                     message = "Active take changed; refresh status before stopping.",
                     status = currentStatusLocked(),
+                    statusRevision = statusRevision,
                 )
             }
             isTransitionInFlight = true
@@ -309,7 +391,8 @@ class RecordingSafetyStateMachine(
                     isRecording = false
                     activeTakeID = null
                     recordingStartedAtMs = null
-                    CommandOutcome(accepted = true, status = currentStatusLocked())
+                    statusRevision += 1L
+                    CommandOutcome(accepted = true, status = currentStatusLocked(), statusRevision = statusRevision)
                 },
                 onFailure = { error ->
                     CommandOutcome(
@@ -317,6 +400,7 @@ class RecordingSafetyStateMachine(
                         errorCode = "recorder_stop_failed",
                         message = error.message ?: "Failed to stop local recording.",
                         status = currentStatusLocked(),
+                        statusRevision = statusRevision,
                     )
                 },
             )
@@ -334,6 +418,7 @@ class RecordingSafetyStateMachine(
                     errorCode = "recording_active",
                     message = "Stop recording before switching physical lenses.",
                     status = currentStatusLocked(),
+                    statusRevision = statusRevision,
                 )
             }
             if (isTransitionInFlight) {
@@ -342,6 +427,7 @@ class RecordingSafetyStateMachine(
                     errorCode = "busy",
                     message = "Another camera transition is in progress.",
                     status = currentStatusLocked(),
+                    statusRevision = statusRevision,
                 )
             }
             val found = lenses.firstOrNull { it.lens == lens }
@@ -350,6 +436,7 @@ class RecordingSafetyStateMachine(
                     errorCode = "lens_unavailable",
                     message = "Requested lens $lens is not available on this Android camera.",
                     status = currentStatusLocked(),
+                    statusRevision = statusRevision,
                 )
             isTransitionInFlight = true
             found
@@ -363,7 +450,8 @@ class RecordingSafetyStateMachine(
             result.fold(
                 onSuccess = {
                     activeLens = lens
-                    CommandOutcome(accepted = true, status = currentStatusLocked())
+                    statusRevision += 1L
+                    CommandOutcome(accepted = true, status = currentStatusLocked(), statusRevision = statusRevision)
                 },
                 onFailure = { error ->
                     CommandOutcome(
@@ -371,6 +459,7 @@ class RecordingSafetyStateMachine(
                         errorCode = "lens_switch_failed",
                         message = error.message ?: "Failed to switch physical lens.",
                         status = currentStatusLocked(),
+                        statusRevision = statusRevision,
                     )
                 },
             )
@@ -389,6 +478,7 @@ class RecordingSafetyStateMachine(
                     errorCode = "recording_active",
                     message = "Stop recording before changing video format.",
                     status = currentStatusLocked(),
+                    statusRevision = statusRevision,
                 )
             }
             if (isTransitionInFlight) {
@@ -397,6 +487,7 @@ class RecordingSafetyStateMachine(
                     errorCode = "busy",
                     message = "Another camera transition is in progress.",
                     status = currentStatusLocked(),
+                    statusRevision = statusRevision,
                 )
             }
             if (newFrameRate !in setOf(24, 25, 30, 50, 60)) {
@@ -405,6 +496,7 @@ class RecordingSafetyStateMachine(
                     errorCode = "unsupported_format",
                     message = "Unsupported frame rate: $newFrameRate fps.",
                     status = currentStatusLocked(),
+                    statusRevision = statusRevision,
                 )
             }
             isTransitionInFlight = true
@@ -419,7 +511,8 @@ class RecordingSafetyStateMachine(
                 onSuccess = {
                     resolution = newResolution
                     frameRate = newFrameRate
-                    CommandOutcome(accepted = true, status = currentStatusLocked())
+                    statusRevision += 1L
+                    CommandOutcome(accepted = true, status = currentStatusLocked(), statusRevision = statusRevision)
                 },
                 onFailure = { error ->
                     CommandOutcome(
@@ -427,6 +520,7 @@ class RecordingSafetyStateMachine(
                         errorCode = "unsupported_format",
                         message = error.message ?: "Failed to apply video format.",
                         status = currentStatusLocked(),
+                        statusRevision = statusRevision,
                     )
                 },
             )
@@ -470,15 +564,23 @@ class RecordingSafetyStateMachine(
     private fun recomputePreviewDemandLocked(): PreviewDemand {
         if (clientPreviewRequests.isEmpty() || telemetry.thermalState == PhoneThermalState.CRITICAL) {
             isPreviewStreaming = false
+            previewHardwareBlocked = requireHardwarePreviewConfirmation
             return PreviewDemand(enabled = false)
         }
-        val maxFps = clientPreviewRequests.values.maxOf { it.maxFPS }
+        val requestedFps = clientPreviewRequests.values.maxOf { it.maxFPS }
+        val effectiveFps = if (telemetry.thermalState == PhoneThermalState.SERIOUS) {
+            minOf(requestedFps, 2)
+        } else {
+            requestedFps
+        }
         val maxWidth = clientPreviewRequests.values.maxOf { it.maxWidth }
         val maxQuality = clientPreviewRequests.values.maxOf { it.jpegQuality }
-        isPreviewStreaming = true
+        if (!requireHardwarePreviewConfirmation) {
+            isPreviewStreaming = !previewHardwareBlocked
+        }
         return PreviewDemand(
             enabled = true,
-            maxFPS = maxFps,
+            maxFPS = effectiveFps,
             maxWidth = maxWidth,
             jpegQuality = maxQuality,
         )

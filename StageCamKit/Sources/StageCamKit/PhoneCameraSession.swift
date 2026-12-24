@@ -267,6 +267,12 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
     public private(set) var lastError: String?
     public private(set) var commandLog: [CommandTimingEntry] = []
     public private(set) var isCommandInFlight = false
+    /// True ONLY while an explicit Start/Stop recording command is actively executing.
+    /// Pre-roll setting writes (`selectLens`, `setFormat`) never set this flag so Stop Recording
+    /// and Stop All are never blocked behind a slow setting reply.
+    public private(set) var isRecordingCommandInFlight = false
+    public var isStopBlockedByCommandInFlight: Bool { isRecordingCommandInFlight }
+    @ObservationIgnored private var settingWriteInFlightCount = 0
     public private(set) var isTestingCapabilities = false
     public private(set) var activeShotPresetID: UUID?
     public private(set) var pendingShotPresetID: UUID?
@@ -408,7 +414,7 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
             connection: connection,
             authority: linkStatus.isConnected ? .owner : .unavailable(.link)
         )
-        let recAvailability: Availability = (isCommandInFlight || isTestingCapabilities)
+        let recAvailability: Availability = (isRecordingCommandInFlight || isTestingCapabilities)
             ? .unavailable(.busy)
             : .available
         snapshot.capabilities = CapabilitySnapshot(
@@ -539,9 +545,11 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
         let rawFactor = selectedDescriptor?.zoomFactor ?? lens.defaultZoomFactor
         let safeFactor = (rawFactor.isFinite && rawFactor > 0 && rawFactor <= 100.0) ? rawFactor : lens.defaultZoomFactor
         pendingZoomStopID = OpticalLens.defaultID(forZoomFactor: safeFactor)
-        isCommandInFlight = true
+        settingWriteInFlightCount += 1
+        syncCommandInFlightFlag()
         defer {
-            isCommandInFlight = false
+            settingWriteInFlightCount = max(0, settingWriteInFlightCount - 1)
+            syncCommandInFlightFlag()
             pendingZoomStopID = nil
         }
 
@@ -821,17 +829,29 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
             return false
         }
 
+        let startGen = generation
         let startedAt = now()
-        isCommandInFlight = true
-        defer { isCommandInFlight = false }
+        settingWriteInFlightCount += 1
+        syncCommandInFlightFlag()
+        defer {
+            settingWriteInFlightCount = max(0, settingWriteInFlightCount - 1)
+            syncCommandInFlightFlag()
+        }
 
         let reqID = UUID()
         guard let reply = await sendCommandAndAwaitReply(
             .setFormat(requestID: reqID, resolution: resolution, frameRate: frameRate),
             requestID: reqID
         ) else {
+            // Preserve disconnect/reconnect errors when teardown resumed the pending reply.
+            guard generation == startGen, linkStatus.isConnected else {
+                return false
+            }
             appendLog(command: "setFormat", stage: "timeout", startedAt: startedAt, detail: "\(resolution.label) \(frameRate)p")
             lastError = "Timed out updating format on \(camera.nickname)."
+            return false
+        }
+        guard generation == startGen, linkStatus.isConnected else {
             return false
         }
         guard reply.accepted else {
@@ -1329,7 +1349,8 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
         guard linkStatus.isConnected, let handle, !handle.isClosed else {
             return .notSent("Camera is disconnected.")
         }
-        guard !isCommandInFlight else {
+        let commandBusy = start ? isCommandInFlight : isRecordingCommandInFlight
+        guard !commandBusy else {
             return .notSent("Another command is already in flight.")
         }
         if !start, let expectedToken {
@@ -1380,10 +1401,12 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
             }
         }
 
-        isCommandInFlight = true
+        isRecordingCommandInFlight = true
+        syncCommandInFlightFlag()
         commandStatusMessage = start ? "Starting recording…" : "Stopping recording…"
         defer {
-            isCommandInFlight = false
+            isRecordingCommandInFlight = false
+            syncCommandInFlightFlag()
             commandStatusMessage = nil
         }
 
@@ -2042,6 +2065,10 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
             telemetry.recording = .unknown
             activeTakeID = nil
         }
+    }
+
+    private func syncCommandInFlightFlag() {
+        isCommandInFlight = isRecordingCommandInFlight || settingWriteInFlightCount > 0
     }
 
     private func appendLog(command: String, stage: String, startedAt: MonotonicInstant, detail: String? = nil) {
