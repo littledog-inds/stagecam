@@ -11,6 +11,9 @@ import Foundation
 public enum PhoneCameraProtocol {
     public static let serviceType = "_stagecam._tcp"
     public static let protocolVersion: UInt8 = 1
+    /// Optional metadata & clock-sync extension schema version advertised on `PhoneCameraStatus`.
+    /// Binary wire framing stays at `protocolVersion = 1` for 100% legacy interoperability.
+    public static let metadataExtensionVersion: Int = 1
     public static let defaultPort: UInt16 = 47812
     public static let defaultFragmentIntervalSeconds: Double = 2.0
     public static let frameHeaderLength = 10
@@ -70,19 +73,23 @@ public struct PhoneLensDescriptor: Codable, Equatable, Hashable, Identifiable, S
     public let physicalCameraID: String?
     /// Optional 35 mm equivalent focal length in millimeters (e.g. `13`, `24`, `70`, `120`).
     public let focalLengthEquivalentMm: Int?
+    /// Optional hardware-reported horizontal video field of view in degrees (`activeFormat.videoFieldOfView`).
+    public let videoFieldOfViewDegrees: Double?
 
     public init(
         lens: PhoneCameraLens,
         displayLabel: String? = nil,
         zoomFactor: Double? = nil,
         physicalCameraID: String? = nil,
-        focalLengthEquivalentMm: Int? = nil
+        focalLengthEquivalentMm: Int? = nil,
+        videoFieldOfViewDegrees: Double? = nil
     ) {
         self.lens = lens
         self.displayLabel = displayLabel ?? lens.shortLabel
         self.zoomFactor = zoomFactor ?? lens.defaultZoomFactor
         self.physicalCameraID = physicalCameraID
         self.focalLengthEquivalentMm = focalLengthEquivalentMm
+        self.videoFieldOfViewDegrees = videoFieldOfViewDegrees.flatMap { ($0.isFinite && $0 > 0 && $0 < 180) ? $0 : nil }
     }
 }
 
@@ -297,6 +304,15 @@ public struct PhoneCameraStatus: Codable, Equatable, Hashable, Sendable {
     public let isAudioAvailable: Bool?
     /// Optional persistent operator alert (e.g. unexpected early recording stop with partial file saved).
     public let recordingAlert: String?
+    /// Optional versioned metadata/cue/clock-sync protocol extension supported by this node.
+    /// Legacy v1 nodes omit this field (`nil`), so controllers stay 100% wire-compatible.
+    public let metadataExtensionVersion: Int?
+    /// Optional live hardware optics & color pipeline snapshot reported by the node.
+    public let optics: PhoneNodeOpticsSnapshot?
+    /// Optional active audio input route snapshot reported by the node (never includes port UIDs).
+    public let audioRoute: PhoneNodeAudioRouteSnapshot?
+    /// Optional count of finalized clips queued for post-stop QuickTime stamping on the node.
+    public let pendingStampCount: Int?
 
     public init(
         nodeID: UUID,
@@ -328,7 +344,11 @@ public struct PhoneCameraStatus: Codable, Equatable, Hashable, Sendable {
         containerFormat: String? = nil,
         videoCodec: String? = nil,
         isAudioAvailable: Bool? = nil,
-        recordingAlert: String? = nil
+        recordingAlert: String? = nil,
+        metadataExtensionVersion: Int? = nil,
+        optics: PhoneNodeOpticsSnapshot? = nil,
+        audioRoute: PhoneNodeAudioRouteSnapshot? = nil,
+        pendingStampCount: Int? = nil
     ) {
         self.nodeID = nodeID
         self.deviceName = deviceName
@@ -360,6 +380,10 @@ public struct PhoneCameraStatus: Codable, Equatable, Hashable, Sendable {
         self.videoCodec = videoCodec
         self.isAudioAvailable = isAudioAvailable
         self.recordingAlert = recordingAlert
+        self.metadataExtensionVersion = metadataExtensionVersion
+        self.optics = optics
+        self.audioRoute = audioRoute
+        self.pendingStampCount = pendingStampCount
     }
 }
 
@@ -369,13 +393,32 @@ public enum PhoneCameraCommand: Codable, Equatable, Hashable, Sendable {
     case probeIdentity(requestID: UUID)
     case hello(protocolVersion: Int, controllerID: UUID, controllerName: String, authToken: String?)
     case identifyStatus(requestID: UUID)
-    case startRecording(requestID: UUID, requireStopped: Bool = false)
-    case stopRecording(requestID: UUID, expectedTakeID: UUID? = nil)
+    case startRecording(
+        requestID: UUID,
+        requireStopped: Bool = false,
+        takeContext: PhoneNodeTakeContext? = nil
+    )
+    case stopRecording(
+        requestID: UUID,
+        expectedTakeID: UUID? = nil,
+        clockObservation: PhoneClockObservation? = nil
+    )
     case selectLens(requestID: UUID, lens: PhoneCameraLens)
     case setFormat(requestID: UUID, resolution: PresetResolution, frameRate: Int)
     case startPreview(requestID: UUID, maxFPS: Int, maxWidth: Int, jpegQuality: Double)
     case stopPreview(requestID: UUID)
     case ping(timestampMs: Int64)
+    /// Optional metadata extension: reconciles take identity + idempotent UUID cues across reconnects.
+    case syncTakeContext(
+        requestID: UUID,
+        takeContext: PhoneNodeTakeContext,
+        cues: [PhoneNodeCuePayload] = [],
+        expectedTakeID: UUID? = nil
+    )
+    /// Optional metadata extension: delivers one idempotent UUID song/highlight/mark cue while recording.
+    case recordCue(requestID: UUID, cue: PhoneNodeCuePayload, expectedTakeID: UUID? = nil)
+    /// Optional metadata extension: delivers a LAN clock offset + uncertainty observation.
+    case clockSync(requestID: UUID, observation: PhoneClockObservation, expectedTakeID: UUID? = nil)
 
     public var commandName: String {
         switch self {
@@ -389,6 +432,9 @@ public enum PhoneCameraCommand: Codable, Equatable, Hashable, Sendable {
         case .startPreview: "startPreview"
         case .stopPreview: "stopPreview"
         case .ping: "ping"
+        case .syncTakeContext: "syncTakeContext"
+        case .recordCue: "recordCue"
+        case .clockSync: "clockSync"
         }
     }
 
@@ -401,6 +447,11 @@ public enum PhoneCameraCommand: Codable, Equatable, Hashable, Sendable {
         case requestID
         case requireStopped
         case expectedTakeID
+        case takeContext
+        case clockObservation
+        case cues
+        case cue
+        case observation
         case lens
         case resolution
         case frameRate
@@ -426,14 +477,20 @@ public enum PhoneCameraCommand: Codable, Equatable, Hashable, Sendable {
         case "identifyStatus":
             self = .identifyStatus(requestID: try c.decode(UUID.self, forKey: .requestID))
         case "startRecording":
+            // Metadata errors MUST NEVER prevent `startRecording` from decoding and executing.
+            let optionalTakeContext = (try? c.decodeIfPresent(PhoneNodeTakeContext.self, forKey: .takeContext)) ?? nil
             self = .startRecording(
                 requestID: try c.decode(UUID.self, forKey: .requestID),
-                requireStopped: try c.decodeIfPresent(Bool.self, forKey: .requireStopped) ?? false
+                requireStopped: try c.decodeIfPresent(Bool.self, forKey: .requireStopped) ?? false,
+                takeContext: optionalTakeContext
             )
         case "stopRecording":
+            // Clock-sync payload errors MUST NEVER prevent `stopRecording` from decoding and executing.
+            let optionalClockObs = (try? c.decodeIfPresent(PhoneClockObservation.self, forKey: .clockObservation)) ?? nil
             self = .stopRecording(
                 requestID: try c.decode(UUID.self, forKey: .requestID),
-                expectedTakeID: try c.decodeIfPresent(UUID.self, forKey: .expectedTakeID)
+                expectedTakeID: try c.decodeIfPresent(UUID.self, forKey: .expectedTakeID),
+                clockObservation: optionalClockObs
             )
         case "selectLens":
             self = .selectLens(
@@ -457,6 +514,25 @@ public enum PhoneCameraCommand: Codable, Equatable, Hashable, Sendable {
             self = .stopPreview(requestID: try c.decode(UUID.self, forKey: .requestID))
         case "ping":
             self = .ping(timestampMs: try c.decode(Int64.self, forKey: .timestampMs))
+        case "syncTakeContext":
+            self = .syncTakeContext(
+                requestID: try c.decode(UUID.self, forKey: .requestID),
+                takeContext: try c.decode(PhoneNodeTakeContext.self, forKey: .takeContext),
+                cues: try c.decodeIfPresent([PhoneNodeCuePayload].self, forKey: .cues) ?? [],
+                expectedTakeID: try c.decodeIfPresent(UUID.self, forKey: .expectedTakeID)
+            )
+        case "recordCue":
+            self = .recordCue(
+                requestID: try c.decode(UUID.self, forKey: .requestID),
+                cue: try c.decode(PhoneNodeCuePayload.self, forKey: .cue),
+                expectedTakeID: try c.decodeIfPresent(UUID.self, forKey: .expectedTakeID)
+            )
+        case "clockSync":
+            self = .clockSync(
+                requestID: try c.decode(UUID.self, forKey: .requestID),
+                observation: try c.decode(PhoneClockObservation.self, forKey: .observation),
+                expectedTakeID: try c.decodeIfPresent(UUID.self, forKey: .expectedTakeID)
+            )
         default:
             throw DecodingError.dataCorruptedError(
                 forKey: .type,
@@ -479,14 +555,16 @@ public enum PhoneCameraCommand: Codable, Equatable, Hashable, Sendable {
             try c.encodeIfPresent(authToken, forKey: .authToken)
         case let .identifyStatus(requestID):
             try c.encode(requestID, forKey: .requestID)
-        case let .startRecording(requestID, requireStopped):
+        case let .startRecording(requestID, requireStopped, takeContext):
             try c.encode(requestID, forKey: .requestID)
             if requireStopped {
                 try c.encode(true, forKey: .requireStopped)
             }
-        case let .stopRecording(requestID, expectedTakeID):
+            try c.encodeIfPresent(takeContext, forKey: .takeContext)
+        case let .stopRecording(requestID, expectedTakeID, clockObservation):
             try c.encode(requestID, forKey: .requestID)
             try c.encodeIfPresent(expectedTakeID, forKey: .expectedTakeID)
+            try c.encodeIfPresent(clockObservation, forKey: .clockObservation)
         case let .selectLens(requestID, lens):
             try c.encode(requestID, forKey: .requestID)
             try c.encode(lens, forKey: .lens)
@@ -503,6 +581,21 @@ public enum PhoneCameraCommand: Codable, Equatable, Hashable, Sendable {
             try c.encode(requestID, forKey: .requestID)
         case let .ping(timestampMs):
             try c.encode(timestampMs, forKey: .timestampMs)
+        case let .syncTakeContext(requestID, takeContext, cues, expectedTakeID):
+            try c.encode(requestID, forKey: .requestID)
+            try c.encode(takeContext, forKey: .takeContext)
+            if !cues.isEmpty {
+                try c.encode(cues, forKey: .cues)
+            }
+            try c.encodeIfPresent(expectedTakeID, forKey: .expectedTakeID)
+        case let .recordCue(requestID, cue, expectedTakeID):
+            try c.encode(requestID, forKey: .requestID)
+            try c.encode(cue, forKey: .cue)
+            try c.encodeIfPresent(expectedTakeID, forKey: .expectedTakeID)
+        case let .clockSync(requestID, observation, expectedTakeID):
+            try c.encode(requestID, forKey: .requestID)
+            try c.encode(observation, forKey: .observation)
+            try c.encodeIfPresent(expectedTakeID, forKey: .expectedTakeID)
         }
     }
 }
@@ -661,22 +754,51 @@ public enum PhoneCameraFrameError: Error, Equatable, LocalizedError, Sendable {
 
 /// Length-prefixed binary framing codec for TCP control and preview streams.
 public enum PhoneCameraFrameCodec {
+    private static func makeEncoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .custom { date, enc in
+            var container = enc.singleValueContainer()
+            try container.encode(ShowTakeISO8601Codec.formatFractional(date))
+        }
+        return encoder
+    }
+
+    private static func makeDecoder() -> JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .custom { dec in
+            let container = try dec.singleValueContainer()
+            if let iso = try? container.decode(String.self),
+               let parsed = ShowTakeISO8601Codec.parse(iso)
+            {
+                return parsed
+            }
+            if let refSeconds = try? container.decode(Double.self), refSeconds.isFinite {
+                return Date(timeIntervalSinceReferenceDate: refSeconds)
+            }
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "Expected ISO-8601 date string or reference timestamp."
+            )
+        }
+        return decoder
+    }
+
     public static func encodeCommand(_ command: PhoneCameraCommand) throws -> Data {
-        let payload = try JSONEncoder().encode(command)
+        let payload = try makeEncoder().encode(command)
         return try encodeFrame(kind: .controlJSON, payload: payload)
     }
 
     public static func decodeCommand(_ jsonPayload: Data) throws -> PhoneCameraCommand {
-        try JSONDecoder().decode(PhoneCameraCommand.self, from: jsonPayload)
+        try makeDecoder().decode(PhoneCameraCommand.self, from: jsonPayload)
     }
 
     public static func encodeEvent(_ event: PhoneCameraEvent) throws -> Data {
-        let payload = try JSONEncoder().encode(event)
+        let payload = try makeEncoder().encode(event)
         return try encodeFrame(kind: .controlJSON, payload: payload)
     }
 
     public static func decodeEvent(_ jsonPayload: Data) throws -> PhoneCameraEvent {
-        try JSONDecoder().decode(PhoneCameraEvent.self, from: jsonPayload)
+        try makeDecoder().decode(PhoneCameraEvent.self, from: jsonPayload)
     }
 
     public static func encodePreview(_ frame: PhonePreviewFrame) throws -> Data {

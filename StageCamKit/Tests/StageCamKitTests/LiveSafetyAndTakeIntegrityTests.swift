@@ -278,7 +278,7 @@ private final class DirectFakePhoneTransport: PhoneCameraTransport {
                 )) {
                     onData(data)
                 }
-            case .startRecording(let reqID, _):
+            case .startRecording(let reqID, _, _):
                 self.isRecording = true
                 if self.activeTakeID == nil { self.activeTakeID = UUID() }
                 if let data = try? PhoneCameraFrameCodec.encodeEvent(.commandReply(
@@ -291,7 +291,7 @@ private final class DirectFakePhoneTransport: PhoneCameraTransport {
                 )) {
                     onData(data)
                 }
-            case .stopRecording(let reqID, let expectedTakeID):
+            case .stopRecording(let reqID, let expectedTakeID, _):
                 self.stopCommandsReceived += 1
                 if let expectedTakeID, let current = self.activeTakeID, expectedTakeID != current {
                     if let data = try? PhoneCameraFrameCodec.encodeEvent(.commandReply(

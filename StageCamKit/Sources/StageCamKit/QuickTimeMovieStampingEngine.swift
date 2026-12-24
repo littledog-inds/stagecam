@@ -713,6 +713,7 @@ public struct QuickTimeStampRequest: Equatable, Sendable {
     public var timecode: QuickTimeTimecodeStampRequest?
     public var chapters: [QuickTimeChapterMarker]
     public var studioMetadata: QuickTimeStudioMetadata?
+    public var opticsSummary: String?
     public var preferredStrategy: QuickTimeStampingStrategy?
     /// When `true`, mandatory readback compares every compressed video/audio sample byte-for-byte
     /// (ideal for unit tests and short clips; default `false` verifies first/last samples + counts).
@@ -727,6 +728,7 @@ public struct QuickTimeStampRequest: Equatable, Sendable {
         timecode: QuickTimeTimecodeStampRequest? = nil,
         chapters: [QuickTimeChapterMarker] = [],
         studioMetadata: QuickTimeStudioMetadata? = nil,
+        opticsSummary: String? = nil,
         preferredStrategy: QuickTimeStampingStrategy? = nil,
         verifyAllCompressedSamples: Bool = false
     ) {
@@ -738,6 +740,7 @@ public struct QuickTimeStampRequest: Equatable, Sendable {
         self.timecode = timecode
         self.chapters = chapters
         self.studioMetadata = studioMetadata
+        self.opticsSummary = opticsSummary
         self.preferredStrategy = preferredStrategy
         self.verifyAllCompressedSamples = verifyAllCompressedSamples
     }
@@ -913,6 +916,43 @@ public enum QuickTimeMovieStampingEngine {
 
         try Task.checkCancellation()
 
+        // Serialize heavy AVFoundation/CoreMedia stamping pipelines across callers without blocking
+        // Swift's cooperative thread pool so parallel test suites on 3-vCPU headless macOS CI VMs
+        // (and concurrent production queues on A12 iPads) never stampede CoreMedia XPC.
+        return try await QuickTimeStampingSerialGate.withLock {
+            try await stampSerialized(
+                sourceURL: sourceURL,
+                destinationURL: destinationURL,
+                request: request,
+                backgroundTaskDriver: backgroundTaskDriver,
+                startInstant: startInstant
+            )
+        }
+    }
+
+    private static func stampSerialized(
+        sourceURL: URL,
+        destinationURL: URL,
+        request: QuickTimeStampRequest,
+        backgroundTaskDriver: any BackgroundTaskDriver,
+        startInstant: ContinuousClock.Instant
+    ) async throws -> QuickTimeStampResult {
+        try Task.checkCancellation()
+
+        // Re-verify canonical paths, existence, and 360° archive safety AFTER acquiring the gate
+        // so queued jobs cannot act on stale pre-wait path or trailer checks.
+        let canonicalSource = sourceURL.standardizedFileURL.resolvingSymlinksInPath()
+        let canonicalDest = destinationURL.standardizedFileURL.resolvingSymlinksInPath()
+        guard canonicalSource != canonicalDest else {
+            throw QuickTimeStampingError.sameSourceAndDestination
+        }
+        guard FileManager.default.fileExists(atPath: canonicalSource.path) else {
+            throw QuickTimeStampingError.sourceNotFound(canonicalSource.path)
+        }
+        if let reason = QuickTimeContainerSafety.protected360RejectionReason(for: canonicalSource) {
+            throw QuickTimeStampingError.unsupportedContainer360Protected(reason)
+        }
+
         let destParent = destinationURL.deletingLastPathComponent()
         try StorageProtection.ensureDirectory(at: destParent, excludeFromBackup: false, protect: true)
 
@@ -925,7 +965,10 @@ public enum QuickTimeMovieStampingEngine {
         if vendorMP4ProxyExtensions.contains(canonicalSource.pathExtension.lowercased()) {
             let aliasURL = destParent
                 .appendingPathComponent(".stagecam-proxy-src-\(UUID().uuidString).mp4")
-            _ = try cloneFileAPFSOrCopy(from: canonicalSource, to: aliasURL)
+            _ = try await runBlockingIO { isCancelled in
+                if isCancelled() { throw CancellationError() }
+                return try cloneFileAPFSOrCopy(from: canonicalSource, to: aliasURL)
+            }
             tempProxyAliasURL = aliasURL
             readableSourceURL = aliasURL
         } else {
@@ -1106,7 +1149,7 @@ public enum QuickTimeMovieStampingEngine {
         let ycbcrMatrix: String?
     }
 
-    private struct NativeTimecodeSnapshot {
+    private struct NativeTimecodeSnapshot: Sendable {
         let startFrame: Int64
         let isDropFrame: Bool
     }
@@ -1130,10 +1173,38 @@ public enum QuickTimeMovieStampingEngine {
         let allAudioSamples: [Data]
     }
 
-    private enum TimecodeAuthoringPlan {
+    private enum TimecodeAuthoringPlan: Sendable {
         case none
         case preserveExisting(NativeTimecodeSnapshot)
         case authorNew(startTC: QuickTimeSMPTETimecode, rate: QuickTimeTimecodeRate, crossesMidnight: Bool)
+    }
+
+    /// Runs synchronous blocking AVFoundation/CoreMedia/filesystem I/O on a dedicated utility
+    /// `DispatchQueue` so it NEVER occupies Swift's cooperative thread pool, while forwarding
+    /// cooperative task cancellation to long loops via `isCancelled()`.
+    private static func runBlockingIO<T: Sendable>(
+        _ work: @escaping @Sendable (_ isCancelled: @escaping @Sendable () -> Bool) throws -> T
+    ) async throws -> T {
+        try Task.checkCancellation()
+        let cancelFlag = LockedBoolBox()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                quickTimeBlockingIOQueue.async {
+                    if cancelFlag.isSet {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    do {
+                        let result = try work { cancelFlag.isSet }
+                        continuation.resume(returning: result)
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+        } onCancel: {
+            _ = cancelFlag.markOnce()
+        }
     }
 
     private static func inspectSource(
@@ -1178,7 +1249,7 @@ public enum QuickTimeMovieStampingEngine {
                 }
             }
 
-            let sampleStats = readTrackCompressedSamples(
+            let sampleStats = try await readTrackCompressedSamples(
                 asset: asset,
                 track: track,
                 collectAll: collectAllSampleDigests && (mediaType == .video || mediaType == .audio)
@@ -1237,7 +1308,7 @@ public enum QuickTimeMovieStampingEngine {
         }
     }
 
-    private struct TrackSampleStats {
+    private struct TrackSampleStats: Sendable {
         let count: Int
         let firstBytes: Data?
         let lastBytes: Data?
@@ -1248,57 +1319,64 @@ public enum QuickTimeMovieStampingEngine {
         asset: AVURLAsset,
         track: AVAssetTrack,
         collectAll: Bool
-    ) -> TrackSampleStats {
-        guard let reader = try? AVAssetReader(asset: asset) else {
-            return TrackSampleStats(count: 0, firstBytes: nil, lastBytes: nil, allBytes: [])
-        }
-        let output = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
-        output.alwaysCopiesSampleData = false
-        guard reader.canAdd(output) else {
-            return TrackSampleStats(count: 0, firstBytes: nil, lastBytes: nil, allBytes: [])
-        }
-        reader.add(output)
-        guard reader.startReading() else {
-            return TrackSampleStats(count: 0, firstBytes: nil, lastBytes: nil, allBytes: [])
-        }
-        defer { reader.cancelReading() }
-
-        var count = 0
-        var firstBytes: Data?
-        var lastBytes: Data?
-        var allBytes: [Data] = []
-
-        while let sb = output.copyNextSampleBuffer() {
-            let numSamples = CMSampleBufferGetNumSamples(sb)
-            guard numSamples > 0, let bb = CMSampleBufferGetDataBuffer(sb) else {
-                continue
+    ) async throws -> TrackSampleStats {
+        let assetBox = UncheckedSendableBox(asset)
+        let trackBox = UncheckedSendableBox(track)
+        return try await runBlockingIO { isCancelled in
+            if isCancelled() { throw CancellationError() }
+            guard let reader = try? AVAssetReader(asset: assetBox.value) else {
+                return TrackSampleStats(count: 0, firstBytes: nil, lastBytes: nil, allBytes: [])
             }
-            let len = CMBlockBufferGetDataLength(bb)
-            guard len > 0 else { continue }
-            count += numSamples
-            let shouldCopy = (firstBytes == nil) || collectAll
-            if shouldCopy {
-                var data = Data(count: len)
-                let st = data.withUnsafeMutableBytes { ptr in
-                    CMBlockBufferCopyDataBytes(bb, atOffset: 0, dataLength: len, destination: ptr.baseAddress!)
+            let output = AVAssetReaderTrackOutput(track: trackBox.value, outputSettings: nil)
+            output.alwaysCopiesSampleData = false
+            guard reader.canAdd(output) else {
+                return TrackSampleStats(count: 0, firstBytes: nil, lastBytes: nil, allBytes: [])
+            }
+            reader.add(output)
+            guard reader.startReading() else {
+                return TrackSampleStats(count: 0, firstBytes: nil, lastBytes: nil, allBytes: [])
+            }
+            defer { reader.cancelReading() }
+
+            var count = 0
+            var firstBytes: Data?
+            var lastBytes: Data?
+            var allBytes: [Data] = []
+
+            while let sb = output.copyNextSampleBuffer() {
+                if isCancelled() { throw CancellationError() }
+                let numSamples = CMSampleBufferGetNumSamples(sb)
+                guard numSamples > 0, let bb = CMSampleBufferGetDataBuffer(sb) else {
+                    continue
                 }
-                if st == kCMBlockBufferNoErr {
-                    if firstBytes == nil { firstBytes = data }
-                    lastBytes = data
-                    if collectAll { allBytes.append(data) }
-                }
-            } else {
-                // Track last sample bytes by copying only the trailing buffer.
-                var data = Data(count: len)
-                let st = data.withUnsafeMutableBytes { ptr in
-                    CMBlockBufferCopyDataBytes(bb, atOffset: 0, dataLength: len, destination: ptr.baseAddress!)
-                }
-                if st == kCMBlockBufferNoErr {
-                    lastBytes = data
+                let len = CMBlockBufferGetDataLength(bb)
+                guard len > 0 else { continue }
+                count += numSamples
+                let shouldCopy = (firstBytes == nil) || collectAll
+                if shouldCopy {
+                    var data = Data(count: len)
+                    let st = data.withUnsafeMutableBytes { ptr in
+                        CMBlockBufferCopyDataBytes(bb, atOffset: 0, dataLength: len, destination: ptr.baseAddress!)
+                    }
+                    if st == kCMBlockBufferNoErr {
+                        if firstBytes == nil { firstBytes = data }
+                        lastBytes = data
+                        if collectAll { allBytes.append(data) }
+                    }
+                } else {
+                    // Track last sample bytes by copying only the trailing buffer.
+                    var data = Data(count: len)
+                    let st = data.withUnsafeMutableBytes { ptr in
+                        CMBlockBufferCopyDataBytes(bb, atOffset: 0, dataLength: len, destination: ptr.baseAddress!)
+                    }
+                    if st == kCMBlockBufferNoErr {
+                        lastBytes = data
+                    }
                 }
             }
+            if isCancelled() { throw CancellationError() }
+            return TrackSampleStats(count: count, firstBytes: firstBytes, lastBytes: lastBytes, allBytes: allBytes)
         }
-        return TrackSampleStats(count: count, firstBytes: firstBytes, lastBytes: lastBytes, allBytes: allBytes)
     }
 
     private static func readFirstTimecodeSample(asset: AVURLAsset) async throws -> NativeTimecodeSnapshot? {
@@ -1313,36 +1391,42 @@ public enum QuickTimeMovieStampingEngine {
         let flags = CMTimeCodeFormatDescriptionGetTimeCodeFlags(firstDesc)
         let isDropFrame = (flags & kCMTimeCodeFlag_DropFrame) != 0
 
-        guard let reader = try? AVAssetReader(asset: asset) else { return nil }
-        let output = AVAssetReaderTrackOutput(track: tcTrack, outputSettings: nil)
-        guard reader.canAdd(output) else { return nil }
-        reader.add(output)
-        guard reader.startReading() else { return nil }
-        defer { reader.cancelReading() }
+        let assetBox = UncheckedSendableBox(asset)
+        let trackBox = UncheckedSendableBox(tcTrack)
+        return try await runBlockingIO { isCancelled in
+            if isCancelled() { throw CancellationError() }
+            guard let reader = try? AVAssetReader(asset: assetBox.value) else { return nil }
+            let output = AVAssetReaderTrackOutput(track: trackBox.value, outputSettings: nil)
+            guard reader.canAdd(output) else { return nil }
+            reader.add(output)
+            guard reader.startReading() else { return nil }
+            defer { reader.cancelReading() }
 
-        while let sb = output.copyNextSampleBuffer() {
-            guard let bb = CMSampleBufferGetDataBuffer(sb) else { continue }
-            let len = CMBlockBufferGetDataLength(bb)
-            guard len >= 4 else { continue }
-            var raw = [UInt8](repeating: 0, count: len)
-            guard CMBlockBufferCopyDataBytes(bb, atOffset: 0, dataLength: len, destination: &raw) == kCMBlockBufferNoErr else {
-                continue
+            while let sb = output.copyNextSampleBuffer() {
+                if isCancelled() { throw CancellationError() }
+                guard let bb = CMSampleBufferGetDataBuffer(sb) else { continue }
+                let len = CMBlockBufferGetDataLength(bb)
+                guard len >= 4 else { continue }
+                var raw = [UInt8](repeating: 0, count: len)
+                guard CMBlockBufferCopyDataBytes(bb, atOffset: 0, dataLength: len, destination: &raw) == kCMBlockBufferNoErr else {
+                    continue
+                }
+                let frameNumber: Int64
+                if subType == kCMTimeCodeFormatType_TimeCode64 && len >= 8 {
+                    var val: UInt64 = 0
+                    for i in 0..<8 { val = (val << 8) | UInt64(raw[i]) }
+                    frameNumber = Int64(bitPattern: val)
+                } else {
+                    let val: UInt32 = (UInt32(raw[0]) << 24)
+                        | (UInt32(raw[1]) << 16)
+                        | (UInt32(raw[2]) << 8)
+                        | UInt32(raw[3])
+                    frameNumber = Int64(Int32(bitPattern: val))
+                }
+                return NativeTimecodeSnapshot(startFrame: frameNumber, isDropFrame: isDropFrame)
             }
-            let frameNumber: Int64
-            if subType == kCMTimeCodeFormatType_TimeCode64 && len >= 8 {
-                var val: UInt64 = 0
-                for i in 0..<8 { val = (val << 8) | UInt64(raw[i]) }
-                frameNumber = Int64(bitPattern: val)
-            } else {
-                let val: UInt32 = (UInt32(raw[0]) << 24)
-                    | (UInt32(raw[1]) << 16)
-                    | (UInt32(raw[2]) << 8)
-                    | UInt32(raw[3])
-                frameNumber = Int64(Int32(bitPattern: val))
-            }
-            return NativeTimecodeSnapshot(startFrame: frameNumber, isDropFrame: isDropFrame)
+            return nil
         }
-        return nil
     }
 
     // MARK: - Policy & Metadata Builders
@@ -1437,6 +1521,33 @@ public enum QuickTimeMovieStampingEngine {
             newItems.append(contentsOf: makeStudioQuickTimeMetadataItems(studio))
         }
 
+        if let optics = request.opticsSummary?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !optics.isEmpty
+        {
+            let opticsTag = "Optics: \(optics)"
+            if let descIdx = newItems.firstIndex(where: {
+                $0.identifier == .commonIdentifierDescription || $0.identifier == .quickTimeMetadataDescription
+            }),
+               let mutableDesc = newItems[descIdx] as? AVMutableMetadataItem,
+               let existingDesc = mutableDesc.value as? String,
+               !existingDesc.contains("Optics:")
+            {
+                let updated = AVMutableMetadataItem()
+                updated.identifier = .quickTimeMetadataDescription
+                updated.dataType = kCMMetadataBaseDataType_UTF8 as String
+                updated.value = "\(existingDesc) | \(opticsTag)" as NSString
+                newItems[descIdx] = updated
+            } else if !newItems.contains(where: {
+                $0.identifier == .commonIdentifierDescription || $0.identifier == .quickTimeMetadataDescription
+            }) {
+                let desc = AVMutableMetadataItem()
+                desc.identifier = .quickTimeMetadataDescription
+                desc.dataType = kCMMetadataBaseDataType_UTF8 as String
+                desc.value = opticsTag as NSString
+                newItems.append(desc)
+            }
+        }
+
         // Preserve existing source camera software tag (e.g. "OsmoFW 01.07.02"); only write
         // StageCam as software when the source container had none.
         let hasExistingSoftware = existingSourceMetadata.contains { item in
@@ -1503,79 +1614,86 @@ public enum QuickTimeMovieStampingEngine {
         chapters: [QuickTimeChapterMarker],
         metadata: [AVMetadataItem]
     ) async throws -> Bool {
-        let usedClone = try cloneFileAPFSOrCopy(from: sourceURL, to: stagingURL)
-
-        let movie = AVMutableMovie(url: stagingURL, options: nil)
-        let storage = AVMediaDataStorage(url: stagingURL, options: nil)
-        movie.defaultMediaDataStorage = storage
         let duration = sourceSnapshot.duration
-        let videoTracks = movie.tracks(withMediaType: .video)
+        let metadataBox = UncheckedSendableBox(metadata)
+        return try await runBlockingIO { isCancelled in
+            if isCancelled() { throw CancellationError() }
+            let usedClone = try cloneFileAPFSOrCopy(from: sourceURL, to: stagingURL)
+            if isCancelled() { throw CancellationError() }
 
-        // 1. Author `tmcd` track if eligible (never duplicating native `tmcd`).
-        if case .authorNew(let startTC, let rate, let crossesMidnight) = timecodePlan {
-            let tcSamples = try makeTimecodeSampleBuffers(
-                startTC: startTC,
-                rate: rate,
-                clipDuration: duration,
-                crossesMidnight: crossesMidnight
-            )
-            guard let tcTrack = movie.addMutableTrack(withMediaType: .timecode, copySettingsFrom: nil, options: nil) else {
-                throw QuickTimeStampingError.mutableMovieFailed("Could not allocate mutable timecode track.")
+            let movie = AVMutableMovie(url: stagingURL, options: nil)
+            let storage = AVMediaDataStorage(url: stagingURL, options: nil)
+            movie.defaultMediaDataStorage = storage
+            let videoTracks = movie.tracks(withMediaType: .video)
+
+            // 1. Author `tmcd` track if eligible (never duplicating native `tmcd`).
+            if case .authorNew(let startTC, let rate, let crossesMidnight) = timecodePlan {
+                let tcSamples = try makeTimecodeSampleBuffers(
+                    startTC: startTC,
+                    rate: rate,
+                    clipDuration: duration,
+                    crossesMidnight: crossesMidnight
+                )
+                guard let tcTrack = movie.addMutableTrack(withMediaType: .timecode, copySettingsFrom: nil, options: nil) else {
+                    throw QuickTimeStampingError.mutableMovieFailed("Could not allocate mutable timecode track.")
+                }
+                tcTrack.mediaDataStorage = storage
+                tcTrack.timescale = rate.frameDurationTimescale
+                for sample in tcSamples {
+                    try tcTrack.append(sample, decodeTime: nil, presentationTime: nil)
+                }
+                let inserted = tcTrack.insertMediaTimeRange(
+                    CMTimeRange(start: .zero, duration: duration),
+                    into: CMTimeRange(start: .zero, duration: duration)
+                )
+                guard inserted else {
+                    throw QuickTimeStampingError.mutableMovieFailed("Failed to insert timecode media range.")
+                }
+                if let primaryVideo = videoTracks.first {
+                    primaryVideo.addTrackAssociation(to: tcTrack, type: .timecode)
+                }
             }
-            tcTrack.mediaDataStorage = storage
-            tcTrack.timescale = rate.frameDurationTimescale
-            for sample in tcSamples {
-                try tcTrack.append(sample, decodeTime: nil, presentationTime: nil)
+
+            // 2. Author QuickTime `chap` (`tx3g`) chapter track if clip-relative chapters exist.
+            if !chapters.isEmpty {
+                let chapSamples = try makeChapterSampleBuffers(chapters: chapters, clipDuration: duration)
+                guard let chapTrack = movie.addMutableTrack(withMediaType: .text, copySettingsFrom: nil, options: nil) else {
+                    throw QuickTimeStampingError.mutableMovieFailed("Could not allocate mutable chapter text track.")
+                }
+                chapTrack.mediaDataStorage = storage
+                chapTrack.extendedLanguageTag = "en"
+                chapTrack.isEnabled = false
+                for sample in chapSamples {
+                    try chapTrack.append(sample, decodeTime: nil, presentationTime: nil)
+                }
+                let totalMediaDuration = chapSamples.reduce(CMTime.zero) { acc, sb in
+                    CMTimeAdd(acc, CMSampleBufferGetDuration(sb))
+                }
+                let firstStart = chapSamples.first.map { CMSampleBufferGetPresentationTimeStamp($0) } ?? .zero
+                if CMTimeCompare(firstStart, .zero) > 0 {
+                    chapTrack.insertEmptyTimeRange(CMTimeRange(start: .zero, duration: firstStart))
+                }
+                let inserted = chapTrack.insertMediaTimeRange(
+                    CMTimeRange(start: .zero, duration: totalMediaDuration),
+                    into: CMTimeRange(start: firstStart, duration: totalMediaDuration)
+                )
+                guard inserted else {
+                    throw QuickTimeStampingError.mutableMovieFailed("Failed to insert chapter media range.")
+                }
+                if let primaryVideo = videoTracks.first {
+                    primaryVideo.addTrackAssociation(to: chapTrack, type: .chapterList)
+                }
             }
-            let inserted = tcTrack.insertMediaTimeRange(
-                CMTimeRange(start: .zero, duration: duration),
-                into: CMTimeRange(start: .zero, duration: duration)
-            )
-            guard inserted else {
-                throw QuickTimeStampingError.mutableMovieFailed("Failed to insert timecode media range.")
-            }
-            if let primaryVideo = videoTracks.first {
-                primaryVideo.addTrackAssociation(to: tcTrack, type: .timecode)
-            }
+
+            // 3. Apply merged QuickTime & ProApps studio metadata.
+            movie.metadata = metadataBox.value
+
+            if isCancelled() { throw CancellationError() }
+
+            // 4. Rewrite only the QuickTime movie header atom into the CoW-cloned `.mov`.
+            try movie.writeHeader(to: stagingURL, fileType: .mov, options: .addMovieHeaderToDestination)
+            return usedClone
         }
-
-        // 2. Author QuickTime `chap` (`tx3g`) chapter track if clip-relative chapters exist.
-        if !chapters.isEmpty {
-            let chapSamples = try makeChapterSampleBuffers(chapters: chapters, clipDuration: duration)
-            guard let chapTrack = movie.addMutableTrack(withMediaType: .text, copySettingsFrom: nil, options: nil) else {
-                throw QuickTimeStampingError.mutableMovieFailed("Could not allocate mutable chapter text track.")
-            }
-            chapTrack.mediaDataStorage = storage
-            chapTrack.extendedLanguageTag = "en"
-            chapTrack.isEnabled = false
-            for sample in chapSamples {
-                try chapTrack.append(sample, decodeTime: nil, presentationTime: nil)
-            }
-            let totalMediaDuration = chapSamples.reduce(CMTime.zero) { acc, sb in
-                CMTimeAdd(acc, CMSampleBufferGetDuration(sb))
-            }
-            let firstStart = chapSamples.first.map { CMSampleBufferGetPresentationTimeStamp($0) } ?? .zero
-            if CMTimeCompare(firstStart, .zero) > 0 {
-                chapTrack.insertEmptyTimeRange(CMTimeRange(start: .zero, duration: firstStart))
-            }
-            let inserted = chapTrack.insertMediaTimeRange(
-                CMTimeRange(start: .zero, duration: totalMediaDuration),
-                into: CMTimeRange(start: firstStart, duration: totalMediaDuration)
-            )
-            guard inserted else {
-                throw QuickTimeStampingError.mutableMovieFailed("Failed to insert chapter media range.")
-            }
-            if let primaryVideo = videoTracks.first {
-                primaryVideo.addTrackAssociation(to: chapTrack, type: .chapterList)
-            }
-        }
-
-        // 3. Apply merged QuickTime & ProApps studio metadata.
-        movie.metadata = metadata
-
-        // 4. Rewrite only the QuickTime movie header atom into the CoW-cloned `.mov`.
-        try movie.writeHeader(to: stagingURL, fileType: .mov, options: .addMovieHeaderToDestination)
-        return usedClone
     }
 
     // MARK: - Fallback Path: AVAssetReader -> AVAssetWriter (outputSettings: nil) Passthrough
@@ -1726,10 +1844,59 @@ public enum QuickTimeMovieStampingEngine {
         writer.startSession(atSourceTime: .zero)
 
         // Pump every track concurrently via `requestMediaDataWhenReady(on:)` so multi-track
-        // interleaving never deadlocks or drops frames.
+        // interleaving never deadlocks or drops frames. Each track registers a serial-queue
+        // `forceFinish` hook so cancellation or sibling-track failure completes every group
+        // entry exactly once even if an input stalls with `isReadyForMoreMediaData == false`.
         let pumpErrorBox = LockedErrorBox()
         let group = DispatchGroup()
         let writerBox = UncheckedSendableBox(writer)
+        let forceFinishers = LockedClosureList()
+        let progressClock = LockedProgressTimestamp()
+        let triggerAbortAll: @Sendable (Error) -> Void = { err in
+            pumpErrorBox.setIfUnset(err)
+            forceFinishers.runAll()
+        }
+
+        // Progress-resetting stall watchdog: if every input stops accepting samples for 30 s
+        // while reader/writer stay nominally active, abort all pumps so the global gate can
+        // never wedge indefinitely.
+        let stallWatchdog = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        stallWatchdog.schedule(deadline: .now() + .seconds(2), repeating: .seconds(2))
+        stallWatchdog.setEventHandler {
+            if progressClock.elapsedSecondsSinceLastProgress() >= 30.0 {
+                triggerAbortAll(
+                    QuickTimeStampingError.readerWriterFailed(
+                        "AVAssetWriter passthrough stalled with zero sample progress for 30 s."
+                    )
+                )
+            }
+        }
+        stallWatchdog.resume()
+
+        // Observe writer/reader failure transitions independently of input readiness callbacks so
+        // an AVFoundation failure while all inputs are waiting still releases `group.notify` and
+        // the global serialization gate immediately.
+        let writerStatusObserver = writer.observe(\.status, options: [.initial, .new]) { observedWriter, _ in
+            let st = observedWriter.status
+            if st == .failed || st == .cancelled {
+                let msg = observedWriter.error?.localizedDescription
+                    ?? "AVAssetWriter terminated unexpectedly (status=\(st.rawValue))."
+                triggerAbortAll(QuickTimeStampingError.readerWriterFailed(msg))
+            }
+        }
+        let readerStatusObserver = reader.observe(\.status, options: [.initial, .new]) { observedReader, _ in
+            let st = observedReader.status
+            if st == .failed || st == .cancelled {
+                let msg = observedReader.error?.localizedDescription
+                    ?? "AVAssetReader terminated unexpectedly (status=\(st.rawValue))."
+                triggerAbortAll(QuickTimeStampingError.readerWriterFailed(msg))
+            }
+        }
+        defer {
+            stallWatchdog.cancel()
+            writerStatusObserver.invalidate()
+            readerStatusObserver.invalidate()
+        }
 
         for (idx, pair) in trackPumps.enumerated() {
             let outputBox = UncheckedSendableBox(pair.0)
@@ -1737,11 +1904,25 @@ public enum QuickTimeMovieStampingEngine {
             let queue = DispatchQueue(label: "stagecam.qt.stamp.pump.\(idx)")
             group.enter()
             let finishedFlag = LockedBoolBox()
+            let finishOnQueue: @Sendable () -> Void = {
+                queue.async {
+                    if finishedFlag.markOnce() {
+                        inputBox.value.markAsFinished()
+                        group.leave()
+                    }
+                }
+            }
+            forceFinishers.append(finishOnQueue)
             pair.1.requestMediaDataWhenReady(on: queue) {
+                guard !finishedFlag.isSet else { return }
                 let input = inputBox.value
                 let output = outputBox.value
                 while input.isReadyForMoreMediaData {
-                    if pumpErrorBox.hasError {
+                    if pumpErrorBox.hasError || writerBox.value.status != .writing {
+                        if writerBox.value.status != .writing {
+                            let msg = writerBox.value.error?.localizedDescription ?? "AVAssetWriter stopped writing"
+                            triggerAbortAll(QuickTimeStampingError.readerWriterFailed(msg))
+                        }
                         if finishedFlag.markOnce() {
                             input.markAsFinished()
                             group.leave()
@@ -1751,19 +1932,28 @@ public enum QuickTimeMovieStampingEngine {
                     if let sampleBuffer = output.copyNextSampleBuffer() {
                         if !input.append(sampleBuffer) {
                             let msg = writerBox.value.error?.localizedDescription ?? "AVAssetWriterInput.append failed"
-                            pumpErrorBox.setIfUnset(QuickTimeStampingError.readerWriterFailed(msg))
+                            triggerAbortAll(QuickTimeStampingError.readerWriterFailed(msg))
                             if finishedFlag.markOnce() {
                                 input.markAsFinished()
                                 group.leave()
                             }
                             return
                         }
+                        progressClock.touch()
                     } else {
                         if finishedFlag.markOnce() {
                             input.markAsFinished()
                             group.leave()
                         }
                         return
+                    }
+                }
+                if writerBox.value.status != .writing {
+                    let msg = writerBox.value.error?.localizedDescription ?? "AVAssetWriter stopped writing"
+                    triggerAbortAll(QuickTimeStampingError.readerWriterFailed(msg))
+                    if finishedFlag.markOnce() {
+                        input.markAsFinished()
+                        group.leave()
                     }
                 }
             }
@@ -1776,27 +1966,57 @@ public enum QuickTimeMovieStampingEngine {
             group.enter()
             let cursor = LockedIntBox()
             let finishedFlag = LockedBoolBox()
+            let finishOnQueue: @Sendable () -> Void = {
+                queue.async {
+                    if finishedFlag.markOnce() {
+                        tcInBox.value.markAsFinished()
+                        group.leave()
+                    }
+                }
+            }
+            forceFinishers.append(finishOnQueue)
             tcIn.requestMediaDataWhenReady(on: queue) {
+                guard !finishedFlag.isSet else { return }
                 let input = tcInBox.value
                 let samples = samplesBox.value
                 while input.isReadyForMoreMediaData {
+                    if pumpErrorBox.hasError || writerBox.value.status != .writing {
+                        if writerBox.value.status != .writing {
+                            let msg = writerBox.value.error?.localizedDescription ?? "AVAssetWriter stopped writing"
+                            triggerAbortAll(QuickTimeStampingError.readerWriterFailed(msg))
+                        }
+                        if finishedFlag.markOnce() {
+                            input.markAsFinished()
+                            group.leave()
+                        }
+                        return
+                    }
                     let idx = cursor.next()
                     if idx < samples.count {
                         if !input.append(samples[idx]) {
                             let msg = writerBox.value.error?.localizedDescription ?? "Failed appending tmcd sample"
-                            pumpErrorBox.setIfUnset(QuickTimeStampingError.readerWriterFailed(msg))
+                            triggerAbortAll(QuickTimeStampingError.readerWriterFailed(msg))
                             if finishedFlag.markOnce() {
                                 input.markAsFinished()
                                 group.leave()
                             }
                             return
                         }
+                        progressClock.touch()
                     } else {
                         if finishedFlag.markOnce() {
                             input.markAsFinished()
                             group.leave()
                         }
                         return
+                    }
+                }
+                if writerBox.value.status != .writing {
+                    let msg = writerBox.value.error?.localizedDescription ?? "AVAssetWriter stopped writing"
+                    triggerAbortAll(QuickTimeStampingError.readerWriterFailed(msg))
+                    if finishedFlag.markOnce() {
+                        input.markAsFinished()
+                        group.leave()
                     }
                 }
             }
@@ -1809,21 +2029,43 @@ public enum QuickTimeMovieStampingEngine {
             group.enter()
             let cursor = LockedIntBox()
             let finishedFlag = LockedBoolBox()
+            let finishOnQueue: @Sendable () -> Void = {
+                queue.async {
+                    if finishedFlag.markOnce() {
+                        chapInBox.value.markAsFinished()
+                        group.leave()
+                    }
+                }
+            }
+            forceFinishers.append(finishOnQueue)
             chapIn.requestMediaDataWhenReady(on: queue) {
+                guard !finishedFlag.isSet else { return }
                 let input = chapInBox.value
                 let samples = samplesBox.value
                 while input.isReadyForMoreMediaData {
+                    if pumpErrorBox.hasError || writerBox.value.status != .writing {
+                        if writerBox.value.status != .writing {
+                            let msg = writerBox.value.error?.localizedDescription ?? "AVAssetWriter stopped writing"
+                            triggerAbortAll(QuickTimeStampingError.readerWriterFailed(msg))
+                        }
+                        if finishedFlag.markOnce() {
+                            input.markAsFinished()
+                            group.leave()
+                        }
+                        return
+                    }
                     let idx = cursor.next()
                     if idx < samples.count {
                         if !input.append(samples[idx]) {
                             let msg = writerBox.value.error?.localizedDescription ?? "Failed appending chap sample"
-                            pumpErrorBox.setIfUnset(QuickTimeStampingError.readerWriterFailed(msg))
+                            triggerAbortAll(QuickTimeStampingError.readerWriterFailed(msg))
                             if finishedFlag.markOnce() {
                                 input.markAsFinished()
                                 group.leave()
                             }
                             return
                         }
+                        progressClock.touch()
                     } else {
                         if finishedFlag.markOnce() {
                             input.markAsFinished()
@@ -1832,13 +2074,25 @@ public enum QuickTimeMovieStampingEngine {
                         return
                     }
                 }
+                if writerBox.value.status != .writing {
+                    let msg = writerBox.value.error?.localizedDescription ?? "AVAssetWriter stopped writing"
+                    triggerAbortAll(QuickTimeStampingError.readerWriterFailed(msg))
+                    if finishedFlag.markOnce() {
+                        input.markAsFinished()
+                        group.leave()
+                    }
+                }
             }
         }
 
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            group.notify(queue: DispatchQueue.global(qos: .userInitiated)) {
-                continuation.resume()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                group.notify(queue: DispatchQueue.global(qos: .userInitiated)) {
+                    continuation.resume()
+                }
             }
+        } onCancel: {
+            triggerAbortAll(CancellationError())
         }
 
         if let err = pumpErrorBox.error {
@@ -1940,7 +2194,7 @@ public enum QuickTimeMovieStampingEngine {
                 }
                 videoTrackIndex += 1
             }
-            let stats = readTrackCompressedSamples(
+            let stats = try await readTrackCompressedSamples(
                 asset: asset,
                 track: track,
                 collectAll: verifyAllCompressedSamples && (mediaType == .video || mediaType == .audio)
@@ -2343,6 +2597,75 @@ public enum QuickTimeMovieStampingEngine {
 
 // MARK: - Concurrency Helper Boxes (File-Private)
 
+private let quickTimeBlockingIOQueue = DispatchQueue(
+    label: "com.littledoginds.stagecam.quicktime-blocking-io",
+    qos: .utility
+)
+
+/// Non-blocking, cancellation-aware FIFO async gate serializing `QuickTimeMovieStampingEngine.stamp`
+/// across callers so concurrent test suites or queues never stampede CoreMedia XPC on 3-vCPU VMs.
+private actor QuickTimeStampingSerialGate {
+    static let shared = QuickTimeStampingSerialGate()
+
+    private var isLocked = false
+    private var waiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
+
+    static func withLock<T: Sendable>(
+        _ operation: () async throws -> T
+    ) async throws -> T {
+        try await shared.acquire()
+        do {
+            let value = try await operation()
+            await shared.release()
+            return value
+        } catch {
+            await shared.release()
+            throw error
+        }
+    }
+
+    private func acquire() async throws {
+        try Task.checkCancellation()
+        if !isLocked {
+            isLocked = true
+            return
+        }
+        let waiterID = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                if !isLocked {
+                    isLocked = true
+                    continuation.resume()
+                } else {
+                    waiters.append((id: waiterID, continuation: continuation))
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id: waiterID) }
+        }
+    }
+
+    private func cancelWaiter(id: UUID) {
+        if let idx = waiters.firstIndex(where: { $0.id == id }) {
+            let waiter = waiters.remove(at: idx)
+            waiter.continuation.resume(throwing: CancellationError())
+        }
+    }
+
+    private func release() {
+        if !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            next.continuation.resume()
+        } else {
+            isLocked = false
+        }
+    }
+}
+
 private final class UncheckedSendableBox<Value>: @unchecked Sendable {
     let value: Value
     init(_ value: Value) { self.value = value }
@@ -2366,12 +2689,61 @@ private final class LockedBoolBox: @unchecked Sendable {
     private let lock = NSLock()
     private var value = false
 
+    var isSet: Bool {
+        lock.withLock { value }
+    }
+
     func markOnce() -> Bool {
         lock.withLock {
             if value { return false }
             value = true
             return true
         }
+    }
+}
+
+private final class LockedClosureList: @unchecked Sendable {
+    private let lock = NSLock()
+    private var closures: [@Sendable () -> Void] = []
+    private var hasTriggered = false
+
+    func append(_ closure: @escaping @Sendable () -> Void) {
+        let shouldRunImmediately = lock.withLock { () -> Bool in
+            if hasTriggered { return true }
+            closures.append(closure)
+            return false
+        }
+        if shouldRunImmediately {
+            closure()
+        }
+    }
+
+    func runAll() {
+        let snapshot = lock.withLock { () -> [@Sendable () -> Void] in
+            hasTriggered = true
+            let copy = closures
+            closures.removeAll()
+            return copy
+        }
+        for fn in snapshot {
+            fn()
+        }
+    }
+}
+
+private final class LockedProgressTimestamp: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lastProgress = ContinuousClock.now
+
+    func touch() {
+        lock.withLock {
+            lastProgress = ContinuousClock.now
+        }
+    }
+
+    func elapsedSecondsSinceLastProgress() -> Double {
+        let elapsed = lock.withLock { ContinuousClock.now - lastProgress }
+        return Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
     }
 }
 
@@ -2412,6 +2784,7 @@ public struct PendingStampEntry: Codable, Equatable, Hashable, Identifiable, Sen
     public var timecodeRequest: QuickTimeTimecodeStampRequest?
     public var chapters: [QuickTimeChapterMarker]
     public var studioMetadata: QuickTimeStudioMetadata?
+    public var opticsSummary: String?
     public var status: PendingStampStatus
     public var attemptCount: Int
     public var enqueuedAtUTC: Date
@@ -2428,6 +2801,7 @@ public struct PendingStampEntry: Codable, Equatable, Hashable, Identifiable, Sen
         timecodeRequest: QuickTimeTimecodeStampRequest? = nil,
         chapters: [QuickTimeChapterMarker] = [],
         studioMetadata: QuickTimeStudioMetadata? = nil,
+        opticsSummary: String? = nil,
         status: PendingStampStatus = .pending,
         attemptCount: Int = 0,
         enqueuedAtUTC: Date = Date(),
@@ -2443,6 +2817,7 @@ public struct PendingStampEntry: Codable, Equatable, Hashable, Identifiable, Sen
         self.timecodeRequest = timecodeRequest
         self.chapters = chapters
         self.studioMetadata = studioMetadata
+        self.opticsSummary = opticsSummary
         self.status = status
         self.attemptCount = attemptCount
         self.enqueuedAtUTC = enqueuedAtUTC
@@ -2643,6 +3018,34 @@ public actor QuickTimeStampingQueue {
         try store.save(index)
     }
 
+    /// Cancels any active stamp immediately because device thermal state reached `.serious` or
+    /// `.critical`, keeping the entry durably queued as `.pausedThermal` and leaving raw clips untouched.
+    public func pauseForThermal() throws {
+        activeJobTask?.cancel()
+        if let activeJobID, let idx = index.entries.firstIndex(where: { $0.id == activeJobID }) {
+            index.entries[idx].status = .pausedThermal
+        }
+        index.updatedAtUTC = Date()
+        try store.save(index)
+    }
+
+    /// Cancels and removes any queued or active stamp entry for `sourceRelativePath` (e.g. when the
+    /// operator explicitly deletes a clip in Camera Node Settings).
+    public func cancelAndRemove(sourceRelativePath: String) throws {
+        if let activeJobID,
+           let active = index.entries.first(where: { $0.id == activeJobID }),
+           active.sourceRelativePath == sourceRelativePath
+        {
+            activeJobTask?.cancel()
+        }
+        let originalCount = index.entries.count
+        index.entries.removeAll { $0.sourceRelativePath == sourceRelativePath }
+        if index.entries.count != originalCount {
+            index.updatedAtUTC = Date()
+            try store.save(index)
+        }
+    }
+
     /// Drains all queued entries serially while neither recording nor thermally throttled.
     /// Returns immediately with `.pausedForRecording` or `.pausedForThermal` if guardrails engage.
     public func processPending(
@@ -2696,7 +3099,8 @@ public actor QuickTimeStampingQueue {
                 allowGPSInVideo: entry.allowGPSInVideo,
                 timecode: entry.timecodeRequest,
                 chapters: entry.chapters,
-                studioMetadata: entry.studioMetadata
+                studioMetadata: entry.studioMetadata,
+                opticsSummary: entry.opticsSummary
             )
 
             currentConcurrency += 1
@@ -2723,13 +3127,25 @@ public actor QuickTimeStampingQueue {
                 currentConcurrency -= 1
                 activeJobTask = nil
                 activeJobID = nil
+                let recordingNow = await isRecordingActive()
+                let thermalNow = thermalStateProvider()
+                let thermalBlocked = (thermalNow == .serious || thermalNow == .critical)
                 if let idx = index.entries.firstIndex(where: { $0.id == entry.id }) {
-                    index.entries[idx].status = (await isRecordingActive()) ? .pausedRecording : .pending
+                    if recordingNow {
+                        index.entries[idx].status = .pausedRecording
+                    } else if thermalBlocked {
+                        index.entries[idx].status = .pausedThermal
+                    } else {
+                        index.entries[idx].status = .pending
+                    }
                     index.updatedAtUTC = Date()
                     try store.save(index)
                 }
-                if await isRecordingActive() {
+                if recordingNow {
                     return .pausedForRecording(remainingCount: remainingPendingCount())
+                }
+                if thermalBlocked {
+                    return .pausedForThermal(thermalState: thermalNow, remainingCount: remainingPendingCount())
                 }
                 throw CancellationError()
             } catch {

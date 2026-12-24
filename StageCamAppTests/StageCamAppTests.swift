@@ -121,8 +121,16 @@ struct StageCamAppTests {
 
         // Erase clears Keychain passcode and resets preferences while idle.
         try recorder.savePasscode("secret-node-pin")
+        var customConsent = PhoneNodeLocalMetadataConsent.default
+        customConsent.allowManualVenueLabel = true
+        customConsent.allowCueChapters = false
+        recorder.localMetadataConsent = customConsent
+        #expect(PhoneNodeLocalMetadataConsent.load(from: defaults) == customConsent)
+
         try recorder.eraseLocalNodeData()
         #expect(!recorder.shareStorageWithController)
+        #expect(recorder.localMetadataConsent == .default)
+        #expect(PhoneNodeLocalMetadataConsent.load(from: defaults) == .default)
         #expect(recorder.movieFragmentIntervalSeconds == PhoneCameraProtocol.defaultFragmentIntervalSeconds)
         #expect(recorder.resolution == .p4K)
         #expect(recorder.frameRate == 30)
@@ -132,6 +140,38 @@ struct StageCamAppTests {
         case .failure(let error):
             Issue.record("Unexpected error after erase: \(error)")
         }
+    }
+
+    @Test("PhoneCameraRecorder advertises metadata extension, journals idempotent cues, and respects local privacy defaults")
+    @MainActor
+    func phoneCameraRecorderMetadataExtensionAndCueJournaling() throws {
+        let (suiteName, defaults) = try makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let tempRecordings = FileManager.default.temporaryDirectory
+            .appendingPathComponent("stagecam-app-recorder-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRecordings, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRecordings) }
+
+        let recorder = PhoneCameraRecorder(
+            secretStore: AppTestInMemorySecretStore(),
+            userDefaults: defaults,
+            recordingsDirectory: tempRecordings
+        )
+
+        // Default local consent keeps sensitive opt-ins strictly off.
+        #expect(recorder.localMetadataConsent.allowManualVenueLabel == false)
+        #expect(recorder.localMetadataConsent.allowGPSInVideo == false)
+
+        let status = recorder.currentStatus(serverPort: PhoneCameraProtocol.defaultPort)
+        #expect(status.metadataExtensionVersion == PhoneCameraProtocol.metadataExtensionVersion)
+        #expect(status.containerFormat == "mov")
+
+        // Idle cue commands MUST be ignored so cues can never leak across take boundaries.
+        let cueID = UUID()
+        let cue = PhoneNodeCuePayload(id: cueID, cueType: .segment, label: "Opening", timestampUTC: Date())
+        recorder.recordLiveCue(cue, expectedTakeID: nil)
+        #expect(recorder.journaledCuesForActiveTake.isEmpty)
     }
 
     @Test("ControllerLayoutMetrics computes grid columns, asymmetric mosaic eligibility, network label, and fragment clamp")

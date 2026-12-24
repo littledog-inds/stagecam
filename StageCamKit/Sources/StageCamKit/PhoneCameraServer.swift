@@ -21,14 +21,31 @@ public protocol PhoneCameraNodeBackend: AnyObject {
     var isRecordingTransitionInFlight: Bool { get }
     func currentStatus(serverPort: UInt16) -> PhoneCameraStatus
     func startRecording() async -> Result<PhoneCameraStatus, PhoneCameraBackendError>
+    func startRecording(takeContext: PhoneNodeTakeContext?) async -> Result<PhoneCameraStatus, PhoneCameraBackendError>
     func stopRecording() async -> Result<PhoneCameraStatus, PhoneCameraBackendError>
+    func stopRecording(clockObservation: PhoneClockObservation?) async -> Result<PhoneCameraStatus, PhoneCameraBackendError>
     func selectLens(_ lens: PhoneCameraLens) async -> Result<PhoneCameraStatus, PhoneCameraBackendError>
     func setFormat(resolution: PresetResolution, frameRate: Int) async -> Result<PhoneCameraStatus, PhoneCameraBackendError>
     func setPreviewStreaming(enabled: Bool, maxFPS: Int, maxWidth: Int, jpegQuality: Double)
+    func applyTakeContext(_ takeContext: PhoneNodeTakeContext, cues: [PhoneNodeCuePayload], expectedTakeID: UUID?)
+    func recordLiveCue(_ cue: PhoneNodeCuePayload, expectedTakeID: UUID?)
+    func recordClockSyncObservation(_ observation: PhoneClockObservation, expectedTakeID: UUID?)
 }
 
 public extension PhoneCameraNodeBackend {
     var isRecordingTransitionInFlight: Bool { false }
+
+    func startRecording(takeContext: PhoneNodeTakeContext?) async -> Result<PhoneCameraStatus, PhoneCameraBackendError> {
+        await startRecording()
+    }
+
+    func stopRecording(clockObservation: PhoneClockObservation?) async -> Result<PhoneCameraStatus, PhoneCameraBackendError> {
+        await stopRecording()
+    }
+
+    func applyTakeContext(_ takeContext: PhoneNodeTakeContext, cues: [PhoneNodeCuePayload], expectedTakeID: UUID?) {}
+    func recordLiveCue(_ cue: PhoneNodeCuePayload, expectedTakeID: UUID?) {}
+    func recordClockSyncObservation(_ observation: PhoneClockObservation, expectedTakeID: UUID?) {}
 }
 
 /// Local-LAN TCP control and telemetry server running inside iPhone Camera Node mode.
@@ -477,7 +494,7 @@ public final class PhoneCameraServer {
                 to: context
             )
 
-        case let .startRecording(requestID, requireStopped):
+        case let .startRecording(requestID, requireStopped, takeContext):
             guard context.isAuthenticated else {
                 sendUnauthenticatedReply(requestID: requestID, command: command.commandName, to: context)
                 return
@@ -513,6 +530,8 @@ public final class PhoneCameraServer {
                         to: context
                     )
                 } else {
+                    // Already-recording Start stays strictly idempotent (never overwrites live take
+                    // identity; controller reconciliation uses `syncTakeContext` bound to `expectedTakeID`).
                     sendEvent(
                         .commandReply(
                             requestID: requestID,
@@ -527,7 +546,7 @@ public final class PhoneCameraServer {
                 }
                 return
             }
-            switch await backend.startRecording() {
+            switch await backend.startRecording(takeContext: takeContext) {
             case .success(let updated):
                 sendEvent(
                     .commandReply(
@@ -555,7 +574,7 @@ public final class PhoneCameraServer {
                 )
             }
 
-        case let .stopRecording(requestID, expectedTakeID):
+        case let .stopRecording(requestID, expectedTakeID, clockObservation):
             guard context.isAuthenticated else {
                 sendUnauthenticatedReply(requestID: requestID, command: command.commandName, to: context)
                 return
@@ -605,7 +624,7 @@ public final class PhoneCameraServer {
                 )
                 return
             }
-            switch await backend.stopRecording() {
+            switch await backend.stopRecording(clockObservation: clockObservation) {
             case .success(let updated):
                 sendEvent(
                     .commandReply(
@@ -782,6 +801,105 @@ public final class PhoneCameraServer {
                     errorCode: nil,
                     message: nil,
                     status: updated
+                ),
+                to: context
+            )
+
+        case let .syncTakeContext(requestID, takeContext, cues, expectedTakeID):
+            guard context.isAuthenticated else {
+                sendUnauthenticatedReply(requestID: requestID, command: command.commandName, to: context)
+                return
+            }
+            let current = backend.currentStatus(serverPort: currentPort)
+            if let expectedTakeID, current.activeTakeID != expectedTakeID {
+                sendEvent(
+                    .commandReply(
+                        requestID: requestID,
+                        command: command.commandName,
+                        accepted: false,
+                        errorCode: "take_mismatch",
+                        message: "Active take changed; ignored stale take context.",
+                        status: current
+                    ),
+                    to: context
+                )
+                return
+            }
+            backend.applyTakeContext(takeContext, cues: cues, expectedTakeID: expectedTakeID)
+            sendEvent(
+                .commandReply(
+                    requestID: requestID,
+                    command: command.commandName,
+                    accepted: true,
+                    errorCode: nil,
+                    message: nil,
+                    status: backend.currentStatus(serverPort: currentPort)
+                ),
+                to: context
+            )
+
+        case let .recordCue(requestID, cue, expectedTakeID):
+            guard context.isAuthenticated else {
+                sendUnauthenticatedReply(requestID: requestID, command: command.commandName, to: context)
+                return
+            }
+            let current = backend.currentStatus(serverPort: currentPort)
+            if let expectedTakeID, current.activeTakeID != expectedTakeID {
+                sendEvent(
+                    .commandReply(
+                        requestID: requestID,
+                        command: command.commandName,
+                        accepted: false,
+                        errorCode: "take_mismatch",
+                        message: "Active take changed; ignored stale cue.",
+                        status: current
+                    ),
+                    to: context
+                )
+                return
+            }
+            backend.recordLiveCue(cue, expectedTakeID: expectedTakeID)
+            sendEvent(
+                .commandReply(
+                    requestID: requestID,
+                    command: command.commandName,
+                    accepted: true,
+                    errorCode: nil,
+                    message: nil,
+                    status: backend.currentStatus(serverPort: currentPort)
+                ),
+                to: context
+            )
+
+        case let .clockSync(requestID, observation, expectedTakeID):
+            guard context.isAuthenticated else {
+                sendUnauthenticatedReply(requestID: requestID, command: command.commandName, to: context)
+                return
+            }
+            let current = backend.currentStatus(serverPort: currentPort)
+            if let expectedTakeID, current.activeTakeID != expectedTakeID {
+                sendEvent(
+                    .commandReply(
+                        requestID: requestID,
+                        command: command.commandName,
+                        accepted: false,
+                        errorCode: "take_mismatch",
+                        message: "Active take changed; ignored stale clock observation.",
+                        status: current
+                    ),
+                    to: context
+                )
+                return
+            }
+            backend.recordClockSyncObservation(observation, expectedTakeID: expectedTakeID)
+            sendEvent(
+                .commandReply(
+                    requestID: requestID,
+                    command: command.commandName,
+                    accepted: true,
+                    errorCode: nil,
+                    message: nil,
+                    status: backend.currentStatus(serverPort: currentPort)
                 ),
                 to: context
             )

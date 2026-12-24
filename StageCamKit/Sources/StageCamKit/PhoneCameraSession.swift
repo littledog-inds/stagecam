@@ -316,6 +316,10 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
     public private(set) var containerFormat: String?
     public private(set) var videoCodec: String?
     public private(set) var clockSyncEstimate: PhoneClockSyncEstimate?
+    public private(set) var remoteMetadataExtensionVersion: Int?
+    public private(set) var reportedOptics: PhoneNodeOpticsSnapshot?
+    public private(set) var reportedAudioRoute: PhoneNodeAudioRouteSnapshot?
+    public private(set) var pendingStampCount: Int?
     @ObservationIgnored public private(set) var latestPreviewJPEG: Data?
     #if canImport(CoreGraphics)
     public var latestDecodedPreviewCGImage: CGImage? { previewPicture.cgImage }
@@ -384,6 +388,13 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
     @ObservationIgnored public var onRecordingWillStart: (@MainActor () async -> Void)?
     @ObservationIgnored public var onRecordingStateChanged: (@MainActor (RecordingState) -> Void)?
     @ObservationIgnored public var onAlertTelemetryChanged: (@MainActor () -> Void)?
+    /// Optional controller-supplied take context attached to `startRecording`
+    /// when the remote Camera Node advertises `metadataExtensionVersion`.
+    @ObservationIgnored public var takeContextProvider: (@MainActor () -> PhoneNodeTakeContext?)?
+    /// Optional continuity-checked reconciliation provider invoked on reconnect while recording.
+    /// Receives the node's live `activeTakeID` and returns `(context, cues)` ONLY when the
+    /// controller confirms that the node is still rolling the same take.
+    @ObservationIgnored public var reconnectTakeReconciliationProvider: (@MainActor (UUID?) -> (PhoneNodeTakeContext, [PhoneNodeCuePayload])?)?
     @ObservationIgnored private let transport: any PhoneCameraTransport
     @ObservationIgnored private let controllerID: UUID
     @ObservationIgnored private let controllerName: String
@@ -1044,6 +1055,67 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
         }
     }
 
+    /// Non-blocking fire-and-forget take-context + cue reconciliation for nodes advertising
+    /// `metadataExtensionVersion`. Bound to `expectedTakeID` so an offline stop/restart can never
+    /// inherit a previous take's identity or cues. Never blocks, delays, or alters recording state.
+    public func syncTakeContextAndCues(
+        _ context: PhoneNodeTakeContext,
+        cues: [PhoneNodeCuePayload] = [],
+        expectedTakeID: UUID? = nil
+    ) async {
+        guard linkStatus.isConnected,
+              remoteMetadataExtensionVersion != nil,
+              let handle, !handle.isClosed
+        else { return }
+        let boundTakeID = expectedTakeID ?? activeTakeID
+        var enriched = context
+        // Never overwrite an already-captured start-of-take clock offset on reconnect: classify
+        // mid-take sync estimates as `.periodic` so start-time alignment and drift stay intact.
+        if enriched.startClockObservation == nil, let estimate = clockSyncEstimate {
+            enriched.startClockObservation = PhoneClockObservation(
+                phase: .periodic,
+                estimate: estimate,
+                observedAtControllerUTC: dateNow()
+            )
+        }
+        guard let encoded = try? PhoneCameraFrameCodec.encodeCommand(
+            .syncTakeContext(
+                requestID: UUID(),
+                takeContext: enriched,
+                cues: cues,
+                expectedTakeID: boundTakeID
+            )
+        ) else { return }
+        try? await handle.send(encoded)
+    }
+
+    /// Non-blocking fire-and-forget live UUID cue relay while recording, bound to `expectedTakeID`.
+    /// Metadata errors or disconnects NEVER affect recording state or link health.
+    public func sendLiveCue(_ cue: PhoneNodeCuePayload, expectedTakeID: UUID? = nil) async {
+        guard linkStatus.isConnected,
+              remoteMetadataExtensionVersion != nil,
+              let handle, !handle.isClosed
+        else { return }
+        let boundTakeID = expectedTakeID ?? activeTakeID
+        guard let encoded = try? PhoneCameraFrameCodec.encodeCommand(
+            .recordCue(requestID: UUID(), cue: cue, expectedTakeID: boundTakeID)
+        ) else { return }
+        try? await handle.send(encoded)
+    }
+
+    /// Non-blocking fire-and-forget LAN clock offset + uncertainty relay to a metadata-capable node.
+    public func sendClockSyncObservation(_ observation: PhoneClockObservation, expectedTakeID: UUID? = nil) async {
+        guard linkStatus.isConnected,
+              remoteMetadataExtensionVersion != nil,
+              let handle, !handle.isClosed
+        else { return }
+        let boundTakeID = expectedTakeID ?? activeTakeID
+        guard let encoded = try? PhoneCameraFrameCodec.encodeCommand(
+            .clockSync(requestID: UUID(), observation: observation, expectedTakeID: boundTakeID)
+        ) else { return }
+        try? await handle.send(encoded)
+    }
+
     /// Runs a 3-second verification test (start -> hold -> stop), bound to connection generation
     /// so a mid-test drop/reconnect never issues a surprise Stop on a replacement link.
     @discardableResult
@@ -1449,6 +1521,21 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
         }
 
         startKeepaliveLoop(generation: myGen)
+        if remoteMetadataExtensionVersion != nil {
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == myGen, self.linkStatus.isConnected else { return }
+                await self.sendClockSyncPing()
+                if status.isRecording,
+                   let (context, cues) = self.reconnectTakeReconciliationProvider?(status.activeTakeID)
+                {
+                    await self.syncTakeContextAndCues(
+                        context,
+                        cues: cues,
+                        expectedTakeID: status.activeTakeID
+                    )
+                }
+            }
+        }
         onLinkConnected?()
     }
 
@@ -1546,9 +1633,42 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
         }
 
         let reqID = UUID()
-        let cmd: PhoneCameraCommand = start
-            ? .startRecording(requestID: reqID, requireStopped: requireStopped)
-            : .stopRecording(requestID: reqID, expectedTakeID: boundTakeID)
+        let cmd: PhoneCameraCommand
+        if start {
+            var startTakeContext: PhoneNodeTakeContext?
+            if !requireStopped, remoteMetadataExtensionVersion != nil, var supplied = takeContextProvider?() {
+                if supplied.startClockObservation == nil, let estimate = clockSyncEstimate {
+                    supplied.startClockObservation = PhoneClockObservation(
+                        phase: .start,
+                        estimate: estimate,
+                        observedAtControllerUTC: dateNow()
+                    )
+                }
+                startTakeContext = supplied
+            }
+            cmd = .startRecording(
+                requestID: reqID,
+                requireStopped: requireStopped,
+                takeContext: startTakeContext
+            )
+        } else {
+            let stopClockObs: PhoneClockObservation? = if remoteMetadataExtensionVersion != nil,
+                                                          let estimate = clockSyncEstimate
+            {
+                PhoneClockObservation(
+                    phase: .stop,
+                    estimate: estimate,
+                    observedAtControllerUTC: dateNow()
+                )
+            } else {
+                nil
+            }
+            cmd = .stopRecording(
+                requestID: reqID,
+                expectedTakeID: boundTakeID,
+                clockObservation: stopClockObs
+            )
+        }
 
         var blockedBeforeSendReason: String?
         let preSendGuard: (@MainActor () -> String?)?
@@ -1851,6 +1971,20 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
                         if clockSyncEstimate != estimate {
                             clockSyncEstimate = estimate
                         }
+                        if telemetry.recording.isConfirmedRecording,
+                           remoteMetadataExtensionVersion != nil,
+                           let obs = PhoneClockObservation(
+                               phase: .periodic,
+                               estimate: estimate,
+                               observedAtControllerUTC: dateNow()
+                           )
+                        {
+                            let currentGen = generation
+                            Task { @MainActor [weak self] in
+                                guard let self, self.generation == currentGen else { return }
+                                await self.sendClockSyncObservation(obs)
+                            }
+                        }
                     }
                 }
             }
@@ -1992,6 +2126,18 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
         }
         if let videoCodec = status.videoCodec, self.videoCodec != videoCodec {
             self.videoCodec = videoCodec
+        }
+        if remoteMetadataExtensionVersion != status.metadataExtensionVersion {
+            remoteMetadataExtensionVersion = status.metadataExtensionVersion
+        }
+        if reportedOptics != status.optics {
+            reportedOptics = status.optics
+        }
+        if reportedAudioRoute != status.audioRoute {
+            reportedAudioRoute = status.audioRoute
+        }
+        if pendingStampCount != status.pendingStampCount {
+            pendingStampCount = status.pendingStampCount
         }
         if clockSyncEstimate == nil,
            let offsetMs = status.clockOffsetMs,
@@ -2213,6 +2359,10 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
         pendingPingSentAt.removeAll()
         clockSyncEstimator.reset()
         clockSyncEstimate = nil
+        remoteMetadataExtensionVersion = nil
+        reportedOptics = nil
+        reportedAudioRoute = nil
+        pendingStampCount = nil
         handle?.close()
         handle = nil
         decoder.reset()

@@ -190,7 +190,7 @@ struct PhoneCameraSafetyAndEfficiencyTests {
                 heldSetFormatRequestID = requestID
             case let .selectLens(requestID, _):
                 heldSelectLensRequestID = requestID
-            case let .stopRecording(requestID, _):
+            case let .stopRecording(requestID, _, _):
                 stopCommandsReceived += 1
                 let stopped = transport.makeStatus(isRecording: false)
                 transport.activeStatus = stopped
@@ -291,7 +291,7 @@ struct PhoneCameraSafetyAndEfficiencyTests {
         // 4. Verify an actual in-flight stopRecording DOES set isStopBlockedByCommandInFlight = true.
         var heldStopRequestID: UUID?
         handle.onCommand = { cmd in
-            if case let .stopRecording(requestID, _) = cmd {
+            if case let .stopRecording(requestID, _, _) = cmd {
                 heldStopRequestID = requestID
             }
         }

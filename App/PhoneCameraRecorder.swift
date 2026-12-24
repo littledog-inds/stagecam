@@ -66,6 +66,15 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
     private(set) var interruptionBanner: String?
     private(set) var lastError: String?
     private(set) var recentClipURLs: [URL] = []
+    private(set) var activeOpticsSnapshot: PhoneNodeOpticsSnapshot?
+    private(set) var activeAudioRouteSnapshot: PhoneNodeAudioRouteSnapshot?
+    private(set) var pendingStampCount: Int = 0
+    /// On-device privacy consent toggles enforced alongside controller take policy (fail-closed).
+    var localMetadataConsent: PhoneNodeLocalMetadataConsent {
+        didSet {
+            localMetadataConsent.save(to: userDefaults)
+        }
+    }
     /// Explicit opt-in required under Apple's `85F4.1` DiskSpace rule before transmitting free/total
     /// storage capacity over the local network to a connected StageCam controller. Defaults to `false`.
     var shareStorageWithController: Bool {
@@ -99,6 +108,11 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
     @ObservationIgnored private var telemetryScheduler = PhoneNodeTelemetryScheduler()
     @ObservationIgnored private let secretStore: any SecretStore
     @ObservationIgnored private let userDefaults: UserDefaults
+    @ObservationIgnored private let recordingsBaseDirectory: URL
+    @ObservationIgnored private let syncClockBox = LockedSyncClockBox()
+    @ObservationIgnored private let sensorThermalBox = LockedThermalStateBox()
+    @ObservationIgnored private var postStopStamper: PhoneNodePostStopStamper?
+    @ObservationIgnored private var stampDrainTask: Task<Void, Never>?
     @ObservationIgnored private let finalizationBackgroundGuard = RecordingFinalizationBackgroundGuard(
         onExpired: {
             SessionLogStore.shared.append(
@@ -118,7 +132,14 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
     @ObservationIgnored private var recordingStartedAt: Date?
     @ObservationIgnored private var pendingTakeID: UUID?
     @ObservationIgnored private var pendingStartOutputURL: URL?
+    @ObservationIgnored private var pendingStartTakeContext: PhoneNodeTakeContext?
+    @ObservationIgnored private var pendingStartOpticsSnapshot: PhoneNodeOpticsSnapshot?
+    @ObservationIgnored private var pendingStartAudioRouteSnapshot: PhoneNodeAudioRouteSnapshot?
+    @ObservationIgnored private var pendingStopClockObservation: PhoneClockObservation?
     @ObservationIgnored private var activeRecordingOutputURL: URL?
+    @ObservationIgnored private var activeTakeContext: PhoneNodeTakeContext?
+    @ObservationIgnored private var activeTimingRecord: PhoneNodeTimingRecord?
+    @ObservationIgnored private var activeCueJournal = PhoneNodeCueJournal()
     @ObservationIgnored private var didRequestStopForActiveTake = false
     @ObservationIgnored private var requestedPreview: (enabled: Bool, maxFPS: Int, maxWidth: Int, jpegQuality: Double) = (false, 5, 640, 0.45)
     @ObservationIgnored private var startRecordingWaiter: CheckedContinuation<Result<Void, PhoneCameraBackendError>, Never>?
@@ -130,10 +151,14 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
 
     init(
         secretStore: any SecretStore = KeychainSecretStore(),
-        userDefaults: UserDefaults = .standard
+        userDefaults: UserDefaults = .standard,
+        recordingsDirectory: URL? = nil,
+        stampExecutor: @escaping QuickTimeStampExecutor = defaultQuickTimeStampExecute
     ) {
         self.secretStore = secretStore
         self.userDefaults = userDefaults
+        self.recordingsBaseDirectory = recordingsDirectory ?? Self.recordingsDirectory()
+        self.localMetadataConsent = PhoneNodeLocalMetadataConsent.load(from: userDefaults)
 
         if let storedID = userDefaults.string(forKey: Self.nodeIDDefaultsKey),
            let parsed = UUID(uuidString: storedID)
@@ -177,7 +202,60 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
         }
         observeSystemNotifications()
         refreshRecentClips()
+        refreshAudioRouteSnapshot()
+        configurePostStopStamper(executor: stampExecutor)
         refreshSystemTelemetry(forceStorage: true, refreshNetworkIP: true)
+    }
+
+    private func configurePostStopStamper(executor: @escaping QuickTimeStampExecutor) {
+        do {
+            let stamper = try PhoneNodePostStopStamper(
+                recordingsDirectory: recordingsBaseDirectory,
+                isRecordingActive: { [weak self] in
+                    await MainActor.run {
+                        self?.isRecordingOrTransitioning ?? false
+                    }
+                },
+                thermalStateProvider: { [weak self] in
+                    guard let self else { return ProcessInfo.processInfo.thermalState }
+                    let effective = max(PhoneThermalState.current, self.sensorThermalBox.get())
+                    return effective.processInfoThermalState
+                },
+                executor: executor
+            )
+            self.postStopStamper = stamper
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await stamper.recoverFinalizedPendingSidecars()
+                self.pendingStampCount = await stamper.pendingEntries().count
+            }
+        } catch {
+            SessionLogStore.shared.append(
+                "phonecamera",
+                "post-stop stamping queue init failed: \(error.localizedDescription)",
+                severity: .warning
+            )
+        }
+    }
+
+    /// Schedules background post-stop QuickTime stamping (`tmcd` + `chap`) when idle and thermally safe.
+    /// Crash-recovered pending stamps from `PendingStampIndexStore` automatically retry on next launch.
+    func schedulePendingStampDrainIfSafe() {
+        guard !isRecordingOrTransitioning, let stamper = postStopStamper else { return }
+        guard stampDrainTask == nil else { return }
+        stampDrainTask = Task.detached(priority: .utility) { [weak self] in
+            let outcome = await stamper.drainIfSafe()
+            let remaining = await stamper.pendingEntries().count
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.stampDrainTask = nil
+                self.pendingStampCount = remaining
+                self.refreshRecentClips()
+                if case .completed(let stamped, _) = outcome, stamped > 0 {
+                    self.onStatusChanged?(self.currentStatus(serverPort: PhoneCameraProtocol.defaultPort))
+                }
+            }
+        }
     }
 
     deinit {
@@ -231,13 +309,16 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
     func ensureCaptureHealthyOnForeground() async {
         startNetworkPathMonitorIfNeeded()
         refreshSystemTelemetry(forceStorage: true, refreshNetworkIP: true)
+        refreshAudioRouteSnapshot()
         if !isConfigured {
             await prepareAndStartCapture()
+            schedulePendingStampDrainIfSafe()
             return
         }
         if !captureSession.isRunning {
             startCaptureSessionIfNeeded()
         }
+        schedulePendingStampDrainIfSafe()
     }
 
     enum EraseError: LocalizedError {
@@ -263,6 +344,8 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
         userDefaults.removeObject(forKey: Self.resolutionDefaultsKey)
         userDefaults.removeObject(forKey: Self.frameRateDefaultsKey)
         userDefaults.removeObject(forKey: Self.shareStorageDefaultsKey)
+        PhoneNodeLocalMetadataConsent.clear(from: userDefaults)
+        localMetadataConsent = .default
         shareStorageWithController = false
         nodeDisplayName = UIDevice.current.name
         movieFragmentIntervalSeconds = PhoneCameraProtocol.defaultFragmentIntervalSeconds
@@ -334,6 +417,7 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
             await configureCaptureSession(includeAudio: micGranted)
         }
         startCaptureSessionIfNeeded()
+        schedulePendingStampDrainIfSafe()
     }
 
     func stopCaptureIfIdle() {
@@ -384,13 +468,24 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
             isPreviewStreaming: isPreviewStreaming,
             serverPort: serverPort,
             platform: .ios,
+            containerFormat: "mov",
+            videoCodec: activeOpticsSnapshot?.videoCodec,
             isAudioAvailable: isAudioAvailable,
-            recordingAlert: unexpectedRecordingAlert
+            recordingAlert: unexpectedRecordingAlert,
+            metadataExtensionVersion: PhoneCameraProtocol.metadataExtensionVersion,
+            optics: localMetadataConsent.allowOpticsAndColorMetadata ? activeOpticsSnapshot : nil,
+            audioRoute: localMetadataConsent.allowOpticsAndColorMetadata ? activeAudioRouteSnapshot : nil,
+            pendingStampCount: pendingStampCount
         )
     }
 
     func startRecording() async -> Result<PhoneCameraStatus, PhoneCameraBackendError> {
+        await startRecording(takeContext: nil)
+    }
+
+    func startRecording(takeContext: PhoneNodeTakeContext?) async -> Result<PhoneCameraStatus, PhoneCameraBackendError> {
         if isRecording {
+            // Strictly idempotent when already recording: never replace live take identity from a duplicate Start.
             return .success(currentStatus(serverPort: PhoneCameraProtocol.defaultPort))
         }
         let runningNow = captureSession.isRunning
@@ -407,17 +502,51 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
             return .failure(PhoneCameraBackendError(code: "busy", message: "Camera transition already in progress."))
         }
 
+        // Reserve the recording transition BEFORE the first suspension point so two concurrent
+        // Start commands can never interleave while pausing the post-stop stamper.
+        isRecordingTransitionInFlight = true
+        activeCueJournal.clear()
+
+        // Pause any active post-stop stamping immediately so disk/CPU stay dedicated to live capture.
+        if let stamper = postStopStamper {
+            await stamper.pauseForRecording()
+            pendingStampCount = await stamper.pendingEntries().count
+        }
+
         let takeID = UUID()
         let outputURL: URL
         do {
-            outputURL = try Self.makeRecordingFileURL(takeID: takeID)
+            outputURL = try makeRecordingFileURL(takeID: takeID)
         } catch {
+            isRecordingTransitionInFlight = false
             return .failure(PhoneCameraBackendError(code: "storage_error", message: error.localizedDescription))
         }
 
-        isRecordingTransitionInFlight = true
+        // Capture real iOS 26 device optics, color, exposure, and audio route synchronously before start.
+        refreshAudioRouteSnapshot()
+        let activeDevice = currentVideoInput?.device ?? discoveredDevices[activeLens]
+        let currentZoom = availableLenses.first(where: { $0.lens == activeLens })?.zoomFactor ?? activeLens.defaultZoomFactor
+        let startOptics = activeDevice.map {
+            Self.captureOpticsSnapshot(device: $0, lens: activeLens, zoomFactor: currentZoom, movieOutput: movieOutput)
+        }
+        if let startOptics {
+            activeOpticsSnapshot = startOptics
+        }
+        let preRollMetadata = PhoneNodeQuickTimeMetadataBuilder.makePreRollMetadataItems(
+            takeContext: takeContext,
+            localConsent: localMetadataConsent,
+            deviceDisplayName: nodeDisplayName,
+            deviceModelName: modelName,
+            optics: startOptics,
+            createdAtUTC: Date()
+        )
+
         pendingTakeID = takeID
         pendingStartOutputURL = outputURL
+        pendingStartTakeContext = takeContext
+        pendingStartOpticsSnapshot = startOptics
+        pendingStartAudioRouteSnapshot = activeAudioRouteSnapshot
+        pendingStopClockObservation = nil
         didRequestStopForActiveTake = false
         let fragmentTime = CMTime(seconds: movieFragmentIntervalSeconds, preferredTimescale: 600)
         let captureAngle = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture
@@ -442,8 +571,12 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
                     )))
                 }
             }
+            let session = self.captureSession
+            let clockBox = self.syncClockBox
             self.sessionQueue.async {
+                clockBox.set(session.synchronizationClock)
                 output.movieFragmentInterval = fragmentTime
+                output.metadata = preRollMetadata
                 if let conn = output.connection(with: .video) {
                     if let captureAngle, conn.isVideoRotationAngleSupported(captureAngle) {
                         conn.videoRotationAngle = captureAngle
@@ -472,6 +605,9 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
                 isRecordingTransitionInFlight = false
                 pendingTakeID = nil
                 pendingStartOutputURL = nil
+                pendingStartTakeContext = nil
+                pendingStartOpticsSnapshot = nil
+                pendingStartAudioRouteSnapshot = nil
             }
             lastError = error.message
             return .failure(error)
@@ -479,6 +615,10 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
     }
 
     func stopRecording() async -> Result<PhoneCameraStatus, PhoneCameraBackendError> {
+        await stopRecording(clockObservation: nil)
+    }
+
+    func stopRecording(clockObservation: PhoneClockObservation?) async -> Result<PhoneCameraStatus, PhoneCameraBackendError> {
         if startRecordingWaiter != nil || (isRecordingTransitionInFlight && !isRecording) || isConfiguringCapture {
             return .failure(PhoneCameraBackendError(
                 code: "busy",
@@ -492,6 +632,9 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
             return .failure(PhoneCameraBackendError(code: "busy", message: "Stop recording already in progress."))
         }
 
+        if let clockObservation {
+            pendingStopClockObservation = clockObservation
+        }
         isRecordingTransitionInFlight = true
         didRequestStopForActiveTake = true
         finalizationBackgroundGuard.beginProtectionIfNeeded(reason: "StopRecording")
@@ -536,6 +679,72 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
             lastError = error.message
             return .failure(error)
         }
+    }
+
+    func applyTakeContext(_ takeContext: PhoneNodeTakeContext, cues: [PhoneNodeCuePayload], expectedTakeID: UUID?) {
+        if isRecording {
+            if let expectedTakeID, activeTakeID != expectedTakeID {
+                return
+            }
+            var merged = takeContext
+            if activeTakeContext?.startClockObservation != nil {
+                merged.startClockObservation = activeTakeContext?.startClockObservation
+            }
+            activeTakeContext = merged
+            if let obs = takeContext.startClockObservation {
+                activeTimingRecord?.applyClockObservation(obs)
+            }
+            _ = activeCueJournal.reconcile(cues)
+            persistActiveLocalSidecarIfRecording()
+        } else if isRecordingTransitionInFlight {
+            if let expectedTakeID, pendingTakeID != expectedTakeID {
+                return
+            }
+            pendingStartTakeContext = takeContext
+            _ = activeCueJournal.reconcile(cues)
+        }
+    }
+
+    func recordLiveCue(_ cue: PhoneNodeCuePayload, expectedTakeID: UUID?) {
+        // Reject cues when idle so cues can never leak across take boundaries into the next recording.
+        guard isRecording || isRecordingTransitionInFlight else { return }
+        if let expectedTakeID {
+            let currentID = isRecording ? activeTakeID : pendingTakeID
+            guard currentID == expectedTakeID else { return }
+        }
+        let changed = activeCueJournal.upsert(cue)
+        if changed && isRecording {
+            persistActiveLocalSidecarIfRecording()
+        }
+    }
+
+    func recordClockSyncObservation(_ observation: PhoneClockObservation, expectedTakeID: UUID?) {
+        if isRecording {
+            if let expectedTakeID, activeTakeID != expectedTakeID {
+                return
+            }
+            activeTimingRecord?.applyClockObservation(observation)
+            if observation.phase == .stop {
+                pendingStopClockObservation = observation
+            }
+            persistActiveLocalSidecarIfRecording()
+        } else if isRecordingTransitionInFlight {
+            if let expectedTakeID, pendingTakeID != expectedTakeID {
+                return
+            }
+            if pendingStartTakeContext != nil {
+                if pendingStartTakeContext?.startClockObservation == nil {
+                    pendingStartTakeContext?.startClockObservation = observation
+                }
+            } else {
+                pendingStartTakeContext = PhoneNodeTakeContext(startClockObservation: observation)
+            }
+        }
+    }
+
+    /// Snapshot of currently journaled idempotent cues for inspection and unit tests.
+    var journaledCuesForActiveTake: [PhoneNodeCuePayload] {
+        activeCueJournal.orderedCues
     }
 
     func selectLens(_ lens: PhoneCameraLens) async -> Result<PhoneCameraStatus, PhoneCameraBackendError> {
@@ -609,6 +818,7 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
             activeLens = lens
             resolution = applied.resolution
             frameRate = applied.frameRate
+            refreshActiveOpticsSnapshot()
             recalculateRecordRemainingSeconds()
             applyEffectivePreviewSettings()
             lastError = nil
@@ -658,6 +868,7 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
 
         self.resolution = applied.resolution
         self.frameRate = applied.frameRate
+        refreshActiveOpticsSnapshot()
         userDefaults.set(applied.resolution.rawValue, forKey: Self.resolutionDefaultsKey)
         userDefaults.set(applied.frameRate, forKey: Self.frameRateDefaultsKey)
         refreshSystemTelemetry(forceStorage: true)
@@ -728,36 +939,173 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
             position: .back
         )
         var map: [PhoneCameraLens: AVCaptureDevice] = [:]
-        var descriptors: [PhoneLensDescriptor] = []
+        var measurements: [PhoneNodeOpticsMeasurement] = []
 
         for device in discovery.devices {
-            switch device.deviceType {
-            case .builtInUltraWideCamera:
-                map[.ultraWide] = device
-                descriptors.append(PhoneLensDescriptor(lens: .ultraWide, displayLabel: "0.5x", zoomFactor: 0.5))
-            case .builtInWideAngleCamera:
-                map[.wide] = device
-                descriptors.append(PhoneLensDescriptor(lens: .wide, displayLabel: "1x", zoomFactor: 1.0))
-            case .builtInTelephotoCamera:
-                map[.telephoto] = device
-                descriptors.append(PhoneLensDescriptor(lens: .telephoto, displayLabel: "Tele", zoomFactor: 3.0))
-            default:
-                break
+            let lens: PhoneCameraLens? = switch device.deviceType {
+            case .builtInUltraWideCamera: .ultraWide
+            case .builtInWideAngleCamera: .wide
+            case .builtInTelephotoCamera: .telephoto
+            default: nil
             }
+            guard let lens else { continue }
+            map[lens] = device
+            let nominal35mm = Double(device.nominalFocalLengthIn35mmFilm)
+            let fovDegrees = Double(device.activeFormat.videoFieldOfView)
+            measurements.append(
+                PhoneNodeOpticsMeasurement(
+                    lens: lens,
+                    nominalFocalLengthIn35mmFilm: nominal35mm > 0 ? nominal35mm : nil,
+                    videoFieldOfViewDegrees: fovDegrees > 0 ? fovDegrees : nil
+                )
+            )
         }
 
         if map.isEmpty, let fallback = AVCaptureDevice.default(for: .video) {
             map[.wide] = fallback
-            descriptors.append(PhoneLensDescriptor(lens: .wide, displayLabel: "1x", zoomFactor: 1.0))
+            let nominal35mm = Double(fallback.nominalFocalLengthIn35mmFilm)
+            let fovDegrees = Double(fallback.activeFormat.videoFieldOfView)
+            measurements.append(
+                PhoneNodeOpticsMeasurement(
+                    lens: .wide,
+                    nominalFocalLengthIn35mmFilm: nominal35mm > 0 ? nominal35mm : nil,
+                    videoFieldOfViewDegrees: fovDegrees > 0 ? fovDegrees : nil
+                )
+            )
         }
 
-        // Keep stable canonical ordering: Ultra Wide -> Wide -> Telephoto.
-        let order: [PhoneCameraLens] = [.ultraWide, .wide, .telephoto]
         discoveredDevices = map
-        availableLenses = order.compactMap { lens in descriptors.first(where: { $0.lens == lens }) }
+        availableLenses = PhoneNodeOpticsCalculator.buildLensDescriptors(from: measurements)
         if discoveredDevices[activeLens] == nil, let first = availableLenses.first?.lens {
             activeLens = first
         }
+    }
+
+    private func refreshActiveOpticsSnapshot() {
+        guard let device = currentVideoInput?.device ?? discoveredDevices[activeLens] else { return }
+        let zoom = availableLenses.first(where: { $0.lens == activeLens })?.zoomFactor ?? activeLens.defaultZoomFactor
+        activeOpticsSnapshot = Self.captureOpticsSnapshot(
+            device: device,
+            lens: activeLens,
+            zoomFactor: zoom,
+            movieOutput: movieOutput
+        )
+    }
+
+    private func refreshAudioRouteSnapshot() {
+        let session = AVAudioSession.sharedInstance()
+        guard let input = session.currentRoute.inputs.first else {
+            activeAudioRouteSnapshot = nil
+            return
+        }
+        let channels = input.channels ?? []
+        let channelCount = max(channels.count, session.inputNumberOfChannels)
+        let sampleRate = session.sampleRate
+        let channelNames = channels.map(\.channelName).filter { !$0.isEmpty }
+        let explicitDesignation: String? = if channelNames.contains(where: { $0.localizedCaseInsensitiveContains("ltc") || $0.localizedCaseInsensitiveContains("timecode") }) {
+            channelNames.joined(separator: ", ")
+        } else {
+            nil
+        }
+        // Hard privacy invariant: NEVER read or store `input.uid` (can embed Bluetooth MAC or USB serial).
+        activeAudioRouteSnapshot = PhoneNodeAudioRouteSnapshot(
+            portType: input.portType.rawValue,
+            portName: input.portName,
+            channelCount: channelCount,
+            sampleRateHz: sampleRate > 0 ? sampleRate : nil,
+            channelDesignation: explicitDesignation
+        )
+    }
+
+    nonisolated private static func captureOpticsSnapshot(
+        device: AVCaptureDevice,
+        lens: PhoneCameraLens,
+        zoomFactor: Double,
+        movieOutput: AVCaptureMovieFileOutput?
+    ) -> PhoneNodeOpticsSnapshot {
+        let nominal35mm = Double(device.nominalFocalLengthIn35mmFilm)
+        let fov = Double(device.activeFormat.videoFieldOfView)
+        let aperture = Double(device.lensAperture)
+        let iso = Double(device.iso)
+        let exposureSec = device.exposureDuration.isNumeric ? device.exposureDuration.seconds : nil
+
+        var wbKelvin: Double?
+        var wbTint: Double?
+        let gains = device.deviceWhiteBalanceGains
+        let maxGain = device.maxWhiteBalanceGain
+        if maxGain >= 1.0,
+           gains.redGain >= 1.0, gains.redGain <= maxGain,
+           gains.greenGain >= 1.0, gains.greenGain <= maxGain,
+           gains.blueGain >= 1.0, gains.blueGain <= maxGain
+        {
+            let tempTint = device.temperatureAndTintValues(for: gains)
+            if tempTint.temperature.isFinite, tempTint.temperature > 0 {
+                wbKelvin = Double(tempTint.temperature)
+            }
+            if tempTint.tint.isFinite {
+                wbTint = Double(tempTint.tint)
+            }
+        }
+
+        let csName: String = switch device.activeColorSpace {
+        case .sRGB: "sRGB"
+        case .P3_D65: "P3_D65"
+        case .HLG_BT2020: "HLG_BT2020"
+        case .appleLog: "AppleLog"
+        case .appleLog2: "AppleLog2"
+        @unknown default: "Unknown"
+        }
+
+        let fmtDesc = device.activeFormat.formatDescription
+        let rawPrimaries = CMFormatDescriptionGetExtension(fmtDesc, extensionKey: kCMFormatDescriptionExtension_ColorPrimaries) as? String
+        let rawTransfer = CMFormatDescriptionGetExtension(fmtDesc, extensionKey: kCMFormatDescriptionExtension_TransferFunction) as? String
+        let rawMatrix = CMFormatDescriptionGetExtension(fmtDesc, extensionKey: kCMFormatDescriptionExtension_YCbCrMatrix) as? String
+        let color = PhoneNodeOpticsSnapshot.resolveColorDescriptors(
+            captureColorSpaceName: csName,
+            formatPrimaries: rawPrimaries,
+            formatTransfer: rawTransfer,
+            formatMatrix: rawMatrix
+        )
+
+        let dims = CMVideoFormatDescriptionGetDimensions(fmtDesc)
+        let minDur = device.activeVideoMinFrameDuration
+        let nominalFPS: Double? = (minDur.isNumeric && minDur.seconds > 0) ? (1.0 / minDur.seconds) : nil
+
+        var codecName: String?
+        if let movieOutput, let videoConn = movieOutput.connection(with: .video) {
+            let settings = movieOutput.outputSettings(for: videoConn)
+            if let codec = settings[AVVideoCodecKey] as? String {
+                if codec == AVVideoCodecType.hevc.rawValue || codec.lowercased().contains("hvc") {
+                    codecName = "hevc"
+                } else if codec == AVVideoCodecType.h264.rawValue || codec.lowercased().contains("avc") {
+                    codecName = "h264"
+                } else if codec.lowercased().contains("ap4") || codec.lowercased().contains("apcn") || codec.lowercased().contains("prores") {
+                    codecName = "prores"
+                } else {
+                    codecName = codec
+                }
+            }
+        }
+
+        return PhoneNodeOpticsSnapshot(
+            lens: lens,
+            zoomFactor: zoomFactor,
+            nominalFocalLengthIn35mmFilm: nominal35mm > 0 ? nominal35mm : nil,
+            videoFieldOfViewDegrees: fov > 0 ? fov : nil,
+            lensApertureFNumber: aperture > 0 ? aperture : nil,
+            startISO: iso > 0 ? iso : nil,
+            startExposureDurationSeconds: exposureSec,
+            startWhiteBalanceKelvin: wbKelvin,
+            startWhiteBalanceTint: wbTint,
+            colorSpace: color.colorSpace,
+            colorPrimaries: color.primaries,
+            transferFunction: color.transfer,
+            yCbCrMatrix: color.matrix,
+            videoCodec: codecName,
+            pixelWidth: dims.width > 0 ? Int(dims.width) : nil,
+            pixelHeight: dims.height > 0 ? Int(dims.height) : nil,
+            nominalFrameRate: nominalFPS
+        )
     }
 
     private func configureCaptureSession(includeAudio: Bool) async {
@@ -850,6 +1198,8 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
             applyPreviewRotationIfNeeded()
             resolution = applied.resolution
             frameRate = applied.frameRate
+            refreshActiveOpticsSnapshot()
+            refreshAudioRouteSnapshot()
             recalculateRecordRemainingSeconds()
             isConfigured = true
         case .failure(let error):
@@ -886,11 +1236,24 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
     }
 
     private func recomputeEffectiveThermalState() {
+        sensorThermalBox.set(sensorThermalState)
         let effective = max(PhoneThermalState.current, sensorThermalState)
+        let previous = thermalState
         if effective != thermalState {
             thermalState = effective
         }
         applyEffectivePreviewSettings()
+        if effective >= .serious, let stamper = postStopStamper {
+            Task { [weak self] in
+                await stamper.pauseForThermal()
+                let remaining = await stamper.pendingEntries().count
+                await MainActor.run { [weak self] in
+                    self?.pendingStampCount = remaining
+                }
+            }
+        } else if previous >= .serious && effective < .serious {
+            schedulePendingStampDrainIfSafe()
+        }
     }
 
     private func applyPreviewRotationIfNeeded() {
@@ -913,10 +1276,12 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
     private func startCaptureSessionIfNeeded() {
         guard isConfigured else { return }
         let session = captureSession
+        let clockBox = syncClockBox
         sessionQueue.async { [weak self] in
             if !session.isRunning {
                 session.startRunning()
             }
+            clockBox.set(session.synchronizationClock)
             let running = session.isRunning
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -1050,10 +1415,22 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
 
         let nextThermal = max(PhoneThermalState.current, sensorThermalState)
         if nextThermal != thermalState {
+            let previousThermal = thermalState
             thermalState = nextThermal
             // Recompute effective preview demand on every thermal transition (throttle at .serious,
             // pause at .critical, auto-restore when cooling) without ever stopping recording.
             applyEffectivePreviewSettings()
+            if nextThermal >= .serious, let stamper = postStopStamper {
+                Task { [weak self] in
+                    await stamper.pauseForThermal()
+                    let remaining = await stamper.pendingEntries().count
+                    await MainActor.run { [weak self] in
+                        self?.pendingStampCount = remaining
+                    }
+                }
+            } else if previousThermal >= .serious && nextThermal < .serious {
+                schedulePendingStampDrainIfSafe()
+            }
         }
 
         if isRecording, let started = recordingStartedAt {
@@ -1206,7 +1583,18 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
                 }
             }
         }
-        notificationTokens = [thermalToken, interruptToken, resumeToken, runtimeErrorToken, backgroundToken, foregroundToken]
+        let audioRouteToken = center.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.refreshAudioRouteSnapshot()
+                self.onStatusChanged?(self.currentStatus(serverPort: PhoneCameraProtocol.defaultPort))
+            }
+        }
+        notificationTokens = [thermalToken, interruptToken, resumeToken, runtimeErrorToken, backgroundToken, foregroundToken, audioRouteToken]
     }
 
     // MARK: - Recordings Directory
@@ -1217,8 +1605,8 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
         return docs.appendingPathComponent("StageCamRecordings", isDirectory: true)
     }
 
-    private static func makeRecordingFileURL(takeID: UUID) throws -> URL {
-        let dir = recordingsDirectory()
+    private func makeRecordingFileURL(takeID: UUID) throws -> URL {
+        let dir = recordingsBaseDirectory
         // Exclude multi-GB recordings from iCloud Backup (Guideline 2.23) and use
         // `.completeFileProtectionUntilFirstUserAuthentication` so fragmented writing and
         // finalization continue cleanly even if the device screen locks mid-show.
@@ -1233,7 +1621,7 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
     }
 
     func refreshRecentClips() {
-        let dir = Self.recordingsDirectory()
+        let dir = recordingsBaseDirectory
         if FileManager.default.fileExists(atPath: dir.path) {
             try? StorageProtection.applyFileProtection(at: dir)
             try? StorageProtection.setExcludedFromBackup(true, at: dir)
@@ -1256,8 +1644,81 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
     }
 
     func deleteClip(_ url: URL) {
+        let fileName = url.lastPathComponent
+        if let stamper = postStopStamper {
+            Task { [weak self] in
+                await stamper.cancelAndRemove(forRawFileName: fileName)
+                let remaining = await stamper.pendingEntries().count
+                await MainActor.run { [weak self] in
+                    self?.pendingStampCount = remaining
+                }
+            }
+        }
         try? FileManager.default.removeItem(at: url)
+        PhoneNodeLocalSidecarStore.remove(forMovieURL: url)
         refreshRecentClips()
+    }
+
+    private func buildLocalSidecar(
+        takeID: UUID,
+        movieURL: URL,
+        timing: PhoneNodeTimingRecord,
+        takeContext: PhoneNodeTakeContext?,
+        optics: PhoneNodeOpticsSnapshot?,
+        audioRoute: PhoneNodeAudioRouteSnapshot?,
+        cues: [PhoneNodeCuePayload],
+        stampingStatus: PhoneNodeStampingStatus
+    ) -> PhoneNodeLocalSidecar {
+        let policy = PhoneNodeEffectiveMetadataPolicy.resolve(
+            controllerPolicy: takeContext?.metadataPolicy,
+            localConsent: localMetadataConsent
+        )
+        let filteredOptics = optics?.filtered(for: policy.opticsLevel)
+        let filteredAudio = (policy.audioContextLevel == .off) ? nil : audioRoute
+        let studio = PhoneNodeQuickTimeMetadataBuilder.buildStudioMetadata(
+            takeContext: takeContext,
+            localConsent: localMetadataConsent,
+            deviceDisplayName: nodeDisplayName,
+            originalFileName: movieURL.lastPathComponent
+        )
+        return PhoneNodeLocalSidecar(
+            takeID: takeID,
+            clipFileName: movieURL.lastPathComponent,
+            stampingStatus: stampingStatus,
+            deviceDisplayName: nodeDisplayName,
+            deviceModelName: modelName,
+            osVersion: osVersion,
+            resolution: resolution,
+            frameRate: Double(frameRate),
+            movieFragmentIntervalSeconds: movieFragmentIntervalSeconds,
+            takeContext: takeContext,
+            timing: timing,
+            optics: filteredOptics,
+            audioRoute: filteredAudio,
+            cues: cues,
+            localConsent: localMetadataConsent,
+            studioMetadata: studio,
+            updatedAtUTC: Date()
+        )
+    }
+
+    private func persistActiveLocalSidecarIfRecording() {
+        guard isRecording,
+              let movieURL = activeRecordingOutputURL,
+              let takeID = activeTakeID,
+              let timing = activeTimingRecord
+        else { return }
+        let sidecar = buildLocalSidecar(
+            takeID: takeID,
+            movieURL: movieURL,
+            timing: timing,
+            takeContext: activeTakeContext,
+            optics: pendingStartOpticsSnapshot ?? activeOpticsSnapshot,
+            audioRoute: pendingStartAudioRouteSnapshot ?? activeAudioRouteSnapshot,
+            cues: activeCueJournal.orderedCues,
+            stampingStatus: .pending
+        )
+        try? PhoneNodeLocalSidecarStore.save(sidecar, forMovieURL: movieURL)
     }
 
     private static func hardwareModelDisplayName() -> String {
@@ -1315,11 +1776,27 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
 // MARK: - AVCaptureFileOutputRecordingDelegate
 
 extension PhoneCameraRecorder: AVCaptureFileOutputRecordingDelegate {
+    /// iOS 18.2+ delegate callback providing the exact first-frame `startPTS` presentation
+    /// timestamp in the capture session's synchronization clock domain (replacing main-actor `Date()`).
     nonisolated func fileOutput(
         _ output: AVCaptureFileOutput,
         didStartRecordingTo fileURL: URL,
+        startPTS: CMTime,
         from connections: [AVCaptureConnection]
     ) {
+        // Sample wall-clock and synchronization clock immediately on the delegate callback thread
+        // before hopping to MainActor so first-frame UTC alignment is sub-millisecond accurate.
+        let callbackWallUTC = Date()
+        let syncClockNow: CMTime = if let syncClock = syncClockBox.get() {
+            CMClockGetTime(syncClock)
+        } else {
+            CMClockGetTime(CMClockGetHostTimeClock())
+        }
+        let startPTSValue: Int64? = (startPTS.isValid && startPTS.isNumeric) ? startPTS.value : nil
+        let startPTSTimescale: Int32? = (startPTS.isValid && startPTS.isNumeric) ? startPTS.timescale : nil
+        let startPTSSeconds: Double? = (startPTS.isValid && startPTS.isNumeric) ? startPTS.seconds : nil
+        let syncClockNowSeconds: Double? = (syncClockNow.isValid && syncClockNow.isNumeric) ? syncClockNow.seconds : nil
+
         if FileManager.default.fileExists(atPath: fileURL.path) {
             try? StorageProtection.applyFileProtection(at: fileURL)
             try? StorageProtection.setExcludedFromBackup(true, at: fileURL)
@@ -1327,17 +1804,32 @@ extension PhoneCameraRecorder: AVCaptureFileOutputRecordingDelegate {
         Task { @MainActor [weak self] in
             guard let self else { return }
             let matchesPending = (self.pendingStartOutputURL == nil || self.pendingStartOutputURL == fileURL)
+            let resolvedContext = matchesPending ? self.pendingStartTakeContext : nil
+            let timing = PhoneNodeTimingRecord.alignFirstFrame(
+                startPTSValue: startPTSValue,
+                startPTSTimescale: startPTSTimescale,
+                startPTSSeconds: startPTSSeconds,
+                syncClockNowSeconds: syncClockNowSeconds,
+                callbackWallUTC: callbackWallUTC,
+                startClockObservation: resolvedContext?.startClockObservation
+            )
             self.isRecording = true
             self.isRecordingTransitionInFlight = false
-            self.recordingStartedAt = Date()
+            self.recordingStartedAt = timing.firstFrameNodeUTC
             self.recordingElapsedSeconds = 0
             self.activeRecordingOutputURL = fileURL
             self.activeTakeID = (matchesPending ? self.pendingTakeID : nil) ?? UUID()
+            self.activeTakeContext = resolvedContext
+            self.activeTimingRecord = timing
             self.pendingTakeID = nil
             self.pendingStartOutputURL = nil
+            self.pendingStartTakeContext = nil
             self.didRequestStopForActiveTake = false
             self.startTimeoutTask?.cancel()
             self.startTimeoutTask = nil
+            // Write initial local per-take JSON sidecar immediately so the clip stays
+            // independently identifiable even if controller Wi-Fi drops completely mid-take.
+            self.persistActiveLocalSidecarIfRecording()
             if let waiter = self.startRecordingWaiter {
                 self.startRecordingWaiter = nil
                 waiter.resume(returning: .success(()))
@@ -1353,6 +1845,7 @@ extension PhoneCameraRecorder: AVCaptureFileOutputRecordingDelegate {
         from connections: [AVCaptureConnection],
         error: (any Error)?
     ) {
+        let finishedWallUTC = Date()
         let errorMessage = error?.localizedDescription
         let recordedSuccessfully = (error as NSError?)?.userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool ?? (error == nil)
         if FileManager.default.fileExists(atPath: outputFileURL.path) {
@@ -1365,15 +1858,69 @@ extension PhoneCameraRecorder: AVCaptureFileOutputRecordingDelegate {
             defer { self.finalizationBackgroundGuard.endProtection() }
             let wasEstablishedTake = self.isRecording || (self.activeRecordingOutputURL == outputFileURL)
             let wasOperatorRequestedStop = self.didRequestStopForActiveTake
+            let finalizedTakeID = self.activeTakeID ?? self.pendingTakeID ?? UUID()
+            let finalizedContext = self.activeTakeContext ?? self.pendingStartTakeContext
+            let finalizedOptics = self.pendingStartOpticsSnapshot ?? self.activeOpticsSnapshot
+            let finalizedAudio = self.pendingStartAudioRouteSnapshot ?? self.activeAudioRouteSnapshot
+            let finalizedCues = self.activeCueJournal.orderedCues
+            var finalizedTiming = self.activeTimingRecord ?? PhoneNodeTimingRecord(
+                firstFrameNodeUTC: self.recordingStartedAt ?? finishedWallUTC,
+                startClockObservation: finalizedContext?.startClockObservation
+            )
+            finalizedTiming.recordStop(
+                atNodeUTC: finishedWallUTC,
+                stopClockObservation: self.pendingStopClockObservation
+            )
+
             self.isRecording = false
             self.isRecordingTransitionInFlight = false
             self.recordingStartedAt = nil
             self.recordingElapsedSeconds = 0
             self.activeTakeID = nil
+            self.activeTakeContext = nil
+            self.activeTimingRecord = nil
+            self.activeCueJournal.clear()
             self.pendingTakeID = nil
             self.pendingStartOutputURL = nil
+            self.pendingStartTakeContext = nil
+            self.pendingStartOpticsSnapshot = nil
+            self.pendingStartAudioRouteSnapshot = nil
+            self.pendingStopClockObservation = nil
             self.activeRecordingOutputURL = nil
             self.didRequestStopForActiveTake = false
+
+            // Persist final local sidecar and enqueue isolated post-stop QuickTime stamping
+            // (`tmcd` + `chap` + studio keys) ONLY after `.mov` has cleanly finalized on disk.
+            if FileManager.default.fileExists(atPath: outputFileURL.path) {
+                let finalSidecar = self.buildLocalSidecar(
+                    takeID: finalizedTakeID,
+                    movieURL: outputFileURL,
+                    timing: finalizedTiming,
+                    takeContext: finalizedContext,
+                    optics: finalizedOptics,
+                    audioRoute: finalizedAudio,
+                    cues: finalizedCues,
+                    stampingStatus: recordedSuccessfully ? .pending : .skipped
+                )
+                try? PhoneNodeLocalSidecarStore.save(finalSidecar, forMovieURL: outputFileURL)
+                if recordedSuccessfully, let stamper = self.postStopStamper {
+                    let fallbackDuration = max(0.1, finishedWallUTC.timeIntervalSince(finalizedTiming.firstFrameNodeUTC))
+                    Task { @MainActor [weak self] in
+                        let asset = AVURLAsset(url: outputFileURL)
+                        let loadedSeconds = (try? await asset.load(.duration).seconds) ?? fallbackDuration
+                        let effectiveDuration = (loadedSeconds.isFinite && loadedSeconds > 0) ? loadedSeconds : fallbackDuration
+                        _ = try? await stamper.enqueuePostStopStamp(
+                            rawMovieURL: outputFileURL,
+                            sidecar: finalSidecar,
+                            clipDurationSeconds: effectiveDuration
+                        )
+                        guard let self else { return }
+                        self.pendingStampCount = await stamper.pendingEntries().count
+                        self.schedulePendingStampDrainIfSafe()
+                    }
+                }
+            }
+
             self.refreshRecentClips()
             self.refreshSystemTelemetry(forceStorage: true)
 
@@ -1425,6 +1972,49 @@ extension PhoneCameraRecorder: AVCaptureFileOutputRecordingDelegate {
 
             let status = self.currentStatus(serverPort: PhoneCameraProtocol.defaultPort)
             self.onStatusChanged?(status)
+        }
+    }
+}
+
+/// Thread-safe holder for `AVCaptureSession.synchronizationClock` so `didStartRecordingTo:startPTS:`
+/// can sample exact first-frame latency on the delegate callback thread without hopping to MainActor.
+private final class LockedSyncClockBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var clock: CMClock?
+
+    func set(_ clock: CMClock?) {
+        lock.withLock {
+            self.clock = clock
+        }
+    }
+
+    func get() -> CMClock? {
+        lock.withLock { clock }
+    }
+}
+
+/// Thread-safe holder for the camera sensor's thermal pressure state so background post-stop
+/// stamping checks both `ProcessInfo.thermalState` and `AVCaptureDevice.systemPressureState`.
+private final class LockedThermalStateBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var state: PhoneThermalState = .nominal
+
+    func set(_ state: PhoneThermalState) {
+        lock.withLock { self.state = state }
+    }
+
+    func get() -> PhoneThermalState {
+        lock.withLock { state }
+    }
+}
+
+private extension PhoneThermalState {
+    var processInfoThermalState: ProcessInfo.ThermalState {
+        switch self {
+        case .nominal: .nominal
+        case .fair: .fair
+        case .serious: .serious
+        case .critical: .critical
         }
     }
 }
