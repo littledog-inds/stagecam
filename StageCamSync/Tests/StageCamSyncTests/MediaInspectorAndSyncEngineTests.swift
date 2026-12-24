@@ -5,8 +5,33 @@ import CoreVideo
 import Testing
 @testable import StageCamSyncCore
 
-/// Deterministic macOS media fixture builder writing real QuickTime `.mov` files (H.264 video,
-/// 48 kHz LPCM audio, optional `tmcd` 32-bit timecode track, and QuickTime metadata) and Broadcast Wave `.wav` files.
+/// Serializes `AVAssetWriter` fixture creation so concurrent Swift Testing suites never stampede
+/// CoreMedia muxing queues on 3-core headless CI VMs.
+private actor FixtureWriterGate {
+    static let shared = FixtureWriterGate()
+    private var busy = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func withExclusiveAccess<T: Sendable>(_ operation: @Sendable () async throws -> T) async throws -> T {
+        while busy {
+            await withCheckedContinuation { continuation in
+                waiters.append(continuation)
+            }
+        }
+        busy = true
+        defer {
+            busy = false
+            if !waiters.isEmpty {
+                waiters.removeFirst().resume()
+            }
+        }
+        return try await operation()
+    }
+}
+
+/// Deterministic macOS media fixture builder writing real QuickTime `.mov` files (uncompressed
+/// 32BGRA video with zero VideoToolbox XPC dependency, 48 kHz LPCM audio, optional `tmcd` 32-bit
+/// timecode track, and QuickTime metadata) and Broadcast Wave `.wav` files.
 enum TestMediaFixtureFactory {
     static func makeTempDirectory(prefix: String = "stagecam-sync-tests") throws -> URL {
         let dir = FileManager.default.temporaryDirectory
@@ -32,6 +57,46 @@ enum TestMediaFixtureFactory {
         make: String? = nil,
         model: String? = nil,
         title: String? = nil
+    ) async throws {
+        try await FixtureWriterGate.shared.withExclusiveAccess {
+            try await writeQuickTimeMOVUnlocked(
+                to: url,
+                durationSeconds: durationSeconds,
+                fps: fps,
+                width: width,
+                height: height,
+                audioSamples: audioSamples,
+                audioStartOffsetSeconds: audioStartOffsetSeconds,
+                sampleRate: sampleRate,
+                embeddedStartTC: embeddedStartTC,
+                embeddedTCFrameRate: embeddedTCFrameRate,
+                embeddedNativeFrameNumber: embeddedNativeFrameNumber,
+                embeddedNativeFrameDuration: embeddedNativeFrameDuration,
+                embeddedNativeFrameQuanta: embeddedNativeFrameQuanta,
+                make: make,
+                model: model,
+                title: title
+            )
+        }
+    }
+
+    private static func writeQuickTimeMOVUnlocked(
+        to url: URL,
+        durationSeconds: Double,
+        fps: Int32,
+        width: Int,
+        height: Int,
+        audioSamples: [Float]?,
+        audioStartOffsetSeconds: Double,
+        sampleRate: Int,
+        embeddedStartTC: SMPTETimecode?,
+        embeddedTCFrameRate: LTCFrameRate,
+        embeddedNativeFrameNumber: Int32?,
+        embeddedNativeFrameDuration: CMTime?,
+        embeddedNativeFrameQuanta: UInt32?,
+        make: String?,
+        model: String?,
+        title: String?
     ) async throws {
         if FileManager.default.fileExists(atPath: url.path) {
             try FileManager.default.removeItem(at: url)
@@ -60,23 +125,26 @@ enum TestMediaFixtureFactory {
         }
         writer.metadata = metaItems
 
-        // Video input (in-process Motion JPEG so fixtures write deterministically without hardware VT XPC).
-        let videoSettings: [String: Any] = [
-            AVVideoCodecKey: AVVideoCodecType.jpeg,
-            AVVideoWidthKey: width,
-            AVVideoHeightKey: height,
-        ]
-        let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
-        videoInput.expectsMediaDataInRealTime = false
-        let pixelAttrs: [String: Any] = [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-            kCVPixelBufferWidthKey as String: width,
-            kCVPixelBufferHeightKey as String: height,
-        ]
-        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
-            assetWriterInput: videoInput,
-            sourcePixelBufferAttributes: pixelAttrs
+        // Uncompressed 32BGRA passthrough video input (outputSettings: nil) bypasses VideoToolbox
+        // and VTEncoderXPCService completely so fixtures write deterministically on headless CI VMs.
+        var videoFormatDesc: CMVideoFormatDescription?
+        let videoFmtStatus = CMVideoFormatDescriptionCreate(
+            allocator: kCFAllocatorDefault,
+            codecType: kCVPixelFormatType_32BGRA,
+            width: Int32(width),
+            height: Int32(height),
+            extensions: nil,
+            formatDescriptionOut: &videoFormatDesc
         )
+        guard videoFmtStatus == noErr, let videoFormatDesc else {
+            throw MediaInspectorError.unreadableMedia("Failed to create CMVideoFormatDescription (\(videoFmtStatus))")
+        }
+        let videoInput = AVAssetWriterInput(
+            mediaType: .video,
+            outputSettings: nil,
+            sourceFormatHint: videoFormatDesc
+        )
+        videoInput.expectsMediaDataInRealTime = false
         writer.add(videoInput)
 
         // Optional 48 kHz mono 16-bit LPCM audio track.
@@ -269,13 +337,16 @@ enum TestMediaFixtureFactory {
             if videoReady && (!audioReady || videoTime <= audioTime) {
                 idleSpins = 0
                 var pixelBuffer: CVPixelBuffer?
-                if let pool = adaptor.pixelBufferPool {
-                    CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pixelBuffer)
-                } else {
-                    CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, nil, &pixelBuffer)
-                }
-                guard let pb = pixelBuffer else {
-                    throw MediaInspectorError.unreadableMedia("Failed to create CVPixelBuffer")
+                let pbStatus = CVPixelBufferCreate(
+                    kCFAllocatorDefault,
+                    width,
+                    height,
+                    kCVPixelFormatType_32BGRA,
+                    nil,
+                    &pixelBuffer
+                )
+                guard pbStatus == kCVReturnSuccess, let pb = pixelBuffer else {
+                    throw MediaInspectorError.unreadableMedia("Failed to create CVPixelBuffer (\(pbStatus))")
                 }
                 CVPixelBufferLockBaseAddress(pb, [])
                 if let base = CVPixelBufferGetBaseAddress(pb) {
@@ -283,9 +354,33 @@ enum TestMediaFixtureFactory {
                     memset(base, Int32((videoIdx * 7) % 255), bytesPerRow * height)
                 }
                 CVPixelBufferUnlockBaseAddress(pb, [])
-                let pts = CMTime(value: Int64(videoIdx), timescale: fps)
-                guard adaptor.append(pb, withPresentationTime: pts) else {
-                    throw MediaInspectorError.unreadableMedia("adaptor.append failed at frame \(videoIdx): \(String(describing: writer.error))")
+                var frameFormatDesc: CMVideoFormatDescription?
+                let fdStatus = CMVideoFormatDescriptionCreateForImageBuffer(
+                    allocator: kCFAllocatorDefault,
+                    imageBuffer: pb,
+                    formatDescriptionOut: &frameFormatDesc
+                )
+                guard fdStatus == noErr, let frameFormatDesc else {
+                    throw MediaInspectorError.unreadableMedia("CMVideoFormatDescriptionCreateForImageBuffer failed (\(fdStatus))")
+                }
+                var timing = CMSampleTimingInfo(
+                    duration: CMTime(value: 1, timescale: fps),
+                    presentationTimeStamp: CMTime(value: Int64(videoIdx), timescale: fps),
+                    decodeTimeStamp: .invalid
+                )
+                var videoSampleBuffer: CMSampleBuffer?
+                let vsbStatus = CMSampleBufferCreateReadyWithImageBuffer(
+                    allocator: kCFAllocatorDefault,
+                    imageBuffer: pb,
+                    formatDescription: frameFormatDesc,
+                    sampleTiming: &timing,
+                    sampleBufferOut: &videoSampleBuffer
+                )
+                guard vsbStatus == noErr, let videoSampleBuffer else {
+                    throw MediaInspectorError.unreadableMedia("CMSampleBufferCreateReadyWithImageBuffer failed (\(vsbStatus))")
+                }
+                guard videoInput.append(videoSampleBuffer) else {
+                    throw MediaInspectorError.unreadableMedia("videoInput.append failed at frame \(videoIdx): \(String(describing: writer.error))")
                 }
                 videoIdx += 1
                 if videoIdx >= totalVideoFrames {

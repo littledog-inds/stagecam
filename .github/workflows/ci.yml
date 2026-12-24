@@ -121,11 +121,17 @@ jobs:
 
       - name: Run StageCamSync tests
         shell: bash
-        run: swift test --package-path StageCamSync
+        timeout-minutes: 15
+        env:
+          NSUnbufferedIO: "YES"
+        run: script -q /dev/null swift test --package-path StageCamSync --disable-xctest --no-parallel
 
       - name: Run StageCamAI tests
         shell: bash
-        run: swift test --package-path StageCamAI
+        timeout-minutes: 15
+        env:
+          NSUnbufferedIO: "YES"
+        run: script -q /dev/null swift test --package-path StageCamAI --disable-xctest --no-parallel
 
   android-companion:
     name: Test & Assemble (AndroidCompanion)
