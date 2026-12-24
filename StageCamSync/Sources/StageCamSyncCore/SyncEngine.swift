@@ -17,6 +17,8 @@ public struct SyncConfiguration: Equatable, Sendable {
     /// Default bounded audio analysis window per clip (180 seconds) so long multi-camera recordings
     /// stay memory-bounded while still covering opening LTC chirps and audio correlation.
     public static let defaultMaxAudioAnalysisSeconds: Double = 180.0
+    /// Default LRU memory budget (64 MiB) for cached mono 48 kHz correlation audio buffers.
+    public static let defaultMaxAudioCacheBytes: Int = 64 * 1024 * 1024
 
     /// Target timeline frame rate. When `nil`, inferred from `show-take.json` / inspected clips (default 30 fps).
     public var targetFrameRate: LTCFrameRate?
@@ -28,6 +30,8 @@ public struct SyncConfiguration: Equatable, Sendable {
     public var minimumAudioCorrelationConfidence: Double
     /// Maximum audio window (in seconds) decoded per clip for LTC / audio correlation (`nil` = full clip).
     public var maxAudioAnalysisSeconds: Double?
+    /// Explicit byte budget for Layer 3 cached mono correlation buffers (enforced via LRU eviction).
+    public var maxAudioCacheBytes: Int
     /// When `true`, never override an outlier or zero-based embedded timecode with LTC/audio correlation.
     public var strictEmbeddedTimecode: Bool
 
@@ -37,6 +41,7 @@ public struct SyncConfiguration: Equatable, Sendable {
         masterAudioPreference: String? = nil,
         minimumAudioCorrelationConfidence: Double = 0.25,
         maxAudioAnalysisSeconds: Double? = SyncConfiguration.defaultMaxAudioAnalysisSeconds,
+        maxAudioCacheBytes: Int = SyncConfiguration.defaultMaxAudioCacheBytes,
         strictEmbeddedTimecode: Bool = false
     ) {
         self.targetFrameRate = targetFrameRate
@@ -44,6 +49,7 @@ public struct SyncConfiguration: Equatable, Sendable {
         self.masterAudioPreference = masterAudioPreference
         self.minimumAudioCorrelationConfidence = minimumAudioCorrelationConfidence
         self.maxAudioAnalysisSeconds = maxAudioAnalysisSeconds
+        self.maxAudioCacheBytes = max(0, maxAudioCacheBytes)
         self.strictEmbeddedTimecode = strictEmbeddedTimecode
     }
 }
@@ -339,6 +345,19 @@ public enum SyncEngine {
         takeSidecar: ShowTakeSidecar? = nil,
         configuration: SyncConfiguration = SyncConfiguration()
     ) async throws -> SyncPlan {
+        try await synchronizeWithCacheMetrics(
+            clipURLs: clipURLs,
+            takeSidecar: takeSidecar,
+            configuration: configuration
+        ).plan
+    }
+
+    /// Synchronizes multi-vendor clips while returning Layer 3 bounded-cache memory accounting.
+    public static func synchronizeWithCacheMetrics(
+        clipURLs: [URL],
+        takeSidecar: ShowTakeSidecar? = nil,
+        configuration: SyncConfiguration = SyncConfiguration()
+    ) async throws -> (plan: SyncPlan, audioCacheMetrics: AudioBufferCacheMetrics) {
         let discovered = try MediaInspector.discoverClips(at: clipURLs)
         guard !discovered.isEmpty else {
             throw SyncEngineError.noClipsProvided
@@ -601,11 +620,12 @@ public enum SyncEngine {
             )
         }
 
-        // Lazily load bounded mono 48 kHz analysis buffers ONLY if at least one clip needs Layer 3 correlation.
+        // Lazily load bounded mono 48 kHz analysis buffers ONLY if at least one clip needs Layer 3 correlation,
+        // enforcing the configured LRU cache byte budget so multi-camera takes stay strictly memory-bounded.
         let analysisRate = 48_000
-        var monoAudioCache: [Int: [Float]] = [:]
-        func loadMonoSamples(for index: Int) async -> [Float]? {
-            if let cached = monoAudioCache[index] { return cached }
+        var monoAudioCache = BoundedAudioBufferCache<Int>(maxBytes: configuration.maxAudioCacheBytes)
+        func loadMonoSamples(for index: Int, pinnedKey: Int? = nil) async -> [Float]? {
+            if let cached = monoAudioCache.get(index) { return cached }
             guard clipsWithReadableAudio.contains(index) else { return nil }
             guard let buf = try? await MediaInspector.extractAudio(
                 from: inspected[index].url,
@@ -613,7 +633,7 @@ public enum SyncEngine {
             ), buf.frameCount > 0 else { return nil }
             let mono = buf.monoMix()
             let resampled = ExtractedAudioBuffer.resampleLinear(mono, from: buf.sampleRate, to: analysisRate)
-            monoAudioCache[index] = resampled
+            monoAudioCache.insert(resampled, for: index, pinnedKey: pinnedKey)
             return resampled
         }
 
@@ -687,7 +707,7 @@ public enum SyncEngine {
                 for refIdx in newlyAnchoredRefs {
                     guard let refMono = await loadMonoSamples(for: refIdx) else { continue }
                     for targetIdx in unanchoredAudioIndices {
-                        guard let targetMono = await loadMonoSamples(for: targetIdx) else { continue }
+                        guard let targetMono = await loadMonoSamples(for: targetIdx, pinnedKey: refIdx) else { continue }
                         if let corr = AudioCrossCorrelator.correlate(
                             reference: refMono,
                             target: targetMono,
@@ -702,6 +722,9 @@ public enum SyncEngine {
                             }
                         }
                     }
+                    // Every remaining unanchored clip has now been scored against `refIdx`;
+                    // release it immediately to maximize cache headroom for remaining targets.
+                    monoAudioCache.removeValue(for: refIdx)
                 }
 
                 // Lock the single highest-confidence unanchored clip above threshold, then expand the bridge frontier.
@@ -938,7 +961,7 @@ public enum SyncEngine {
         let totalDurationFrames = max(1, max(maxClipEndFrames, max(maxMarkerEndFrames, maxCutEndFrames)))
         let totalDuration = RationalTime(frames: totalDurationFrames, frameDuration: frameDur)
 
-        return SyncPlan(
+        let plan = SyncPlan(
             showTitle: takeSidecar?.displayTitle ?? "StageCam Multicam",
             takeID: takeSidecar?.id,
             frameRate: targetRate,
@@ -954,6 +977,7 @@ public enum SyncEngine {
             directorCuts: projectedDirectorCuts,
             warnings: warnings
         )
+        return (plan, monoAudioCache.metrics)
     }
 
     // MARK: - Helpers
