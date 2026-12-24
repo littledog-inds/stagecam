@@ -142,6 +142,56 @@ private struct ConsoleFormStyleModifier: ViewModifier {
     }
 }
 
+extension EnvironmentValues {
+    /// Propagates live Auditorium Dim Mode state (`store.isAuditoriumDimActive`) down through
+    /// Controls and full-screen Woodstock presentations so floating iOS 26 HUD chrome always
+    /// degrades to solid low-glare dark surfaces during dimmed shows.
+    @Entry var consoleAuditoriumDimActive: Bool = false
+}
+
+/// Applies iOS 26 Liquid Glass to floating dark-auditorium HUD chrome while automatically
+/// falling back to a solid low-glare surface when Auditorium Dim Mode or Reduce Transparency
+/// is active so live shows never gain distracting bright glass glare.
+private struct ConsoleHUDGlassModifier<S: InsettableShape>: ViewModifier {
+    let shape: S
+    let dimmed: Bool
+    let strokeColor: Color
+    let strokeWidth: CGFloat
+
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.consoleAuditoriumDimActive) private var envAuditoriumDimActive
+
+    private var effectiveDimmed: Bool {
+        dimmed || envAuditoriumDimActive
+    }
+
+    private var effectiveStrokeWidth: CGFloat {
+        ConsolePalette.borderWidth(contrast: colorSchemeContrast, defaultWidth: strokeWidth)
+    }
+
+    func body(content: Content) -> some View {
+        if effectiveDimmed || reduceTransparency {
+            content
+                .background(
+                    effectiveDimmed ? ConsolePalette.cardSurfaceDimmed : ConsolePalette.opaqueHUDSurface,
+                    in: shape
+                )
+                .overlay(
+                    shape
+                        .strokeBorder(strokeColor, lineWidth: effectiveStrokeWidth)
+                )
+        } else {
+            content
+                .glassEffect(.regular.tint(ConsolePalette.smokedHUDGlass), in: shape)
+                .overlay(
+                    shape
+                        .strokeBorder(strokeColor, lineWidth: effectiveStrokeWidth)
+                )
+        }
+    }
+}
+
 extension View {
     func consoleFormStyle(dimmed: Bool = false) -> some View {
         modifier(ConsoleFormStyleModifier(isDimmed: dimmed))
@@ -149,5 +199,21 @@ extension View {
 
     func consoleFormRow() -> some View {
         listRowBackground(ConsolePalette.cardSurface)
+    }
+
+    func consoleHUDGlass<S: InsettableShape>(
+        in shape: S,
+        dimmed: Bool = false,
+        strokeColor: Color = ConsolePalette.hudHairline,
+        strokeWidth: CGFloat = 1
+    ) -> some View {
+        modifier(
+            ConsoleHUDGlassModifier(
+                shape: shape,
+                dimmed: dimmed,
+                strokeColor: strokeColor,
+                strokeWidth: strokeWidth
+            )
+        )
     }
 }

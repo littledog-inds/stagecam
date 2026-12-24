@@ -42,6 +42,9 @@ struct StageCamApp: App {
             StageCamSceneRoot(coordinator: coordinator)
             #endif
         }
+        .commands {
+            StageCamCommands()
+        }
     }
 }
 
@@ -155,6 +158,9 @@ private final class StageCamSessionCoordinator {
     }
 }
 
+/// Per-scene root shell owning an isolated `StageCamCommandRouter` and `UIWindow` anchor so
+/// multi-window iPadOS Stage Manager / Split View scenes route keyboard shortcuts, focus checks,
+/// and Stop All confirmation presenters strictly to the primary focused window.
 private struct StageCamSceneRoot: View {
     @Environment(\.scenePhase) private var scenePhase
     let coordinator: StageCamSessionCoordinator
@@ -163,6 +169,8 @@ private struct StageCamSceneRoot: View {
     let demoPopulate: (@MainActor () async -> Void)?
     #endif
     @State private var sceneID = UUID()
+    @State private var commandRouter = StageCamCommandRouter()
+    @State private var windowRef = WeakWindowBox()
 
     private var activeRole: DeviceRole {
         #if DEBUG
@@ -201,6 +209,7 @@ private struct StageCamSceneRoot: View {
                     #if DEBUG
                     ControllerView(
                         store: store,
+                        commandRouter: commandRouter,
                         roleOverride: coordinator.roleOverride,
                         onRoleOverrideChanged: { coordinator.applyRoleOverride($0) },
                         initiallyPresentPreferences: demoScene == .preferences,
@@ -220,6 +229,7 @@ private struct StageCamSceneRoot: View {
                     #else
                     ControllerView(
                         store: store,
+                        commandRouter: commandRouter,
                         roleOverride: coordinator.roleOverride,
                         onRoleOverrideChanged: { coordinator.applyRoleOverride($0) }
                     )
@@ -265,14 +275,56 @@ private struct StageCamSceneRoot: View {
                 }
             }
         }
+        .background(
+            SceneWindowAnchor { window in
+                windowRef.window = window
+            }
+            .allowsHitTesting(false)
+        )
+        .focusedSceneValue(\.stageCamCommandRouter, commandRouter)
+        .focusedSceneValue(\.stageCamControllerStore, coordinator.controllerStore)
+        .onAppear {
+            commandRouter.isControllerActive = (activeRole == .controller)
+            let box = windowRef
+            commandRouter.modalPresentationProbe = { workspace in
+                Self.hasCoveringPresentation(in: box.window, for: workspace)
+            }
+        }
         .onChange(of: activeRole) { _, nextRole in
+            commandRouter.isControllerActive = (nextRole == .controller)
+            commandRouter.clearTextFieldEditing()
             coordinator.handleActiveRoleChange(nextRole)
         }
         .onChange(of: scenePhase) { _, nextPhase in
             coordinator.controllerStore?.setAppInBackground(nextPhase == .background)
+            if nextPhase == .active {
+                commandRouter.reconcileTextFieldEditing(
+                    activeID: Self.activeFirstResponderTextInputID(in: windowRef.window)
+                )
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
             coordinator.handleMemoryWarning()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UITextField.textDidBeginEditingNotification)) { note in
+            if belongsToThisScene(note) {
+                commandRouter.beginTextFieldEditing(id: Self.textInputIdentifier(from: note))
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UITextField.textDidEndEditingNotification)) { note in
+            if belongsToThisScene(note) {
+                commandRouter.endTextFieldEditing(id: Self.textInputIdentifier(from: note))
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UITextView.textDidBeginEditingNotification)) { note in
+            if belongsToThisScene(note) {
+                commandRouter.beginTextFieldEditing(id: Self.textInputIdentifier(from: note))
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UITextView.textDidEndEditingNotification)) { note in
+            if belongsToThisScene(note) {
+                commandRouter.endTextFieldEditing(id: Self.textInputIdentifier(from: note))
+            }
         }
     }
 
@@ -297,6 +349,105 @@ private struct StageCamSceneRoot: View {
             .padding(24)
         }
         .preferredColorScheme(.dark)
+    }
+
+    private func belongsToThisScene(_ notification: Notification) -> Bool {
+        guard let sceneWindow = windowRef.window else { return true }
+        guard let view = notification.object as? UIView, let responderWindow = view.window else {
+            return true
+        }
+        return responderWindow.windowScene === sceneWindow.windowScene
+    }
+
+    private static func textInputIdentifier(from notification: Notification) -> String {
+        if let object = notification.object as AnyObject? {
+            return String(describing: ObjectIdentifier(object))
+        }
+        return "anonymous-text-input"
+    }
+
+    @MainActor
+    private static func activeFirstResponderTextInputID(in sceneWindow: UIWindow?) -> String? {
+        let windows: [UIWindow]
+        if let scene = sceneWindow?.windowScene {
+            windows = scene.windows
+        } else if let sceneWindow {
+            windows = [sceneWindow]
+        } else {
+            return nil
+        }
+        for window in windows {
+            if let responder = findFirstResponder(in: window),
+               responder is UITextField || responder is UITextView || responder is UITextInput {
+                return String(describing: ObjectIdentifier(responder))
+            }
+        }
+        return nil
+    }
+
+    @MainActor
+    private static func findFirstResponder(in view: UIView) -> UIResponder? {
+        if view.isFirstResponder {
+            return view
+        }
+        for subview in view.subviews {
+            if let match = findFirstResponder(in: subview) {
+                return match
+            }
+        }
+        return nil
+    }
+
+    /// Detects any modal sheet, full-screen cover, or alert stacked above this scene's active
+    /// console surface (such as Woodstock's own Activity Log full-screen cover) so hardware
+    /// shortcuts never act behind a covering screen.
+    @MainActor
+    private static func hasCoveringPresentation(
+        in sceneWindow: UIWindow?,
+        for workspace: StageCamWorkspaceMode
+    ) -> Bool {
+        guard let root = sceneWindow?.rootViewController else { return false }
+        let expectedDepth = workspace == .woodstock ? 1 : 0
+        var depth = 0
+        var current = root.presentedViewController
+        while let presented = current {
+            if !presented.isBeingDismissed {
+                depth += 1
+            }
+            current = presented.presentedViewController
+        }
+        return depth > expectedDepth
+    }
+}
+
+@MainActor
+private final class WeakWindowBox {
+    weak var window: UIWindow?
+}
+
+private struct SceneWindowAnchor: UIViewRepresentable {
+    let onWindowChange: @MainActor (UIWindow?) -> Void
+
+    func makeUIView(context: Context) -> AnchorView {
+        let view = AnchorView()
+        view.isHidden = true
+        view.isUserInteractionEnabled = false
+        view.onWindowChange = onWindowChange
+        return view
+    }
+
+    func updateUIView(_ uiView: AnchorView, context: Context) {
+        uiView.onWindowChange = onWindowChange
+        onWindowChange(uiView.window)
+    }
+
+    final class AnchorView: UIView {
+        var onWindowChange: (@MainActor (UIWindow?) -> Void)?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            onWindowChange?(window)
+        }
     }
 }
 

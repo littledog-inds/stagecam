@@ -1,8 +1,5 @@
 import StageCamKit
 import SwiftUI
-#if canImport(UIKit)
-import UIKit
-#endif
 
 /// Presentation style for `TypedCuePadView` across Controls and full-screen Woodstock HUD.
 enum TypedCuePadStyle {
@@ -16,9 +13,15 @@ enum TypedCuePadStyle {
 /// Supports effortless one-tap `Mark`, ranged `Highlight` (`-10/+5s`), harmonic `Slo-Mo` (`-5/+5s`),
 /// `Song / Segment`, and `Mistake / Bad Take` tagging without modal sheets or high-glare surfaces.
 struct TypedCuePadView: View {
+    private struct CueHapticEvent: Equatable {
+        let id: Int
+        let feedback: SensoryFeedback
+    }
+
     let style: TypedCuePadStyle
     let markerCount: Int
     let sloMoCameraSummary: String?
+    var isDimmed: Bool = false
     var notificationLifespan: NotificationLifespan = .off
     let onTapCue: (ShowCueType) -> ShowCueAddResult?
 
@@ -27,8 +30,15 @@ struct TypedCuePadView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.consoleAuditoriumDimActive) private var envAuditoriumDimActive
     @State private var recentFeedback: ShowCueAddResult?
     @State private var feedbackHideTask: Task<Void, Never>?
+    @State private var hapticEvent: CueHapticEvent?
+    @State private var hapticCounter = 0
+
+    private var effectiveDimmed: Bool {
+        isDimmed || envAuditoriumDimActive
+    }
 
     private var useHorizontalScroll: Bool {
         style == .woodstockHUD
@@ -37,13 +47,17 @@ struct TypedCuePadView: View {
     }
 
     var body: some View {
-        VStack(spacing: style == .woodstockHUD ? 6 : 5) {
-            if let recentFeedback {
-                feedbackPill(for: recentFeedback)
-                    .transition(.opacity)
+        Group {
+            if style == .woodstockHUD && !effectiveDimmed && !reduceTransparency {
+                GlassEffectContainer(spacing: 6) {
+                    cuePadStack
+                }
+            } else {
+                cuePadStack
             }
-
-            cueButtonsContainer
+        }
+        .sensoryFeedback(trigger: hapticEvent) { _, next in
+            next?.feedback
         }
         .onChange(of: notificationLifespan) { _, next in
             guard let active = recentFeedback, active.persisted else { return }
@@ -61,6 +75,17 @@ struct TypedCuePadView: View {
             feedbackHideTask?.cancel()
             feedbackHideTask = nil
             recentFeedback = nil
+        }
+    }
+
+    private var cuePadStack: some View {
+        VStack(spacing: style == .woodstockHUD ? 6 : 5) {
+            if let recentFeedback {
+                feedbackPill(for: recentFeedback)
+                    .transition(.opacity)
+            }
+
+            cueButtonsContainer
         }
     }
 
@@ -95,13 +120,15 @@ struct TypedCuePadView: View {
                 .padding(.vertical, 6)
             }
             .fixedSize(horizontal: false, vertical: true)
-            .background(ConsolePalette.hudSurface(reduceTransparency: reduceTransparency), in: Capsule())
-            .overlay(
-                Capsule()
-                    .strokeBorder(
-                        ConsolePalette.hudBorder(reduceTransparency: reduceTransparency, contrast: colorSchemeContrast, defaultOpacity: 0.18),
-                        lineWidth: ConsolePalette.borderWidth(contrast: colorSchemeContrast)
-                    )
+            .consoleHUDGlass(
+                in: Capsule(),
+                dimmed: isDimmed,
+                strokeColor: ConsolePalette.hudBorder(
+                    reduceTransparency: reduceTransparency,
+                    contrast: colorSchemeContrast,
+                    defaultOpacity: 0.18
+                ),
+                strokeWidth: ConsolePalette.borderWidth(contrast: colorSchemeContrast)
             )
         }
     }
@@ -141,6 +168,8 @@ struct TypedCuePadView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .contentShape(.hoverEffect, RoundedRectangle(cornerRadius: 10))
+        .hoverEffect(.highlight)
         .accessibilityLabel(accessibilityLabel(for: cueType))
         .accessibilityHint(accessibilityHint(for: cueType))
     }
@@ -175,6 +204,8 @@ struct TypedCuePadView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .contentShape(.hoverEffect, Capsule())
+        .hoverEffect(.highlight)
         .accessibilityLabel(accessibilityLabel(for: cueType))
         .accessibilityHint(accessibilityHint(for: cueType))
     }
@@ -231,14 +262,15 @@ struct TypedCuePadView: View {
 
     private func triggerCue(_ cueType: ShowCueType) {
         guard let result = onTapCue(cueType) else { return }
-        #if canImport(UIKit)
-        if result.persisted {
-            let style: UIImpactFeedbackGenerator.FeedbackStyle = (cueType == .mark || cueType == .segment) ? .light : .medium
-            UIImpactFeedbackGenerator(style: style).impactOccurred()
+        hapticCounter &+= 1
+        let feedback: SensoryFeedback = if result.persisted {
+            (cueType == .mark || cueType == .segment)
+                ? .impact(weight: .light)
+                : .impact(weight: .medium)
         } else {
-            UINotificationFeedbackGenerator().notificationOccurred(.warning)
+            .warning
         }
-        #endif
+        hapticEvent = CueHapticEvent(id: hapticCounter, feedback: feedback)
         feedbackHideTask?.cancel()
         feedbackHideTask = nil
         if result.persisted {
