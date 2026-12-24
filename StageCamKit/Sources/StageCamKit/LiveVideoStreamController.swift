@@ -1076,8 +1076,8 @@ public final class LiveVideoStreamController {
         var isWarmDecodingActive = false
         var policy = PreviewPanePolicy(decodeEnabled: true, keyframeOnly: false)
         var warmDecoder: (any WarmVideoDecoding)?
-        var latestKeyframeForSnapshot: LiveVideoFrameParser.ParsedAccessUnit?
-        var latestKeyframeTimestamp: MonotonicInstant?
+        var pendingKeyframeRequestID: UInt64 = 0
+        var pendingKeyframeCallback: (@Sendable (LiveVideoFrameParser.ParsedAccessUnit?) -> Void)?
     }
 
     @ObservationIgnored private let parserState = OffMainParserState()
@@ -1297,9 +1297,16 @@ public final class LiveVideoStreamController {
                 guard let parsed else {
                     return .dropped(prevCodec: prev, nextCodec: next)
                 }
-                if parsed.isKeyframe {
-                    parserState.latestKeyframeForSnapshot = parsed
-                    parserState.latestKeyframeTimestamp = item.timestamp
+                var keyframeCallbackToNotify: (@Sendable (LiveVideoFrameParser.ParsedAccessUnit?) -> Void)?
+                if parsed.isKeyframe, let cb = parserState.pendingKeyframeCallback {
+                    parserState.pendingKeyframeCallback = nil
+                    keyframeCallbackToNotify = cb
+                }
+                if let keyframeCallbackToNotify {
+                    let parsedCopy = parsed
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        keyframeCallbackToNotify(parsedCopy)
+                    }
                 }
                 if parserState.isWarmDecodingActive {
                     if let warm = parserState.warmDecoder {
@@ -1456,8 +1463,12 @@ public final class LiveVideoStreamController {
                 parserState.generation &+= 1
                 parserState.pendingRawAUs.removeAll(keepingCapacity: false)
                 parserState.pendingRawBytes = 0
-                parserState.latestKeyframeForSnapshot = nil
-                parserState.latestKeyframeTimestamp = nil
+                if let pending = parserState.pendingKeyframeCallback {
+                    parserState.pendingKeyframeCallback = nil
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        pending(nil)
+                    }
+                }
             }
         }
     }
@@ -1823,15 +1834,26 @@ public final class LiveVideoStreamController {
         }
 
         let effectiveKeyframeOnly = isWarmDecodingActive ? false : policy.keyframeOnly
-        let (previousCodec, parsed, nextCodec) = parserState.lock.withLock {
-            () -> (LiveVideoFrameParser.Codec?, LiveVideoFrameParser.ParsedAccessUnit?, LiveVideoFrameParser.Codec?) in
+        let (previousCodec, parsed, nextCodec, keyframeCallback) = parserState.lock.withLock {
+            () -> (
+                LiveVideoFrameParser.Codec?,
+                LiveVideoFrameParser.ParsedAccessUnit?,
+                LiveVideoFrameParser.Codec?,
+                (@Sendable (LiveVideoFrameParser.ParsedAccessUnit?) -> Void)?
+            ) in
             let prev = parserState.parser.codec
             let p = parserState.parser.parse(annexB, keyframeOnly: effectiveKeyframeOnly)
-            if let p, p.isKeyframe {
-                parserState.latestKeyframeForSnapshot = p
-                parserState.latestKeyframeTimestamp = now
+            var cb: (@Sendable (LiveVideoFrameParser.ParsedAccessUnit?) -> Void)?
+            if let p, p.isKeyframe, let pending = parserState.pendingKeyframeCallback {
+                parserState.pendingKeyframeCallback = nil
+                cb = pending
             }
-            return (prev, p, parserState.parser.codec)
+            return (prev, p, parserState.parser.codec, cb)
+        }
+        if let keyframeCallback, let parsed {
+            DispatchQueue.global(qos: .userInitiated).async {
+                keyframeCallback(parsed)
+            }
         }
         if let previousCodec, let nextCodec, previousCodec != nextCodec {
             resetDecoderForCodecChange(newCodec: nextCodec)
@@ -2071,12 +2093,12 @@ public final class LiveVideoStreamController {
     /// Captures one fresh decoded `CGImage` on demand for Apple Vision Auto-Aim with zero
     /// steady-state A12 overhead:
     /// - Rejects non-streaming or thermally paused previews immediately.
-    /// - On warm-decoded streams (Pocket 3, single opening IDR), awaits the next live decoded
-    ///   `CVPixelBuffer` with a request-scoped timeout and NEVER falls back to the stale opening keyframe.
-    /// - On periodic-GOP streams (Pocket 4 Pro), decodes the latest latched keyframe ONLY when
-    ///   fresher than `maxKeyframeAge`.
+    /// - On warm-decoded streams (Pocket 3), awaits the next live decoded `CVPixelBuffer` arrived
+    ///   strictly AFTER the request starts (with request-scoped timeout cancellation).
+    /// - On periodic-GOP streams (Pocket 4 Pro), awaits the next live keyframe arrived strictly
+    ///   AFTER the request starts so Vision never aims from a stale pre-pan/pre-zoom keyframe.
     public func captureLatestPreviewCGImage(
-        maxKeyframeAge: Duration = .seconds(3)
+        keyframeTimeoutMs: Int = 2200
     ) async -> CGImage? {
         guard state == .streaming, policy.canPresentVideo else {
             return nil
@@ -2116,19 +2138,55 @@ public final class LiveVideoStreamController {
             }
         }
 
-        let snapshot: (keyframe: LiveVideoFrameParser.ParsedAccessUnit, timestamp: MonotonicInstant)? =
-            parserState.lock.withLock {
-                guard let kf = parserState.latestKeyframeForSnapshot,
-                      let ts = parserState.latestKeyframeTimestamp
-                else { return nil }
-                return (kf, ts)
+        let stateBox = parserState
+        let keyframe: LiveVideoFrameParser.ParsedAccessUnit? = await withCheckedContinuation { continuation in
+            final class KeyframeOnceBox: @unchecked Sendable {
+                private let lock = NSLock()
+                private var resumed = false
+                func resume(
+                    _ continuation: CheckedContinuation<LiveVideoFrameParser.ParsedAccessUnit?, Never>,
+                    with value: LiveVideoFrameParser.ParsedAccessUnit?
+                ) {
+                    let shouldResume = lock.withLock { () -> Bool in
+                        guard !resumed else { return false }
+                        resumed = true
+                        return true
+                    }
+                    if shouldResume {
+                        continuation.resume(returning: value)
+                    }
+                }
             }
-        guard let snapshot, (now() - snapshot.timestamp) <= maxKeyframeAge else {
-            return nil
+            let box = KeyframeOnceBox()
+            let (requestID, superseded): (UInt64, (@Sendable (LiveVideoFrameParser.ParsedAccessUnit?) -> Void)?) =
+                stateBox.lock.withLock {
+                    let prev = stateBox.pendingKeyframeCallback
+                    stateBox.pendingKeyframeRequestID &+= 1
+                    let id = stateBox.pendingKeyframeRequestID
+                    stateBox.pendingKeyframeCallback = { parsed in
+                        box.resume(continuation, with: parsed)
+                    }
+                    return (id, prev)
+                }
+            superseded?(nil)
+
+            let clampedMs = max(200, min(keyframeTimeoutMs, 5000))
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(clampedMs)) {
+                let expired: (@Sendable (LiveVideoFrameParser.ParsedAccessUnit?) -> Void)? =
+                    stateBox.lock.withLock {
+                        guard stateBox.pendingKeyframeRequestID == requestID else { return nil }
+                        let prev = stateBox.pendingKeyframeCallback
+                        stateBox.pendingKeyframeCallback = nil
+                        return prev
+                    }
+                expired?(nil)
+                box.resume(continuation, with: nil)
+            }
         }
+        guard let keyframe else { return nil }
 
         return await Task.detached(priority: .userInitiated) {
-            Self.decodeSingleKeyframeToCGImage(snapshot.keyframe)
+            Self.decodeSingleKeyframeToCGImage(keyframe)
         }.value
     }
 

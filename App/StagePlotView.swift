@@ -68,7 +68,7 @@ struct StagePlotView: View {
 
                 TimelineView(.periodic(from: .now, by: 0.25)) { _ in
                     let renderItems = buildRenderItems()
-                    let liveCones = renderItems.filter(\.isConnected).map(\.cone)
+                    let liveCones = renderItems.filter(\.isLiveForCoverage).map(\.cone)
                     let coverage = StagePlotFOVGeometry.coverageSummary(layout: layout, cones: liveCones)
 
                     VStack(spacing: 10) {
@@ -175,22 +175,36 @@ struct StagePlotView: View {
             let profile = managed.featureProfile
             let zoomFactor: Double
             let liveYaw: Double
+            let hasFreshAttitude: Bool
             let isPreviewStalled: Bool
             switch managed {
             case .dji(let dji):
                 zoomFactor = dji.hasReportedZoomFactor ? dji.currentZoomFactor : 1.0
-                liveYaw = dji.liveGimbalYawDeg ?? 0.0
+                if profile.supportsMotorizedGimbalAim {
+                    if let fresh = dji.currentGimbalFramingSnapshot {
+                        liveYaw = fresh.yawDeg
+                        hasFreshAttitude = true
+                    } else {
+                        liveYaw = 0.0
+                        hasFreshAttitude = false
+                    }
+                } else {
+                    liveYaw = 0.0
+                    hasFreshAttitude = true
+                }
                 isPreviewStalled = dji.liveVideo.state == .stalled || dji.liveVideo.state == .pausedForThermal
             case .phone(let phone):
                 zoomFactor = phone.hasReportedZoomFactor ? phone.currentZoomFactor : 1.0
                 liveYaw = 0.0
+                hasFreshAttitude = true
                 isPreviewStalled = phone.previewState == .stalled || phone.previewState == .pausedForThermal
             }
 
+            let isLiveForCoverage = managed.linkStatus.isConnected && hasFreshAttitude
             let tally = StagePlotTallyKind.resolve(
                 linkStatus: managed.linkStatus,
                 recordingPhase: managed.presentation.rosterStatus.recordingPhase,
-                isPreviewStalled: isPreviewStalled
+                isPreviewStalled: isPreviewStalled || (managed.linkStatus.isConnected && !hasFreshAttitude)
             )
             let cone = StagePlotFOVGeometry.cone(
                 placement: placement,
@@ -210,6 +224,8 @@ struct StagePlotView: View {
                 tally: tally,
                 zoomFactor: zoomFactor,
                 liveGimbalYawDeg: liveYaw,
+                hasFreshAttitude: hasFreshAttitude,
+                isLiveForCoverage: isLiveForCoverage,
                 isGimbalCapable: profile.supportsMotorizedGimbalAim,
                 isConnected: managed.linkStatus.isConnected,
                 isRecording: managed.presentation.rosterStatus.recordingPhase.isConfirmedRecording
@@ -324,6 +340,7 @@ struct StagePlotView: View {
             Spacer(minLength: 4)
             Button {
                 statusBanner = nil
+                store.gimbalAutoAim.clearLastResultSummary()
             } label: {
                 Image(systemName: "xmark")
                     .font(.caption2.weight(.bold))
@@ -750,11 +767,12 @@ struct StagePlotView: View {
 
         let sessions = allSessions
         var targets: [UUID: (yawDeg: Double, pitchDeg: Double, durationSeconds: Double)] = [:]
+        var clampedIDs: Set<UUID> = []
         for dji in gimbals {
             let idx = sessions.firstIndex(where: { $0.cameraID == dji.cameraID }) ?? 0
             let placement = layout.resolvedPlacement(for: dji.cameraID, index: idx, totalCount: sessions.count)
-            let liveYaw = dji.liveGimbalYawDeg ?? 0.0
-            let livePitch = dji.liveGimbalDisplayPitchDeg ?? 0.0
+            let liveYaw = dji.currentGimbalFramingSnapshot?.yawDeg ?? 0.0
+            let livePitch = dji.currentGimbalFramingSnapshot?.pitchDeg ?? 0.0
             let bearing = StagePlotFOVGeometry.bearingToTarget(
                 from: placement,
                 to: point,
@@ -765,6 +783,9 @@ struct StagePlotView: View {
                 currentPitchDeg: livePitch,
                 limits: dji.gimbalAimLimits
             )
+            if bearing.wasClamped || !bearing.isWithinGimbalReach {
+                clampedIDs.insert(dji.cameraID)
+            }
             let delta = abs(bearing.targetYawDegrees - liveYaw)
             let duration = GimbalAimMath.recommendedDuration(forAngularDistanceDeg: delta)
             targets[dji.cameraID] = (bearing.targetYawDegrees, bearing.targetPitchDegrees, duration)
@@ -772,7 +793,12 @@ struct StagePlotView: View {
 
         let title = label.map { "Aim at \($0)" } ?? "Stage Plot Aim"
         Task {
-            let result = await store.gimbalAutoAim.aimCameras(targets: targets, title: title, recordUndo: true)
+            let result = await store.gimbalAutoAim.aimCameras(
+                targets: targets,
+                title: title,
+                recordUndo: true,
+                clampedTargetCameraIDs: clampedIDs
+            )
             statusBanner = result.summary
             if result.aimedCount > 0 { aimFeedbackTrigger &+= 1 }
         }
@@ -795,8 +821,8 @@ struct StagePlotView: View {
         }
         lastConeDragSlewAt = now
 
-        let liveYaw = dji.liveGimbalYawDeg ?? 0.0
-        let livePitch = dji.liveGimbalDisplayPitchDeg ?? 0.0
+        let liveYaw = dji.currentGimbalFramingSnapshot?.yawDeg ?? 0.0
+        let livePitch = dji.currentGimbalFramingSnapshot?.pitchDeg ?? 0.0
         let bearing = StagePlotFOVGeometry.bearingToTarget(
             from: item.placement,
             to: targetPoint,
@@ -806,6 +832,7 @@ struct StagePlotView: View {
             currentPitchDeg: livePitch,
             limits: dji.gimbalAimLimits
         )
+        let clampedSet: Set<UUID> = (bearing.wasClamped || !bearing.isWithinGimbalReach) ? [item.cameraID] : []
         let shouldAttemptUndo = !didCommitConeDragUndo
         let capturedInitialFraming = coneDragInitialFraming
         let gestureCameraID = item.cameraID
@@ -824,12 +851,13 @@ struct StagePlotView: View {
                 targets: [gestureCameraID: (bearing.targetYawDegrees, bearing.targetPitchDegrees, isFinal ? 0.35 : 0.2)],
                 title: "Slew \(item.nickname)",
                 recordUndo: shouldAttemptUndo,
-                overrideUndoFramings: overrideUndo
+                overrideUndoFramings: overrideUndo,
+                clampedTargetCameraIDs: clampedSet
             )
             if result.aimedCount > 0 && activeConeDragCameraID == gestureCameraID {
                 didCommitConeDragUndo = true
             }
-            if isFinal || !result.results.allSatisfy(\.isSuccess) {
+            if isFinal || !result.results.allSatisfy(\.isSuccess) || !clampedSet.isEmpty {
                 statusBanner = result.summary
             }
         }
@@ -920,6 +948,8 @@ private struct StagePlotCameraRenderItem: Identifiable {
     let tally: StagePlotTallyKind
     let zoomFactor: Double
     let liveGimbalYawDeg: Double
+    let hasFreshAttitude: Bool
+    let isLiveForCoverage: Bool
     let isGimbalCapable: Bool
     let isConnected: Bool
     let isRecording: Bool
@@ -977,9 +1007,9 @@ private struct StagePlotFloorCanvas: View {
                         .position(x: pt.x * size.width, y: pt.y * size.height)
                 }
 
-                // Layer 3: Gimbal Cone Drag Handles (Aim mode only, motorized gimbals only).
+                // Layer 3: Gimbal Cone Drag Handles (Aim mode only, motorized gimbals with fresh pose).
                 if mode == .aim {
-                    ForEach(renderItems.filter(\.isGimbalCapable)) { item in
+                    ForEach(renderItems.filter { $0.isGimbalCapable && $0.isLiveForCoverage }) { item in
                         let handlePt = item.cone.centerHandlePoint
                         coneDragHandleView(item: item, size: size)
                             .position(x: handlePt.x * size.width, y: handlePt.y * size.height)
@@ -1058,7 +1088,7 @@ private struct StagePlotFloorCanvas: View {
         // Because the canvas preserves `venueWidthMeters / venueDepthMeters`, pointsPerMeter is
         // isotropic horizontally and vertically — matching `StagePlotFOVCone.contains` identically.
         let pointsPerMeter = size.width / max(layout.venueWidthMeters, 1.0)
-        for item in renderItems {
+        for item in renderItems where item.isLiveForCoverage {
             let origin = CGPoint(x: item.cone.origin.x * size.width, y: item.cone.origin.y * size.height)
             let radius = item.cone.rangeMeters * pointsPerMeter
             let halfAngle = item.cone.horizontalFOVDegrees * 0.5
@@ -1234,7 +1264,11 @@ private struct StagePlotFloorCanvas: View {
                         .foregroundStyle(.white)
                         .consoleSingleLinePill()
                 }
-                Text("\(OpticalLens.formatZoomLabel(item.zoomFactor)) · \(hfovInt)°")
+                Text(
+                    item.isLiveForCoverage
+                        ? "\(OpticalLens.formatZoomLabel(item.zoomFactor)) · \(hfovInt)°"
+                        : (item.isConnected ? "No pose" : "Offline")
+                )
                     .consoleMicroBadgeFont(.semibold, monospacedDigits: true)
                     .consoleSingleLinePill()
                     .foregroundStyle(.secondary)

@@ -175,6 +175,7 @@ struct GimbalAutoAimTests {
             limits: .pocket4Pro
         )
         #expect(clampedTiltP4P != nil)
+        #expect(clampedTiltP4P?.targetYawDeg == 0.0)
         #expect(clampedTiltP4P?.targetPitchDeg == 70.0)
         #expect(clampedTiltP4P?.wasClamped == true)
 
@@ -200,6 +201,7 @@ struct GimbalAutoAimTests {
             limits: .defaultPocket
         )
         #expect(clampedTiltP3 != nil)
+        #expect(clampedTiltP3?.targetYawDeg == 0.0)
         #expect(clampedTiltP3?.targetPitchDeg == -44.0)
         #expect(clampedTiltP3?.wasClamped == true)
 
@@ -496,6 +498,50 @@ struct GimbalAutoAimTests {
         #expect(pocket.recordedMoves.count == 1)
         #expect(pocket.recordedMoves[0].yawDeg < 0.0)
     }
+
+    @MainActor
+    @Test("Variable-zoom gimbal blocks Tap-to-Aim until fresh zoom telemetry arrives")
+    func variableZoomBlocksUntilZoomTelemetryReported() async {
+        let pocket = MockGimbalAimEndpoint.pocket4Pro(nickname: "Pocket A", yawDeg: 0, pitchDeg: 0)
+        pocket.activeZoomFactor = nil
+        let service = GimbalAutoAimService(endpointsProvider: { [pocket] })
+
+        let res = await service.tapToAim(cameraID: pocket.cameraID, normalizedX: 0.8, normalizedY: 0.5)
+        #expect(!res.isSuccess)
+        #expect(pocket.recordedMoves.isEmpty)
+    }
+
+    @MainActor
+    @Test("Undo Aim splits >=180° cone-drag pan restores into two safe intermediate moves")
+    func undoAimSplitsLongPanRestoreIntoSafeHops() async {
+        let pocket = MockGimbalAimEndpoint.pocket4Pro(nickname: "Pocket A", yawDeg: 0.0, pitchDeg: 0.0)
+        let service = GimbalAutoAimService(
+            endpointsProvider: { [pocket] },
+            sleep: { _ in }
+        )
+
+        // Simulate a 2-step cone drag spanning 200° (0° -> 100° -> 200°), recording initial 0° pose.
+        let initial = pocket.currentGimbalFramingSnapshot!
+        _ = await service.aimCameras(
+            targets: [pocket.cameraID: (100.0, 0.0, 0.2)],
+            title: "Slew Pocket A",
+            recordUndo: true,
+            overrideUndoFramings: [pocket.cameraID: initial]
+        )
+        _ = await service.aimCameras(
+            targets: [pocket.cameraID: (200.0, 0.0, 0.2)],
+            title: "Slew Pocket A",
+            recordUndo: false
+        )
+        #expect(pocket.currentGimbalFramingSnapshot?.yawDeg == 200.0)
+
+        let undo = await service.undoLastAim(for: pocket.cameraID)
+        #expect(undo.aimedCount == 1)
+        // Two hops: 200° -> 100° -> 0° (each strictly < 180°!).
+        #expect(pocket.recordedMoves.count == 4)
+        #expect(pocket.recordedMoves[2].yawDeg == 100.0)
+        #expect(pocket.recordedMoves[3].yawDeg == 0.0)
+    }
 }
 
 // MARK: - Test Doubles & Synthetic Image Helpers
@@ -569,9 +615,10 @@ private final class MockGimbalAimEndpoint: GimbalAimCameraEndpoint {
     let cameraID: UUID
     let cameraNickname: String
     var linkStatus: CameraLinkStatus
+    var connectionGeneration: UInt64 = 1
     var recordingState: RecordingState
     let featureProfile: CameraFeatureProfile
-    var activeZoomFactor: Double
+    var activeZoomFactor: Double?
     var currentGimbalFramingSnapshot: ShotRecallGimbalFraming?
     let gimbalAimLimits: GimbalAimLimits
     var recordedMoves: [MoveRecord] = []
@@ -580,9 +627,10 @@ private final class MockGimbalAimEndpoint: GimbalAimCameraEndpoint {
         cameraID: UUID = UUID(),
         cameraNickname: String,
         linkStatus: CameraLinkStatus = .connected(host: "192.168.8.201"),
+        connectionGeneration: UInt64 = 1,
         recordingState: RecordingState = .stopped,
         featureProfile: CameraFeatureProfile,
-        activeZoomFactor: Double = 1.0,
+        activeZoomFactor: Double? = 1.0,
         yawDeg: Double = 0.0,
         pitchDeg: Double = 0.0,
         gimbalAimLimits: GimbalAimLimits = .pocket4Pro
@@ -590,6 +638,7 @@ private final class MockGimbalAimEndpoint: GimbalAimCameraEndpoint {
         self.cameraID = cameraID
         self.cameraNickname = cameraNickname
         self.linkStatus = linkStatus
+        self.connectionGeneration = connectionGeneration
         self.recordingState = recordingState
         self.featureProfile = featureProfile
         self.activeZoomFactor = activeZoomFactor

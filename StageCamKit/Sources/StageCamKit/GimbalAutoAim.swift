@@ -293,8 +293,17 @@ public enum GimbalAimMath {
         let worldY = tapY * cosP + tapZ * sinP
         let worldZ = -tapY * sinP + tapZ * cosP
 
-        let worldRayYawRad = atan2(worldX, worldZ)
-        let worldRayPitchRad = atan2(worldY, hypot(worldX, worldZ))
+        // Guard against zenith/nadir pole crossover (`worldZ <= 0`, e.g. top-center tap at +65° pitch)
+        // where `atan2(0, negative)` would flip yaw by 180° instead of preserving horizontal pan.
+        let worldRayYawRad: Double
+        let worldRayPitchRad: Double
+        if worldZ > 1e-4 {
+            worldRayYawRad = atan2(worldX, worldZ)
+            worldRayPitchRad = atan2(worldY, hypot(worldX, worldZ))
+        } else {
+            worldRayYawRad = atan2(tapX, max(tapZ * cosP, 1e-4))
+            worldRayPitchRad = worldY >= 0 ? (.pi * 0.5) : (-.pi * 0.5)
+        }
 
         // Desired framing anchor offsets (zero when centering at (0.5, 0.5); non-zero for
         // rule-of-thirds headroom framing such as desiredCenterY = 0.44).
@@ -743,14 +752,25 @@ public struct GimbalAimBatchResult: Equatable, Hashable, Sendable {
         }.count
     }
 
+    public var clampedCount: Int {
+        results.filter {
+            if case .aimed(_, _, let detail) = $0.outcome {
+                return detail.contains("clamped") || detail.contains("reach limit")
+            }
+            return false
+        }.count
+    }
+
     public var summary: String {
         let total = results.count
         let succeeded = aimedCount
+        let clamped = clampedCount
+        let clampSuffix = clamped > 0 ? " (\(clamped) clamped to reach limit)" : ""
         if total == 0 {
             return "No eligible gimbal cameras connected."
         }
         if succeeded == total {
-            return "\(title): aimed \(succeeded) gimbal\(succeeded == 1 ? "" : "s")."
+            return "\(title): aimed \(succeeded) gimbal\(succeeded == 1 ? "" : "s")\(clampSuffix)."
         }
         if succeeded == 0 {
             if let first = results.first {
@@ -758,7 +778,7 @@ public struct GimbalAimBatchResult: Equatable, Hashable, Sendable {
             }
             return "\(title): no cameras moved."
         }
-        return "\(title): moved \(succeeded) of \(total) gimbal\(total == 1 ? "" : "s")."
+        return "\(title): moved \(succeeded) of \(total) gimbal\(total == 1 ? "" : "s")\(clampSuffix)."
     }
 }
 
@@ -769,9 +789,12 @@ public protocol GimbalAimCameraEndpoint: AnyObject {
     var cameraID: UUID { get }
     var cameraNickname: String { get }
     var linkStatus: CameraLinkStatus { get }
+    var connectionGeneration: UInt64 { get }
     var recordingState: RecordingState { get }
     var featureProfile: CameraFeatureProfile { get }
-    var activeZoomFactor: Double { get }
+    /// Live zoom factor when confirmed (or `1.0` on fixed-lens bodies); `nil` on variable-zoom
+    /// bodies until fresh zoom telemetry arrives after connect/reconnect.
+    var activeZoomFactor: Double? { get }
     var currentGimbalFramingSnapshot: ShotRecallGimbalFraming? { get }
     var gimbalAimLimits: GimbalAimLimits { get }
     func moveGimbalToDisplayTarget(
@@ -787,8 +810,12 @@ public protocol GimbalAimCameraEndpoint: AnyObject {
 extension DJIStationSession: GimbalAimCameraEndpoint {
     public var cameraNickname: String { camera.nickname }
     public var recordingState: RecordingState { telemetry.recording }
-    public var activeZoomFactor: Double {
-        hasReportedZoomFactor ? currentZoomFactor : 1.0
+    public var activeZoomFactor: Double? {
+        if hasReportedZoomFactor {
+            return currentZoomFactor
+        }
+        // Never assume 1x on variable-zoom bodies before fresh zoom feedback arrives after reconnect.
+        return featureProfile.lensAndZoom.hasSelectableStops ? nil : 1.0
     }
     public var gimbalAimLimits: GimbalAimLimits {
         GimbalAimLimits.forModel(resolvedModel)
@@ -819,9 +846,11 @@ public final class GimbalAutoAimService {
     public private(set) var lastBatchUndoSnapshots: [GimbalAimUndoSnapshot] = []
 
     @ObservationIgnored private let endpointsProvider: @MainActor () -> [any GimbalAimCameraEndpoint]
+    @ObservationIgnored private let singleCameraEndpointProvider: (@MainActor (UUID) -> (any GimbalAimCameraEndpoint)?)?
     @ObservationIgnored private let allowWhileRecordingProvider: @MainActor () -> Bool
     @ObservationIgnored private let visionDetector: any GimbalVisionDetecting
     @ObservationIgnored private let dateNow: @Sendable () -> Date
+    @ObservationIgnored private let sleep: @Sendable (Duration) async throws -> Void
     @ObservationIgnored private let logStore: SessionLogStore?
     /// Per-camera monotonic request epoch preventing stale async Vision runs from overriding newer
     /// tap, drag, Stage Plot, or undo commands.
@@ -833,17 +862,29 @@ public final class GimbalAutoAimService {
         return next
     }
 
+    private func resolveSingleEndpoint(for cameraID: UUID) -> (any GimbalAimCameraEndpoint)? {
+        if let direct = singleCameraEndpointProvider?(cameraID) {
+            return direct
+        }
+        return endpointsProvider().first(where: { $0.cameraID == cameraID })
+    }
+
     public init(
         endpointsProvider: @escaping @MainActor () -> [any GimbalAimCameraEndpoint],
+        singleCameraEndpointProvider: (@MainActor (UUID) -> (any GimbalAimCameraEndpoint)?)? = nil,
         allowWhileRecordingProvider: @escaping @MainActor () -> Bool = { false },
         visionDetector: any GimbalVisionDetecting = AppleVisionGimbalDetector(),
         dateNow: @escaping @Sendable () -> Date = Date.init,
+        // Named Sendable function default for Swift 6.2 cross-module compatibility.
+        sleep: @escaping @Sendable (Duration) async throws -> Void = hostSleep(for:),
         logStore: SessionLogStore? = nil
     ) {
         self.endpointsProvider = endpointsProvider
+        self.singleCameraEndpointProvider = singleCameraEndpointProvider
         self.allowWhileRecordingProvider = allowWhileRecordingProvider
         self.visionDetector = visionDetector
         self.dateNow = dateNow
+        self.sleep = sleep
         self.logStore = logStore
     }
 
@@ -859,6 +900,18 @@ public final class GimbalAutoAimService {
     public func clearUndoSnapshots() {
         undoSnapshotsByCamera.removeAll()
         lastBatchUndoSnapshots.removeAll()
+    }
+
+    /// Removes any retained Undo snapshot and epoch for a camera removed from the kit.
+    public func clearUndoSnapshot(for cameraID: UUID) {
+        undoSnapshotsByCamera.removeValue(forKey: cameraID)
+        lastBatchUndoSnapshots.removeAll { $0.cameraID == cameraID }
+        aimEpochByCamera.removeValue(forKey: cameraID)
+    }
+
+    /// Clears the last displayed result summary when an operator dismisses the status banner.
+    public func clearLastResultSummary() {
+        lastResultSummary = nil
     }
 
     /// Resets all in-memory aim history, status banners, undo snapshots, and request epochs
@@ -880,7 +933,7 @@ public final class GimbalAutoAimService {
         desiredCenterX: Double = 0.5,
         desiredCenterY: Double = 0.5
     ) async -> GimbalAimCameraResult {
-        guard let endpoint = endpointsProvider().first(where: { $0.cameraID == cameraID }) else {
+        guard let endpoint = resolveSingleEndpoint(for: cameraID) else {
             let result = GimbalAimCameraResult(
                 cameraID: cameraID,
                 cameraNickname: "Camera",
@@ -910,9 +963,19 @@ public final class GimbalAutoAimService {
             return result
         }
 
+        guard let activeZoom = endpoint.activeZoomFactor else {
+            let result = GimbalAimCameraResult(
+                cameraID: endpoint.cameraID,
+                cameraNickname: endpoint.cameraNickname,
+                outcome: .failed("Waiting for live zoom telemetry before aiming.")
+            )
+            lastResultSummary = "\(endpoint.cameraNickname): \(result.outcome.message)"
+            return result
+        }
+
         let fov = GimbalFieldOfView.resolve(
             for: endpoint.featureProfile,
-            zoomFactor: endpoint.activeZoomFactor
+            zoomFactor: activeZoom
         )
         guard let solution = GimbalAimMath.targetAttitude(
             normalizedTapX: u,
@@ -981,7 +1044,7 @@ public final class GimbalAutoAimService {
     /// one gimbal camera and slews it smoothly to frame detected performers / stage center.
     @discardableResult
     public func aimCameraWithVision(cameraID: UUID) async -> GimbalAimCameraResult {
-        guard let endpoint = endpointsProvider().first(where: { $0.cameraID == cameraID }) else {
+        guard let endpoint = resolveSingleEndpoint(for: cameraID) else {
             let result = GimbalAimCameraResult(
                 cameraID: cameraID,
                 cameraNickname: "Camera",
@@ -994,8 +1057,8 @@ public final class GimbalAutoAimService {
         isAiming = true
         defer { isAiming = false }
 
-        let (result, snapshot) = await runVisionAimForEndpoint(endpoint)
-        if let snapshot {
+        let (requestEpoch, result, snapshot) = await runVisionAimForEndpoint(endpoint)
+        if let snapshot, aimEpochByCamera[endpoint.cameraID] == requestEpoch {
             undoSnapshotsByCamera[endpoint.cameraID] = snapshot
             lastBatchUndoSnapshots = [snapshot]
         }
@@ -1027,20 +1090,22 @@ public final class GimbalAutoAimService {
         var results: [GimbalAimCameraResult] = []
         var newUndoSnapshots: [GimbalAimUndoSnapshot] = []
 
-        await withTaskGroup(of: (Int, GimbalAimCameraResult, GimbalAimUndoSnapshot?)?.self) { group in
+        await withTaskGroup(of: (Int, UInt64, GimbalAimCameraResult, GimbalAimUndoSnapshot?)?.self) { group in
             for (index, cameraID) in gimbalIDs.enumerated() {
                 group.addTask {
                     await self.runVisionAimForCameraID(index: index, cameraID: cameraID)
                 }
             }
-            var indexed: [(Int, GimbalAimCameraResult, GimbalAimUndoSnapshot?)] = []
+            var indexed: [(Int, UInt64, GimbalAimCameraResult, GimbalAimUndoSnapshot?)] = []
             for await item in group {
                 if let item { indexed.append(item) }
             }
             indexed.sort { $0.0 < $1.0 }
-            for (_, res, snap) in indexed {
+            for (_, reqEpoch, res, snap) in indexed {
                 results.append(res)
-                if let snap {
+                // Only store undo snapshots that were NOT superseded by a newer command while
+                // another camera in this batch was still analyzing its frame.
+                if let snap, aimEpochByCamera[snap.cameraID] == reqEpoch {
                     newUndoSnapshots.append(snap)
                     undoSnapshotsByCamera[snap.cameraID] = snap
                 }
@@ -1061,13 +1126,15 @@ public final class GimbalAutoAimService {
     /// Slews one or more gimbal cameras to explicit display `(yawDeg, pitchDeg)` targets (used by
     /// Stage Plot tap-stage-to-aim and cone-drag slew), enforcing all recording and capability guards.
     /// Pass `overrideUndoFramings` when a multi-step gesture (like live cone dragging) wants the
-    /// undo snapshot to capture the gesture's initial pose once the first move succeeds.
+    /// undo snapshot to capture the gesture's initial pose once the first move succeeds, and
+    /// `clampedTargetCameraIDs` for targets already clamped against mechanical reach in Stage Plot.
     @discardableResult
     public func aimCameras(
         targets: [UUID: (yawDeg: Double, pitchDeg: Double, durationSeconds: Double)],
         title: String = "Stage Plot Aim",
         recordUndo: Bool = true,
-        overrideUndoFramings: [UUID: ShotRecallGimbalFraming] = [:]
+        overrideUndoFramings: [UUID: ShotRecallGimbalFraming] = [:],
+        clampedTargetCameraIDs: Set<UUID> = []
     ) async -> GimbalAimBatchResult {
         let endpointsByID = Dictionary(uniqueKeysWithValues: endpointsProvider().map { ($0.cameraID, $0) })
         guard !targets.isEmpty else {
@@ -1147,7 +1214,8 @@ public final class GimbalAutoAimService {
                     undoSnapshotsByCamera[endpoint.cameraID] = snap
                     batchUndo.append(snap)
                 }
-                let clampNote = bounded.wasClamped ? " (clamped)" : ""
+                let isClamped = bounded.wasClamped || clampedTargetCameraIDs.contains(endpoint.cameraID)
+                let clampNote = isClamped ? " (clamped to reach limit)" : ""
                 results.append(
                     GimbalAimCameraResult(
                         cameraID: endpoint.cameraID,
@@ -1200,7 +1268,6 @@ public final class GimbalAutoAimService {
             return batch
         }
 
-        let endpointsByID = Dictionary(uniqueKeysWithValues: endpointsProvider().map { ($0.cameraID, $0) })
         isAiming = true
         defer { isAiming = false }
 
@@ -1208,7 +1275,9 @@ public final class GimbalAutoAimService {
         var restoredIDs: Set<UUID> = []
 
         for snap in snapshots {
-            guard let endpoint = endpointsByID[snap.cameraID] else {
+            guard let endpoint = resolveSingleEndpoint(for: snap.cameraID) else {
+                // Prune stale undo entries for cameras that are no longer present.
+                restoredIDs.insert(snap.cameraID)
                 results.append(
                     GimbalAimCameraResult(
                         cameraID: snap.cameraID,
@@ -1229,12 +1298,54 @@ public final class GimbalAutoAimService {
                 continue
             }
             let framing = snap.preAimFraming
-            _ = bumpAimEpoch(for: endpoint.cameraID)
-            let moveOutcome = await endpoint.moveGimbalToDisplayTarget(
-                yawDeg: framing.yawDeg,
-                pitchDeg: framing.pitchDeg,
-                durationSeconds: 0.5
-            )
+            let undoEpoch = bumpAimEpoch(for: endpoint.cameraID)
+            let startConnectionGen = endpoint.connectionGeneration
+
+            // If a multi-step cone drag spanned >= 180°, split the restore across a safe midpoint
+            // hop so DJI firmware never rejects the >= 180° cross-stop arc.
+            let moveOutcome: DJICameraControlOutcome
+            if let current = endpoint.currentGimbalFramingSnapshot,
+               abs(framing.yawDeg - current.yawDeg) >= endpoint.gimbalAimLimits.maxSingleMovePanArcDeg
+            {
+                let midYaw = ((current.yawDeg + framing.yawDeg) * 0.5 * 10.0).rounded() / 10.0
+                let midPitch = ((current.pitchDeg + framing.pitchDeg) * 0.5 * 10.0).rounded() / 10.0
+                let hop1 = await endpoint.moveGimbalToDisplayTarget(
+                    yawDeg: midYaw,
+                    pitchDeg: midPitch,
+                    durationSeconds: 0.4
+                )
+                if hop1.isSuccess {
+                    try? await sleep(.milliseconds(450))
+                    if aimEpochByCamera[endpoint.cameraID] != undoEpoch
+                        || endpoint.connectionGeneration != startConnectionGen
+                    {
+                        moveOutcome = .refused("Undo Aim interrupted by newer command or connection change.")
+                    } else if let midBlock = safetyBlockOutcome(for: endpoint) {
+                        results.append(
+                            GimbalAimCameraResult(
+                                cameraID: endpoint.cameraID,
+                                cameraNickname: endpoint.cameraNickname,
+                                outcome: midBlock
+                            )
+                        )
+                        continue
+                    } else {
+                        moveOutcome = await endpoint.moveGimbalToDisplayTarget(
+                            yawDeg: framing.yawDeg,
+                            pitchDeg: framing.pitchDeg,
+                            durationSeconds: 0.4
+                        )
+                    }
+                } else {
+                    moveOutcome = hop1
+                }
+            } else {
+                moveOutcome = await endpoint.moveGimbalToDisplayTarget(
+                    yawDeg: framing.yawDeg,
+                    pitchDeg: framing.pitchDeg,
+                    durationSeconds: 0.5
+                )
+            }
             if moveOutcome.isSuccess {
                 restoredIDs.insert(snap.cameraID)
                 results.append(
@@ -1302,19 +1413,22 @@ public final class GimbalAutoAimService {
     private func runVisionAimForCameraID(
         index: Int,
         cameraID: UUID
-    ) async -> (Int, GimbalAimCameraResult, GimbalAimUndoSnapshot?)? {
+    ) async -> (Int, UInt64, GimbalAimCameraResult, GimbalAimUndoSnapshot?)? {
         guard let endpoint = endpointsProvider().first(where: { $0.cameraID == cameraID }) else {
             return nil
         }
-        let (res, snap) = await runVisionAimForEndpoint(endpoint)
-        return (index, res, snap)
+        let (reqEpoch, res, snap) = await runVisionAimForEndpoint(endpoint)
+        return (index, reqEpoch, res, snap)
     }
 
     private func runVisionAimForEndpoint(
         _ endpoint: any GimbalAimCameraEndpoint
-    ) async -> (GimbalAimCameraResult, GimbalAimUndoSnapshot?) {
+    ) async -> (UInt64, GimbalAimCameraResult, GimbalAimUndoSnapshot?) {
+        let requestEpoch = bumpAimEpoch(for: endpoint.cameraID)
+
         if let blocked = safetyBlockOutcome(for: endpoint) {
             return (
+                requestEpoch,
                 GimbalAimCameraResult(
                     cameraID: endpoint.cameraID,
                     cameraNickname: endpoint.cameraNickname,
@@ -1325,6 +1439,7 @@ public final class GimbalAutoAimService {
         }
         guard endpoint.featureProfile.supportsVisionAutoAim else {
             return (
+                requestEpoch,
                 GimbalAimCameraResult(
                     cameraID: endpoint.cameraID,
                     cameraNickname: endpoint.cameraNickname,
@@ -1335,6 +1450,7 @@ public final class GimbalAutoAimService {
         }
         guard let liveAttitude = endpoint.currentGimbalFramingSnapshot else {
             return (
+                requestEpoch,
                 GimbalAimCameraResult(
                     cameraID: endpoint.cameraID,
                     cameraNickname: endpoint.cameraNickname,
@@ -1343,14 +1459,24 @@ public final class GimbalAutoAimService {
                 nil
             )
         }
+        guard let capturedZoomFactor = endpoint.activeZoomFactor else {
+            return (
+                requestEpoch,
+                GimbalAimCameraResult(
+                    cameraID: endpoint.cameraID,
+                    cameraNickname: endpoint.cameraNickname,
+                    outcome: .failed("Waiting for live zoom telemetry before aiming.")
+                ),
+                nil
+            )
+        }
 
         #if canImport(CoreGraphics)
-        let requestEpoch = bumpAimEpoch(for: endpoint.cameraID)
-        let capturedLinkStatus = endpoint.linkStatus
-        let capturedZoomFactor = endpoint.activeZoomFactor
+        let capturedConnectionGeneration = endpoint.connectionGeneration
 
         guard let frameImage = await endpoint.capturePreviewCGImageForVision() else {
             return (
+                requestEpoch,
                 GimbalAimCameraResult(
                     cameraID: endpoint.cameraID,
                     cameraNickname: endpoint.cameraNickname,
@@ -1361,6 +1487,7 @@ public final class GimbalAutoAimService {
         }
         guard let detection = await visionDetector.detectTarget(in: frameImage) else {
             return (
+                requestEpoch,
                 GimbalAimCameraResult(
                     cameraID: endpoint.cameraID,
                     cameraNickname: endpoint.cameraNickname,
@@ -1370,10 +1497,11 @@ public final class GimbalAutoAimService {
             )
         }
 
-        // Reject stale Vision results if another aim/undo command, disconnect/reconnect, zoom
-        // change, or significant gimbal movement occurred during async capture/analysis.
+        // Reject stale Vision results if another aim/undo command, disconnect/reconnect (checked
+        // by connectionGeneration), zoom change, or significant gimbal movement occurred.
         guard aimEpochByCamera[endpoint.cameraID] == requestEpoch else {
             return (
+                requestEpoch,
                 GimbalAimCameraResult(
                     cameraID: endpoint.cameraID,
                     cameraNickname: endpoint.cameraNickname,
@@ -1382,8 +1510,11 @@ public final class GimbalAutoAimService {
                 nil
             )
         }
-        guard endpoint.linkStatus == capturedLinkStatus else {
+        guard endpoint.connectionGeneration == capturedConnectionGeneration,
+              endpoint.linkStatus.isConnected
+        else {
             return (
+                requestEpoch,
                 GimbalAimCameraResult(
                     cameraID: endpoint.cameraID,
                     cameraNickname: endpoint.cameraNickname,
@@ -1392,8 +1523,11 @@ public final class GimbalAutoAimService {
                 nil
             )
         }
-        guard abs(endpoint.activeZoomFactor - capturedZoomFactor) <= 0.05 else {
+        guard let currentZoom = endpoint.activeZoomFactor,
+              abs(currentZoom - capturedZoomFactor) <= 0.05
+        else {
             return (
+                requestEpoch,
                 GimbalAimCameraResult(
                     cameraID: endpoint.cameraID,
                     cameraNickname: endpoint.cameraNickname,
@@ -1407,6 +1541,7 @@ public final class GimbalAutoAimService {
               abs(freshAttitude.pitchDeg - liveAttitude.pitchDeg) <= 2.0
         else {
             return (
+                requestEpoch,
                 GimbalAimCameraResult(
                     cameraID: endpoint.cameraID,
                     cameraNickname: endpoint.cameraNickname,
@@ -1419,6 +1554,7 @@ public final class GimbalAutoAimService {
         // Re-verify live-show safety after async Vision analysis in case recording started mid-analysis!
         if let postVisionBlock = safetyBlockOutcome(for: endpoint) {
             return (
+                requestEpoch,
                 GimbalAimCameraResult(
                     cameraID: endpoint.cameraID,
                     cameraNickname: endpoint.cameraNickname,
@@ -1430,7 +1566,7 @@ public final class GimbalAutoAimService {
 
         let fov = GimbalFieldOfView.resolve(
             for: endpoint.featureProfile,
-            zoomFactor: endpoint.activeZoomFactor
+            zoomFactor: currentZoom
         )
         // Rule-of-thirds vertical framing anchor (0.44 places heads slightly above vertical midline)
         // with gentle 0.88 damping to prevent visual-servo overshoot.
@@ -1446,6 +1582,7 @@ public final class GimbalAutoAimService {
             desiredCenterY: 0.44
         ) else {
             return (
+                requestEpoch,
                 GimbalAimCameraResult(
                     cameraID: endpoint.cameraID,
                     cameraNickname: endpoint.cameraNickname,
@@ -1468,6 +1605,7 @@ public final class GimbalAutoAimService {
                 capturedAt: dateNow()
             )
             return (
+                requestEpoch,
                 GimbalAimCameraResult(
                     cameraID: endpoint.cameraID,
                     cameraNickname: endpoint.cameraNickname,
@@ -1482,6 +1620,7 @@ public final class GimbalAutoAimService {
             )
         }
         return (
+            requestEpoch,
             GimbalAimCameraResult(
                 cameraID: endpoint.cameraID,
                 cameraNickname: endpoint.cameraNickname,
@@ -1492,6 +1631,7 @@ public final class GimbalAutoAimService {
         )
         #else
         return (
+            requestEpoch,
             GimbalAimCameraResult(
                 cameraID: endpoint.cameraID,
                 cameraNickname: endpoint.cameraNickname,

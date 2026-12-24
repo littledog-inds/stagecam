@@ -781,6 +781,13 @@ public final class StageControllerStore {
             endpointsProvider: { [weak self] in
                 self?.orderedSessions ?? []
             },
+            singleCameraEndpointProvider: { [weak self] cameraID in
+                guard let self else { return nil }
+                if case .dji(let session) = self.previewSession(for: cameraID) {
+                    return session
+                }
+                return self.sessions[cameraID]
+            },
             allowWhileRecordingProvider: { [weak self] in
                 self?.kit.preferences.allowAutoAimWhileRecording ?? false
             },
@@ -3969,11 +3976,14 @@ public final class StageControllerStore {
         phoneSessions[id]?.disconnect()
         let previousCameras = kit.cameras
         let previousPaneOrder = kit.woodstockPaneOrder
+        let previousStagePlot = kit.stagePlot
         kit.cameras.removeAll { $0.id == id }
         kit.woodstockPaneOrder.removeAll { $0 == id }
+        kit.stagePlot.removePlacement(for: id)
         guard persistKit() else {
             kit.cameras = previousCameras
             kit.woodstockPaneOrder = previousPaneOrder
+            kit.stagePlot = previousStagePlot
             return false
         }
         if woodstockSoloCameraID == id {
@@ -3992,6 +4002,7 @@ public final class StageControllerStore {
         timecodeJam.invalidatePreRollJam()
         liveDirector.handleCameraRemoved(id)
         virtualSwitcher.handleCameraRemoved(id)
+        gimbalAutoAim.clearUndoSnapshot(for: id)
         handleAlertTelemetryChanged()
         lastError = nil
         return true
