@@ -832,6 +832,56 @@ public enum MediaOffloadTransferStatus: Equatable, Sendable {
     }
 }
 
+/// Cached per-clip take-sidecar resolution snapshot keyed by `(clip, takesRevision, confirmedTakeID)`
+/// so each clip row resolves matching takes once per revision instead of re-scanning on every badge,
+/// preflight check, and action button.
+public struct ClipMatchSnapshot: Equatable, Sendable {
+    public let clipID: String
+    public let resolution: TakeSidecarMatchResolution
+    public let matchedTake: ShowTakeSidecar?
+    public let matchedCamera: TakeCameraRecord?
+    public let hasStaleConfirmedTake: Bool
+
+    public var matchedPair: (take: ShowTakeSidecar, camera: TakeCameraRecord?)? {
+        guard let matchedTake else { return nil }
+        return (matchedTake, matchedCamera)
+    }
+
+    public init(
+        clipID: String,
+        resolution: TakeSidecarMatchResolution,
+        matchedTake: ShowTakeSidecar?,
+        matchedCamera: TakeCameraRecord?,
+        hasStaleConfirmedTake: Bool
+    ) {
+        self.clipID = clipID
+        self.resolution = resolution
+        self.matchedTake = matchedTake
+        self.matchedCamera = matchedCamera
+        self.hasStaleConfirmedTake = hasStaleConfirmedTake
+    }
+}
+
+/// Isolated per-transfer observable byte-progress state so streaming progress ticks (throttled to
+/// `<= 4 Hz`) only invalidate the single active transfer's progress subview instead of invalidating
+/// the entire `MediaOffloadCoordinator.transfers` dictionary.
+@MainActor
+@Observable
+public final class MediaOffloadTransferProgress {
+    public let transferID: String
+    public private(set) var progress: MediaTransferProgress
+
+    public init(transferID: String, progress: MediaTransferProgress) {
+        self.transferID = transferID
+        self.progress = progress
+    }
+
+    public func update(_ next: MediaTransferProgress) {
+        guard progress != next else { return }
+        progress = next
+    }
+}
+
 /// Observable transfer state record for one `(clip, quality)` pair.
 public struct MediaOffloadTransferRecord: Equatable, Identifiable, Sendable {
     public let id: String
@@ -944,6 +994,7 @@ public final class MediaOffloadCoordinator {
     public private(set) var clipsByCameraID: [UUID: [CameraMediaClip]] = [:]
     public private(set) var browseGenerationByCameraID: [UUID: UInt64] = [:]
     public private(set) var browsingCameraID: UUID?
+    public private(set) var hasActiveTransfers: Bool = false
     public private(set) var transfers: [String: MediaOffloadTransferRecord] = [:]
     public private(set) var completedMetadataByKey: [String: CompletedClipMetadata] = [:]
     public private(set) var confirmedTakeIDByClipID: [String: UUID] = [:]
@@ -952,11 +1003,15 @@ public final class MediaOffloadCoordinator {
     public private(set) var lastNotice: String?
     public private(set) var lastError: String?
 
+    /// Default minimum interval between published byte-progress UI updates (`0.25 s` -> `<= 4 Hz`).
+    public static let defaultProgressPublishIntervalSeconds: TimeInterval = 0.25
+
     @ObservationIgnored public let stagingDirectory: URL
     @ObservationIgnored private let transport: any MediaOffloadTransport
     @ObservationIgnored private let sessionsProvider: @MainActor () -> [DJIStationSession]
     @ObservationIgnored private let recordingSafetySnapshotsProvider: (@MainActor () -> [DirectSoftAPCameraSnapshot])?
     @ObservationIgnored private let takesProvider: @MainActor () -> [ShowTakeSidecar]
+    @ObservationIgnored private let takesRevisionProvider: (@MainActor () -> UInt64)?
     @ObservationIgnored private let locationTaggingEnabledProvider: (@MainActor () -> Bool)?
     @ObservationIgnored private let metadataPreferencesProvider: (@MainActor () -> VideoMetadataPreferences)?
     @ObservationIgnored private let onOffloadModeChanged: (@MainActor (VideoOffloadMode) -> Void)?
@@ -964,14 +1019,27 @@ public final class MediaOffloadCoordinator {
     @ObservationIgnored private let customLegacyMetadataInjector: MediaMetadataInjector?
     @ObservationIgnored private let contextualMetadataInjector: ContextualMediaMetadataInjector
     @ObservationIgnored private let backgroundTaskDriver: any BackgroundTaskDriver
+    @ObservationIgnored private let progressClock: @Sendable () -> TimeInterval
+    @ObservationIgnored private let progressPublishIntervalSeconds: TimeInterval
     @ObservationIgnored private let logStore: SessionLogStore?
     @ObservationIgnored private var isSyncingFromPreferences: Bool = false
 
-    @ObservationIgnored private var browsingTask: Task<[CameraMediaClip], Error>?
+    @ObservationIgnored private var manifestClipIDsByCameraID: [UUID: (generation: UInt64, clipIDs: Set<String>)] = [:]
+    @ObservationIgnored private var cachedTakesRevision: UInt64?
+    @ObservationIgnored private var cachedTakesForRevision: [ShowTakeSidecar]?
+    @ObservationIgnored private var clipMatchCacheByClipID: [String: CachedClipMatch] = [:]
+    @ObservationIgnored internal private(set) var clipMatchResolveCount: Int = 0
+    @ObservationIgnored private var progressStateByKey: [String: MediaOffloadTransferProgress] = [:]
+    @ObservationIgnored private var progressThrottleByKey: [String: ProgressThrottleState] = [:]
+    @ObservationIgnored private var browsingTask: Task<[CameraMediaClip], Error>? {
+        didSet { syncActiveTransferState() }
+    }
     @ObservationIgnored private var browsingOperationID: UUID?
     @ObservationIgnored private var browsingTaskOwnerID: UUID?
     @ObservationIgnored private var recordingDrainDepth: Int = 0
-    @ObservationIgnored private var activeDownloadTasks: [String: Task<URL?, Never>] = [:]
+    @ObservationIgnored private var activeDownloadTasks: [String: Task<URL?, Never>] = [:] {
+        didSet { syncActiveTransferState() }
+    }
     @ObservationIgnored private var activeDownloadOperationIDs: [String: UUID] = [:]
     @ObservationIgnored private var localRemuxingKeys: Set<String> = []
     @ObservationIgnored private var cancelReasons: [String: CancelDisposition] = [:]
@@ -983,6 +1051,24 @@ public final class MediaOffloadCoordinator {
     @ObservationIgnored private var unresolvedPersistedEntries: [PersistedReadyClipEntry] = []
     @ObservationIgnored private var indexLoadFailed: Bool = false
     @ObservationIgnored private var ownedTempFiles: Set<URL> = []
+
+    private struct ClipMatchFingerprint: Equatable {
+        let cameraID: UUID
+        let createdAt: Date?
+        let durationSeconds: Double?
+        let confirmedTakeID: UUID?
+    }
+
+    private struct CachedClipMatch {
+        let fingerprint: ClipMatchFingerprint
+        let snapshot: ClipMatchSnapshot
+    }
+
+    private struct ProgressThrottleState {
+        var lastPublishedAt: TimeInterval
+        var pendingProgress: MediaTransferProgress?
+        var trailingFlushTask: Task<Void, Never>?
+    }
 
     private struct CompletedTransferSnapshot {
         let localFileURL: URL
@@ -1027,6 +1113,7 @@ public final class MediaOffloadCoordinator {
         sessionsProvider: @escaping @MainActor () -> [DJIStationSession],
         recordingSafetySnapshotsProvider: (@MainActor () -> [DirectSoftAPCameraSnapshot])? = nil,
         takesProvider: @escaping @MainActor () -> [ShowTakeSidecar] = { [] },
+        takesRevisionProvider: (@MainActor () -> UInt64)? = nil,
         locationTaggingEnabledProvider: (@MainActor () -> Bool)? = nil,
         metadataPreferencesProvider: (@MainActor () -> VideoMetadataPreferences)? = nil,
         onOffloadModeChanged: (@MainActor (VideoOffloadMode) -> Void)? = nil,
@@ -1035,12 +1122,15 @@ public final class MediaOffloadCoordinator {
         contextualMetadataInjector: ContextualMediaMetadataInjector? = nil,
         stagingDirectory: URL? = nil,
         backgroundTaskDriver: (any BackgroundTaskDriver)? = nil,
+        progressClock: (@Sendable () -> TimeInterval)? = nil,
+        progressPublishIntervalSeconds: TimeInterval = MediaOffloadCoordinator.defaultProgressPublishIntervalSeconds,
         logStore: SessionLogStore? = SessionLogStore.shared
     ) {
         self.transport = transport
         self.sessionsProvider = sessionsProvider
         self.recordingSafetySnapshotsProvider = recordingSafetySnapshotsProvider
         self.takesProvider = takesProvider
+        self.takesRevisionProvider = takesRevisionProvider
         self.locationTaggingEnabledProvider = locationTaggingEnabledProvider
         self.metadataPreferencesProvider = metadataPreferencesProvider
         self.onOffloadModeChanged = onOffloadModeChanged
@@ -1048,6 +1138,8 @@ public final class MediaOffloadCoordinator {
         self.customLegacyMetadataInjector = metadataInjector
         self.contextualMetadataInjector = contextualMetadataInjector ?? defaultContextualLosslessMediaMetadataInject
         self.backgroundTaskDriver = backgroundTaskDriver ?? SystemBackgroundTaskDriver.shared
+        self.progressClock = progressClock ?? { ProcessInfo.processInfo.systemUptime }
+        self.progressPublishIntervalSeconds = max(0, progressPublishIntervalSeconds)
         self.logStore = logStore
         if let initialPrefs = metadataPreferencesProvider?() {
             self.isSyncingFromPreferences = true
@@ -1118,8 +1210,11 @@ public final class MediaOffloadCoordinator {
         recordingBlockReason() != nil
     }
 
-    public var hasActiveTransfers: Bool {
-        browsingTask != nil || !activeDownloadTasks.isEmpty
+    private func syncActiveTransferState() {
+        let next = (browsingTask != nil) || !activeDownloadTasks.isEmpty
+        if hasActiveTransfers != next {
+            hasActiveTransfers = next
+        }
     }
 
     public func refreshAvailableStorage() {
@@ -1134,6 +1229,16 @@ public final class MediaOffloadCoordinator {
         transfers[transferKey(for: clip, quality: quality ?? selectedQuality)]
     }
 
+    /// Returns the isolated observable progress state for an active transfer so SwiftUI progress
+    /// views observe only their own transfer instead of invalidating the full `transfers` dictionary.
+    public func transferProgress(for key: String) -> MediaOffloadTransferProgress? {
+        progressStateByKey[key]
+    }
+
+    public func transferProgress(for clip: CameraMediaClip, quality: OffloadQuality? = nil) -> MediaOffloadTransferProgress? {
+        progressStateByKey[transferKey(for: clip, quality: quality ?? selectedQuality)]
+    }
+
     /// Returns the actual metadata & GPS state embedded inside an already-completed clip on disk.
     public func completedMetadata(for clip: CameraMediaClip, quality: OffloadQuality? = nil) -> CompletedClipMetadata? {
         completedMetadataByKey[transferKey(for: clip, quality: quality ?? selectedQuality)]
@@ -1144,58 +1249,196 @@ public final class MediaOffloadCoordinator {
         completedMetadataByKey[record.id]
     }
 
+    /// Explicitly invalidates cached `ClipMatchSnapshot` entries (called automatically whenever
+    /// takes revision or confirmed take selections change).
+    public func invalidateTakeMatchCache() {
+        cachedTakesRevision = nil
+        cachedTakesForRevision = nil
+        clipMatchCacheByClipID.removeAll(keepingCapacity: true)
+    }
+
+    /// Computes or returns the cached `ClipMatchSnapshot` for `clip` at the current takes revision,
+    /// avoiding repeated `TakeSidecarMatcher.resolve` scans across row badges, preflight checks,
+    /// and action buttons.
+    public func clipMatchSnapshot(for clip: CameraMediaClip) -> ClipMatchSnapshot {
+        let revision: UInt64
+        var fetchedTakes: [ShowTakeSidecar]?
+        if let takesRevisionProvider {
+            revision = takesRevisionProvider()
+        } else {
+            let takes = takesProvider()
+            fetchedTakes = takes
+            revision = Self.takesStructuralRevision(takes)
+        }
+
+        if cachedTakesRevision != revision {
+            cachedTakesRevision = revision
+            cachedTakesForRevision = fetchedTakes
+            clipMatchCacheByClipID.removeAll(keepingCapacity: true)
+        }
+
+        let confirmedID = confirmedTakeIDByClipID[clip.id]
+        let fingerprint = ClipMatchFingerprint(
+            cameraID: clip.cameraID,
+            createdAt: clip.createdAt,
+            durationSeconds: clip.durationSeconds,
+            confirmedTakeID: confirmedID
+        )
+
+        if let cached = clipMatchCacheByClipID[clip.id], cached.fingerprint == fingerprint {
+            return cached.snapshot
+        }
+
+        let takes: [ShowTakeSidecar]
+        if let fetchedTakes {
+            takes = fetchedTakes
+        } else if let cachedTakes = cachedTakesForRevision {
+            takes = cachedTakes
+        } else {
+            let loaded = takesProvider()
+            cachedTakesForRevision = loaded
+            takes = loaded
+        }
+
+        clipMatchResolveCount += 1
+        let resolution = TakeSidecarMatcher.resolve(clip: clip, in: takes)
+        let matchedTake: ShowTakeSidecar?
+        let matchedCamera: TakeCameraRecord?
+        let hasStaleConfirmed: Bool
+        if let confirmedID {
+            if let confirmed = resolution.candidates.first(where: { $0.take.id == confirmedID }) {
+                matchedTake = confirmed.take
+                matchedCamera = confirmed.camera
+                hasStaleConfirmed = false
+            } else {
+                matchedTake = nil
+                matchedCamera = nil
+                hasStaleConfirmed = true
+            }
+        } else {
+            hasStaleConfirmed = false
+            switch resolution {
+            case .none, .ambiguous:
+                matchedTake = nil
+                matchedCamera = nil
+            case .unambiguous(let candidate):
+                matchedTake = candidate.take
+                matchedCamera = candidate.camera
+            }
+        }
+
+        let snapshot = ClipMatchSnapshot(
+            clipID: clip.id,
+            resolution: resolution,
+            matchedTake: matchedTake,
+            matchedCamera: matchedCamera,
+            hasStaleConfirmedTake: hasStaleConfirmed
+        )
+        clipMatchCacheByClipID[clip.id] = CachedClipMatch(fingerprint: fingerprint, snapshot: snapshot)
+        return snapshot
+    }
+
+    private static func takesStructuralRevision(_ takes: [ShowTakeSidecar]) -> UInt64 {
+        var h: UInt64 = 0xcbf29ce484222325
+        func mix(_ value: UInt64) {
+            h ^= value
+            h &*= 0x100000001b3
+        }
+        func mixString(_ s: String) {
+            for b in s.utf8 {
+                h ^= UInt64(b)
+                h &*= 0x100000001b3
+            }
+            mix(0xff)
+        }
+        mix(UInt64(takes.count))
+        for take in takes {
+            let uuidBytes = take.id.uuid
+            mix(UInt64(uuidBytes.0) | (UInt64(uuidBytes.1) << 8) | (UInt64(uuidBytes.2) << 16) | (UInt64(uuidBytes.3) << 24)
+                | (UInt64(uuidBytes.4) << 32) | (UInt64(uuidBytes.5) << 40) | (UInt64(uuidBytes.6) << 48) | (UInt64(uuidBytes.7) << 56))
+            mix(UInt64(uuidBytes.8) | (UInt64(uuidBytes.9) << 8) | (UInt64(uuidBytes.10) << 16) | (UInt64(uuidBytes.11) << 24)
+                | (UInt64(uuidBytes.12) << 32) | (UInt64(uuidBytes.13) << 40) | (UInt64(uuidBytes.14) << 48) | (UInt64(uuidBytes.15) << 56))
+            mix(take.startedAtUTC.timeIntervalSinceReferenceDate.bitPattern)
+            mix(take.stoppedAtUTC?.timeIntervalSinceReferenceDate.bitPattern ?? 0)
+            mix(take.locationTaggingEnabled ? 1 : 0)
+            mix(take.metadataPolicy?.locationTaggingEnabled == true ? 1 : 0)
+            mix(take.metadataPolicy?.embedGPSInVideo == true ? 1 : 0)
+            mixString(take.showTitle)
+            mix(UInt64(take.markers.count))
+            mix(UInt64(take.cameras.count))
+            for cam in take.cameras {
+                let cBytes = cam.cameraID.uuid
+                mix(UInt64(cBytes.0) | (UInt64(cBytes.1) << 8) | (UInt64(cBytes.2) << 16) | (UInt64(cBytes.3) << 24)
+                    | (UInt64(cBytes.4) << 32) | (UInt64(cBytes.5) << 40) | (UInt64(cBytes.6) << 48) | (UInt64(cBytes.7) << 56))
+                mix(cam.startedAtUTC?.timeIntervalSinceReferenceDate.bitPattern ?? 0)
+                mix(cam.stoppedAtUTC?.timeIntervalSinceReferenceDate.bitPattern ?? 0)
+            }
+        }
+        return h
+    }
+
     public func sidecarMatchResolution(for clip: CameraMediaClip) -> TakeSidecarMatchResolution {
-        TakeSidecarMatcher.resolve(clip: clip, in: takesProvider())
+        clipMatchSnapshot(for: clip).resolution
     }
 
     /// Records the operator's explicit take selection for an ambiguous multi-take match so
     /// lossless metadata and opt-in GPS tagging can proceed safely for `clip`.
     public func confirmTakeMatch(_ takeID: UUID, for clip: CameraMediaClip) {
         confirmedTakeIDByClipID[clip.id] = takeID
+        clipMatchCacheByClipID.removeValue(forKey: clip.id)
     }
 
     /// Clears any operator-confirmed take selection for `clip`.
     public func clearConfirmedTakeMatch(for clip: CameraMediaClip) {
         confirmedTakeIDByClipID.removeValue(forKey: clip.id)
+        clipMatchCacheByClipID.removeValue(forKey: clip.id)
     }
 
     /// True when the operator previously confirmed a take for `clip` that is no longer among
     /// the current matching take candidates (e.g. its sidecar was deleted).
     public func hasStaleConfirmedTake(for clip: CameraMediaClip) -> Bool {
-        guard let confirmedID = confirmedTakeIDByClipID[clip.id] else { return false }
-        let candidates = sidecarMatchResolution(for: clip).candidates
-        return !candidates.contains(where: { $0.take.id == confirmedID })
+        clipMatchSnapshot(for: clip).hasStaleConfirmedTake
     }
 
     /// True ONLY when `clip` was listed by a fresh `browseClips` on `session`'s CURRENT
     /// `connectionGeneration` while connected, preventing stale post-reconnect pulls from
-    /// hitting a swapped SD card at a reused path.
+    /// hitting a swapped SD card at a reused path. Runs in `O(1)` via the manifest ID index.
     public func isClipInCurrentManifest(_ clip: CameraMediaClip, session: DJIStationSession?) -> Bool {
         guard let session,
               session.cameraID == clip.cameraID,
               session.linkStatus.isConnected,
               browseGenerationByCameraID[session.cameraID] == session.connectionGeneration,
-              let listed = clipsByCameraID[session.cameraID]
+              let entry = manifestClipIDsByCameraID[session.cameraID],
+              entry.generation == session.connectionGeneration
         else { return false }
-        return listed.contains(where: { $0.id == clip.id })
+        return entry.clipIDs.contains(clip.id)
+    }
+
+    /// Returns all `.LRF` proxy-capable clips in `session`'s current manifest that are neither
+    /// completed nor currently in flight, in strictly `O(N)` time via the `Set<String>` index.
+    public func pendingProxyClips(for session: DJIStationSession?) -> [CameraMediaClip] {
+        guard let session,
+              session.linkStatus.isConnected,
+              browseGenerationByCameraID[session.cameraID] == session.connectionGeneration,
+              let entry = manifestClipIDsByCameraID[session.cameraID],
+              entry.generation == session.connectionGeneration,
+              let listed = clipsByCameraID[session.cameraID]
+        else { return [] }
+        let validIDs = entry.clipIDs
+        return listed.filter { clip in
+            guard clip.hasProxy, validIDs.contains(clip.id) else { return false }
+            let status = transfers[transferKey(for: clip, quality: .proxyLRF)]?.status ?? .idle
+            switch status {
+            case .completed, .downloading, .taggingMetadata:
+                return false
+            case .idle, .paused, .failed:
+                return true
+            }
+        }
     }
 
     public func matchingTake(for clip: CameraMediaClip) -> (take: ShowTakeSidecar, camera: TakeCameraRecord?)? {
-        let resolution = sidecarMatchResolution(for: clip)
-        if let confirmedID = confirmedTakeIDByClipID[clip.id] {
-            // Honor explicit operator selection: if that confirmed take disappeared or no longer
-            // matches, return nil rather than silently switching to another take's GPS coordinates.
-            if let confirmed = resolution.candidates.first(where: { $0.take.id == confirmedID }) {
-                return (confirmed.take, confirmed.camera)
-            }
-            return nil
-        }
-        switch resolution {
-        case .none, .ambiguous:
-            return nil
-        case .unambiguous(let candidate):
-            return (candidate.take, candidate.camera)
-        }
+        clipMatchSnapshot(for: clip).matchedPair
     }
 
     /// Computes remaining bytes already reserved by OTHER active transfers (including temporary
@@ -1229,11 +1472,16 @@ public final class MediaOffloadCoordinator {
 
     /// Side-effect-free preflight evaluation using the cached `availableStorageBytes` snapshot so
     /// SwiftUI view rendering never performs repeated disk syscalls or mutates observable state.
-    public func cachedPreflightStorage(for clip: CameraMediaClip, quality: OffloadQuality? = nil) -> StoragePreflightResult {
+    public func cachedPreflightStorage(
+        for clip: CameraMediaClip,
+        quality: OffloadQuality? = nil,
+        matchSnapshot: ClipMatchSnapshot? = nil
+    ) -> StoragePreflightResult {
         let resolvedQuality = quality ?? selectedQuality
         let key = transferKey(for: clip, quality: resolvedQuality)
         let effectiveAvail = effectiveAvailableBytes(excluding: key, refresh: false)
-        let willRemux = embedTakeMetadata && clip.isVideo && matchingTake(for: clip) != nil
+        let hasMatchedTake = (matchSnapshot ?? clipMatchSnapshot(for: clip)).matchedTake != nil
+        let willRemux = embedTakeMetadata && clip.isVideo && hasMatchedTake
         return DeviceStoragePreflight.evaluate(
             availableBytes: effectiveAvail,
             requiredBytes: clip.estimatedBytes(for: resolvedQuality),
@@ -1371,7 +1619,11 @@ public final class MediaOffloadCoordinator {
                currentSession.linkStatus.isConnected,
                initialBrowseGeneration == nil || currentSession.connectionGeneration == initialBrowseGeneration
             {
-                browseGenerationByCameraID[cameraID] = currentSession.connectionGeneration
+                let gen = currentSession.connectionGeneration
+                browseGenerationByCameraID[cameraID] = gen
+                manifestClipIDsByCameraID[cameraID] = (generation: gen, clipIDs: Set(sorted.map(\.id)))
+            } else {
+                manifestClipIDsByCameraID.removeValue(forKey: cameraID)
             }
             let nickname = sessionsProvider().first(where: { $0.cameraID == cameraID })?.camera.nickname ?? "Camera"
             logStore?.append("offload", "listed \(sorted.count) clip(s) from \(nickname)", severity: .info)
@@ -1539,16 +1791,23 @@ public final class MediaOffloadCoordinator {
         let downloadOpID = UUID()
         activeDownloadOperationIDs[key] = downloadOpID
 
+        let initialProgress = MediaTransferProgress(
+            bytesWritten: startingBytes,
+            totalBytesExpected: clip.estimatedBytes(for: resolvedQuality)
+        )
+        clearProgressThrottle(forKey: key, removeModel: false)
+        let progressModel = MediaOffloadTransferProgress(transferID: key, progress: initialProgress)
+        progressStateByKey[key] = progressModel
+        progressThrottleByKey[key] = ProgressThrottleState(
+            lastPublishedAt: progressClock(),
+            pendingProgress: nil,
+            trailingFlushTask: nil
+        )
         transfers[key] = MediaOffloadTransferRecord(
             id: key,
             clip: clip,
             quality: resolvedQuality,
-            status: .downloading(
-                progress: MediaTransferProgress(
-                    bytesWritten: startingBytes,
-                    totalBytesExpected: clip.estimatedBytes(for: resolvedQuality)
-                )
-            )
+            status: .downloading(progress: initialProgress)
         )
 
         let bgAssertion = BackgroundTaskAssertion.begin(
@@ -1570,6 +1829,7 @@ public final class MediaOffloadCoordinator {
             defer {
                 bgAssertion.end()
                 if let self, self.activeDownloadOperationIDs[key] == downloadOpID {
+                    self.clearProgressThrottle(forKey: key, removeModel: true)
                     self.activeDownloadTasks.removeValue(forKey: key)
                     self.activeDownloadOperationIDs.removeValue(forKey: key)
                     self.activeReservationsByKey.removeValue(forKey: key)
@@ -1596,7 +1856,8 @@ public final class MediaOffloadCoordinator {
                             else { return }
                             self.activeWrittenBytesByKey[key] = progress.bytesWritten
                             // Dynamically grow reservation if actual HTTP Content-Length or written
-                            // bytes exceed the initial estimate, and abort before consuming headroom.
+                            // bytes exceed the initial estimate, and abort immediately before
+                            // consuming headroom (never delayed by progress UI throttling).
                             if let currentRes = self.activeReservationsByKey[key] {
                                 let actualDownload = max(
                                     currentRes.downloadBytes,
@@ -1631,20 +1892,23 @@ public final class MediaOffloadCoordinator {
                                             requiredBytes: neededTotal,
                                             availableBytes: availNow ?? 0
                                         )
+                                        self.clearProgressThrottle(forKey: key, removeModel: false)
                                         activeTask.cancel()
                                         return
                                     }
                                 }
                             }
-                            self.transfers[key] = MediaOffloadTransferRecord(
-                                id: key,
-                                clip: clip,
-                                quality: resolvedQuality,
-                                status: .downloading(progress: progress)
+                            self.publishThrottledProgress(
+                                forKey: key,
+                                operationID: downloadOpID,
+                                progress: progress
                             )
                         }
                     }
                 )
+
+                // Always flush/cancel any pending byte-progress timer immediately once download completes.
+                self.clearProgressThrottle(forKey: key, removeModel: true)
 
                 // Never publish `.completed` if this download was cancelled, superseded by a newer
                 // operation token, or its camera session disconnected/reconnected mid-transfer.
@@ -1786,14 +2050,15 @@ public final class MediaOffloadCoordinator {
                     self.logStore?.append("offload", "skipped automatic metadata/GPS tagging for \(clip.fileName): ambiguous multi-take match")
                 } else if let plannedMatch = plannedMetadataMatch {
                     // Re-check current offload mode, live take sidecar, and GPS policy AT REMUX TIME
-                    // so disabling GPS or switching to Original mid-download ALWAYS wins over any
-                    // pre-download snapshot.
+                    // directly against `takesProvider()` so disabling GPS or switching to Original
+                    // mid-download ALWAYS wins over any cached or pre-download snapshot.
                     let currentVideoPrefs = self.metadataPreferencesProvider?()
                     let stillTagging = self.embedTakeMetadata && (currentVideoPrefs?.output.offloadMode != .original)
-                    let freshCandidate = self.sidecarMatchResolution(for: clip).candidates
+                    let liveTakes = self.takesProvider()
+                    let freshCandidate = TakeSidecarMatcher.resolve(clip: clip, in: liveTakes).candidates
                         .first(where: { $0.take.id == plannedMatch.take.id })
                     let freshTake = freshCandidate?.take
-                        ?? self.takesProvider().first(where: { $0.id == plannedMatch.take.id })
+                        ?? liveTakes.first(where: { $0.id == plannedMatch.take.id })
                     let freshCamera = freshCandidate?.camera
                         ?? freshTake?.cameras.first(where: { $0.cameraID == clip.cameraID })
                         ?? plannedMatch.camera
@@ -2239,6 +2504,7 @@ public final class MediaOffloadCoordinator {
         browsingTask?.cancel()
 
         for (key, task) in activeDownloadTasks {
+            clearProgressThrottle(forKey: key, removeModel: false)
             if cancelReasons[key] != .userCancel {
                 cancelReasons[key] = .recordingStarted
                 // Preserve `.taggingMetadata` visually while local remux unwinds into the
@@ -2332,8 +2598,10 @@ public final class MediaOffloadCoordinator {
     public func cleanupDisconnectedSession(for cameraID: UUID) {
         clipsByCameraID.removeValue(forKey: cameraID)
         browseGenerationByCameraID.removeValue(forKey: cameraID)
+        manifestClipIDsByCameraID.removeValue(forKey: cameraID)
         for (key, record) in transfers where record.clip.cameraID == cameraID {
             guard record.status.completedFileURL == nil, !record.status.isInFlight else { continue }
+            clearProgressThrottle(forKey: key, removeModel: true)
             transfers.removeValue(forKey: key)
             resumeStateByKey.removeValue(forKey: key)
         }
@@ -2408,6 +2676,12 @@ public final class MediaOffloadCoordinator {
         }
         clipsByCameraID.removeAll()
         browseGenerationByCameraID.removeAll()
+        manifestClipIDsByCameraID.removeAll()
+        invalidateTakeMatchCache()
+        for key in Array(progressThrottleByKey.keys) {
+            clearProgressThrottle(forKey: key, removeModel: true)
+        }
+        progressStateByKey.removeAll()
         transfers.removeAll()
         completedMetadataByKey.removeAll()
         confirmedTakeIDByClipID.removeAll()
@@ -2844,6 +3118,73 @@ public final class MediaOffloadCoordinator {
         return true
     }
 
+    private func publishThrottledProgress(
+        forKey key: String,
+        operationID: UUID,
+        progress: MediaTransferProgress
+    ) {
+        let now = progressClock()
+        var state = progressThrottleByKey[key] ?? ProgressThrottleState(
+            lastPublishedAt: -.infinity,
+            pendingProgress: nil,
+            trailingFlushTask: nil
+        )
+        let elapsed = now - state.lastPublishedAt
+        if progressPublishIntervalSeconds <= 0 || elapsed >= progressPublishIntervalSeconds {
+            state.trailingFlushTask?.cancel()
+            state.trailingFlushTask = nil
+            state.pendingProgress = nil
+            state.lastPublishedAt = now
+            progressThrottleByKey[key] = state
+            if let model = progressStateByKey[key] {
+                model.update(progress)
+            } else {
+                progressStateByKey[key] = MediaOffloadTransferProgress(transferID: key, progress: progress)
+            }
+        } else {
+            state.pendingProgress = progress
+            if state.trailingFlushTask == nil {
+                let remaining = max(0.001, progressPublishIntervalSeconds - elapsed)
+                state.trailingFlushTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(remaining))
+                    guard !Task.isCancelled,
+                          let self,
+                          self.activeDownloadOperationIDs[key] == operationID,
+                          self.cancelReasons[key] == nil
+                    else { return }
+                    self.flushPendingProgressIfActive(forKey: key)
+                }
+            }
+            progressThrottleByKey[key] = state
+        }
+    }
+
+    private func flushPendingProgressIfActive(forKey key: String) {
+        guard var state = progressThrottleByKey[key] else { return }
+        state.trailingFlushTask = nil
+        if let pending = state.pendingProgress {
+            state.pendingProgress = nil
+            state.lastPublishedAt = progressClock()
+            progressThrottleByKey[key] = state
+            if let model = progressStateByKey[key] {
+                model.update(pending)
+            } else {
+                progressStateByKey[key] = MediaOffloadTransferProgress(transferID: key, progress: pending)
+            }
+        } else {
+            progressThrottleByKey[key] = state
+        }
+    }
+
+    private func clearProgressThrottle(forKey key: String, removeModel: Bool) {
+        if let state = progressThrottleByKey.removeValue(forKey: key) {
+            state.trailingFlushTask?.cancel()
+        }
+        if removeModel {
+            progressStateByKey.removeValue(forKey: key)
+        }
+    }
+
     private func applyCancellationState(
         key: String,
         clip: CameraMediaClip,
@@ -2854,6 +3195,7 @@ public final class MediaOffloadCoordinator {
         bytesWritten: UInt64,
         resolvedStorageSlot: Int? = nil
     ) {
+        clearProgressThrottle(forKey: key, removeModel: true)
         let disposition = cancelReasons[key] ?? .userCancel
         switch disposition {
         case .userCancel:
