@@ -186,29 +186,6 @@ public enum StopAllDialogPresenter: Equatable, Hashable, Sendable {
     case woodstock
 }
 
-/// Summary of caches shed in response to an iOS memory warning (`UIApplication.didReceiveMemoryWarningNotification`).
-public struct MemoryWarningReport: Equatable, Sendable {
-    public let shedInlinePreviewCount: Int
-    public let clearedPhoneCacheCount: Int
-    public let flushedDisplayLayerCount: Int
-    public let preservedWarmDecoderCount: Int
-    public let trimmedLogEntryCount: Int
-
-    public init(
-        shedInlinePreviewCount: Int,
-        clearedPhoneCacheCount: Int,
-        flushedDisplayLayerCount: Int,
-        preservedWarmDecoderCount: Int,
-        trimmedLogEntryCount: Int
-    ) {
-        self.shedInlinePreviewCount = shedInlinePreviewCount
-        self.clearedPhoneCacheCount = clearedPhoneCacheCount
-        self.flushedDisplayLayerCount = flushedDisplayLayerCount
-        self.preservedWarmDecoderCount = preservedWarmDecoderCount
-        self.trimmedLogEntryCount = trimmedLogEntryCount
-    }
-}
-
 /// Top-level `@MainActor` controller coordinating the minimal saved kit, Keychain-backed `SHOW`
 /// credentials, BLE discovery/station commissioning, Bonjour iPhone Camera Node discovery,
 /// manual IP fallback, and active multi-vendor sessions.
@@ -216,7 +193,7 @@ public struct MemoryWarningReport: Equatable, Sendable {
 @Observable
 public final class StageControllerStore {
     public static let showPasswordAccount = "show-network-password"
-    public static let memoryWarningRetainedLogEntries = 100
+    public static let memoryWarningRetainedLogEntries = PreviewCoordinator.memoryWarningRetainedLogEntries
     public static func phoneAuthAccount(for cameraID: UUID) -> String {
         "phone-node-auth-\(cameraID.uuidString)"
     }
@@ -262,14 +239,14 @@ public final class StageControllerStore {
     }
     /// Preserved `.corrupt` backup file URL when `show-kit.json` failed to load, if backed by a file.
     public private(set) var showKitCorruptBackupURL: URL?
-    public private(set) var isWoodstockPreviewActive = false
-    public private(set) var woodstockSoloCameraID: UUID?
-    public private(set) var inlinePreviewEnabledIDs: Set<UUID> = []
-    /// Cameras whose inline preview the operator explicitly hid during this session so transient
-    /// reconnects never fight manual dismissal.
-    private var manuallyDismissedInlinePreviewIDs: Set<UUID> = []
-    public private(set) var expandedInlinePreviewCameraID: UUID?
-    public private(set) var thermalLevel: PreviewThermalLevel = .current
+    public private(set) var previewCoordinator: PreviewCoordinator!
+
+    public var isWoodstockPreviewActive: Bool { previewCoordinator.isWoodstockPreviewActive }
+    public var woodstockSoloCameraID: UUID? { previewCoordinator.woodstockSoloCameraID }
+    public var inlinePreviewEnabledIDs: Set<UUID> { previewCoordinator.inlinePreviewEnabledIDs }
+    public var expandedInlinePreviewCameraID: UUID? { previewCoordinator.expandedInlinePreviewCameraID }
+    public var thermalLevel: PreviewThermalLevel { previewCoordinator.thermalLevel }
+    internal var thermalPolicyRefreshCount: UInt64 { previewCoordinator.thermalPolicyRefreshCount }
     public private(set) var lastPresetSummary: String?
     public private(set) var lastPresetOutcomeSucceeded = true
     public private(set) var lastStealthSummary: AuditoriumStealthSummary?
@@ -351,10 +328,6 @@ public final class StageControllerStore {
     #if canImport(Network)
     @ObservationIgnored private var pathMonitor: NWPathMonitor?
     #endif
-    @ObservationIgnored private let notificationCenter: NotificationCenter
-    @ObservationIgnored private let thermalLevelProvider: @Sendable () -> PreviewThermalLevel
-    @ObservationIgnored nonisolated(unsafe) private var thermalObserverToken: NSObjectProtocol?
-    @ObservationIgnored internal private(set) var thermalPolicyRefreshCount: UInt64 = 0
 
     public init(
         transport: any DJIStationTransport,
@@ -392,8 +365,6 @@ public final class StageControllerStore {
             sidecarStore: takeSidecars,
             secretStore: secrets
         )
-        self.notificationCenter = notificationCenter
-        self.thermalLevelProvider = thermalLevelProvider
         let resolvedGearPersistence: any GearInventoryPersistence
         if let gearInventoryPersistence {
             resolvedGearPersistence = gearInventoryPersistence
@@ -453,6 +424,45 @@ public final class StageControllerStore {
             activityLog.append("system", initialLoadError, severity: .warning, id: initErrorID)
         }
 
+        self.previewCoordinator = PreviewCoordinator(
+            activityLog: activityLog,
+            notificationCenter: notificationCenter,
+            thermalLevelProvider: thermalLevelProvider,
+            allOrderedSessionsProvider: { [weak self] in
+                self?.allOrderedSessions ?? []
+            },
+            woodstockAllOrderedSessionsProvider: { [weak self] in
+                self?.woodstockAllOrderedSessions ?? []
+            },
+            djiSessionsProvider: { [weak self] in
+                self?.sessions ?? [:]
+            },
+            phoneSessionsProvider: { [weak self] in
+                self?.phoneSessions ?? [:]
+            },
+            activeDirectDJISessionProvider: { [weak self] in
+                self?.activeDirectDJISession
+            },
+            managedSessionProvider: { [weak self] id in
+                self?.managedSession(for: id)
+            },
+            previewSessionProvider: { [weak self] id in
+                self?.previewSession(for: id)
+            },
+            kitProvider: { [weak self] in
+                self?.kit ?? ShowKit()
+            },
+            mutateKitAndPersist: { [weak self] mutate in
+                guard let self else { return false }
+                let previous = self.kit
+                mutate(&self.kit)
+                guard self.persistKit() else {
+                    self.kit = previous
+                    return false
+                }
+                return true
+            }
+        )
         self.takeCoordinator = TakeCoordinator(
             initialKit: loadedKit,
             takeSidecars: self.takeSidecars,
@@ -624,11 +634,7 @@ public final class StageControllerStore {
                     }
                 }
                 directSession.onLinkConnected = { [weak self] in
-                    guard let self else { return }
-                    self.handleSessionLinkConnected(for: directID)
-                    if self.expandedInlinePreviewCameraID == directID {
-                        self.syncSessionInlinePreview(for: directID)
-                    }
+                    self?.previewCoordinator.handleDirectSessionConnected(for: directID)
                 }
                 directSession.applyPreviewPolicy(
                     PreviewThermalPolicy.policy(
@@ -645,11 +651,7 @@ public final class StageControllerStore {
                 guard let self else { return }
                 if let disconnectedID {
                     self.mediaOffload.cleanupDisconnectedSession(for: disconnectedID)
-                    self.handleSessionLinkDropped(for: disconnectedID)
-                    self.manuallyDismissedInlinePreviewIDs.remove(disconnectedID)
-                    if self.expandedInlinePreviewCameraID == disconnectedID {
-                        self.setExpandedInlinePreviewCamera(nil)
-                    }
+                    self.previewCoordinator.handleDirectSessionDisconnected(for: disconnectedID)
                 }
                 self.refreshLocalStationIP()
             },
@@ -841,39 +843,13 @@ public final class StageControllerStore {
             }
         }
         startNetworkPathMonitor()
-        startThermalMonitor()
-        applyThermalLevel(thermalLevelProvider())
+        previewCoordinator.startThermalMonitoring()
     }
 
     deinit {
         #if canImport(Network)
         pathMonitor?.cancel()
         #endif
-        if let thermalObserverToken {
-            notificationCenter.removeObserver(thermalObserverToken)
-        }
-    }
-
-    private func startThermalMonitor() {
-        thermalObserverToken = notificationCenter.addObserver(
-            forName: ProcessInfo.thermalStateDidChangeNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            if Thread.isMainThread {
-                MainActor.assumeIsolated {
-                    self?.handleThermalStateNotification()
-                }
-            } else {
-                Task { @MainActor [weak self] in
-                    self?.handleThermalStateNotification()
-                }
-            }
-        }
-    }
-
-    private func handleThermalStateNotification() {
-        applyThermalLevel(thermalLevelProvider())
     }
 
     private func reconcileRoster() {
@@ -1326,10 +1302,7 @@ public final class StageControllerStore {
     private func replaceKitAndRebuildSessions(with nextKit: ShowKit) {
         pendingStopAllPlan = nil
         pendingStopAllPresenter = nil
-        woodstockSoloCameraID = nil
-        inlinePreviewEnabledIDs.removeAll()
-        manuallyDismissedInlinePreviewIDs.removeAll()
-        expandedInlinePreviewCameraID = nil
+        previewCoordinator.resetStateForKitReplacement()
         for session in sessions.values {
             session.disconnect()
         }
@@ -2722,18 +2695,9 @@ public final class StageControllerStore {
     }
 
     public func disconnectCamera(_ id: UUID) {
-        let hadInline = inlinePreviewEnabledIDs.remove(id) != nil
-        manuallyDismissedInlinePreviewIDs.remove(id)
-        let hadExpanded = expandedInlinePreviewCameraID == id
-        if hadExpanded {
-            expandedInlinePreviewCameraID = nil
-        }
-        sessions[id]?.setInlinePreviewEnabled(false)
-        phoneSessions[id]?.setInlinePreviewEnabled(false)
-        sessions[id]?.disconnect()
-        phoneSessions[id]?.disconnect()
-        if hadInline || hadExpanded {
-            refreshLivePreviewPolicies()
+        previewCoordinator.disconnectCameraPreview(for: id) {
+            sessions[id]?.disconnect()
+            phoneSessions[id]?.disconnect()
         }
         timecodeJam.invalidatePreRollJam()
     }
@@ -2814,19 +2778,12 @@ public final class StageControllerStore {
             kit.stagePlot = previousStagePlot
             return false
         }
-        if woodstockSoloCameraID == id {
-            woodstockSoloCameraID = nil
-        }
-        inlinePreviewEnabledIDs.remove(id)
-        if expandedInlinePreviewCameraID == id {
-            expandedInlinePreviewCameraID = nil
-        }
         sessions.removeValue(forKey: id)
         phoneSessions.removeValue(forKey: id)
         if saved.family == .iPhoneCamera {
             try? secrets.deleteSecret(account: Self.phoneAuthAccount(for: id))
         }
-        refreshLivePreviewPolicies()
+        previewCoordinator.handleCameraRemoved(id)
         timecodeJam.invalidatePreRollJam()
         liveDirector.handleCameraRemoved(id)
         virtualSwitcher.handleCameraRemoved(id)
@@ -2967,112 +2924,30 @@ public final class StageControllerStore {
     /// Activates or pauses live previews across all ordered cameras (used by Woodstock mode),
     /// applying A12 thermal policies without ever affecting recording or control links.
     public func setWoodstockPreviewActive(_ active: Bool) {
-        isWoodstockPreviewActive = active
-        if active {
-            thermalLevel = .current
-            // Apply Woodstock thermal policies BEFORE activating streams.
-            refreshLivePreviewPolicies()
-            for managed in woodstockAllOrderedSessions {
-                switch managed {
-                case .dji(let session):
-                    session.setLivePreviewActive(true)
-                case .phone(let session):
-                    session.setLivePreviewActive(true)
-                }
-            }
-        } else {
-            woodstockSoloCameraID = nil
-            // Clear Woodstock preview demand BEFORE relaxing idle policies so non-inline cameras
-            // do not receive a spurious full-rate start immediately before stopping.
-            for managed in woodstockAllOrderedSessions {
-                switch managed {
-                case .dji(let session):
-                    session.setLivePreviewActive(false)
-                case .phone(let session):
-                    session.setLivePreviewActive(false)
-                }
-            }
-            refreshLivePreviewPolicies()
-        }
+        previewCoordinator.setWoodstockPreviewActive(active)
     }
 
     /// Sets or clears the currently soloed Woodstock camera so thermal throttling prioritizes it
     /// as the hero feed without ever interrupting recording or datalinks.
     public func setWoodstockSoloCamera(_ cameraID: UUID?) {
-        if let cameraID, (sessions[cameraID] != nil || phoneSessions[cameraID] != nil) {
-            woodstockSoloCameraID = cameraID
-        } else {
-            woodstockSoloCameraID = nil
-        }
-        if isWoodstockPreviewActive {
-            refreshLivePreviewPolicies()
-        }
+        previewCoordinator.setWoodstockSoloCamera(cameraID)
     }
 
     /// Returns `true` when `cameraID` belongs to a preview-capable family (DJI station or
     /// iPhone/Android Camera Node) and can display an inline Controls preview.
     public func isInlinePreviewSupported(for cameraID: UUID) -> Bool {
-        if let managed = previewSession(for: cameraID) {
-            return InlinePreviewPolicy.supportsInlinePreview(camera: managed.camera)
-        }
-        guard let saved = kit.cameras.first(where: { $0.id == cameraID }) else {
-            return false
-        }
-        return InlinePreviewPolicy.supportsInlinePreview(camera: saved)
+        previewCoordinator.isInlinePreviewSupported(for: cameraID)
     }
 
     /// Returns whether inline live preview is currently enabled on the Controls card for `cameraID`.
     /// Default is `false` for all cameras to protect A12 iPad thermal and battery headroom.
     public func isInlinePreviewEnabled(for cameraID: UUID) -> Bool {
-        inlinePreviewEnabledIDs.contains(cameraID)
+        previewCoordinator.isInlinePreviewEnabled(for: cameraID)
     }
 
     /// Evaluates the current thermal/capacity decision for `cameraID`'s inline Controls preview.
     public func inlinePreviewDecision(for cameraID: UUID) -> InlinePreviewDecision {
-        let orderedIDs = allOrderedSessions.map(\.cameraID)
-        if let dji = sessions[cameraID] {
-            return InlinePreviewPolicy.decision(
-                for: cameraID,
-                family: dji.camera.family,
-                enabledIDs: inlinePreviewEnabledIDs,
-                expandedCameraID: expandedInlinePreviewCameraID,
-                orderedCameraIDs: orderedIDs,
-                thermal: thermalLevel,
-                continuousDecode: dji.usesContinuousWarmPreview
-            )
-        }
-        if let direct = activeDirectDJISession, direct.cameraID == cameraID {
-            return InlinePreviewPolicy.decision(
-                for: cameraID,
-                family: direct.camera.family,
-                enabledIDs: inlinePreviewEnabledIDs,
-                expandedCameraID: expandedInlinePreviewCameraID,
-                orderedCameraIDs: [cameraID] + orderedIDs,
-                thermal: thermalLevel,
-                continuousDecode: direct.usesContinuousWarmPreview
-            )
-        }
-        if let phone = phoneSessions[cameraID] {
-            return InlinePreviewPolicy.decision(
-                for: cameraID,
-                family: phone.camera.family,
-                enabledIDs: inlinePreviewEnabledIDs,
-                expandedCameraID: expandedInlinePreviewCameraID,
-                orderedCameraIDs: orderedIDs,
-                thermal: thermalLevel,
-                continuousDecode: false
-            )
-        }
-        let family = kit.cameras.first(where: { $0.id == cameraID })?.family ?? .zoomBTA1
-        return InlinePreviewPolicy.decision(
-            for: cameraID,
-            family: family,
-            enabledIDs: inlinePreviewEnabledIDs,
-            expandedCameraID: expandedInlinePreviewCameraID,
-            orderedCameraIDs: orderedIDs,
-            thermal: thermalLevel,
-            continuousDecode: false
-        )
+        previewCoordinator.inlinePreviewDecision(for: cameraID)
     }
 
     /// Enables or disables inline live preview on the Controls screen card for one preview-capable
@@ -3080,106 +2955,31 @@ public final class StageControllerStore {
     /// Rolls back and returns `false` if saving a remembered preference fails.
     @discardableResult
     public func setInlinePreviewEnabled(_ enabled: Bool, for cameraID: UUID) -> Bool {
-        guard managedSession(for: cameraID) != nil, isInlinePreviewSupported(for: cameraID) else {
-            return false
-        }
-        let previouslyEnabled = inlinePreviewEnabledIDs.contains(cameraID)
-        if kit.preferences.rememberInlinePreviewPerCamera,
-           let idx = kit.cameras.firstIndex(where: { $0.id == cameraID }),
-           kit.cameras[idx].inlinePreviewPreferenceOverride != enabled
-        {
-            let previousOverride = kit.cameras[idx].inlinePreviewPreferenceOverride
-            kit.cameras[idx].inlinePreviewPreferenceOverride = enabled
-            guard persistKit() else {
-                kit.cameras[idx].inlinePreviewPreferenceOverride = previousOverride
-                return false
-            }
-        }
-        if enabled {
-            manuallyDismissedInlinePreviewIDs.remove(cameraID)
-            inlinePreviewEnabledIDs.insert(cameraID)
-            // Apply thermal/slot policy BEFORE starting preview so capped/throttled cameras never
-            // briefly burst full-rate video before policy takes effect.
-            refreshLivePreviewPolicies()
-            syncSessionInlinePreview(for: cameraID)
-        } else {
-            manuallyDismissedInlinePreviewIDs.insert(cameraID)
-            inlinePreviewEnabledIDs.remove(cameraID)
-            // Clear session preview demand BEFORE relaxing policy on the disabled camera so a
-            // previously cap-paused camera never sends a spurious startPreview/startLiveView.
-            syncSessionInlinePreview(for: cameraID)
-            if previouslyEnabled {
-                refreshLivePreviewPolicies()
-            }
-        }
-        return true
+        previewCoordinator.setInlinePreviewEnabled(enabled, for: cameraID)
     }
 
     /// Toggles inline live preview on the Controls screen card for one preview-capable camera.
     @discardableResult
     public func toggleInlinePreview(for cameraID: UUID) -> Bool {
-        setInlinePreviewEnabled(!inlinePreviewEnabledIDs.contains(cameraID), for: cameraID)
+        previewCoordinator.toggleInlinePreview(for: cameraID)
     }
 
     /// Tracks the currently expanded single-camera preview modal so it receives slot-0 thermal
     /// priority and cleanly releases transient preview streams on dismiss without affecting recording.
     public func setExpandedInlinePreviewCamera(_ cameraID: UUID?) {
-        let previousID = expandedInlinePreviewCameraID
-        if let cameraID, previewSession(for: cameraID) != nil, isInlinePreviewSupported(for: cameraID) {
-            expandedInlinePreviewCameraID = cameraID
-        } else {
-            expandedInlinePreviewCameraID = nil
-        }
-        // Clear demand on a dismissed transient expanded camera BEFORE refreshing policies so
-        // it never starts decoding as it returns to idle.
-        if let previousID, previousID != expandedInlinePreviewCameraID, !inlinePreviewEnabledIDs.contains(previousID) {
-            syncSessionInlinePreview(for: previousID)
-        }
-        refreshLivePreviewPolicies()
-        if let previousID, previousID != expandedInlinePreviewCameraID, inlinePreviewEnabledIDs.contains(previousID) {
-            syncSessionInlinePreview(for: previousID)
-        }
-        if let currentID = expandedInlinePreviewCameraID {
-            syncSessionInlinePreview(for: currentID)
-        }
+        previewCoordinator.setExpandedInlinePreviewCamera(cameraID)
     }
 
     /// Turns off all inline and expanded Controls previews without affecting Woodstock or recording.
     public func disableAllInlinePreviews() {
-        let affected = inlinePreviewEnabledIDs.union(expandedInlinePreviewCameraID.map { [$0] } ?? [])
-        manuallyDismissedInlinePreviewIDs.formUnion(inlinePreviewEnabledIDs)
-        inlinePreviewEnabledIDs.removeAll()
-        expandedInlinePreviewCameraID = nil
-        // Clear session preview demand BEFORE relaxing policies so cap-paused cameras never
-        // send a spurious startPreview/startLiveView while disabling.
-        for id in affected {
-            syncSessionInlinePreview(for: id)
-        }
-        refreshLivePreviewPolicies()
+        previewCoordinator.disableAllInlinePreviews()
     }
 
     /// Suspends all optional controller preview demand when switching device role from Controller
     /// to Camera Node so controller previews do not compete with local `AVCaptureSession` capture.
     /// Hard safety rule: NEVER stops active recordings or drops camera control datalinks.
     public func suspendControllerPreviewsForRoleSwitch() {
-        if isWoodstockPreviewActive {
-            setWoodstockPreviewActive(false)
-        }
-        disableAllInlinePreviews()
-        for phone in phoneSessions.values {
-            phone.clearDecodedPreviewCache()
-        }
-        for dji in sessions.values {
-            dji.liveVideo.flushDisplayBufferForMemoryWarning(removeDisplayedImage: true)
-        }
-        if let direct = activeDirectDJISession {
-            direct.liveVideo.flushDisplayBufferForMemoryWarning(removeDisplayedImage: true)
-        }
-        activityLog.append(
-            "system",
-            "suspended optional controller previews for Camera Node role switch (recordings and links preserved)",
-            severity: .info
-        )
+        previewCoordinator.suspendControllerPreviewsForRoleSwitch()
     }
 
     /// Handles `UIApplication.didReceiveMemoryWarningNotification` by shedding optional/non-solo
@@ -3188,181 +2988,29 @@ public final class StageControllerStore {
     /// breaking Pocket 3's warm hardware decode reference chain.
     @discardableResult
     public func handleMemoryWarning() -> MemoryWarningReport {
-        var shedInlineCount = 0
-        var clearedPhoneCount = 0
-        var flushedDisplayCount = 0
-        var preservedWarmCount = 0
-
-        // Snapshot which phone sessions hold preview caches BEFORE disabling inline previews
-        // (since disabling inline preview also drops the session's preview buffer).
-        var phoneIDsWithPreviewCache = Set<UUID>()
-        for phone in phoneSessions.values {
-            let hadCache = phone.latestPreviewJPEG != nil
-            #if canImport(CoreGraphics)
-            let hadDecoded = phone.latestDecodedPreviewCGImage != nil
-            #else
-            let hadDecoded = false
-            #endif
-            if hadCache || hadDecoded {
-                phoneIDsWithPreviewCache.insert(phone.cameraID)
-            }
-        }
-
-        // 1. Shed non-expanded inline Controls previews (transient only; never mutates saved preferences).
-        let retainedExpandedID = expandedInlinePreviewCameraID
-        let nonExpandedInlineIDs = inlinePreviewEnabledIDs.filter { $0 != retainedExpandedID }
-        if !nonExpandedInlineIDs.isEmpty {
-            shedInlineCount = nonExpandedInlineIDs.count
-            for id in nonExpandedInlineIDs {
-                inlinePreviewEnabledIDs.remove(id)
-                syncSessionInlinePreview(for: id)
-            }
-            refreshLivePreviewPolicies()
-        }
-
-        // 2. Clear decoded Phone Camera Node preview JPEG caches (active links & recordings untouched).
-        clearedPhoneCount = phoneIDsWithPreviewCache.count
-        for phone in phoneSessions.values {
-            phone.clearDecodedPreviewCache()
-        }
-
-        // 3. Flush non-essential DJI display buffers while preserving Pocket 3 warm reference chains.
-        let soloID = isWoodstockPreviewActive ? woodstockSoloCameraID : nil
-        let allDJISessions: [DJIStationSession] = Array(sessions.values)
-            + (activeDirectDJISession.map { [$0] } ?? [])
-        for dji in allDJISessions {
-            let isHero = (soloID == dji.cameraID) || (retainedExpandedID == dji.cameraID)
-            if dji.liveVideo.isWarmDecodingActive {
-                preservedWarmCount += 1
-                // Never reset warm VT or drop Pocket 3's DPB reference chain; only flush display
-                // surfaces when this warm feed is hidden or non-solo.
-                if !dji.liveVideo.isPresentationActive || (soloID != nil && !isHero) {
-                    dji.liveVideo.flushDisplayBufferForMemoryWarning(removeDisplayedImage: true)
-                    flushedDisplayCount += 1
-                }
-            } else if !isHero {
-                let removeImage = !dji.liveVideo.isPresentationActive || (soloID != nil && !isHero)
-                dji.liveVideo.flushDisplayBufferForMemoryWarning(removeDisplayedImage: removeImage)
-                flushedDisplayCount += 1
-            }
-        }
-
-        // 4. Trim in-memory Activity Log ring buffer without touching on-disk `session.log`.
-        let trimmedLogs = activityLog.trimInMemoryEntries(keepingLatest: Self.memoryWarningRetainedLogEntries)
-
-        activityLog.append(
-            "system",
-            "memory warning: shed inline=\(shedInlineCount) phoneCaches=\(clearedPhoneCount) displayBuffers=\(flushedDisplayCount) warmPreserved=\(preservedWarmCount) trimmedLogs=\(trimmedLogs) (recordings and links preserved)",
-            severity: .warning
-        )
-
-        return MemoryWarningReport(
-            shedInlinePreviewCount: shedInlineCount,
-            clearedPhoneCacheCount: clearedPhoneCount,
-            flushedDisplayLayerCount: flushedDisplayCount,
-            preservedWarmDecoderCount: preservedWarmCount,
-            trimmedLogEntryCount: trimmedLogs
-        )
+        previewCoordinator.handleMemoryWarning()
     }
 
     /// Opt-in toggle controlling whether per-camera inline preview selections are remembered for
     /// future reconnects when thermal headroom is healthy (`.nominal`/`.fair`).
     @discardableResult
     public func setRememberInlinePreviewPerCamera(_ remember: Bool) -> Bool {
-        let previousPrefs = kit.preferences
-        let previousCameras = kit.cameras
-        kit.preferences.rememberInlinePreviewPerCamera = remember
-        for idx in kit.cameras.indices {
-            if remember && InlinePreviewPolicy.supportsInlinePreview(camera: kit.cameras[idx]) {
-                let id = kit.cameras[idx].id
-                let isConnected = managedSession(for: id)?.linkStatus.isConnected == true
-                if isConnected {
-                    kit.cameras[idx].inlinePreviewPreferenceOverride = inlinePreviewEnabledIDs.contains(id)
-                }
-            } else {
-                kit.cameras[idx].inlinePreviewPreferenceOverride = nil
-            }
-        }
-        guard persistKit() else {
-            kit.preferences = previousPrefs
-            kit.cameras = previousCameras
-            return false
-        }
-        return true
+        previewCoordinator.setRememberInlinePreviewPerCamera(remember)
     }
 
     /// Restores or auto-enables inline previews when a preview-capable camera connects under
     /// healthy thermal headroom (`.nominal`/`.fair`), bounded by `InlinePreviewPolicy` concurrent
     /// caps and respecting manual per-session dismissal or remembered per-camera preferences.
     public func restoreRememberedInlinePreviewsIfSafe(for cameraID: UUID? = nil) {
-        guard InlinePreviewPolicy.canAutoRestoreRememberedPreview(thermal: thermalLevel) else { return }
-        let cap = InlinePreviewPolicy.maxConcurrentInlinePreviews(for: thermalLevel)
-        guard cap > 0 else { return }
-
-        let rememberPerCamera = kit.preferences.rememberInlinePreviewPerCamera
-        let autoShowOnConnect = kit.preferences.autoShowInlinePreviewOnConnect
-        guard rememberPerCamera || autoShowOnConnect else { return }
-
-        let candidates: [ManagedCameraSession] = if let cameraID {
-            managedSession(for: cameraID).map { [$0] } ?? []
-        } else {
-            allOrderedSessions
-        }
-
-        let overrideByID = Dictionary(
-            uniqueKeysWithValues: kit.cameras.compactMap { cam -> (UUID, Bool)? in
-                guard let explicit = cam.inlinePreviewPreferenceOverride else { return nil }
-                return (cam.id, explicit)
-            }
-        )
-        var newlyEnabled: [UUID] = []
-        for managed in candidates {
-            let id = managed.cameraID
-            let shouldEnable: Bool
-            if rememberPerCamera, let remembered = overrideByID[id] {
-                shouldEnable = remembered
-            } else {
-                shouldEnable = autoShowOnConnect && !manuallyDismissedInlinePreviewIDs.contains(id)
-            }
-            guard managed.linkStatus.isConnected,
-                  InlinePreviewPolicy.supportsInlinePreview(camera: managed.camera),
-                  shouldEnable,
-                  !inlinePreviewEnabledIDs.contains(id)
-            else { continue }
-            guard inlinePreviewEnabledIDs.count < cap else { break }
-            inlinePreviewEnabledIDs.insert(id)
-            newlyEnabled.append(id)
-        }
-
-        guard !newlyEnabled.isEmpty else { return }
-        refreshLivePreviewPolicies()
-        for id in newlyEnabled {
-            syncSessionInlinePreview(for: id)
-        }
+        previewCoordinator.restoreRememberedInlinePreviewsIfSafe(for: cameraID)
     }
 
     private func handleSessionLinkDropped(for cameraID: UUID) {
-        let hadInline = inlinePreviewEnabledIDs.remove(cameraID) != nil
-        let hadExpanded = expandedInlinePreviewCameraID == cameraID
-        if hadExpanded {
-            expandedInlinePreviewCameraID = nil
-        }
-        if hadInline || hadExpanded {
-            refreshLivePreviewPolicies()
-        }
+        previewCoordinator.handleSessionLinkDropped(for: cameraID)
     }
 
     private func handleSessionLinkConnected(for cameraID: UUID) {
-        restoreRememberedInlinePreviewsIfSafe(for: cameraID)
-    }
-
-    private func syncSessionInlinePreview(for cameraID: UUID) {
-        let active = inlinePreviewEnabledIDs.contains(cameraID) || (expandedInlinePreviewCameraID == cameraID)
-        sessions[cameraID]?.setInlinePreviewEnabled(active)
-        phoneSessions[cameraID]?.setInlinePreviewEnabled(active)
-        if let direct = activeDirectDJISession, direct.cameraID == cameraID {
-            direct.setInlinePreviewEnabled(active)
-        }
+        previewCoordinator.handleSessionLinkConnected(for: cameraID)
     }
 
     /// Swaps two camera panes in Woodstock mosaic order and persists `woodstockPaneOrder` into
@@ -3430,82 +3078,11 @@ public final class StageControllerStore {
 
     /// Applies an updated thermal tier across all sessions' live preview controllers.
     public func applyThermalLevel(_ level: PreviewThermalLevel) {
-        if thermalLevel != level {
-            thermalLevel = level
-        }
-        refreshLivePreviewPolicies()
+        previewCoordinator.applyThermalLevel(level)
     }
 
-    private func refreshLivePreviewPolicies() {
-        thermalPolicyRefreshCount &+= 1
-        if isWoodstockPreviewActive {
-            let ordered = woodstockAllOrderedSessions
-            for (index, managed) in ordered.enumerated() {
-                let effectiveIndex: Int
-                if let soloID = woodstockSoloCameraID {
-                    effectiveIndex = (managed.cameraID == soloID) ? 0 : (index + 1)
-                } else {
-                    effectiveIndex = index
-                }
-                switch managed {
-                case .dji(let session):
-                    let policy = PreviewThermalPolicy.policy(
-                        for: thermalLevel,
-                        paneIndex: effectiveIndex,
-                        continuousDecode: session.usesContinuousWarmPreview
-                    )
-                    session.applyPreviewPolicy(policy)
-                case .phone(let session):
-                    let policy = PreviewThermalPolicy.policy(
-                        for: thermalLevel,
-                        paneIndex: effectiveIndex
-                    )
-                    session.applyPreviewPolicy(policy)
-                }
-            }
-            return
-        }
-
-        let ordered = allOrderedSessions
-        let orderedIDs = ordered.map(\.cameraID)
-        for managed in ordered {
-            switch managed {
-            case .dji(let session):
-                let decision = InlinePreviewPolicy.decision(
-                    for: session.cameraID,
-                    family: session.camera.family,
-                    enabledIDs: inlinePreviewEnabledIDs,
-                    expandedCameraID: expandedInlinePreviewCameraID,
-                    orderedCameraIDs: orderedIDs,
-                    thermal: thermalLevel,
-                    continuousDecode: session.usesContinuousWarmPreview
-                )
-                session.applyPreviewPolicy(decision.panePolicy)
-            case .phone(let session):
-                let decision = InlinePreviewPolicy.decision(
-                    for: session.cameraID,
-                    family: session.camera.family,
-                    enabledIDs: inlinePreviewEnabledIDs,
-                    expandedCameraID: expandedInlinePreviewCameraID,
-                    orderedCameraIDs: orderedIDs,
-                    thermal: thermalLevel,
-                    continuousDecode: false
-                )
-                session.applyPreviewPolicy(decision.panePolicy)
-            }
-        }
-        if let direct = activeDirectDJISession {
-            let decision = InlinePreviewPolicy.decision(
-                for: direct.cameraID,
-                family: direct.camera.family,
-                enabledIDs: inlinePreviewEnabledIDs,
-                expandedCameraID: expandedInlinePreviewCameraID,
-                orderedCameraIDs: [direct.cameraID] + orderedIDs,
-                thermal: thermalLevel,
-                continuousDecode: direct.usesContinuousWarmPreview
-            )
-            direct.applyPreviewPolicy(decision.panePolicy)
-        }
+    internal func refreshLivePreviewPolicies() {
+        previewCoordinator.refreshLivePreviewPolicies()
     }
 
     /// Evaluates whether the iPad's active Wi-Fi IPv4 `/24` subnet matches saved cameras' last-known
@@ -4816,10 +4393,7 @@ public final class StageControllerStore {
             if replaceSession {
                 didReplaceSession = true
                 takeCoordinator.clearParticipantToken(for: saved.id)
-                inlinePreviewEnabledIDs.remove(saved.id)
-                if expandedInlinePreviewCameraID == saved.id {
-                    expandedInlinePreviewCameraID = nil
-                }
+                previewCoordinator.clearPreviewStateForSessionReplacement(saved.id)
                 sessions[saved.id]?.disconnect()
                 sessions[saved.id] = makeSession(for: saved)
             } else if sessions[saved.id] == nil {
@@ -4829,10 +4403,7 @@ public final class StageControllerStore {
             if replaceSession {
                 didReplaceSession = true
                 takeCoordinator.clearParticipantToken(for: saved.id)
-                inlinePreviewEnabledIDs.remove(saved.id)
-                if expandedInlinePreviewCameraID == saved.id {
-                    expandedInlinePreviewCameraID = nil
-                }
+                previewCoordinator.clearPreviewStateForSessionReplacement(saved.id)
                 phoneSessions[saved.id]?.disconnect()
                 if let created = makePhoneSession(for: saved) {
                     phoneSessions[saved.id] = created
