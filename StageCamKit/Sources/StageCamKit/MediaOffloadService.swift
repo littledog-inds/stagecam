@@ -871,6 +871,18 @@ public typealias MediaMetadataInjector = @Sendable (
     _ camera: TakeCameraRecord?
 ) async throws -> Void
 
+/// Context-aware lossless metadata injection closure carrying clip-relative timing and live
+/// `VideoMetadataPreferences` / GPS policy decisions re-checked at embed time.
+public typealias ContextualMediaMetadataInjector = @Sendable (
+    _ sourceURL: URL,
+    _ destinationURL: URL,
+    _ take: ShowTakeSidecar,
+    _ camera: TakeCameraRecord?,
+    _ clipContext: ClipMetadataContext,
+    _ preferences: VideoMetadataPreferences?,
+    _ allowGPSInVideo: Bool
+) async throws -> Void
+
 /// Named default lossless metadata injector (avoids `swiftlang/swift#92017` closure-literal async default).
 public func defaultLosslessMediaMetadataInject(
     sourceURL: URL,
@@ -891,13 +903,44 @@ public func defaultLosslessMediaMetadataInject(
     #endif
 }
 
+/// Named default context-aware lossless metadata injector (avoids Swift 6.2 closure-literal async defaults).
+public func defaultContextualLosslessMediaMetadataInject(
+    sourceURL: URL,
+    destinationURL: URL,
+    take: ShowTakeSidecar,
+    camera: TakeCameraRecord?,
+    clipContext: ClipMetadataContext,
+    preferences: VideoMetadataPreferences?,
+    allowGPSInVideo: Bool
+) async throws {
+    #if canImport(AVFoundation)
+    try await LosslessVideoMetadataInjector.injectLosslessly(
+        sourceURL: sourceURL,
+        destinationURL: destinationURL,
+        take: take,
+        camera: camera,
+        clipContext: clipContext,
+        preferences: preferences,
+        allowGPSInVideo: allowGPSInVideo,
+        fileType: .mov
+    )
+    #else
+    throw MediaOffloadError.transferFailed("AVFoundation is unavailable on this platform.")
+    #endif
+}
+
 /// Coordinator enforcing recording-safety guardrails, preflight free-space checks, streaming
 /// downloads with pause/cancel/resume, and optional lossless take-metadata tagging.
 @MainActor
 @Observable
 public final class MediaOffloadCoordinator {
     public var selectedQuality: OffloadQuality = .proxyLRF
-    public var embedTakeMetadata: Bool = true
+    public var embedTakeMetadata: Bool = true {
+        didSet {
+            guard !isSyncingFromPreferences, oldValue != embedTakeMetadata else { return }
+            onOffloadModeChanged?(embedTakeMetadata ? .taggedQuickTime : .original)
+        }
+    }
     public private(set) var clipsByCameraID: [UUID: [CameraMediaClip]] = [:]
     public private(set) var browseGenerationByCameraID: [UUID: UInt64] = [:]
     public private(set) var browsingCameraID: UUID?
@@ -914,10 +957,15 @@ public final class MediaOffloadCoordinator {
     @ObservationIgnored private let sessionsProvider: @MainActor () -> [DJIStationSession]
     @ObservationIgnored private let recordingSafetySnapshotsProvider: (@MainActor () -> [DirectSoftAPCameraSnapshot])?
     @ObservationIgnored private let takesProvider: @MainActor () -> [ShowTakeSidecar]
+    @ObservationIgnored private let locationTaggingEnabledProvider: (@MainActor () -> Bool)?
+    @ObservationIgnored private let metadataPreferencesProvider: (@MainActor () -> VideoMetadataPreferences)?
+    @ObservationIgnored private let onOffloadModeChanged: (@MainActor (VideoOffloadMode) -> Void)?
     @ObservationIgnored private let availableStorageProvider: @Sendable () -> UInt64?
-    @ObservationIgnored private let metadataInjector: MediaMetadataInjector
+    @ObservationIgnored private let customLegacyMetadataInjector: MediaMetadataInjector?
+    @ObservationIgnored private let contextualMetadataInjector: ContextualMediaMetadataInjector
     @ObservationIgnored private let backgroundTaskDriver: any BackgroundTaskDriver
     @ObservationIgnored private let logStore: SessionLogStore?
+    @ObservationIgnored private var isSyncingFromPreferences: Bool = false
 
     @ObservationIgnored private var browsingTask: Task<[CameraMediaClip], Error>?
     @ObservationIgnored private var browsingOperationID: UUID?
@@ -979,8 +1027,12 @@ public final class MediaOffloadCoordinator {
         sessionsProvider: @escaping @MainActor () -> [DJIStationSession],
         recordingSafetySnapshotsProvider: (@MainActor () -> [DirectSoftAPCameraSnapshot])? = nil,
         takesProvider: @escaping @MainActor () -> [ShowTakeSidecar] = { [] },
+        locationTaggingEnabledProvider: (@MainActor () -> Bool)? = nil,
+        metadataPreferencesProvider: (@MainActor () -> VideoMetadataPreferences)? = nil,
+        onOffloadModeChanged: (@MainActor (VideoOffloadMode) -> Void)? = nil,
         availableStorageProvider: (@Sendable () -> UInt64?)? = nil,
         metadataInjector: MediaMetadataInjector? = nil,
+        contextualMetadataInjector: ContextualMediaMetadataInjector? = nil,
         stagingDirectory: URL? = nil,
         backgroundTaskDriver: (any BackgroundTaskDriver)? = nil,
         logStore: SessionLogStore? = SessionLogStore.shared
@@ -989,10 +1041,19 @@ public final class MediaOffloadCoordinator {
         self.sessionsProvider = sessionsProvider
         self.recordingSafetySnapshotsProvider = recordingSafetySnapshotsProvider
         self.takesProvider = takesProvider
+        self.locationTaggingEnabledProvider = locationTaggingEnabledProvider
+        self.metadataPreferencesProvider = metadataPreferencesProvider
+        self.onOffloadModeChanged = onOffloadModeChanged
         self.availableStorageProvider = availableStorageProvider ?? DeviceStoragePreflight.systemAvailableCapacityBytes
-        self.metadataInjector = metadataInjector ?? defaultLosslessMediaMetadataInject
+        self.customLegacyMetadataInjector = metadataInjector
+        self.contextualMetadataInjector = contextualMetadataInjector ?? defaultContextualLosslessMediaMetadataInject
         self.backgroundTaskDriver = backgroundTaskDriver ?? SystemBackgroundTaskDriver.shared
         self.logStore = logStore
+        if let initialPrefs = metadataPreferencesProvider?() {
+            self.isSyncingFromPreferences = true
+            self.embedTakeMetadata = (initialPrefs.output.offloadMode == .taggedQuickTime)
+            self.isSyncingFromPreferences = false
+        }
         if let stagingDirectory {
             self.stagingDirectory = stagingDirectory
         } else if transport is DJIMediaOffloadTransport {
@@ -1005,6 +1066,16 @@ public final class MediaOffloadCoordinator {
         }
         self.availableStorageBytes = self.availableStorageProvider()
         self.loadAndReconcilePersistedIndex()
+    }
+
+    /// Synchronizes `embedTakeMetadata` from persisted `VideoMetadataPreferences.output.offloadMode`
+    /// without triggering a recursive preference write.
+    public func syncFromPreferences(_ preferences: VideoMetadataPreferences) {
+        let nextEmbed = (preferences.output.offloadMode == .taggedQuickTime)
+        guard embedTakeMetadata != nextEmbed else { return }
+        isSyncingFromPreferences = true
+        embedTakeMetadata = nextEmbed
+        isSyncingFromPreferences = false
     }
 
     /// Evaluates hard recording safety across ALL cameras (saved DJI, iPhone Camera Nodes, and
@@ -1713,154 +1784,215 @@ public final class MediaOffloadCoordinator {
                 if ambiguousMatchSkippedTagging {
                     self.lastNotice = "Downloaded \(clip.fileName) without automatic metadata/GPS because multiple takes matched. Confirm the take before re-tagging."
                     self.logStore?.append("offload", "skipped automatic metadata/GPS tagging for \(clip.fileName): ambiguous multi-take match")
-                } else if let match = plannedMetadataMatch {
-                    if self.recordingBlockReason() != nil {
-                        self.lastNotice = "Downloaded \(clip.fileName), but skipped lossless metadata tagging because recording started."
-                        self.logStore?.append("offload", "metadata injection skipped for \(clip.fileName): recording started")
-                    } else {
-                        // Re-verify sufficient free disk space exists for the temporary remux copy.
-                        let availBeforeRemux = self.effectiveAvailableBytes(excluding: key, refresh: true)
-                        let remuxCheck = DeviceStoragePreflight.evaluate(
-                            availableBytes: availBeforeRemux,
-                            requiredBytes: outcome.bytesWritten,
-                            quality: resolvedQuality,
-                            willRemuxMetadata: false
-                        )
-                        if remuxCheck.severity == .blocked {
-                            self.lastNotice = "Downloaded \(clip.fileName), but skipped lossless metadata tagging because iPad storage is too tight for a temporary copy."
+                } else if let plannedMatch = plannedMetadataMatch {
+                    // Re-check current offload mode, live take sidecar, and GPS policy AT REMUX TIME
+                    // so disabling GPS or switching to Original mid-download ALWAYS wins over any
+                    // pre-download snapshot.
+                    let currentVideoPrefs = self.metadataPreferencesProvider?()
+                    let stillTagging = self.embedTakeMetadata && (currentVideoPrefs?.output.offloadMode != .original)
+                    let freshCandidate = self.sidecarMatchResolution(for: clip).candidates
+                        .first(where: { $0.take.id == plannedMatch.take.id })
+                    let freshTake = freshCandidate?.take
+                        ?? self.takesProvider().first(where: { $0.id == plannedMatch.take.id })
+                    let freshCamera = freshCandidate?.camera
+                        ?? freshTake?.cameras.first(where: { $0.cameraID == clip.cameraID })
+                        ?? plannedMatch.camera
+
+                    if !stillTagging {
+                        self.lastNotice = "Downloaded \(clip.fileName) as untouched original (tagging disabled before remux)."
+                        self.logStore?.append("offload", "metadata injection skipped for \(clip.fileName): offloadMode switched to original mid-download")
+                    } else if let freshTake {
+                        if self.recordingBlockReason() != nil {
+                            self.lastNotice = "Downloaded \(clip.fileName), but skipped lossless metadata tagging because recording started."
+                            self.logStore?.append("offload", "metadata injection skipped for \(clip.fileName): recording started")
                         } else {
-                            self.transfers[key] = MediaOffloadTransferRecord(
-                                id: key,
-                                clip: clip,
+                            // Re-verify sufficient free disk space exists for the temporary remux copy.
+                            let availBeforeRemux = self.effectiveAvailableBytes(excluding: key, refresh: true)
+                            let remuxCheck = DeviceStoragePreflight.evaluate(
+                                availableBytes: availBeforeRemux,
+                                requiredBytes: outcome.bytesWritten,
                                 quality: resolvedQuality,
-                                status: .taggingMetadata
+                                willRemuxMetadata: false
                             )
-                            let taggedName = clip.exportFileName(for: resolvedQuality, taggedAsQuickTime: true)
-                            let taggedTempURL = FileManager.default.temporaryDirectory
-                                .appendingPathComponent("stagecam-tagged-\(UUID().uuidString)-\(taggedName)")
-                            self.localRemuxingKeys.insert(key)
-                            defer { self.localRemuxingKeys.remove(key) }
-                            do {
-                                try await self.metadataInjector(activeURL, taggedTempURL, match.take, match.camera)
-                                if FileManager.default.fileExists(atPath: taggedTempURL.path) {
-                                    // Respect explicit user cancellation before replacing the raw staged clip.
-                                    if self.cancelReasons[key] == .userCancel {
-                                        try? FileManager.default.removeItem(at: taggedTempURL)
+                            if remuxCheck.severity == .blocked {
+                                self.lastNotice = "Downloaded \(clip.fileName), but skipped lossless metadata tagging because iPad storage is too tight for a temporary copy."
+                            } else {
+                                // Enforce triple-gate GPS consent at embed time:
+                                // takePolicy AND currentPreference AND explicitVideoEmbedConsent.
+                                let currentLocationEnabled = self.locationTaggingEnabledProvider?() ?? true
+                                let effectiveAllowGPS: Bool = {
+                                    guard freshTake.locationTaggingEnabled else { return false }
+                                    if let policy = freshTake.metadataPolicy {
+                                        guard policy.locationTaggingEnabled && policy.embedGPSInVideo else { return false }
+                                    }
+                                    guard currentLocationEnabled else { return false }
+                                    if let currentVideoPrefs {
+                                        guard currentVideoPrefs.sensitive.embedGPSInVideo else { return false }
+                                    }
+                                    return true
+                                }()
+                                let sanitizedTakeForEmbed = freshTake.sanitizedForPrivacy(
+                                    locationTaggingEnabled: effectiveAllowGPS
+                                )
+                                let clipContext = ClipMetadataContext(
+                                    clipStartUTC: persistedClip.createdAt,
+                                    clipDurationSeconds: persistedClip.durationSeconds
+                                )
+
+                                self.transfers[key] = MediaOffloadTransferRecord(
+                                    id: key,
+                                    clip: clip,
+                                    quality: resolvedQuality,
+                                    status: .taggingMetadata
+                                )
+                                let taggedName = clip.exportFileName(for: resolvedQuality, taggedAsQuickTime: true)
+                                let taggedTempURL = FileManager.default.temporaryDirectory
+                                    .appendingPathComponent("stagecam-tagged-\(UUID().uuidString)-\(taggedName)")
+                                self.localRemuxingKeys.insert(key)
+                                defer { self.localRemuxingKeys.remove(key) }
+                                do {
+                                    if let legacyInjector = self.customLegacyMetadataInjector {
+                                        try await legacyInjector(
+                                            activeURL,
+                                            taggedTempURL,
+                                            sanitizedTakeForEmbed,
+                                            freshCamera
+                                        )
                                     } else {
-                                        do {
-                                            let taggedPromoted = try self.promoteCompletedClipToStaging(
-                                                from: taggedTempURL,
-                                                clip: persistedClip,
-                                                quality: resolvedQuality,
-                                                metadataTagged: true
-                                            )
-                                            let hasGPS = match.take.locationTaggingEnabled
-                                                && (match.take.startLocation != nil || !match.take.locationTrack.isEmpty)
-                                            let taggedMeta = CompletedClipMetadata(
-                                                metadataTagged: true,
-                                                takeTitle: match.take.displayTitle,
-                                                embeddedGPS: hasGPS
-                                            )
-                                            let taggedEntry = PersistedReadyClipEntry(
-                                                transferID: key,
-                                                clip: persistedClip,
-                                                quality: resolvedQuality,
-                                                relativePath: taggedPromoted.relativePath,
-                                                metadataTagged: true,
-                                                embeddedTakeTitle: match.take.displayTitle,
-                                                embeddedGPSLocation: hasGPS,
-                                                completedAtUTC: Date(),
-                                                fileSizeBytes: taggedPromoted.fileSizeBytes
-                                            )
-                                            // Commit the index with the tagged copy BEFORE deleting the raw copy.
+                                        try await self.contextualMetadataInjector(
+                                            activeURL,
+                                            taggedTempURL,
+                                            sanitizedTakeForEmbed,
+                                            freshCamera,
+                                            clipContext,
+                                            currentVideoPrefs,
+                                            effectiveAllowGPS
+                                        )
+                                    }
+                                    if FileManager.default.fileExists(atPath: taggedTempURL.path) {
+                                        // Respect explicit user cancellation before replacing the raw staged clip.
+                                        if self.cancelReasons[key] == .userCancel {
+                                            try? FileManager.default.removeItem(at: taggedTempURL)
+                                        } else {
                                             do {
-                                                self.persistedEntriesByKey[key] = taggedEntry
-                                                try self.persistReadyIndex()
-                                                let oldRawURL = activeURL
-                                                activeURL = taggedPromoted.url
-                                                activeEntry = taggedEntry
-                                                activeMetadata = taggedMeta
-                                                metadataTagged = true
-                                                if oldRawURL != activeURL {
-                                                    self.removeStagedFile(at: oldRawURL)
+                                                let taggedPromoted = try self.promoteCompletedClipToStaging(
+                                                    from: taggedTempURL,
+                                                    clip: persistedClip,
+                                                    quality: resolvedQuality,
+                                                    metadataTagged: true
+                                                )
+                                                let hasGPS = effectiveAllowGPS
+                                                    && sanitizedTakeForEmbed.locationTaggingEnabled
+                                                    && (sanitizedTakeForEmbed.startLocation != nil || !sanitizedTakeForEmbed.locationTrack.isEmpty)
+                                                let taggedMeta = CompletedClipMetadata(
+                                                    metadataTagged: true,
+                                                    takeTitle: sanitizedTakeForEmbed.displayTitle,
+                                                    embeddedGPS: hasGPS
+                                                )
+                                                let taggedEntry = PersistedReadyClipEntry(
+                                                    transferID: key,
+                                                    clip: persistedClip,
+                                                    quality: resolvedQuality,
+                                                    relativePath: taggedPromoted.relativePath,
+                                                    metadataTagged: true,
+                                                    embeddedTakeTitle: sanitizedTakeForEmbed.displayTitle,
+                                                    embeddedGPSLocation: hasGPS,
+                                                    completedAtUTC: Date(),
+                                                    fileSizeBytes: taggedPromoted.fileSizeBytes
+                                                )
+                                                // Commit the index with the tagged copy BEFORE deleting the raw copy.
+                                                do {
+                                                    self.persistedEntriesByKey[key] = taggedEntry
+                                                    try self.persistReadyIndex()
+                                                    let oldRawURL = activeURL
+                                                    activeURL = taggedPromoted.url
+                                                    activeEntry = taggedEntry
+                                                    activeMetadata = taggedMeta
+                                                    metadataTagged = true
+                                                    if oldRawURL != activeURL {
+                                                        self.removeStagedFile(at: oldRawURL)
+                                                    }
+                                                } catch {
+                                                    // Roll back to the already-committed raw staged clip.
+                                                    self.persistedEntriesByKey[key] = activeEntry
+                                                    self.removeStagedFile(at: taggedPromoted.url)
+                                                    self.lastNotice = "Downloaded \(clip.fileName), but could not commit tagged metadata index: \(error.localizedDescription)"
+                                                    self.logStore?.append("offload", "tagged index commit failed for \(clip.fileName); retained validated raw clip")
                                                 }
                                             } catch {
-                                                // Roll back to the already-committed raw staged clip.
-                                                self.persistedEntriesByKey[key] = activeEntry
-                                                self.removeStagedFile(at: taggedPromoted.url)
-                                                self.lastNotice = "Downloaded \(clip.fileName), but could not commit tagged metadata index: \(error.localizedDescription)"
-                                                self.logStore?.append("offload", "tagged index commit failed for \(clip.fileName); retained validated raw clip")
+                                                // Empty/unreadable tagged output: discard it and preserve the validated raw clip!
+                                                try? FileManager.default.removeItem(at: taggedTempURL)
+                                                self.lastNotice = "Downloaded \(clip.fileName), but lossless metadata tagging produced an unreadable file and was skipped."
+                                                self.logStore?.append("offload", "tagged clip promotion failed for \(clip.fileName); retained validated raw clip: \(error.localizedDescription)")
                                             }
-                                        } catch {
-                                            // Empty/unreadable tagged output: discard it and preserve the validated raw clip!
-                                            try? FileManager.default.removeItem(at: taggedTempURL)
-                                            self.lastNotice = "Downloaded \(clip.fileName), but lossless metadata tagging produced an unreadable file and was skipped."
-                                            self.logStore?.append("offload", "tagged clip promotion failed for \(clip.fileName); retained validated raw clip: \(error.localizedDescription)")
                                         }
                                     }
-                                }
-                            } catch is CancellationError {
-                                try? FileManager.default.removeItem(at: taggedTempURL)
-                                guard self.activeDownloadOperationIDs[key] == downloadOpID else {
-                                    _ = self.rollbackCommittedEntry(
-                                        key: key,
-                                        activeURL: activeURL,
-                                        activeEntry: activeEntry,
-                                        priorEntry: priorEntry
-                                    )
-                                    return nil
-                                }
-                                if self.cancelReasons[key] == .userCancel {
-                                    let rolledBack = self.rollbackCommittedEntry(
-                                        key: key,
-                                        activeURL: activeURL,
-                                        activeEntry: activeEntry,
-                                        priorEntry: priorEntry
-                                    )
-                                    if rolledBack {
-                                        self.applyCancellationState(
-                                            key: key, clip: clip, quality: resolvedQuality,
-                                            host: host, connectionGeneration: currentGen,
-                                            resumeData: nil, bytesWritten: 0,
-                                            resolvedStorageSlot: outcome.resolvedStorageSlot
+                                } catch is CancellationError {
+                                    try? FileManager.default.removeItem(at: taggedTempURL)
+                                    guard self.activeDownloadOperationIDs[key] == downloadOpID else {
+                                        _ = self.rollbackCommittedEntry(
+                                            key: key,
+                                            activeURL: activeURL,
+                                            activeEntry: activeEntry,
+                                            priorEntry: priorEntry
                                         )
-                                    } else {
-                                        // On-disk index still references `activeURL`; keep memory and UI
-                                        // consistent with the durable copy rather than stranding it.
-                                        self.previousCompletedByKey[key] = CompletedTransferSnapshot(
-                                            localFileURL: activeURL,
-                                            metadataTagged: metadataTagged,
-                                            metadata: activeMetadata,
-                                            persistedEntry: activeEntry
-                                        )
-                                        self.ownedTempFiles.insert(activeURL)
-                                        self.completedMetadataByKey[key] = activeMetadata
-                                        self.transfers[key] = MediaOffloadTransferRecord(
-                                            id: key,
-                                            clip: clip,
-                                            quality: resolvedQuality,
-                                            status: .completed(localFileURL: activeURL, metadataTagged: metadataTagged)
-                                        )
-                                        self.lastError = "Could not roll back offload index after cancellation; kept downloaded clip on disk."
+                                        return nil
                                     }
-                                    return nil
-                                }
-                                // Background expiration or recording start during local remux: keep
-                                // the already-staged, already-indexed validated untagged clip safely!
-                                let reasonLabel: String = (self.cancelReasons[key] == .backgroundExpired)
-                                    ? "iOS background time expired"
-                                    : "recording started"
-                                self.lastNotice = "Downloaded \(clip.fileName), but skipped lossless metadata tagging because \(reasonLabel)."
-                                self.logStore?.append("offload", "metadata injection cancelled for \(clip.fileName) (\(reasonLabel)); kept validated raw clip")
-                            } catch {
-                                // Never lose a downloaded clip if passthrough remuxing rejects a codec/container.
-                                try? FileManager.default.removeItem(at: taggedTempURL)
-                                if self.activeDownloadOperationIDs[key] == downloadOpID {
-                                    self.lastNotice = "Downloaded \(clip.fileName), but lossless metadata tagging was skipped: \(error.localizedDescription)"
-                                    self.logStore?.append("offload", "metadata injection skipped for \(clip.fileName): \(error.localizedDescription)")
+                                    if self.cancelReasons[key] == .userCancel {
+                                        let rolledBack = self.rollbackCommittedEntry(
+                                            key: key,
+                                            activeURL: activeURL,
+                                            activeEntry: activeEntry,
+                                            priorEntry: priorEntry
+                                        )
+                                        if rolledBack {
+                                            self.applyCancellationState(
+                                                key: key, clip: clip, quality: resolvedQuality,
+                                                host: host, connectionGeneration: currentGen,
+                                                resumeData: nil, bytesWritten: 0,
+                                                resolvedStorageSlot: outcome.resolvedStorageSlot
+                                            )
+                                        } else {
+                                            // On-disk index still references `activeURL`; keep memory and UI
+                                            // consistent with the durable copy rather than stranding it.
+                                            self.previousCompletedByKey[key] = CompletedTransferSnapshot(
+                                                localFileURL: activeURL,
+                                                metadataTagged: metadataTagged,
+                                                metadata: activeMetadata,
+                                                persistedEntry: activeEntry
+                                            )
+                                            self.ownedTempFiles.insert(activeURL)
+                                            self.completedMetadataByKey[key] = activeMetadata
+                                            self.transfers[key] = MediaOffloadTransferRecord(
+                                                id: key,
+                                                clip: clip,
+                                                quality: resolvedQuality,
+                                                status: .completed(localFileURL: activeURL, metadataTagged: metadataTagged)
+                                            )
+                                            self.lastError = "Could not roll back offload index after cancellation; kept downloaded clip on disk."
+                                        }
+                                        return nil
+                                    }
+                                    // Background expiration or recording start during local remux: keep
+                                    // the already-staged, already-indexed validated untagged clip safely!
+                                    let reasonLabel: String = (self.cancelReasons[key] == .backgroundExpired)
+                                        ? "iOS background time expired"
+                                        : "recording started"
+                                    self.lastNotice = "Downloaded \(clip.fileName), but skipped lossless metadata tagging because \(reasonLabel)."
+                                    self.logStore?.append("offload", "metadata injection cancelled for \(clip.fileName) (\(reasonLabel)); kept validated raw clip")
+                                } catch {
+                                    // Never lose a downloaded clip if passthrough remuxing rejects a codec/container.
+                                    try? FileManager.default.removeItem(at: taggedTempURL)
+                                    if self.activeDownloadOperationIDs[key] == downloadOpID {
+                                        self.lastNotice = "Downloaded \(clip.fileName), but lossless metadata tagging was skipped: \(error.localizedDescription)"
+                                        self.logStore?.append("offload", "metadata injection skipped for \(clip.fileName): \(error.localizedDescription)")
+                                    }
                                 }
                             }
                         }
+                    } else {
+                        self.lastNotice = "Downloaded \(clip.fileName) without metadata tagging because the matching take sidecar is no longer available."
+                        self.logStore?.append("offload", "metadata injection skipped for \(clip.fileName): matched take removed mid-download")
                     }
                 }
 
