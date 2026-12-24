@@ -44,9 +44,9 @@ jobs:
       issues: write
       pull-requests: read
       models: read
-    uses: littledog-inds/.github/.github/workflows/milestone-rebalance-reusable.yml@a5f29e7260aec6c11c5e598e0774c9f6d20d9e6f # main
+    uses: littledog-inds/.github/.github/workflows/milestone-rebalance-reusable.yml@8cbbcd07a3f152f79276163c9344ae971b97c75b # main
     with:
-      helper_ref: 'a5f29e7260aec6c11c5e598e0774c9f6d20d9e6f'
+      helper_ref: '8cbbcd07a3f152f79276163c9344ae971b97c75b'
       mode: ${{ github.event_name == 'issue_comment' && 'apply-comment' || (github.event_name == 'workflow_dispatch' && inputs.mode || '') }}
       dry_run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
       issue_number: ${{ github.event_name == 'issue_comment' && format('{0}', github.event.issue.number) || '' }}

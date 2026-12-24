@@ -93,13 +93,13 @@ struct ControllerView: View {
     }
 
     private var gridColumnCount: Int {
-        if dynamicTypeSize.isAccessibilitySize || isCompactWidth || store.kit.preferences.controlsLayout == .list {
-            return 1
-        }
-        if mosaicViewportSize.width > 1080 && store.allOrderedSessions.count >= 5 {
-            return 3
-        }
-        return 2
+        ControllerLayoutMetrics.gridColumnCount(
+            viewportWidth: mosaicViewportSize.width,
+            isCompactWidth: isCompactWidth,
+            isAccessibilitySize: dynamicTypeSize.isAccessibilitySize,
+            layoutPreference: store.kit.preferences.controlsLayout,
+            sessionCount: store.allOrderedSessions.count
+        )
     }
 
     private var gridColumns: [GridItem] {
@@ -107,10 +107,12 @@ struct ControllerView: View {
     }
 
     private var useAsymmetricMosaic: Bool {
-        store.kit.preferences.controlsLayout == .asymmetric
-            && !dynamicTypeSize.isAccessibilitySize
-            && !isCompactWidth
-            && store.allOrderedSessions.count >= 3
+        ControllerLayoutMetrics.shouldUseAsymmetricMosaic(
+            layoutPreference: store.kit.preferences.controlsLayout,
+            isAccessibilitySize: dynamicTypeSize.isAccessibilitySize,
+            isCompactWidth: isCompactWidth,
+            sessionCount: store.allOrderedSessions.count
+        )
     }
 
     private var isDimmed: Bool {
@@ -279,8 +281,7 @@ struct ControllerView: View {
     }
 
     private var displayNetworkName: String {
-        let trimmed = store.kit.showNetworkSSID.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? "Set Show Wi-Fi" : trimmed
+        ControllerLayoutMetrics.displayNetworkName(rawSSID: store.kit.showNetworkSSID)
     }
 
     private var hasBlockingModalSheet: Bool {

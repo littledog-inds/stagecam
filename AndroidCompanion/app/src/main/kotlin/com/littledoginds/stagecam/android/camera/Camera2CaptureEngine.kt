@@ -239,6 +239,7 @@ class Camera2CaptureEngine(
                 recreateCaptureSessionLocked()
             }
             stopResult.getOrThrow()
+            Unit
         }
     }
 

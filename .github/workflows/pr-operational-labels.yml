@@ -39,9 +39,9 @@ jobs:
       statuses: read
       security-events: read
       pull-requests: write
-    uses: littledog-inds/.github/.github/workflows/pr-operational-labels-reusable.yml@a5f29e7260aec6c11c5e598e0774c9f6d20d9e6f # main
+    uses: littledog-inds/.github/.github/workflows/pr-operational-labels-reusable.yml@8cbbcd07a3f152f79276163c9344ae971b97c75b # main
     with:
-      helper_ref: 'a5f29e7260aec6c11c5e598e0774c9f6d20d9e6f'
+      helper_ref: '8cbbcd07a3f152f79276163c9344ae971b97c75b'
       pr_number: ${{ format('{0}', github.event.pull_request.number || github.event.workflow_run.pull_requests[0].number || '') }}
       head_sha: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.pull_requests[0].number == null && github.event.workflow_run.head_sha || '' }}
       mode: ${{ github.event_name == 'push' && 'push' || ((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'sweep' || 'pr') }}

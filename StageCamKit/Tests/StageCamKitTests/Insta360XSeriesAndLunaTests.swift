@@ -775,6 +775,7 @@ struct Insta360XSeriesAndLunaTests {
         #expect(session.telemetry.recording == .unknown)
 
         // Wi-Fi password MUST NEVER appear in session logs.
+        logStore.flush()
         let logContents = (try? String(contentsOf: logURL, encoding: .utf8)) ?? ""
         #expect(!logContents.contains(secretPassword))
     }

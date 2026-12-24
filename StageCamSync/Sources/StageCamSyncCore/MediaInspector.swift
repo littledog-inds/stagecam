@@ -568,10 +568,11 @@ public enum MediaInspector {
             }
             rawFrameNumber = Int64(bitPattern: val)
         } else {
-            let val = (UInt32(rawBytes[0]) << 24)
-                | (UInt32(rawBytes[1]) << 16)
-                | (UInt32(rawBytes[2]) << 8)
-                | UInt32(rawBytes[3])
+            let b0 = UInt32(rawBytes[0]) << 24
+            let b1 = UInt32(rawBytes[1]) << 16
+            let b2 = UInt32(rawBytes[2]) << 8
+            let b3 = UInt32(rawBytes[3])
+            let val: UInt32 = b0 | b1 | b2 | b3
             rawFrameNumber = Int64(Int32(bitPattern: val))
         }
 
@@ -940,23 +941,22 @@ public enum MediaInspector {
                     let pos = frameOffset + c * bytesPerSample
                     let val: Float
                     if fmt == 3 && bps == 32 {
-                        let bits = UInt32(raw[pos])
-                            | (UInt32(raw[pos + 1]) << 8)
-                            | (UInt32(raw[pos + 2]) << 16)
-                            | (UInt32(raw[pos + 3]) << 24)
+                        let bits = Self.readUInt32LE(raw, at: pos)
                         val = Float(bitPattern: bits)
                     } else if bps == 16 {
-                        let signed = Int16(bitPattern: UInt16(raw[pos]) | (UInt16(raw[pos + 1]) << 8))
+                        let lo = UInt16(raw[pos])
+                        let hi = UInt16(raw[pos + 1]) << 8
+                        let signed = Int16(bitPattern: lo | hi)
                         val = Float(signed) / 32_768.0
                     } else if bps == 24 {
-                        var v = Int32(raw[pos]) | (Int32(raw[pos + 1]) << 8) | (Int32(raw[pos + 2]) << 16)
+                        let b0 = Int32(raw[pos])
+                        let b1 = Int32(raw[pos + 1]) << 8
+                        let b2 = Int32(raw[pos + 2]) << 16
+                        var v: Int32 = b0 | b1 | b2
                         if (v & 0x0080_0000) != 0 { v |= Int32(bitPattern: 0xFF00_0000) }
                         val = Float(v) / 8_388_608.0
                     } else {
-                        let bits = UInt32(raw[pos])
-                            | (UInt32(raw[pos + 1]) << 8)
-                            | (UInt32(raw[pos + 2]) << 16)
-                            | (UInt32(raw[pos + 3]) << 24)
+                        let bits = Self.readUInt32LE(raw, at: pos)
                         val = Float(Int32(bitPattern: bits)) / 2_147_483_648.0
                     }
                     channels[c][frame] = val.isFinite ? val : 0
@@ -1021,13 +1021,24 @@ public enum MediaInspector {
     }
 
     private static func readUInt16LE(_ data: Data, at offset: Int) -> UInt16 {
-        UInt16(data[offset]) | (UInt16(data[offset + 1]) << 8)
+        let lo = UInt16(data[offset])
+        let hi = UInt16(data[offset + 1]) << 8
+        return lo | hi
     }
 
     private static func readUInt32LE(_ data: Data, at offset: Int) -> UInt32 {
-        UInt32(data[offset])
-            | (UInt32(data[offset + 1]) << 8)
-            | (UInt32(data[offset + 2]) << 16)
-            | (UInt32(data[offset + 3]) << 24)
+        let b0 = UInt32(data[offset])
+        let b1 = UInt32(data[offset + 1]) << 8
+        let b2 = UInt32(data[offset + 2]) << 16
+        let b3 = UInt32(data[offset + 3]) << 24
+        return b0 | b1 | b2 | b3
+    }
+
+    private static func readUInt32LE(_ raw: UnsafeRawBufferPointer, at offset: Int) -> UInt32 {
+        let b0 = UInt32(raw[offset])
+        let b1 = UInt32(raw[offset + 1]) << 8
+        let b2 = UInt32(raw[offset + 2]) << 16
+        let b3 = UInt32(raw[offset + 3]) << 24
+        return b0 | b1 | b2 | b3
     }
 }

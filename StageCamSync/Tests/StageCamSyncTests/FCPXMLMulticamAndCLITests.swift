@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import StageCamSyncCore
 
-@Suite("FCPXML v1.11 Multicam Exporter, Validator, and CLI")
+@Suite("FCPXML v1.11 Multicam Exporter, Validator, and CLI", .serialized)
 struct FCPXMLMulticamAndCLITests {
     @Test("Exported FCPXML v1.11 passes XMLDocument + XMLDTD validation, preserves cues, escapes XML, and strips GPS")
     func fcpxmlValidationAndPrivacy() async throws {

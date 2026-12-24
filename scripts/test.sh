@@ -153,9 +153,38 @@ print(f"{tests} {suites}")
   sim_total_suites=$((sim_total_suites + batch_suites))
 done
 
-echo "iPad simulator total: $sim_total_tests tests in $sim_total_suites suites passed across $batch_num batches (macOS host: $host_tests tests in $host_suites suites)."
+echo "iPad simulator StageCamKitTests total: $sim_total_tests tests in $sim_total_suites suites passed across $batch_num batches (macOS host: $host_tests tests in $host_suites suites)."
 if (( sim_total_tests < host_tests || sim_total_suites < host_suites )); then
   echo "test.sh: iPad simulator executed fewer tests/suites ($sim_total_tests/$sim_total_suites) than macOS host ($host_tests/$host_suites)" >&2
   exit 1
 fi
+
+echo "== xcodebuild test StageCamAppTests (iPad simulator)"
+if ! xcodebuild -project StageCam.xcodeproj -scheme StageCam -destination "id=$udid" -parallel-testing-enabled NO -only-testing:StageCamAppTests test-without-building >"$sim_log" 2>&1; then
+  echo "test.sh: iPad simulator StageCamAppTests failed" >&2
+  grep -E '^(✘|↳)|Restarting after unexpected|Early unexpected|fatal error:|Assertion failed|Test run with|Failing tests:' "$sim_log" | head -n 80 >&2 || true
+  tail -n 80 "$sim_log" >&2
+  exit 1
+fi
+grep -E '^(✔ Suite|✔ Test run|✘|↳)' "$sim_log" || true
+app_summary=$(python3 -c '
+import re, sys
+text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+matches = re.findall(r"Test run with ([0-9]+) tests? in ([0-9]+) suites? passed", text)
+if not matches:
+    sys.exit(1)
+tests, suites = matches[-1]
+print(f"{tests} {suites}")
+' "$sim_log" || true)
+if [[ -z "$app_summary" ]]; then
+  echo "test.sh: expected Swift Testing passing summary for StageCamAppTests" >&2
+  tail -n 40 "$sim_log" >&2
+  exit 1
+fi
+read -r app_tests app_suites <<<"$app_summary"
+if (( app_tests < 1 || app_suites < 1 )); then
+  echo "test.sh: StageCamAppTests ran $app_tests tests in $app_suites suites" >&2
+  exit 1
+fi
+echo "iPad simulator StageCamAppTests: $app_tests tests in $app_suites suites passed."
 echo "test: OK"
