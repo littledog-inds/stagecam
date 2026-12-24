@@ -155,6 +155,13 @@ public struct InspectedMediaClip: Codable, Equatable, Sendable {
     public let embeddedTimecode: EmbeddedTimecodeInfo?
     public let sidecarAngleHint: String?
     public let sidecarCameraIDHint: UUID?
+    public let studioReel: String?
+    public let studioScene: String?
+    public let studioShot: String?
+    public let studioAngle: String?
+    public let studioCameraName: String?
+    public let cameraIdentifier: String?
+    public let chapterTitles: [String]
 
     public init(
         url: URL,
@@ -175,7 +182,14 @@ public struct InspectedMediaClip: Codable, Equatable, Sendable {
         audioChannelCount: Int? = nil,
         embeddedTimecode: EmbeddedTimecodeInfo? = nil,
         sidecarAngleHint: String? = nil,
-        sidecarCameraIDHint: UUID? = nil
+        sidecarCameraIDHint: UUID? = nil,
+        studioReel: String? = nil,
+        studioScene: String? = nil,
+        studioShot: String? = nil,
+        studioAngle: String? = nil,
+        studioCameraName: String? = nil,
+        cameraIdentifier: String? = nil,
+        chapterTitles: [String] = []
     ) {
         self.url = url
         self.fileName = fileName
@@ -196,6 +210,13 @@ public struct InspectedMediaClip: Codable, Equatable, Sendable {
         self.embeddedTimecode = embeddedTimecode
         self.sidecarAngleHint = sidecarAngleHint
         self.sidecarCameraIDHint = sidecarCameraIDHint
+        self.studioReel = studioReel
+        self.studioScene = studioScene
+        self.studioShot = studioShot
+        self.studioAngle = studioAngle
+        self.studioCameraName = studioCameraName
+        self.cameraIdentifier = cameraIdentifier
+        self.chapterTitles = chapterTitles
     }
 
     public var isAudioOnly: Bool {
@@ -412,6 +433,12 @@ public enum MediaInspector {
         var titleMeta: String?
         var descMeta: String?
         var creationDateUTC: Date?
+        var studioReel: String?
+        var studioScene: String?
+        var studioShot: String?
+        var studioAngle: String?
+        var studioCameraName: String?
+        var cameraIdentifier: String?
 
         if let creationItem = try? await asset.load(.creationDate) {
             creationDateUTC = try? await creationItem.load(.dateValue)
@@ -435,6 +462,37 @@ public enum MediaInspector {
                       item.commonKey == .commonKeyCreationDate || item.identifier == .commonIdentifierCreationDate
             {
                 creationDateUTC = parseISO8601(strVal)
+            } else if item.keySpace == .quickTimeMetadata, let qtKey = item.key as? String {
+                switch qtKey {
+                case "com.apple.proapps.studio.reel":
+                    if studioReel == nil { studioReel = strVal }
+                case "com.apple.proapps.studio.scene":
+                    if studioScene == nil { studioScene = strVal }
+                case "com.apple.proapps.studio.shot":
+                    if studioShot == nil { studioShot = strVal }
+                case "com.apple.proapps.studio.angle":
+                    if studioAngle == nil { studioAngle = strVal }
+                case "com.apple.proapps.mio.cameraName":
+                    if studioCameraName == nil { studioCameraName = strVal }
+                case "com.apple.quicktime.camera.identifier":
+                    if cameraIdentifier == nil, UUID(uuidString: strVal) == nil {
+                        cameraIdentifier = strVal
+                    }
+                default:
+                    break
+                }
+            }
+        }
+
+        var chapterTitles: [String] = []
+        if let groups = try? await asset.loadChapterMetadataGroups(bestMatchingPreferredLanguages: ["en"]) {
+            for group in groups {
+                if let first = group.items.first,
+                   let title = (try? await first.load(.stringValue))?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !title.isEmpty
+                {
+                    chapterTitles.append(title)
+                }
             }
         }
 
@@ -476,8 +534,15 @@ public enum MediaInspector {
             audioSampleRate: audioSampleRate,
             audioChannelCount: audioChannels,
             embeddedTimecode: embeddedTC,
-            sidecarAngleHint: sidecar?.angleName,
-            sidecarCameraIDHint: sidecar?.cameraID
+            sidecarAngleHint: sidecar?.angleName ?? studioAngle,
+            sidecarCameraIDHint: sidecar?.cameraID,
+            studioReel: studioReel,
+            studioScene: studioScene,
+            studioShot: studioShot,
+            studioAngle: studioAngle,
+            studioCameraName: studioCameraName,
+            cameraIdentifier: cameraIdentifier,
+            chapterTitles: chapterTitles
         )
     }
 

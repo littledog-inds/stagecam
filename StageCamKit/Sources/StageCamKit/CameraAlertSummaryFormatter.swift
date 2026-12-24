@@ -44,6 +44,35 @@ public struct CameraAlertSnapshot: Equatable, Hashable, Sendable {
         nickname: String,
         role: String = "",
         isConnected: Bool,
+        battery: CameraBatteryPresentation,
+        storage: CameraStoragePresentation,
+        preferences: ControllerPreferences
+    ) {
+        self.init(
+            cameraID: cameraID,
+            nickname: nickname,
+            role: role,
+            isConnected: isConnected,
+            telemetry: CameraTelemetry(
+                recording: .unknown,
+                batteryPercent: battery.percent,
+                isCharging: battery.isCharging,
+                batteryMilliVolts: battery.milliVolts,
+                batteryEstimatedMinutesRemaining: battery.estimatedMinutesRemaining,
+                storageFreeMB: storage.freeMB,
+                storageTotalMB: storage.totalMB,
+                recordRemainingSeconds: storage.recordRemainingSeconds
+            ),
+            preferences: preferences,
+            storageMedium: storage.medium
+        )
+    }
+
+    public init(
+        cameraID: UUID,
+        nickname: String,
+        role: String = "",
+        isConnected: Bool,
         telemetry: CameraTelemetry,
         preferences: ControllerPreferences,
         storageMedium: CameraStorageMedium = .sdCard
@@ -343,6 +372,37 @@ public enum CameraCardBorderState: String, Equatable, Hashable, Sendable {
     case neutral
 
     public static func resolve(
+        isConnected: Bool,
+        recordingPhase: CameraRecordingPhase,
+        battery: CameraBatteryPresentation,
+        storage: CameraStoragePresentation,
+        preferences: ControllerPreferences
+    ) -> CameraCardBorderState {
+        guard isConnected else { return .offline }
+        if recordingPhase.isConfirmedRecording {
+            return .recording
+        }
+        if storage.alertLevel >= .critical {
+            return .storageCritical
+        }
+        switch battery.alertLevel(preferences: preferences) {
+        case .critical:
+            return .batteryCritical
+        case .warning:
+            return .batteryWarning
+        case .normal:
+            break
+        }
+        if recordingPhase.isUnknown {
+            return .unknownRecording
+        }
+        if battery.isCharging == true {
+            return .charging
+        }
+        return .neutral
+    }
+
+    public static func resolve(
         linkStatus: CameraLinkStatus,
         telemetry: CameraTelemetry,
         preferences: ControllerPreferences
@@ -621,6 +681,37 @@ public enum CameraAlertSummaryFormatter: Sendable {
             sentences.append("Critical camera storage: \(details).")
         }
         return sentences.joined(separator: " ")
+    }
+
+    /// Builds the per-camera alert summary from isolated presentation slices without observing
+    /// `recordingElapsedSeconds` or `linkMetrics`.
+    public static func cardAlertSummary(
+        cameraID: UUID,
+        nickname: String,
+        role: String = "",
+        isConnected: Bool,
+        battery: CameraBatteryPresentation,
+        storage: CameraStoragePresentation,
+        preferences: ControllerPreferences
+    ) -> CameraCardAlertSummary {
+        cardAlertSummary(
+            cameraID: cameraID,
+            nickname: nickname,
+            role: role,
+            isConnected: isConnected,
+            telemetry: CameraTelemetry(
+                recording: .unknown,
+                batteryPercent: battery.percent,
+                isCharging: battery.isCharging,
+                batteryMilliVolts: battery.milliVolts,
+                batteryEstimatedMinutesRemaining: battery.estimatedMinutesRemaining,
+                storageFreeMB: storage.freeMB,
+                storageTotalMB: storage.totalMB,
+                recordRemainingSeconds: storage.recordRemainingSeconds
+            ),
+            preferences: preferences,
+            storageMedium: storage.medium
+        )
     }
 
     /// Builds the per-camera alert summary driving the clickable `!` card badge and its popover.

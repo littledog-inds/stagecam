@@ -303,6 +303,120 @@ public final class SessionLogStore: @unchecked Sendable {
     public static let defaultMaxEntries = 500
     public static let shared = SessionLogStore(fileURL: defaultURL())
 
+    /// O(1) circular ring buffer avoiding array-shift copies on steady-state appends.
+    private struct EntryRingBuffer {
+        private var slots: [(seq: UInt64, entry: ActivityLogEntry)?]
+        private var head: Int = 0
+        private(set) var count: Int = 0
+        let capacity: Int
+
+        init(capacity: Int) {
+            self.capacity = max(1, capacity)
+            self.slots = []
+        }
+
+        mutating func append(_ item: (seq: UInt64, entry: ActivityLogEntry)) {
+            if slots.count < capacity {
+                if head == 0 {
+                    slots.append(item)
+                    count += 1
+                    return
+                }
+                // Normalize if previously trimmed with non-zero head.
+                let ordered = snapshotItems()
+                slots = ordered.map { Optional($0) }
+                head = 0
+                if slots.count < capacity {
+                    slots.append(item)
+                    count = slots.count
+                    return
+                }
+            }
+            if count < capacity {
+                let tail = (head + count) % capacity
+                slots[tail] = item
+                count += 1
+            } else {
+                slots[head] = item
+                head = (head + 1) % capacity
+            }
+        }
+
+        mutating func removeAll() {
+            slots.removeAll(keepingCapacity: true)
+            head = 0
+            count = 0
+        }
+
+        @discardableResult
+        mutating func trim(keepingLatest keepCount: Int) -> Int {
+            let clamped = max(0, keepCount)
+            let overflow = max(0, count - clamped)
+            guard overflow > 0 else { return 0 }
+            if clamped == 0 {
+                removeAll()
+                return overflow
+            }
+            let slotCount = slots.count
+            for _ in 0..<overflow {
+                slots[head] = nil
+                head = (head + 1) % slotCount
+            }
+            count = clamped
+            return overflow
+        }
+
+        /// Replaces buffer contents with `[hydrated...] + [existing...]`, keeping the trailing `capacity`
+        /// items so prior disk history merges chronologically ahead of entries appended after `init`.
+        mutating func mergeHydrated(_ hydrated: [(seq: UInt64, entry: ActivityLogEntry)], cap: Int) {
+            let effectiveCap = min(capacity, max(0, cap))
+            guard effectiveCap > 0 else {
+                removeAll()
+                return
+            }
+            let existing = snapshotItems()
+            var merged: [(seq: UInt64, entry: ActivityLogEntry)] = []
+            let total = hydrated.count + existing.count
+            let dropCount = max(0, total - effectiveCap)
+            merged.reserveCapacity(min(total, effectiveCap))
+            if dropCount < hydrated.count {
+                merged.append(contentsOf: hydrated.dropFirst(dropCount))
+                merged.append(contentsOf: existing)
+            } else {
+                merged.append(contentsOf: existing.dropFirst(dropCount - hydrated.count))
+            }
+            slots = merged.map { Optional($0) }
+            head = 0
+            count = merged.count
+        }
+
+        func snapshotItems() -> [(seq: UInt64, entry: ActivityLogEntry)] {
+            guard count > 0, !slots.isEmpty else { return [] }
+            let slotCount = slots.count
+            var result: [(seq: UInt64, entry: ActivityLogEntry)] = []
+            result.reserveCapacity(count)
+            for offset in 0..<count {
+                if let item = slots[(head + offset) % slotCount] {
+                    result.append(item)
+                }
+            }
+            return result
+        }
+
+        func snapshotEntries() -> [ActivityLogEntry] {
+            guard count > 0, !slots.isEmpty else { return [] }
+            let slotCount = slots.count
+            var result: [ActivityLogEntry] = []
+            result.reserveCapacity(count)
+            for offset in 0..<count {
+                if let item = slots[(head + offset) % slotCount] {
+                    result.append(item.entry)
+                }
+            }
+            return result
+        }
+    }
+
     /// Live chronological entries (oldest first, newest last) bounded to `maxEntries`.
     /// Updated synchronously when appended on `@MainActor` and asynchronously from background threads.
     @MainActor public private(set) var entries: [ActivityLogEntry] = []
@@ -313,9 +427,11 @@ public final class SessionLogStore: @unchecked Sendable {
     @ObservationIgnored private let maxBytes: Int
     @ObservationIgnored private let keepBytes: Int
     @ObservationIgnored private let queue = DispatchQueue(label: "com.littledoginds.stagecam.sessionlog")
-    @ObservationIgnored private let formatter: ISO8601DateFormatter
     @ObservationIgnored private let stateLock = NSLock()
-    @ObservationIgnored private var ringBuffer: [(seq: UInt64, entry: ActivityLogEntry)] = []
+    @ObservationIgnored private var ringBuffer: EntryRingBuffer
+    @ObservationIgnored private var ringGeneration: UInt64 = 0
+    @ObservationIgnored private var clearEpoch: UInt64 = 0
+    @ObservationIgnored private var memoryTrimEpoch: UInt64 = 0
     @ObservationIgnored private var pendingMainDelivery: [(seq: UInt64, entry: ActivityLogEntry)] = []
     @ObservationIgnored private var nextSequence: UInt64 = 0
     @ObservationIgnored private var observers: [UUID: @MainActor (ActivityLogEntry) -> Void] = [:]
@@ -323,6 +439,8 @@ public final class SessionLogStore: @unchecked Sendable {
     @ObservationIgnored private var hasReportedDiskWriteFailure = false
     @ObservationIgnored private var _diskWriteFailureCount = 0
     @ObservationIgnored @MainActor private var lastDeliveredSequence: UInt64 = 0
+    @ObservationIgnored @MainActor private var lastAppliedEntrySequence: UInt64 = 0
+    @ObservationIgnored @MainActor private var syncedRingGeneration: UInt64 = 0
     @ObservationIgnored @MainActor private var isDrainingOnMain = false
 
     public init(
@@ -336,34 +454,34 @@ public final class SessionLogStore: @unchecked Sendable {
         self.fileURL = fileURL
         self.maxBytes = maxBytes
         self.keepBytes = keepBytes
-        self.maxEntries = max(1, maxEntries)
+        let safeMax = max(1, maxEntries)
+        self.maxEntries = safeMax
         self.mirrorToOSLog = mirrorToOSLog
-        self.formatter = Self.makeISOFormatter()
+        self.ringBuffer = EntryRingBuffer(capacity: safeMax)
 
         if hydrateFromDisk {
-            let hydrated = Self.loadExistingEntries(from: fileURL, limit: self.maxEntries)
-            if !hydrated.isEmpty {
-                stateLock.lock()
-                for entry in hydrated {
-                    nextSequence += 1
-                    ringBuffer.append((nextSequence, entry))
-                }
-                let initialSeq = nextSequence
-                stateLock.unlock()
+            // Hydrate prior disk history asynchronously on the serial log queue so `init` never
+            // blocks the main thread; because `queue` is serial, hydration runs strictly ahead of
+            // any subsequent `append` disk writes and merges chronologically by sequence order.
+            queue.async { [weak self] in
+                guard let self else { return }
+                let hydrated = Self.loadExistingEntries(from: fileURL, limit: safeMax)
+                guard !hydrated.isEmpty else { return }
 
-                if Thread.isMainThread {
+                self.stateLock.lock()
+                // Never resurrect erased or memory-trimmed disk history if clear/trim already ran.
+                guard self.clearEpoch == 0 && self.memoryTrimEpoch == 0 else {
+                    self.stateLock.unlock()
+                    return
+                }
+                let taggedHydrated = hydrated.map { (seq: UInt64(0), entry: $0) }
+                self.ringBuffer.mergeHydrated(taggedHydrated, cap: safeMax)
+                self.ringGeneration &+= 1
+                self.stateLock.unlock()
+
+                DispatchQueue.main.async { [weak self] in
                     MainActor.assumeIsolated {
-                        self.entries = hydrated
-                        self.lastDeliveredSequence = initialSeq
-                    }
-                } else {
-                    DispatchQueue.main.async { [weak self] in
-                        MainActor.assumeIsolated {
-                            guard let self else { return }
-                            let snapshot = self.currentEntries()
-                            self.entries = snapshot
-                            self.lastDeliveredSequence = max(self.lastDeliveredSequence, initialSeq)
-                        }
+                        self?.drainPendingOnMain()
                     }
                 }
             }
@@ -381,7 +499,7 @@ public final class SessionLogStore: @unchecked Sendable {
     /// Thread-safe snapshot of retained in-memory entries (oldest first).
     public func currentEntries() -> [ActivityLogEntry] {
         stateLock.lock()
-        let snapshot = ringBuffer.map(\.entry)
+        let snapshot = ringBuffer.snapshotEntries()
         stateLock.unlock()
         return snapshot
     }
@@ -400,6 +518,17 @@ public final class SessionLogStore: @unchecked Sendable {
         let count = _diskWriteFailureCount
         stateLock.unlock()
         return count
+    }
+
+    /// Checks whether a persisted `session.log` file exists on disk strictly off `@MainActor`
+    /// on the serial log queue so SwiftUI views never call `FileManager.fileExists` inside `body`.
+    public func hasPersistedLogFileAsync() async -> Bool {
+        let url = fileURL
+        return await withCheckedContinuation { continuation in
+            queue.async {
+                continuation.resume(returning: FileManager.default.fileExists(atPath: url.path))
+            }
+        }
     }
 
     /// Registers a `@MainActor` observer notified in arrival order for each appended entry.
@@ -464,16 +593,13 @@ public final class SessionLogStore: @unchecked Sendable {
         nextSequence += 1
         let seq = nextSequence
         ringBuffer.append((seq, entry))
-        if ringBuffer.count > maxEntries {
-            ringBuffer.removeFirst(ringBuffer.count - maxEntries)
-        }
         pendingMainDelivery.append((seq, entry))
         trimPendingDeliveryLocked()
         queue.async { [self] in
             if self.mirrorToOSLog {
                 StageCamTelemetry.emit(entry: entry)
             }
-            let timestampString = self.formatter.string(from: now)
+            let timestampString = ShowTakeISO8601Codec.formatFractional(now)
             let line = "\(timestampString) [\(escapedCategory)] \(severityTag) \(redactedMessage)\n"
             self.writeLineToDisk(line)
         }
@@ -499,8 +625,10 @@ public final class SessionLogStore: @unchecked Sendable {
     /// can never erase newer entries appended after the clear.
     public func clearInMemoryEntries() {
         stateLock.lock()
-        ringBuffer.removeAll(keepingCapacity: true)
+        clearEpoch &+= 1
+        ringBuffer.removeAll()
         pendingMainDelivery.removeAll(keepingCapacity: true)
+        ringGeneration &+= 1
         stateLock.unlock()
 
         if Thread.isMainThread {
@@ -523,19 +651,24 @@ public final class SessionLogStore: @unchecked Sendable {
     public func trimInMemoryEntries(keepingLatest count: Int) -> Int {
         let keepCount = max(0, count)
         stateLock.lock()
-        let overflow = max(0, ringBuffer.count - keepCount)
+        memoryTrimEpoch &+= 1
+        let overflow = ringBuffer.trim(keepingLatest: keepCount)
         if overflow > 0 {
-            ringBuffer.removeFirst(overflow)
+            ringGeneration &+= 1
         }
         if pendingMainDelivery.count > keepCount {
             // Preserve undelivered high-priority alerts while dropping stale info bursts.
             var infoToDrop = pendingMainDelivery.count - keepCount
+            let beforePending = pendingMainDelivery.count
             pendingMainDelivery.removeAll { item in
                 if infoToDrop > 0 && !item.entry.severity.isHighPriority {
                     infoToDrop -= 1
                     return true
                 }
                 return false
+            }
+            if pendingMainDelivery.count != beforePending {
+                ringGeneration &+= 1
             }
         }
         stateLock.unlock()
@@ -556,9 +689,16 @@ public final class SessionLogStore: @unchecked Sendable {
         return overflow
     }
 
-    /// Waits for all queued file writes to finish (primarily for deterministic tests).
+    /// Waits for all queued disk hydration and file writes to finish, and drains any newly
+    /// hydrated/queued entries into `@MainActor entries` when invoked on the main thread
+    /// (preserving deterministic tests).
     public func flush() {
         queue.sync {}
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                self.drainPendingOnMain()
+            }
+        }
     }
 
     /// Produces a fully secret- and coordinate-redacted plain-text export of the session log
@@ -594,9 +734,8 @@ public final class SessionLogStore: @unchecked Sendable {
             }
         }
         let snapshot = currentEntries()
-        let fmt = Self.makeISOFormatter()
         let lines = snapshot.map { entry in
-            let ts = fmt.string(from: entry.timestamp)
+            let ts = ShowTakeISO8601Codec.formatFractional(entry.timestamp)
             let escapedCategory = Self.escapeCategoryDelimiters(entry.rawCategory)
             let tag = "[\(entry.severity.label.uppercased())]"
             return "\(ts) [\(escapedCategory)] \(tag) \(Self.redactSensitiveContent(entry.message))"
@@ -606,18 +745,144 @@ public final class SessionLogStore: @unchecked Sendable {
 
     /// Redacts Wi-Fi passwords, passcodes, auth tokens, quoted/JSON secrets, and GPS coordinates
     /// so sensitive values never enter the persistent log file, in-app Activity Log, or exports.
+    /// Uses a zero-allocation UTF-8 trigger pre-scan to skip regex passes on safe/static strings
+    /// with 100% mathematical equivalence to evaluating all rules.
     public static func redactSensitiveContent(_ message: String) -> String {
-        var sanitized = sanitizeSingleLine(message)
-        for rule in redactionRules {
+        guard !message.isEmpty else { return message }
+        let scan = scanRedactionTriggers(in: message)
+        var sanitized = scan.hasLineBreak ? sanitizeSingleLine(message) : message
+        guard scan.mayMatchSecret || scan.mayMatchCoordinate else {
+            return sanitized
+        }
+        if scan.mayMatchSecret {
+            for rule in secretRedactionRules {
+                let fullRange = NSRange(sanitized.startIndex..<sanitized.endIndex, in: sanitized)
+                sanitized = rule.regex.stringByReplacingMatches(
+                    in: sanitized,
+                    options: [],
+                    range: fullRange,
+                    withTemplate: rule.replacement
+                )
+            }
+        }
+        if scan.mayMatchCoordinate, let coordRule = coordinateRedactionRule {
             let fullRange = NSRange(sanitized.startIndex..<sanitized.endIndex, in: sanitized)
-            sanitized = rule.regex.stringByReplacingMatches(
+            sanitized = coordRule.regex.stringByReplacingMatches(
                 in: sanitized,
                 options: [],
                 range: fullRange,
-                withTemplate: rule.replacement
+                withTemplate: coordRule.replacement
             )
         }
         return sanitized
+    }
+
+    private struct RedactionTriggerScan {
+        let hasLineBreak: Bool
+        let mayMatchSecret: Bool
+        let mayMatchCoordinate: Bool
+    }
+
+    /// Single-pass zero-allocation UTF-8 pre-scan checking the exact ASCII literal triggers required
+    /// by `secretRedactionRules` (`:`/`=` + `pass`/`psk`/`secret`/`auth`/`api`, or `bearer`) and
+    /// `coordinateRedactionRule` (`:`/`=` + `lat`/`lon`/`lng`), plus `\r`/`\n` presence.
+    private static func scanRedactionTriggers(in text: String) -> RedactionTriggerScan {
+        if let result = text.utf8.withContiguousStorageIfAvailable({ scanRedactionTriggers(in: $0) }) {
+            return result
+        }
+        let bytes = Array(text.utf8)
+        return bytes.withUnsafeBufferPointer { scanRedactionTriggers(in: $0) }
+    }
+
+    private static func scanRedactionTriggers(in bytes: UnsafeBufferPointer<UInt8>) -> RedactionTriggerScan {
+        var hasLineBreak = false
+        var hasDelimiter = false
+        var hasBearer = false
+        var hasSecretKeyWord = false
+        var hasCoordKeyWord = false
+
+        let count = bytes.count
+
+        @inline(__always)
+        func lower(_ b: UInt8) -> UInt8 {
+            (b >= 65 && b <= 90) ? (b &+ 32) : b
+        }
+
+        @inline(__always)
+        func matches(_ i: Int, _ a: UInt8, _ b: UInt8, _ c: UInt8) -> Bool {
+            i + 2 < count && lower(bytes[i]) == a && lower(bytes[i + 1]) == b && lower(bytes[i + 2]) == c
+        }
+
+        @inline(__always)
+        func matches4(_ i: Int, _ a: UInt8, _ b: UInt8, _ c: UInt8, _ d: UInt8) -> Bool {
+            i + 3 < count
+                && lower(bytes[i]) == a
+                && lower(bytes[i + 1]) == b
+                && lower(bytes[i + 2]) == c
+                && lower(bytes[i + 3]) == d
+        }
+
+        var i = 0
+        while i < count {
+            let raw = bytes[i]
+            if raw == 0x0A || raw == 0x0D {
+                hasLineBreak = true
+            } else if raw == 0x3A || raw == 0x3D { // ':' or '='
+                hasDelimiter = true
+            } else {
+                let ch = lower(raw)
+                switch ch {
+                case 0x70: // 'p': pass, psk
+                    if !hasSecretKeyWord {
+                        if matches4(i, 0x70, 0x61, 0x73, 0x73) || matches(i, 0x70, 0x73, 0x6B) {
+                            hasSecretKeyWord = true
+                        }
+                    }
+                case 0x73: // 's': secret
+                    if !hasSecretKeyWord,
+                       i + 5 < count,
+                       matches4(i, 0x73, 0x65, 0x63, 0x72),
+                       lower(bytes[i + 4]) == 0x65,
+                       lower(bytes[i + 5]) == 0x74
+                    {
+                        hasSecretKeyWord = true
+                    }
+                case 0x61: // 'a': auth, api
+                    if !hasSecretKeyWord {
+                        if matches4(i, 0x61, 0x75, 0x74, 0x68) || matches(i, 0x61, 0x70, 0x69) {
+                            hasSecretKeyWord = true
+                        }
+                    }
+                case 0x62: // 'b': bearer
+                    if !hasBearer,
+                       i + 5 < count,
+                       matches4(i, 0x62, 0x65, 0x61, 0x72),
+                       lower(bytes[i + 4]) == 0x65,
+                       lower(bytes[i + 5]) == 0x72
+                    {
+                        hasBearer = true
+                    }
+                case 0x6C: // 'l': lat, lon, lng
+                    if !hasCoordKeyWord {
+                        if matches(i, 0x6C, 0x61, 0x74)
+                            || matches(i, 0x6C, 0x6F, 0x6E)
+                            || matches(i, 0x6C, 0x6E, 0x67)
+                        {
+                            hasCoordKeyWord = true
+                        }
+                    }
+                default:
+                    break
+                }
+            }
+            i += 1
+        }
+
+        return RedactionTriggerScan(
+            hasLineBreak: hasLineBreak,
+            mayMatchSecret: hasBearer || (hasDelimiter && hasSecretKeyWord),
+            mayMatchCoordinate: hasDelimiter && hasCoordKeyWord
+        )
     }
 
     private struct RedactionRule {
@@ -625,7 +890,7 @@ public final class SessionLogStore: @unchecked Sendable {
         let replacement: String
     }
 
-    private static let redactionRules: [RedactionRule] = {
+    private static let secretRedactionRules: [RedactionRule] = {
         let specs: [(String, String)] = [
             // Quoted JSON / double-quoted key-value secrets (preserves surrounding quotes, strips full value including spaces).
             (#"(?i)("?(?:wifi_?)?(?:password|passcode|psk|secret|auth_?token|api_?key|authorization)"?\s*[:=]\s*)"(?:[^"\\]|\\.)*""#, #"$1"[REDACTED]""#),
@@ -638,13 +903,19 @@ public final class SessionLogStore: @unchecked Sendable {
             (#"(?i)\b(bearer\s+)(?!["']|\[REDACTED\])\S+"#, "$1[REDACTED]"),
             // Unquoted key-value secrets (redacts full value including spaces up to the next `key=`, delimiter, or end of line).
             (#"(?i)\b((?:wifi_?)?(?:password|passcode|psk|secret|auth_?token|api_?key|authorization)\s*[:=]\s*+)(?!["']|\[REDACTED\]|(?:basic|bearer|digest)\s+\[REDACTED\])(?:(?!(?:\s+(?:"?[A-Za-z0-9_.-]+"?\s*[:=]|\{)|[,;}\]])).)+"#, "$1[REDACTED]"),
-            // Quoted or unquoted JSON/key-value GPS coordinates (handles both `+` and `-` signs).
-            (#"(?i)("?(?:lat|latitude|lon|lng|longitude)"?\s*[:=]\s*)"?[+-]?\d+(?:\.\d+)?"?"#, "$1[REDACTED]"),
         ]
         return specs.compactMap { pattern, replacement in
             guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
             return RedactionRule(regex: regex, replacement: replacement)
         }
+    }()
+
+    private static let coordinateRedactionRule: RedactionRule? = {
+        // Quoted or unquoted JSON/key-value GPS coordinates (handles both `+` and `-` signs).
+        guard let regex = try? NSRegularExpression(
+            pattern: #"(?i)("?(?:lat|latitude|lon|lng|longitude)"?\s*[:=]\s*)"?[+-]?\d+(?:\.\d+)?"?"#
+        ) else { return nil }
+        return RedactionRule(regex: regex, replacement: "$1[REDACTED]")
     }()
 
     private static func sanitizeSingleLine(_ text: String) -> String {
@@ -691,12 +962,16 @@ public final class SessionLogStore: @unchecked Sendable {
         }
         guard infoCount > infoLimit else { return }
         var toDrop = infoCount - infoLimit
+        let beforeCount = pendingMainDelivery.count
         pendingMainDelivery.removeAll { item in
             if toDrop > 0 && !item.entry.severity.isHighPriority {
                 toDrop -= 1
                 return true
             }
             return false
+        }
+        if pendingMainDelivery.count != beforeCount {
+            ringGeneration &+= 1
         }
     }
 
@@ -777,9 +1052,6 @@ public final class SessionLogStore: @unchecked Sendable {
         nextSequence += 1
         let seq = nextSequence
         ringBuffer.append((seq, entry))
-        if ringBuffer.count > maxEntries {
-            ringBuffer.removeFirst(ringBuffer.count - maxEntries)
-        }
         pendingMainDelivery.append((seq, entry))
         trimPendingDeliveryLocked()
         stateLock.unlock()
@@ -807,13 +1079,37 @@ public final class SessionLogStore: @unchecked Sendable {
 
         while true {
             stateLock.lock()
-            let snapshot = ringBuffer.map(\.entry)
+            let currentGen = ringGeneration
+            let needsFullSync = (currentGen != syncedRingGeneration)
+            let fullSnapshot: [ActivityLogEntry]? = needsFullSync ? ringBuffer.snapshotEntries() : nil
+            let latestSeq = nextSequence
             let pending = pendingMainDelivery
             pendingMainDelivery.removeAll(keepingCapacity: true)
             let activeObservers = Array(observers.values)
             stateLock.unlock()
 
-            entries = snapshot
+            if let fullSnapshot {
+                entries = fullSnapshot
+                syncedRingGeneration = currentGen
+                lastAppliedEntrySequence = max(lastAppliedEntrySequence, latestSeq)
+            } else if !pending.isEmpty {
+                // Incremental in-place append + trim on `_entries` without copying the full 500-entry ring.
+                let newItems = pending.filter { $0.seq > lastAppliedEntrySequence }
+                if !newItems.isEmpty {
+                    withMutation(keyPath: \.entries) {
+                        for item in newItems {
+                            _entries.append(item.entry)
+                        }
+                        if _entries.count > maxEntries {
+                            _entries.removeFirst(_entries.count - maxEntries)
+                        }
+                    }
+                    if let lastSeq = newItems.last?.seq {
+                        lastAppliedEntrySequence = lastSeq
+                    }
+                }
+            }
+
             guard !pending.isEmpty else { return }
 
             for item in pending where item.seq > lastDeliveredSequence {
@@ -825,12 +1121,6 @@ public final class SessionLogStore: @unchecked Sendable {
         }
     }
 
-    private static func makeISOFormatter() -> ISO8601DateFormatter {
-        let fmt = ISO8601DateFormatter()
-        fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return fmt
-    }
-
     private static func loadExistingEntries(from url: URL, limit: Int) -> [ActivityLogEntry] {
         guard FileManager.default.fileExists(atPath: url.path),
               let data = try? Data(contentsOf: url),
@@ -838,32 +1128,22 @@ public final class SessionLogStore: @unchecked Sendable {
         else {
             return []
         }
-        let formatter = makeISOFormatter()
-        let fallbackFormatter = ISO8601DateFormatter()
         let rawLines = text.split(separator: "\n", omittingEmptySubsequences: true)
         let tailLines = rawLines.suffix(limit)
         var parsed: [ActivityLogEntry] = []
         parsed.reserveCapacity(tailLines.count)
 
         for rawLine in tailLines {
-            guard let entry = parseLine(
-                String(rawLine),
-                formatter: formatter,
-                fallbackFormatter: fallbackFormatter
-            ) else { continue }
+            guard let entry = parseLine(String(rawLine)) else { continue }
             parsed.append(entry)
         }
         return parsed
     }
 
-    private static func parseLine(
-        _ line: String,
-        formatter: ISO8601DateFormatter,
-        fallbackFormatter: ISO8601DateFormatter
-    ) -> ActivityLogEntry? {
+    private static func parseLine(_ line: String) -> ActivityLogEntry? {
         guard let firstSpace = line.firstIndex(of: " ") else { return nil }
         let timestampToken = String(line[..<firstSpace])
-        guard let timestamp = formatter.date(from: timestampToken) ?? fallbackFormatter.date(from: timestampToken) else {
+        guard let timestamp = ShowTakeISO8601Codec.parse(timestampToken) else {
             return nil
         }
 

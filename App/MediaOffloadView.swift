@@ -255,14 +255,15 @@ struct MediaOffloadView: View {
                 }
             }
 
-            if !pendingProxyClips.isEmpty {
+            let pendingProxies = pendingProxyClips
+            if !pendingProxies.isEmpty {
                 Button {
                     Task { await pullAllPendingProxies() }
                 } label: {
                     Label(
                         isBatchPullingProxies
                             ? "Pulling .LRF Proxies…"
-                            : "Pull All .LRF Proxies (\(pendingProxyClips.count))",
+                            : "Pull All .LRF Proxies (\(pendingProxies.count))",
                         systemImage: "arrow.down.circle.fill"
                     )
                     .font(.subheadline.weight(.semibold).monospacedDigit())
@@ -279,7 +280,7 @@ struct MediaOffloadView: View {
                         || blockReason != nil
                         || overallPreflight.severity == .blocked
                 )
-                .accessibilityLabel("Download all \(pendingProxyClips.count) remaining LRF proxy clips")
+                .accessibilityLabel("Download all \(pendingProxies.count) remaining LRF proxy clips")
             }
 
             ViewThatFits(in: .horizontal) {
@@ -610,10 +611,14 @@ struct MediaOffloadView: View {
         let quality = offload.selectedQuality
         let record = offload.transferRecord(for: clip, quality: quality)
         let status = record?.status ?? .idle
-        let matchResolution = offload.sidecarMatchResolution(for: clip)
-        let matched = offload.matchingTake(for: clip)
+        // Resolve take sidecar matching ONCE per clip & take revision via `ClipMatchSnapshot`.
+        let matchSnapshot = offload.clipMatchSnapshot(for: clip)
         // Use side-effect-free cached storage snapshot during SwiftUI body evaluation.
-        let preflight = offload.cachedPreflightStorage(for: clip, quality: quality)
+        let preflight = offload.cachedPreflightStorage(
+            for: clip,
+            quality: quality,
+            matchSnapshot: matchSnapshot
+        )
         let proxyMissing = (quality == .proxyLRF && !clip.hasProxy)
         let canPullFromCamera = cameraOnline && inCurrentManifest && blockReason == nil && !proxyMissing && preflight.severity != .blocked
         let canRePullTagged = canPullFromCamera && offload.embedTakeMetadata && clip.isVideo
@@ -664,9 +669,9 @@ struct MediaOffloadView: View {
                         quality: quality,
                         status: status,
                         completedMetadata: offload.completedMetadata(for: clip, quality: quality),
-                        resolution: matchResolution,
-                        resolvedMatch: matched,
-                        hasStaleConfirmedTake: offload.hasStaleConfirmedTake(for: clip),
+                        resolution: matchSnapshot.resolution,
+                        resolvedMatch: matchSnapshot.matchedPair,
+                        hasStaleConfirmedTake: matchSnapshot.hasStaleConfirmedTake,
                         canRePullTagged: canRePullTagged
                     )
                 }
@@ -699,56 +704,14 @@ struct MediaOffloadView: View {
             }
 
             switch status {
-            case .downloading(let progress):
-                VStack(alignment: .leading, spacing: 4) {
-                    if let fraction = progress.fractionCompleted {
-                        ProgressView(value: fraction)
-                            .tint(.blue)
-                    } else {
-                        ProgressView()
-                            .progressViewStyle(.linear)
-                            .tint(.blue)
-                    }
-                    HStack {
-                        let written = CameraMediaClip.formatByteCount(progress.bytesWritten)
-                        if let total = progress.totalBytesExpected {
-                            let pct = Int(((progress.fractionCompleted ?? 0) * 100).rounded())
-                            Text("\(written) / \(CameraMediaClip.formatByteCount(total)) (\(pct)%)")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        } else {
-                            Text("\(written) downloaded…")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Button {
-                            offload.pauseTransfer(for: clip, quality: quality)
-                        } label: {
-                            Text("Pause")
-                                .font(.caption.weight(.semibold))
-                                .consoleSingleLinePill()
-                                .frame(minWidth: 44, minHeight: 44)
-                                .padding(.horizontal, 6)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.bordered)
-                        .accessibilityLabel("Pause download of \(clip.fileName)")
-
-                        Button(role: .destructive) {
-                            offload.cancelTransfer(for: clip, quality: quality)
-                        } label: {
-                            Text("Cancel")
-                                .font(.caption.weight(.semibold))
-                                .consoleSingleLinePill()
-                                .frame(minWidth: 44, minHeight: 44)
-                                .padding(.horizontal, 6)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.bordered)
-                        .accessibilityLabel("Cancel download of \(clip.fileName)")
-                    }
-                }
+            case .downloading(let initialProgress):
+                TransferProgressSectionView(
+                    progressModel: offload.transferProgress(for: clip, quality: quality),
+                    fallbackProgress: initialProgress,
+                    fileName: clip.fileName,
+                    onPause: { offload.pauseTransfer(for: clip, quality: quality) },
+                    onCancel: { offload.cancelTransfer(for: clip, quality: quality) }
+                )
 
             case .taggingMetadata:
                 HStack(spacing: 8) {
@@ -886,18 +849,7 @@ struct MediaOffloadView: View {
     }
 
     private var pendingProxyClips: [CameraMediaClip] {
-        guard let session = selectedSession else { return [] }
-        let listed = offload.clipsByCameraID[session.cameraID] ?? []
-        return listed.filter { clip in
-            guard clip.hasProxy,
-                  offload.isClipInCurrentManifest(clip, session: session)
-            else { return false }
-            let status = offload.transferRecord(for: clip, quality: .proxyLRF)?.status ?? .idle
-            if case .completed = status { return false }
-            if case .downloading = status { return false }
-            if case .taggingMetadata = status { return false }
-            return true
-        }
+        offload.pendingProxyClips(for: selectedSession)
     }
 
     private func pullAllPendingProxies() async {
@@ -1349,5 +1301,64 @@ private final class LockedBoolBox: @unchecked Sendable {
 
     func get() -> Bool {
         lock.withLock { value }
+    }
+}
+
+/// Isolated progress view observing only a single active transfer's `MediaOffloadTransferProgress`
+/// so throttled byte-progress ticks never invalidate sibling clip rows or header controls.
+private struct TransferProgressSectionView: View {
+    let progressModel: MediaOffloadTransferProgress?
+    let fallbackProgress: MediaTransferProgress
+    let fileName: String
+    let onPause: () -> Void
+    let onCancel: () -> Void
+
+    var body: some View {
+        let progress = progressModel?.progress ?? fallbackProgress
+        VStack(alignment: .leading, spacing: 4) {
+            if let fraction = progress.fractionCompleted {
+                ProgressView(value: fraction)
+                    .tint(.blue)
+            } else {
+                ProgressView()
+                    .progressViewStyle(.linear)
+                    .tint(.blue)
+            }
+            HStack {
+                let written = CameraMediaClip.formatByteCount(progress.bytesWritten)
+                if let total = progress.totalBytesExpected {
+                    let pct = Int(((progress.fractionCompleted ?? 0) * 100).rounded())
+                    Text("\(written) / \(CameraMediaClip.formatByteCount(total)) (\(pct)%)")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("\(written) downloaded…")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button(action: onPause) {
+                    Text("Pause")
+                        .font(.caption.weight(.semibold))
+                        .consoleSingleLinePill()
+                        .frame(minWidth: 44, minHeight: 44)
+                        .padding(.horizontal, 6)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.bordered)
+                .accessibilityLabel("Pause download of \(fileName)")
+
+                Button(role: .destructive, action: onCancel) {
+                    Text("Cancel")
+                        .font(.caption.weight(.semibold))
+                        .consoleSingleLinePill()
+                        .frame(minWidth: 44, minHeight: 44)
+                        .padding(.horizontal, 6)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.bordered)
+                .accessibilityLabel("Cancel download of \(fileName)")
+            }
+        }
     }
 }

@@ -542,6 +542,9 @@ public struct TakeSidecarManifest: Codable, Equatable, Sendable {
         return try decode(from: data)
     }
 
+    private static let isoFractionalStyle = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+    private static let isoWholeSecondStyle = Date.ISO8601FormatStyle(includingFractionalSeconds: false)
+
     /// Decodes `show-take.json` data with StageCam's fractional/standard ISO-8601 UTC date strategy
     /// and rejects duplicate live cue marker IDs.
     public static func decode(from data: Data) throws -> TakeSidecarManifest {
@@ -549,14 +552,10 @@ public struct TakeSidecarManifest: Codable, Equatable, Sendable {
         decoder.dateDecodingStrategy = .custom { dec in
             let container = try dec.singleValueContainer()
             let str = try container.decode(String.self)
-            let fractional = ISO8601DateFormatter()
-            fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            if let date = fractional.date(from: str) {
+            if let date = try? Self.isoFractionalStyle.parse(str) {
                 return date
             }
-            let standard = ISO8601DateFormatter()
-            standard.formatOptions = [.withInternetDateTime]
-            if let date = standard.date(from: str) {
+            if let date = try? Self.isoWholeSecondStyle.parse(str) {
                 return date
             }
             throw DecodingError.dataCorruptedError(in: container, debugDescription: "Invalid ISO-8601 date: \(str)")
