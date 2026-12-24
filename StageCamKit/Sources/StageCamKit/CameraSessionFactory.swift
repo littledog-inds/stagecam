@@ -248,39 +248,53 @@ public final class CameraSessionFactory {
     public func makeInsta360GPSRemoteSession(
         for saved: KitCamera,
         transport: any Insta360BLEPeripheralTransport,
-        onCameraUpdated: (@MainActor (KitCamera) -> Void)? = nil,
+        isCurrentSession: @escaping @MainActor (UUID, Insta360GPSRemoteSession) -> Bool,
+        onCameraUpdated: @escaping @MainActor (KitCamera) -> Void,
         timing: Insta360GPSRemoteSession.TimingPolicy = .init()
     ) -> Insta360GPSRemoteSession {
-        Insta360GPSRemoteSession(
+        let ownerRef = WeakSessionRef<Insta360GPSRemoteSession>()
+        let session = Insta360GPSRemoteSession(
             camera: saved,
             transport: transport,
-            onCameraUpdated: onCameraUpdated ?? { [weak self] updated in
-                self?.onDJICameraUpdated(updated)
+            onCameraUpdated: { updated in
+                guard let owner = ownerRef.value, isCurrentSession(updated.id, owner) else {
+                    return
+                }
+                onCameraUpdated(updated)
             },
             timing: timing,
             dateNow: dateNow,
             logStore: activityLog
         )
+        ownerRef.value = session
+        return session
     }
 
     public func makeInsta360LunaSession(
         for saved: KitCamera,
         transport: any Insta360LunaTransport,
         stationNetwork: LunaStationNetwork? = nil,
-        onCameraUpdated: (@MainActor (KitCamera) -> Void)? = nil,
+        isCurrentSession: @escaping @MainActor (UUID, Insta360LunaSession) -> Bool,
+        onCameraUpdated: @escaping @MainActor (KitCamera) -> Void,
         timing: Insta360LunaSession.TimingPolicy = .init()
     ) -> Insta360LunaSession {
-        Insta360LunaSession(
+        let ownerRef = WeakSessionRef<Insta360LunaSession>()
+        let session = Insta360LunaSession(
             camera: saved,
             transport: transport,
             stationNetwork: stationNetwork,
-            onCameraUpdated: onCameraUpdated ?? { [weak self] updated in
-                self?.onDJICameraUpdated(updated)
+            onCameraUpdated: { updated in
+                guard let owner = ownerRef.value, isCurrentSession(updated.id, owner) else {
+                    return
+                }
+                onCameraUpdated(updated)
             },
             timing: timing,
             dateNow: dateNow,
             logStore: activityLog
         )
+        ownerRef.value = session
+        return session
     }
 
     // MARK: - Zoom BTA-1 Audio Recorder Session
@@ -290,21 +304,28 @@ public final class CameraSessionFactory {
         transport: any ZoomBTA1Transport,
         profile: ZoomBTA1GATTProfile? = nil,
         codec: any ZoomBTA1FrameCodec = ZoomBTA1StandardCodec(),
-        onCameraUpdated: (@MainActor (KitCamera) -> Void)? = nil,
+        isCurrentSession: @escaping @MainActor (UUID, ZoomBTA1Session) -> Bool,
+        onCameraUpdated: @escaping @MainActor (KitCamera) -> Void,
         timing: ZoomBTA1Session.TimingPolicy = .init()
     ) -> ZoomBTA1Session {
-        ZoomBTA1Session(
+        let ownerRef = WeakSessionRef<ZoomBTA1Session>()
+        let session = ZoomBTA1Session(
             camera: saved,
             transport: transport,
             profile: profile,
             codec: codec,
             bluetoothGate: bluetoothGate,
-            onCameraUpdated: onCameraUpdated ?? { [weak self] updated in
-                self?.onDJICameraUpdated(updated)
+            onCameraUpdated: { updated in
+                guard let owner = ownerRef.value, isCurrentSession(updated.id, owner) else {
+                    return
+                }
+                onCameraUpdated(updated)
             },
             timing: timing,
             dateNow: dateNow,
             logStore: activityLog
         )
+        ownerRef.value = session
+        return session
     }
 }

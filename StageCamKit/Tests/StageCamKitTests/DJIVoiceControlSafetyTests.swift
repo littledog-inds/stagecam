@@ -1085,8 +1085,16 @@ struct DJIVoiceControlSafetyTests {
             .appendingPathComponent("voice-control-log-\(UUID().uuidString).log")
         defer { try? FileManager.default.removeItem(at: tempLogURL) }
         let injectedLog = SessionLogStore(fileURL: tempLogURL)
+        let expectedSummary = DJIVoiceControlBatchSummary(results: [
+            DJIVoiceControlCameraResult(
+                cameraID: a6Idle.id,
+                nickname: a6Idle.nickname,
+                modelName: a6Idle.modelName,
+                status: .confirmedOff
+            )
+        ]).summaryText
         let sharedCountBefore = SessionLogStore.shared.entries.filter {
-            $0.rawCategory == "voiceControlSafety" && $0.message.contains("InjectedLog A6")
+            $0.rawCategory == "voiceControlSafety" && $0.message == expectedSummary
         }.count
 
         let store = StageControllerStore(
@@ -1103,12 +1111,13 @@ struct DJIVoiceControlSafetyTests {
 
         let summary = await store.disableAction6VoiceControl()
         #expect(summary.confirmedOffCount == 1)
+        #expect(summary.summaryText == expectedSummary)
 
         let loggedToInjected = injectedLog.entries.contains { entry in
             entry.rawCategory == "voiceControlSafety" && entry.message == summary.summaryText
         }
         let sharedCountAfter = SessionLogStore.shared.entries.filter {
-            $0.rawCategory == "voiceControlSafety" && $0.message.contains("InjectedLog A6")
+            $0.rawCategory == "voiceControlSafety" && $0.message == summary.summaryText
         }.count
         #expect(loggedToInjected)
         #expect(sharedCountAfter == sharedCountBefore)
