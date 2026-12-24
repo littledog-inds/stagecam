@@ -594,7 +594,23 @@ struct DJITelemetryReducerTests {
 
     // MARK: - DJIReplyWaiter Continuation Semantics (C8)
 
-    @Test("DJIReplyWaiter resolves immediately on deliver, timeout, cancel, retireAll, and retireRecordingSensitive")
+    @MainActor
+    private static func waitUntilCondition(
+        timeout: Duration = .seconds(2),
+        _ predicate: @MainActor () -> Bool
+    ) async -> Bool {
+        let deadline = MonotonicInstant.now() + timeout
+        while !predicate() {
+            if MonotonicInstant.now() >= deadline {
+                return false
+            }
+            await Task.yield()
+            try? await hostSleep(for: .milliseconds(2))
+        }
+        return true
+    }
+
+    @Test("DJIReplyWaiter resolves immediately on deliver, timeout, cancel, same-turn cancel race, virtual clock, retireAll, and retireRecordingSensitive")
     @MainActor
     func replyWaiterLifecycleAndSafety() async {
         let waiter = DJIReplyWaiter<DJIPendingReplyKey, Int>()
@@ -606,8 +622,7 @@ struct DJITelemetryReducerTests {
         let t1 = Task { @MainActor in
             await waiter.wait(for: k1, timeout: .seconds(5))
         }
-        await Task.yield()
-        #expect(waiter.contains(k1) == true)
+        #expect(await Self.waitUntilCondition { waiter.contains(k1) })
         #expect(waiter.deliver(42, for: k1) == true)
         #expect(waiter.deliver(99, for: k1) == false) // duplicate deliver is a no-op
         if case .replied(let val) = await t1.value {
@@ -633,12 +648,49 @@ struct DJITelemetryReducerTests {
         let tCancel = Task { @MainActor in
             await waiter.wait(for: k1, timeout: .seconds(5))
         }
-        await Task.yield()
+        #expect(await Self.waitUntilCondition { waiter.contains(k1) })
         tCancel.cancel()
         if case .cancelled = await tCancel.value {
             // expected
         } else {
             Issue.record("Expected .cancelled")
+        }
+        #expect(waiter.isEmpty == true)
+
+        // 3b. Same-turn cancel + deliver never lets a reply override cancellation.
+        let tCancelRace = Task { @MainActor in
+            await waiter.wait(for: k1, timeout: .seconds(5))
+        }
+        #expect(await Self.waitUntilCondition { waiter.contains(k1) })
+        tCancelRace.cancel()
+        _ = waiter.deliver(77, for: k1)
+        if case .cancelled = await tCancelRace.value {
+            // expected
+        } else {
+            Issue.record("Expected .cancelled when cancel and deliver occur in the same MainActor turn")
+        }
+        #expect(waiter.isEmpty == true)
+
+        // 3c. Virtual clock + injected sleep enforces deadline without waiting in real time.
+        final class FakeClock: @unchecked Sendable {
+            private let lock = NSLock()
+            private var current = MonotonicInstant(.seconds(100))
+            func now() -> MonotonicInstant { lock.withLock { current } }
+            func advance(_ delta: Duration) { lock.withLock { current = current + delta } }
+        }
+        let fakeClock = FakeClock()
+        let start = fakeClock.now()
+        let virtualOutcome = await waiter.wait(
+            for: k1,
+            timeout: .seconds(30),
+            deadline: start + .seconds(30),
+            now: { fakeClock.now() },
+            sleep: { delta in fakeClock.advance(delta) }
+        )
+        if case .timedOut = virtualOutcome {
+            #expect(fakeClock.now() >= start + .seconds(30))
+        } else {
+            Issue.record("Expected virtual-clock .timedOut")
         }
         #expect(waiter.isEmpty == true)
 
@@ -649,8 +701,7 @@ struct DJITelemetryReducerTests {
         let tSetting = Task { @MainActor in
             await waiter.wait(for: k2, timeout: .seconds(5), retireOnRecordingTransition: false)
         }
-        await Task.yield()
-        #expect(waiter.pendingCount == 2)
+        #expect(await Self.waitUntilCondition { waiter.pendingCount == 2 })
         waiter.retireRecordingSensitive()
         if case .retired = await tMedia.value {
             // expected
@@ -663,7 +714,7 @@ struct DJITelemetryReducerTests {
         let tOther = Task { @MainActor in
             await waiter.wait(for: k3, timeout: .seconds(5))
         }
-        await Task.yield()
+        #expect(await Self.waitUntilCondition { waiter.contains(k3) })
         waiter.retireAll()
         if case .retired = await tSetting.value {} else { Issue.record("Expected k2 retired") }
         if case .retired = await tOther.value {} else { Issue.record("Expected k3 retired") }

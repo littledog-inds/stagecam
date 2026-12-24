@@ -764,7 +764,10 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         let waitOutcome = await mediaReplyWaiter.wait(
             for: key,
             timeout: timeout,
-            retireOnRecordingTransition: true
+            deadline: sentAt + timeout,
+            retireOnRecordingTransition: true,
+            now: now,
+            sleep: sleep
         )
         switch waitOutcome {
         case .replied(let reply):
@@ -889,11 +892,15 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         else {
             throw MediaServiceError.unavailable
         }
+        let sentAt = now()
         let key = DJIPendingReplyKey(cmdSet: frame.cmdSet, cmdId: frame.cmdId, seq: seq)
         let waitOutcome = await mediaReplyWaiter.wait(
             for: key,
             timeout: timeout,
-            retireOnRecordingTransition: true
+            deadline: sentAt + timeout,
+            retireOnRecordingTransition: true,
+            now: now,
+            sleep: sleep
         )
         switch waitOutcome {
         case .replied(let reply):

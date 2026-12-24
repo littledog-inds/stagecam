@@ -64,15 +64,17 @@ internal final class DJIReplyWaiter<Key: Hashable & Sendable, Value: Sendable> {
         entries[key] != nil
     }
 
-    /// Suspends until a reply for `key` is delivered via `deliver(_:for:)`, `timeout` expires,
-    /// the caller task is cancelled, or the waiter is retired by disconnect/recording transitions.
+    /// Suspends until a reply for `key` is delivered via `deliver(_:for:)`, `deadline` (or `timeout`)
+    /// expires, the caller task is cancelled, or the waiter is retired by disconnect/recording transitions.
     ///
     /// Uses OpenCineCore's named `hostSleep(for:)` default (never a closure literal) for Swift 6.2
     /// compatibility (`swiftlang/swift#92017`).
     internal func wait(
         for key: Key,
         timeout: Duration,
+        deadline: MonotonicInstant? = nil,
         retireOnRecordingTransition: Bool = false,
+        now: @escaping @Sendable () -> MonotonicInstant = MonotonicInstant.now,
         sleep: @escaping @Sendable (Duration) async throws -> Void = hostSleep(for:)
     ) async -> WaitOutcome {
         if Task.isCancelled {
@@ -82,16 +84,26 @@ internal final class DJIReplyWaiter<Key: Hashable & Sendable, Value: Sendable> {
             existing.resolve(.retired)
         }
 
+        let targetDeadline = deadline ?? (now() + timeout)
         let entry = PendingEntry(isRetiredOnRecordingTransition: retireOnRecordingTransition)
         entries[key] = entry
 
         let timeoutTask = Task { @MainActor [weak self, weak entry] in
-            do {
-                if timeout > .zero {
-                    try await sleep(timeout)
+            while !Task.isCancelled {
+                let beforeSleep = now()
+                let remaining = targetDeadline - beforeSleep
+                if remaining <= .zero {
+                    break
                 }
-            } catch {
-                return
+                do {
+                    try await sleep(remaining)
+                } catch {
+                    return
+                }
+                // Guard against a no-op test `sleep` that does not advance `now()`.
+                if now() <= beforeSleep {
+                    break
+                }
             }
             guard !Task.isCancelled, let self, let entry else { return }
             if self.entries[key] === entry {
@@ -101,7 +113,7 @@ internal final class DJIReplyWaiter<Key: Hashable & Sendable, Value: Sendable> {
         }
         entry.timeoutTask = timeoutTask
 
-        return await withTaskCancellationHandler {
+        let outcome = await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<WaitOutcome, Never>) in
                 if let resolved = entry.resolvedOutcome {
                     continuation.resume(returning: resolved)
@@ -124,6 +136,11 @@ internal final class DJIReplyWaiter<Key: Hashable & Sendable, Value: Sendable> {
                 entry.resolve(.cancelled)
             }
         }
+        // Prevent a reply delivered in the same MainActor turn from overriding task cancellation.
+        if Task.isCancelled {
+            return .cancelled
+        }
+        return outcome
     }
 
     /// Delivers `value` to an awaiting waiter registered under `key`.
