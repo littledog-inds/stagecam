@@ -96,7 +96,7 @@ private struct InlineViewportThermalBadge: View {
                 .font(.caption2.weight(.bold))
             Text(label)
                 .font(.caption2.weight(.bold))
-                .lineLimit(1)
+                .consoleSingleLinePill()
         }
         .foregroundStyle(tint)
         .padding(.horizontal, 6)
@@ -135,7 +135,7 @@ struct InlinePreviewToggleBar: View {
                         .font(.caption.weight(.semibold))
                     Text(isEnabled ? "Hide Preview" : "Preview")
                         .font(.caption.weight(.semibold))
-                        .lineLimit(1)
+                        .consoleSingleLinePill()
                 }
                 .foregroundStyle(isEnabled ? accentColor : Color(white: isDimmed ? 0.68 : 0.90))
                 .padding(.horizontal, 10)
@@ -194,7 +194,7 @@ struct InlinePreviewToggleBar: View {
                 .font(.caption2.weight(.bold))
             Text(label)
                 .font(.caption2.weight(.semibold))
-                .lineLimit(1)
+                .consoleSingleLinePill()
         }
         .foregroundStyle(tint)
         .padding(.horizontal, 7)
@@ -390,10 +390,11 @@ struct InlineDJICameraPreviewSection: View {
                         _ = session.refreshLivePreviewIfSafe()
                     } label: {
                         Label("Refresh Preview", systemImage: "arrow.clockwise")
-                            .font(.caption2.weight(.semibold))
+                            .font(.caption.weight(.semibold))
+                            .consoleSingleLinePill()
+                            .frame(minHeight: 44)
                     }
                     .buttonStyle(.bordered)
-                    .controlSize(.mini)
                     .tint(.orange)
                     .padding(.top, 2)
                     .accessibilityLabel("Refresh live preview for \(session.camera.nickname)")
@@ -643,21 +644,20 @@ struct ExpandedCameraPreviewView: View {
                 Text(managed.camera.nickname)
                     .font(.headline.weight(.semibold))
                     .foregroundStyle(.white)
-                    .lineLimit(1)
+                    .consoleTailTruncatingLabel()
                 if !trimmedRole.isEmpty {
                     Text("\(trimmedRole) · \(managed.camera.modelName)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        .consoleTailTruncatingLabel()
                 } else {
                     Text(managed.camera.modelName)
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        .consoleTailTruncatingLabel()
                 }
             }
-
-            Spacer(minLength: 8)
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
             recordingTallyBadge(for: managed)
 
@@ -666,12 +666,16 @@ struct ExpandedCameraPreviewView: View {
             } label: {
                 Label("Close", systemImage: "xmark")
                     .font(.subheadline.weight(.semibold))
+                    .consoleSingleLinePill()
                     .foregroundStyle(.white)
                     .padding(.horizontal, 14)
                     .frame(minWidth: 44, minHeight: 44)
                     .background(Color.white.opacity(0.14), in: Capsule())
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .fixedSize(horizontal: true, vertical: false)
+            .layoutPriority(1)
             .accessibilityLabel("Close expanded preview")
         }
     }
@@ -902,8 +906,9 @@ struct ExpandedCameraPreviewView: View {
                 Spacer(minLength: 8)
                 if let tc = managed.timecode {
                     Text(tc)
-                        .font(.caption.monospaced())
+                        .font(.caption.monospaced().monospacedDigit())
                         .foregroundStyle(.secondary)
+                        .consoleSingleLinePill()
                 }
             }
             .padding(.horizontal, 12)

@@ -66,15 +66,27 @@ struct VirtualLiveSwitcherView: View {
 
     @ViewBuilder
     private var headerBar: some View {
-        let layout = dynamicTypeSize.isAccessibilitySize
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
-            : AnyLayout(HStackLayout(spacing: 8))
-        layout {
-            headerStatusCluster
-            if !dynamicTypeSize.isAccessibilitySize {
-                Spacer(minLength: 6)
+        if dynamicTypeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: 6) {
+                headerStatusCluster
+                headerControlsCluster
             }
-            headerControlsCluster
+        } else {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    headerStatusCluster
+                    Spacer(minLength: 6)
+                    HStack(spacing: 6) {
+                        headerControlItems
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    headerStatusCluster
+                    headerControlsCluster
+                }
+            }
         }
     }
 
@@ -84,13 +96,17 @@ struct VirtualLiveSwitcherView: View {
             Text("DIRECTOR")
                 .font(.caption2.weight(.heavy).monospaced())
                 .foregroundStyle(.white.opacity(0.92))
+                .consoleSingleLinePill()
                 .padding(.horizontal, 7)
                 .padding(.vertical, 3)
                 .background(Color(red: 0.72, green: 0.14, blue: 0.14), in: Capsule())
+                .layoutPriority(1)
 
             Text("\(switcher.loggedCutCount) cuts")
                 .font(.caption2.monospacedDigit().weight(.semibold))
                 .foregroundStyle(.white.opacity(0.70))
+                .consoleSingleLinePill()
+                .layoutPriority(1)
 
             if let feedback = markFeedback {
                 cueFeedbackBadge(for: feedback)
@@ -102,7 +118,7 @@ struct VirtualLiveSwitcherView: View {
                 Text(status)
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(isBlocked ? Color.orange : Color.white.opacity(0.75))
-                    .lineLimit(1)
+                    .consoleTailTruncatingLabel()
             }
         }
     }
@@ -111,21 +127,26 @@ struct VirtualLiveSwitcherView: View {
     private var headerControlsCluster: some View {
         ScrollView(.horizontal) {
             HStack(spacing: 6) {
-                Text(switcher.directTapToCutEnabled ? "Tap pane: Cut" : "Tap pane: Preview")
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(.white.opacity(0.62))
-                    .lineLimit(1)
-                    .padding(.trailing, 2)
-                safetyLockChip
-                directTapChip
-                latencyStepperPill
-                dissolveDurationMenu
-                hudToggleButton
-                exitDirectorButton
+                headerControlItems
             }
         }
         .scrollIndicators(.hidden)
         .fixedSize(horizontal: false, vertical: true)
+    }
+
+    @ViewBuilder
+    private var headerControlItems: some View {
+        Text(switcher.directTapToCutEnabled ? "Tap pane: Cut" : "Tap pane: Preview")
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(.white.opacity(0.62))
+            .consoleSingleLinePill()
+            .padding(.trailing, 2)
+        safetyLockChip
+        directTapChip
+        latencyStepperPill
+        dissolveDurationMenu
+        hudToggleButton
+        exitDirectorButton
     }
 
     @ViewBuilder
@@ -141,6 +162,7 @@ struct VirtualLiveSwitcherView: View {
                     .contentTransition(.symbolEffect(.replace))
                 Text(locked ? "SAFE LOCK" : "Safe")
                     .font(.caption2.weight(.semibold))
+                    .consoleSingleLinePill()
             }
             .foregroundStyle(locked ? Color.white : Color.white.opacity(0.84))
             .padding(.horizontal, 10)
@@ -175,6 +197,7 @@ struct VirtualLiveSwitcherView: View {
                     .contentTransition(.symbolEffect(.replace))
                 Text(enabled ? "Tap Cut ON" : "Tap Cut")
                     .font(.caption2.weight(.semibold))
+                    .consoleSingleLinePill()
             }
             .foregroundStyle(enabled ? Color.black : Color.white.opacity(0.84))
             .padding(.horizontal, 10)
@@ -238,6 +261,7 @@ struct VirtualLiveSwitcherView: View {
             HStack(spacing: 4) {
                 Text(String(format: "-%.2fs", locale: Locale(identifier: "en_US_POSIX"), switcher.previewLatencyOffsetSeconds))
                     .font(.caption2.monospacedDigit().weight(.semibold))
+                    .consoleSingleLinePill()
                 Image(systemName: "chevron.down")
                     .font(.caption2.weight(.bold))
             }
@@ -275,6 +299,7 @@ struct VirtualLiveSwitcherView: View {
             HStack(spacing: 4) {
                 Text(String(format: "Mix %.2gs", locale: Locale(identifier: "en_US_POSIX"), switcher.autoDissolveDurationSeconds))
                     .font(.caption2.monospacedDigit().weight(.semibold))
+                    .consoleSingleLinePill()
                 Image(systemName: "chevron.down")
                     .font(.caption2.weight(.bold))
             }
@@ -301,6 +326,7 @@ struct VirtualLiveSwitcherView: View {
                     .font(.caption2.weight(.semibold))
                 Text("HUD")
                     .font(.caption2.weight(.semibold))
+                    .consoleSingleLinePill()
             }
             .foregroundStyle(.white.opacity(0.88))
             .padding(.horizontal, 10)
@@ -382,7 +408,13 @@ struct VirtualLiveSwitcherView: View {
 
     @ViewBuilder
     private var actionBankSection: some View {
-        if dynamicTypeSize.isAccessibilitySize {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 6) {
+                cutButton
+                autoButton
+                undoButton
+                markButton
+            }
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     cutButton
@@ -391,13 +423,7 @@ struct VirtualLiveSwitcherView: View {
                     markButton
                 }
             }
-        } else {
-            HStack(spacing: 6) {
-                cutButton
-                autoButton
-                undoButton
-                markButton
-            }
+            .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -411,9 +437,11 @@ struct VirtualLiveSwitcherView: View {
             VStack(spacing: 2) {
                 Text("CUT")
                     .font(.subheadline.weight(.heavy).monospaced())
+                    .consoleSingleLinePill()
                 Text("Hard")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.white.opacity(0.72))
+                    .consoleSingleLinePill()
             }
             .foregroundStyle(.white)
             .frame(minWidth: 64, minHeight: 54)
@@ -443,9 +471,11 @@ struct VirtualLiveSwitcherView: View {
             VStack(spacing: 2) {
                 Text("AUTO")
                     .font(.subheadline.weight(.heavy).monospaced())
+                    .consoleSingleLinePill()
                 Text(String(format: "%.2gs", locale: Locale(identifier: "en_US_POSIX"), switcher.autoDissolveDurationSeconds))
                     .font(.caption2.weight(.semibold).monospacedDigit())
                     .foregroundStyle(.white.opacity(0.78))
+                    .consoleSingleLinePill()
             }
             .foregroundStyle(.white)
             .frame(minWidth: 64, minHeight: 54)
@@ -476,6 +506,7 @@ struct VirtualLiveSwitcherView: View {
                     .font(.subheadline.weight(.bold))
                 Text("UNDO")
                     .font(.caption2.weight(.bold).monospaced())
+                    .consoleSingleLinePill()
             }
             .foregroundStyle(switcher.canUndo ? .white : .white.opacity(0.38))
             .frame(minWidth: 54, minHeight: 54)
@@ -516,7 +547,7 @@ struct VirtualLiveSwitcherView: View {
                     Text(markerCount > 0 ? "MARK \(markerCount)" : "MARK")
                         .font(.caption2.weight(.bold).monospacedDigit())
                         .contentTransition(.numericText(value: Double(markerCount)))
-                        .lineLimit(1)
+                        .consoleSingleLinePill()
                 }
                 .foregroundStyle(.white)
                 .frame(minWidth: 68, minHeight: 54)
@@ -600,6 +631,7 @@ private struct SwitcherBusRowView: View {
             Text(busTitle)
                 .font(.caption2.weight(.heavy).monospaced())
                 .foregroundStyle(borderTint)
+                .consoleSingleLinePill()
                 .frame(minWidth: 34, alignment: .leading)
 
             ScrollView(.horizontal) {
@@ -629,10 +661,11 @@ private struct SwitcherBusRowView: View {
                 Text("\(number)")
                     .font(.caption2.monospacedDigit().weight(.heavy))
                     .foregroundStyle(isSelected ? .white : .white.opacity(0.65))
+                    .consoleSingleLinePill()
                 Text(labelText)
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.white.opacity(isSelected ? 0.98 : 0.80))
-                    .lineLimit(1)
+                    .consoleTailTruncatingLabel()
                 if isSafety {
                     Image(systemName: "shield.fill")
                         .font(.caption2.weight(.bold))

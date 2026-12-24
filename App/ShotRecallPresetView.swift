@@ -146,6 +146,7 @@ struct ShotRecallInspectorSection: View {
                     HStack(spacing: 5) {
                         Text("\(slotNumber)")
                             .font(.caption2.weight(.bold).monospacedDigit())
+                            .consoleSingleLinePill()
                             .padding(.horizontal, 5)
                             .padding(.vertical, 2)
                             .background(
@@ -155,7 +156,7 @@ struct ShotRecallInspectorSection: View {
                         Text(preset.name)
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.white)
-                            .lineLimit(1)
+                            .consoleTailTruncatingLabel()
                         Spacer(minLength: 2)
                         if isPending {
                             ProgressView()
@@ -170,7 +171,7 @@ struct ShotRecallInspectorSection: View {
                     Text(preset.summary(lensProfile: session.opticalLensProfile))
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(isActive ? Color.white.opacity(0.88) : Color.secondary)
-                        .lineLimit(1)
+                        .consoleTailTruncatingLabel()
                 }
                 .frame(maxWidth: .infinity, minHeight: 50, alignment: .leading)
                 .padding(.leading, 10)
@@ -268,6 +269,7 @@ struct ShotRecallInspectorSection: View {
             } label: {
                 Label("Save Current", systemImage: "camera.viewfinder")
                     .font(.caption.weight(.semibold))
+                    .consoleSingleLinePill()
                     .frame(maxWidth: .infinity, minHeight: 44)
             }
             .buttonStyle(.borderedProminent)
@@ -281,6 +283,7 @@ struct ShotRecallInspectorSection: View {
             } label: {
                 Label("Add Preset", systemImage: "plus")
                     .font(.caption.weight(.semibold))
+                    .consoleSingleLinePill()
                     .frame(maxWidth: .infinity, minHeight: 44)
             }
             .buttonStyle(.bordered)
@@ -439,6 +442,7 @@ struct ShotRecallPresetEditorSheet: View {
                         } label: {
                             Text(suggestion)
                                 .font(.caption.weight(.semibold))
+                                .consoleSingleLinePill()
                                 .frame(minWidth: 44, minHeight: 44)
                                 .padding(.horizontal, 6)
                                 .contentShape(Rectangle())
@@ -575,17 +579,21 @@ struct ShotRecallPresetEditorSheet: View {
                         HStack(spacing: 6) {
                             ForEach(availableZoomStops, id: \.self) { stop in
                                 let selected = abs(zoomFactor - stop) < 0.05
-                                Button(OpticalLens.formatZoomLabel(stop)) {
+                                Button {
                                     zoomFactor = stop
                                     if capability.supportsOpticalLens,
                                        let matched = lensProfile.activeLens(forZoomFactor: stop)
                                     {
                                         selectedOpticalLensID = matched.id
                                     }
+                                } label: {
+                                    Text(OpticalLens.formatZoomLabel(stop))
+                                        .font(.caption.weight(selected ? .bold : .semibold).monospacedDigit())
+                                        .consoleSingleLinePill()
+                                        .frame(minWidth: 44, minHeight: 44)
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .tint(selected ? .blue : Color(white: 0.2))
-                                .controlSize(.small)
                             }
                         }
                     }
@@ -598,7 +606,8 @@ struct ShotRecallPresetEditorSheet: View {
         Button(action: action) {
             Text(title)
                 .font(.caption.weight(selected ? .bold : .medium))
-                .frame(maxWidth: .infinity, minHeight: 32)
+                .consoleSingleLinePill()
+                .frame(minWidth: 44, maxWidth: .infinity, minHeight: 44)
         }
         .buttonStyle(.borderedProminent)
         .tint(selected ? Color.blue.opacity(0.85) : Color(white: 0.2))
@@ -755,7 +764,7 @@ struct WoodstockShotRecallHUDStrip: View {
                             .font(.caption2)
                         Text(target.camera.nickname)
                             .font(.caption2.weight(.semibold))
-                            .lineLimit(1)
+                            .consoleTailTruncatingLabel()
                         Image(systemName: "chevron.up.chevron.down")
                             .font(.caption2.weight(.semibold))
                     }
@@ -773,7 +782,7 @@ struct WoodstockShotRecallHUDStrip: View {
                     Text(target.camera.nickname)
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.white.opacity(0.88))
-                        .lineLimit(1)
+                        .consoleTailTruncatingLabel()
                 }
             }
 
@@ -823,8 +832,8 @@ struct WoodstockShotRecallHUDStrip: View {
                         .tint(.white)
                 }
                 Text("\(slotNumber): \(preset.name)")
-                    .font(.caption.weight(isActive ? .bold : .semibold))
-                    .lineLimit(1)
+                    .font(.caption.weight(isActive ? .bold : .semibold).monospacedDigit())
+                    .consoleSingleLinePill()
             }
             .foregroundStyle(canRecall ? Color.white : Color.white.opacity(0.45))
             .padding(.horizontal, 11)
@@ -994,10 +1003,12 @@ struct PhoneShotRecallSheet: View {
             } label: {
                 HStack(spacing: 6) {
                     Text("\(slot): \(preset.name)")
-                        .font(.subheadline.weight(.semibold))
+                        .font(.subheadline.weight(.semibold).monospacedDigit())
+                        .consoleTailTruncatingLabel()
                     Text(preset.summary())
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
+                        .consoleSingleLinePill()
                     if isPending {
                         ProgressView().controlSize(.mini)
                     } else if isActive {
@@ -1006,6 +1017,7 @@ struct PhoneShotRecallSheet: View {
                             .font(.caption)
                     }
                 }
+                .consoleAccessibleRowHitTarget()
             }
             .buttonStyle(.plain)
             .disabled(!canRecall)

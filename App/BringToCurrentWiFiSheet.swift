@@ -20,6 +20,7 @@ struct BringToCurrentWiFiSheet: View {
     @State private var vaultStatusMessage: String?
     @State private var scannedDuringThisSheet = false
     @State private var selectedUnsavedBLEIDs: Set<UUID> = []
+    @State private var ssidPendingPasswordForget: String?
 
     private var coordinator: BringAllToCurrentWiFiCoordinator {
         store.currentWiFiCommissioning
@@ -112,6 +113,7 @@ struct BringToCurrentWiFiSheet: View {
                 isOpenNetwork = false
                 saveAsDefaultShowWiFi = false
                 vaultStatusMessage = nil
+                ssidPendingPasswordForget = nil
                 _ = coordinator.evaluatePreFlightWarnings(targetSSID: nextSSID.isEmpty ? nil : nextSSID)
             }
             .onChange(of: scenePhase) { _, phase in
@@ -132,6 +134,31 @@ struct BringToCurrentWiFiSheet: View {
                 saveAsDefaultShowWiFi = false
                 scannedDuringThisSheet = false
                 selectedUnsavedBLEIDs = []
+                ssidPendingPasswordForget = nil
+            }
+            .confirmationDialog(
+                "Forget saved Wi-Fi password for \(ssidPendingPasswordForget ?? "")?",
+                isPresented: Binding(
+                    get: { ssidPendingPasswordForget != nil },
+                    set: { if !$0 { ssidPendingPasswordForget = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                Button("Forget Password", role: .destructive) {
+                    guard let targetSSID = ssidPendingPasswordForget,
+                          targetSSID == effectiveSSID
+                    else {
+                        ssidPendingPasswordForget = nil
+                        return
+                    }
+                    ssidPendingPasswordForget = nil
+                    forgetSavedPassword(forSSID: targetSSID)
+                }
+                Button("Cancel", role: .cancel) {
+                    ssidPendingPasswordForget = nil
+                }
+            } message: {
+                Text("Deletes the stored Keychain password for \(ssidPendingPasswordForget ?? "this network"). Active recordings and your saved SHOW profile stay untouched.")
             }
         }
         .preferredColorScheme(.dark)
@@ -237,6 +264,7 @@ struct BringToCurrentWiFiSheet: View {
                 } label: {
                     Text("Cancel")
                         .font(.caption.weight(.semibold))
+                        .consoleSingleLinePill()
                         .frame(minWidth: 44, minHeight: 44)
                         .padding(.horizontal, 6)
                 }
@@ -419,6 +447,7 @@ struct BringToCurrentWiFiSheet: View {
                     } label: {
                         Text("Change")
                             .font(.caption.weight(.semibold))
+                            .consoleSingleLinePill()
                             .frame(minWidth: 44, minHeight: 44)
                             .padding(.horizontal, 6)
                     }
@@ -426,10 +455,13 @@ struct BringToCurrentWiFiSheet: View {
                     .disabled(coordinator.state.isBusy)
 
                     Button(role: .destructive) {
-                        forgetSavedPassword()
+                        let target = effectiveSSID
+                        guard !target.isEmpty else { return }
+                        ssidPendingPasswordForget = target
                     } label: {
                         Text("Forget")
                             .font(.caption.weight(.semibold))
+                            .consoleSingleLinePill()
                             .frame(minWidth: 44, minHeight: 44)
                             .padding(.horizontal, 6)
                     }
@@ -466,7 +498,7 @@ struct BringToCurrentWiFiSheet: View {
                         } label: {
                             Image(systemName: showPassword ? "eye.slash" : "eye")
                                 .foregroundStyle(.secondary)
-                                .frame(width: 44, height: 44)
+                                .consoleAccessibleHitTarget()
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel(showPassword ? "Hide password" : "Show password")
@@ -509,7 +541,7 @@ struct BringToCurrentWiFiSheet: View {
                     Text("Target Cameras")
                         .font(.headline)
                     Text("Checks \(store.kit.cameras.count) saved kit camera\(store.kit.cameras.count == 1 ? "" : "s") on LAN first, then commissions remaining BLE bodies.")
-                        .font(.caption2)
+                        .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 8)
@@ -527,7 +559,8 @@ struct BringToCurrentWiFiSheet: View {
                         systemImage: store.isScanningBLE ? "stop.circle" : "dot.radiowaves.left.and.right"
                     )
                     .font(.caption.weight(.semibold))
-                    .frame(minHeight: 44)
+                    .consoleSingleLinePill()
+                    .frame(minWidth: 44, minHeight: 44)
                 }
                 .buttonStyle(.bordered)
                 .disabled(isBlocked || coordinator.state.isBusy)
@@ -568,9 +601,11 @@ struct BringToCurrentWiFiSheet: View {
                     Text(cam.name)
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.primary)
+                        .consoleTailTruncatingLabel()
                     Text(cam.modelName)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+                        .consoleTailTruncatingLabel()
                 }
                 Spacer()
             }
@@ -613,11 +648,11 @@ struct BringToCurrentWiFiSheet: View {
                 HStack(spacing: 6) {
                     Text(item.nickname)
                         .font(.subheadline.weight(.semibold))
-                        .lineLimit(1)
+                        .consoleTailTruncatingLabel()
                     Text(item.modelName)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        .consoleTailTruncatingLabel()
                 }
                 Text(phaseDescription(for: item.phase))
                     .font(.caption2)
@@ -725,9 +760,9 @@ struct BringToCurrentWiFiSheet: View {
         }
     }
 
-    private func forgetSavedPassword() {
+    private func forgetSavedPassword(forSSID targetSSID: String) {
         do {
-            try coordinator.deleteSavedPassword(forSSID: effectiveSSID)
+            try coordinator.deleteSavedPassword(forSSID: targetSSID)
             editingSavedPassword = false
             passwordInput = ""
             vaultStatusMessage = nil
