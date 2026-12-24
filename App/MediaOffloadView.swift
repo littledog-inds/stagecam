@@ -62,11 +62,6 @@ struct MediaOffloadView: View {
         return listed + completedOffline
     }
 
-    private var hasCompletedForSelectedCamera: Bool {
-        guard let id = selectedSession?.cameraID else { return false }
-        return offload.transfers.values.contains { $0.clip.cameraID == id && $0.status.completedFileURL != nil }
-    }
-
     private var orphanedCompletedTransfers: [MediaOffloadTransferRecord] {
         let activeIDs = Set(availableSessions.map(\.cameraID))
         return offload.completedTransfersNotIn(cameraIDs: activeIDs)
@@ -1220,18 +1215,12 @@ struct MediaOffloadView: View {
     }
 
     private func banner(_ text: String, icon: String, tint: Color) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: icon)
-                .foregroundStyle(tint)
-            Text(text)
-                .font(.caption)
-            Spacer()
-        }
-        .padding(10)
-        .background(tint.opacity(0.16), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(tint.opacity(0.35), lineWidth: 1)
+        ConsoleBanner(
+            systemImage: icon,
+            iconTint: tint,
+            message: text,
+            surfaceStyle: .tinted(tint, fillOpacity: 0.16, borderOpacity: 0.35),
+            verticalPadding: 10
         )
     }
 
