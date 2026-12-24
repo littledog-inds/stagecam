@@ -1834,9 +1834,9 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
         let cmd: PhoneCameraCommand = start
             ? .startPreview(
                 requestID: reqID,
-                maxFPS: previewPolicy.keyframeOnly ? 2 : 5,
+                maxFPS: previewPolicy.keyframeOnly ? 2 : 15,
                 maxWidth: previewPolicy.keyframeOnly ? 480 : 640,
-                jpegQuality: 0.45
+                jpegQuality: 0.50
             )
             : .stopPreview(requestID: reqID)
         guard let data = try? PhoneCameraFrameCodec.encodeCommand(cmd) else {

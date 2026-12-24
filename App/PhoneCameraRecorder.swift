@@ -2,6 +2,7 @@
 import CoreImage
 import CoreMedia
 import Foundation
+import ImageIO
 import Network
 import Observation
 import StageCamKit
@@ -2024,10 +2025,11 @@ private extension PhoneThermalState {
 private final class PreviewEncoderBridge: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
     private let lock = NSLock()
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    private let srgbColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
     private var enabled = false
-    private var minInterval: TimeInterval = 0.2
+    private var minInterval: TimeInterval = 1.0 / 15.0
     private var maxWidth: CGFloat = 640
-    private var jpegQuality: CGFloat = 0.45
+    private var jpegQuality: CGFloat = 0.50
     private var lastSentTime: CFTimeInterval = 0
     private var sequence: UInt32 = 0
     private var isEncoding = false
@@ -2070,18 +2072,35 @@ private final class PreviewEncoderBridge: NSObject, AVCaptureVideoDataOutputSamp
         let extent = ciImage.extent
         guard extent.width > 0, extent.height > 0 else { return }
 
-        let scale = min(1.0, config.maxWidth / extent.width)
+        let scale = CGFloat(
+            PhoneNodePreviewDemandPolicy.scaledPreviewScale(
+                width: Double(extent.width),
+                height: Double(extent.height),
+                maxDimension: Double(config.maxWidth)
+            )
+        )
         let scaled = scale < 0.99
             ? ciImage.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
             : ciImage
-        guard let cgImage = ciContext.createCGImage(scaled, from: scaled.extent) else { return }
-        let uiImage = UIImage(cgImage: cgImage)
-        guard let jpeg = uiImage.jpegData(compressionQuality: config.quality), !jpeg.isEmpty else { return }
+        let jpegOptions: [CIImageRepresentationOption: Any] = [
+            CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): config.quality,
+        ]
+        let jpegData: Data?
+        if let direct = ciContext.jpegRepresentation(of: scaled, colorSpace: srgbColorSpace, options: jpegOptions),
+           !direct.isEmpty
+        {
+            jpegData = direct
+        } else if let cgImage = ciContext.createCGImage(scaled, from: scaled.extent) {
+            jpegData = UIImage(cgImage: cgImage).jpegData(compressionQuality: config.quality)
+        } else {
+            jpegData = nil
+        }
+        guard let jpeg = jpegData, !jpeg.isEmpty else { return }
 
         let frame = PhonePreviewFrame(
             sequence: config.seq,
-            width: UInt16(min(Int(scaled.extent.width), Int(UInt16.max))),
-            height: UInt16(min(Int(scaled.extent.height), Int(UInt16.max))),
+            width: UInt16(min(Int(scaled.extent.width.rounded()), Int(UInt16.max))),
+            height: UInt16(min(Int(scaled.extent.height.rounded()), Int(UInt16.max))),
             codec: .jpeg,
             data: jpeg
         )

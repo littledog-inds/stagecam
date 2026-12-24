@@ -62,6 +62,32 @@ public enum PhoneNodePreviewDemandPolicy {
         )
     }
 
+    /// Computes a downscale factor (`<= 1.0`) bounding the **longest edge** (`max(width, height)`)
+    /// to `maxDimension`. Prevents portrait iPhone buffers (e.g. 2160×3840) from scaling to
+    /// 640×1138 (~3.2× the pixel budget of 640×360).
+    public static func scaledPreviewScale(
+        width: Double,
+        height: Double,
+        maxDimension: Double
+    ) -> Double {
+        let longestEdge = max(width, height)
+        guard longestEdge > 0, maxDimension > 0 else { return 1.0 }
+        return min(1.0, maxDimension / longestEdge)
+    }
+
+    /// Computes target preview pixel dimensions bounded on the longest edge without upscaling.
+    public static func scaledPreviewDimensions(
+        width: Double,
+        height: Double,
+        maxDimension: Double
+    ) -> (width: Int, height: Int) {
+        let scale = scaledPreviewScale(width: width, height: height, maxDimension: maxDimension)
+        return (
+            width: max(1, Int((width * scale).rounded())),
+            height: max(1, Int((height * scale).rounded()))
+        )
+    }
+
     #if canImport(CoreVideo)
     /// Selects the lowest-overhead CoreVideo pixel format supported by `AVCaptureVideoDataOutput`
     /// that CoreImage directly converts to JPEG without 32-bit BGRA ISP conversion.
