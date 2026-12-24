@@ -278,6 +278,7 @@ struct ActivityLogTests {
 
         // Disk hydration preserves bracketed camera names AND explicit `.info` severity!
         let hydratedStore = SessionLogStore(fileURL: logURL, maxEntries: 50, hydrateFromDisk: true)
+        hydratedStore.flush()
         #expect(hydratedStore.entries.count == 4)
         #expect(hydratedStore.entries[0].message.contains("[REDACTED]"))
         #expect(hydratedStore.entries[1].category == .cameras)

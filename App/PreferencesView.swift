@@ -27,9 +27,7 @@ struct PreferencesView: View {
     @State private var presetPendingDelete: CameraPreset?
     @State private var confirmEraseAllData = false
     @State private var eraseResultMessage: String?
-    @State private var showTitleDraft = ""
-    @State private var showTitleHydrated = false
-    @State private var showTitleSaveTask: Task<Void, Never>?
+    @State private var hasSessionLogFileOnDisk = false
 
     private var roleOverrideBinding: Binding<DeviceRoleOverride> {
         Binding(
@@ -174,31 +172,6 @@ struct PreferencesView: View {
         }
     }
 
-    private func scheduleDebouncedShowTitleSave(_ nextValue: String) {
-        guard showTitleHydrated else { return }
-        showTitleSaveTask?.cancel()
-        if nextValue == store.kit.preferences.showTitle {
-            showTitleSaveTask = nil
-            return
-        }
-        showTitleSaveTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(400))
-            guard !Task.isCancelled else { return }
-            _ = await store.updateShowTitleAsync(nextValue)
-            showTitleSaveTask = nil
-        }
-    }
-
-    private func flushPendingShowTitleSave() {
-        showTitleSaveTask?.cancel()
-        showTitleSaveTask = nil
-        guard showTitleHydrated, showTitleDraft != store.kit.preferences.showTitle else { return }
-        let draft = showTitleDraft
-        Task { @MainActor in
-            _ = await store.updateShowTitleAsync(draft)
-        }
-    }
-
     private var metadataProfileSummary: String {
         let prefs = store.kit.preferences.videoMetadata
         let mode = prefs.output.offloadMode.shortLabel
@@ -234,47 +207,14 @@ struct PreferencesView: View {
     }
 
     private var hasSessionLogToExport: Bool {
-        FileManager.default.fileExists(atPath: store.activityLog.fileURL.path)
-            || !store.activityLog.entries.isEmpty
+        hasSessionLogFileOnDisk || !store.activityLog.entries.isEmpty
     }
 
     var body: some View {
         NavigationStack {
             Form {
                 Section("Pre-Show & Sync") {
-                    let cameraIDs = Set(store.orderedSessions.map(\.cameraID))
-                    let readiness = PreShowChecklistEvaluator.evaluate(
-                        store: store,
-                        confirmedManualChecks: PreShowChecklistSession.shared.activeConfirmations(for: cameraIDs)
-                    )
-                    NavigationLink {
-                        PreShowChecklistView(store: store)
-                    } label: {
-                        HStack {
-                            Label("Pre-Show Checklist & LTC Chirp", systemImage: "checklist.checked")
-                            Spacer()
-                            Text(readiness.overallStatus.badgeLabel)
-                                .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(
-                                    (readiness.overallStatus == .ready
-                                        ? Color.green
-                                        : readiness.overallStatus == .warning
-                                            ? Color.orange
-                                            : Color.red
-                                    ).opacity(0.18),
-                                    in: Capsule()
-                                )
-                                .foregroundStyle(
-                                    readiness.overallStatus == .ready
-                                        ? .green
-                                        : readiness.overallStatus == .warning
-                                            ? .orange
-                                            : .red
-                                )
-                        }
-                    }
+                    PreShowChecklistBadgeRow(store: store)
                 }
 
                 Section {
@@ -441,11 +381,7 @@ struct PreferencesView: View {
                 }
 
                 Section {
-                    TextField("Show Title (optional)", text: $showTitleDraft)
-                        .autocorrectionDisabled()
-                        .onSubmit {
-                            flushPendingShowTitleSave()
-                        }
+                    ShowTitleFieldRow(store: store)
                     NavigationLink {
                         VideoMetadataPreferencesView(store: store)
                     } label: {
@@ -498,43 +434,11 @@ struct PreferencesView: View {
                     Section("Take Sidecars (\(store.recentTakes.count))") {
                         let visibleTakes = showAllTakes ? store.recentTakes : Array(store.recentTakes.prefix(5))
                         ForEach(visibleTakes) { take in
-                            let isGPSBlocked = store.isTakeExportBlockedForGPSCleanup(take.id)
-                            let isShowKitLockedGPS = (store.showKitLoadError != nil || store.gpsCleanupStateUnreadable || store.gpsCleanupStateSaveFailed)
-                                && (take.locationTaggingEnabled || take.startLocation != nil || !take.locationTrack.isEmpty)
-                            let urls = store.exportURLs(for: take)
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack {
-                                    Text(take.displayTitle)
-                                        .font(.subheadline.weight(.semibold))
-                                    Spacer()
-                                    if isGPSBlocked {
-                                        Button("Retry Cleanup") {
-                                            _ = store.retryGPSCleanup(for: take.id)
-                                        }
-                                        .font(.caption.weight(.semibold))
-                                        .buttonStyle(.bordered)
-                                        .tint(.red)
-                                        .controlSize(.mini)
-                                    } else if !isShowKitLockedGPS && !urls.isEmpty {
-                                        ShareLink(items: urls) {
-                                            Label("Export", systemImage: "square.and.arrow.up")
-                                                .font(.caption.weight(.semibold))
-                                        }
-                                    }
-                                }
-                                if isGPSBlocked {
-                                    Text("Export blocked — stale GPS sidecar cleanup failed. Retry cleanup before sharing.")
-                                        .font(.caption2)
-                                        .foregroundStyle(.red)
-                                } else if isShowKitLockedGPS {
-                                    Text("GPS export paused while show-kit.json is locked. Reload or reset Show Kit first.")
-                                        .font(.caption2)
-                                        .foregroundStyle(.orange)
-                                }
-                                Text(takeSummaryLine(for: take))
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
+                            TakeSidecarExportRow(
+                                store: store,
+                                take: take,
+                                summaryLine: takeSummaryLine(for: take)
+                            )
                         }
                         if store.recentTakes.count > 5 {
                             Button(showAllTakes ? "Show Fewer Takes" : "Show All \(store.recentTakes.count) Takes") {
@@ -616,20 +520,8 @@ struct PreferencesView: View {
             }
         }
         .preferredColorScheme(.dark)
-        .onAppear {
-            showTitleDraft = store.kit.preferences.showTitle
-            showTitleHydrated = true
-        }
-        .onChange(of: showTitleDraft) { _, nextValue in
-            scheduleDebouncedShowTitleSave(nextValue)
-        }
-        .onChange(of: store.kit.preferences.showTitle) { _, persisted in
-            if showTitleSaveTask == nil && persisted != showTitleDraft {
-                showTitleDraft = persisted
-            }
-        }
-        .onDisappear {
-            flushPendingShowTitleSave()
+        .task {
+            hasSessionLogFileOnDisk = await store.activityLog.hasPersistedLogFileAsync()
         }
     }
 
@@ -674,6 +566,7 @@ struct PreferencesView: View {
         let report = StageCamDataEraser.eraseAllLocalData()
         store.mediaOffload.resetAfterDataErasure()
         store.activityLog.clearInMemoryEntries()
+        hasSessionLogFileOnDisk = false
         if report.succeeded {
             eraseResultMessage = "All local StageCam files, in-memory state, and Keychain credentials have been erased."
         } else {
@@ -767,6 +660,181 @@ struct PreferencesView: View {
             Text(isEraseBlocked
                 ? "Stop active recordings and confirm connected camera states before erasing local data."
                 : "Removes saved show kit, gear inventory, take sidecars, activity logs, offload cache, and iOS Keychain credentials (Wi-Fi passwords and Camera Node passcodes). Run this before deleting StageCam if you want Keychain items removed.")
+        }
+    }
+}
+
+/// Isolated Show Title editor owning its own debounced draft state so typing keystrokes never
+/// re-evaluates `PreferencesView.body` or triggers synchronous full ShowKit saves per character.
+private struct ShowTitleFieldRow: View {
+    let store: StageControllerStore
+    @State private var draft = ""
+    @State private var hydrated = false
+    @State private var saveTask: Task<Void, Never>?
+
+    var body: some View {
+        TextField("Show Title (optional)", text: $draft)
+            .autocorrectionDisabled()
+            .onSubmit {
+                flushPendingSave()
+            }
+            .onAppear {
+                draft = store.kit.preferences.showTitle
+                hydrated = true
+            }
+            .onChange(of: draft) { _, nextValue in
+                scheduleDebouncedSave(nextValue)
+            }
+            .onChange(of: store.kit.preferences.showTitle) { _, persisted in
+                if saveTask == nil && persisted != draft {
+                    draft = persisted
+                }
+            }
+            .onDisappear {
+                flushPendingSave()
+            }
+    }
+
+    private func scheduleDebouncedSave(_ nextValue: String) {
+        guard hydrated else { return }
+        saveTask?.cancel()
+        if nextValue == store.kit.preferences.showTitle {
+            saveTask = nil
+            return
+        }
+        saveTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled else { return }
+            _ = await store.updateShowTitleAsync(nextValue)
+            saveTask = nil
+        }
+    }
+
+    private func flushPendingSave() {
+        saveTask?.cancel()
+        saveTask = nil
+        guard hydrated, draft != store.kit.preferences.showTitle else { return }
+        let value = draft
+        Task { @MainActor in
+            _ = await store.updateShowTitleAsync(value)
+        }
+    }
+}
+
+/// Isolated checklist readiness row so `PreShowChecklistEvaluator.evaluate` does not run on
+/// unrelated `PreferencesView` UI state changes.
+private struct PreShowChecklistBadgeRow: View {
+    let store: StageControllerStore
+
+    var body: some View {
+        let cameraIDs = Set(store.orderedSessions.map(\.cameraID))
+        let readiness = PreShowChecklistEvaluator.evaluate(
+            store: store,
+            confirmedManualChecks: PreShowChecklistSession.shared.activeConfirmations(for: cameraIDs)
+        )
+        NavigationLink {
+            PreShowChecklistView(store: store)
+        } label: {
+            HStack {
+                Label("Pre-Show Checklist & LTC Chirp", systemImage: "checklist.checked")
+                Spacer()
+                Text(readiness.overallStatus.badgeLabel)
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(
+                        (readiness.overallStatus == .ready
+                            ? Color.green
+                            : readiness.overallStatus == .warning
+                                ? Color.orange
+                                : Color.red
+                        ).opacity(0.18),
+                        in: Capsule()
+                    )
+                    .foregroundStyle(
+                        readiness.overallStatus == .ready
+                            ? .green
+                            : readiness.overallStatus == .warning
+                                ? .orange
+                                : .red
+                    )
+            }
+        }
+    }
+}
+
+/// Isolated take sidecar row caching `store.exportURLs(for:)` outside SwiftUI `body` evaluation so
+/// Preferences rendering avoids repeated filesystem checks and lazy FCPXML/GPX rebuilds per render.
+private struct TakeSidecarExportRow: View {
+    let store: StageControllerStore
+    let take: ShowTakeSidecar
+    let summaryLine: String
+
+    @State private var cachedExportURLs: [URL] = []
+
+    private struct ExportCacheKey: Equatable {
+        let takeID: UUID
+        let stoppedAtUTC: Date?
+        let locationTaggingEnabled: Bool
+        let markerCount: Int
+        let directorCueCount: Int
+        let outputPrefs: VideoMetadataOutputPreferences
+        let globalLocationEnabled: Bool
+        let isGPSBlocked: Bool
+        let isShowKitLockedGPS: Bool
+    }
+
+    var body: some View {
+        let isGPSBlocked = store.isTakeExportBlockedForGPSCleanup(take.id)
+        let isShowKitLockedGPS = (store.showKitLoadError != nil || store.gpsCleanupStateUnreadable || store.gpsCleanupStateSaveFailed)
+            && (take.locationTaggingEnabled || take.startLocation != nil || !take.locationTrack.isEmpty)
+        let cacheKey = ExportCacheKey(
+            takeID: take.id,
+            stoppedAtUTC: take.stoppedAtUTC,
+            locationTaggingEnabled: take.locationTaggingEnabled,
+            markerCount: take.markers.count,
+            directorCueCount: take.directorCues?.count ?? 0,
+            outputPrefs: store.kit.preferences.videoMetadata.output,
+            globalLocationEnabled: store.kit.preferences.locationTaggingEnabled,
+            isGPSBlocked: isGPSBlocked,
+            isShowKitLockedGPS: isShowKitLockedGPS
+        )
+
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(take.displayTitle)
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                if isGPSBlocked {
+                    Button("Retry Cleanup") {
+                        _ = store.retryGPSCleanup(for: take.id)
+                    }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.bordered)
+                    .tint(.red)
+                    .controlSize(.mini)
+                } else if !isShowKitLockedGPS && !cachedExportURLs.isEmpty {
+                    ShareLink(items: cachedExportURLs) {
+                        Label("Export", systemImage: "square.and.arrow.up")
+                            .font(.caption.weight(.semibold))
+                    }
+                }
+            }
+            if isGPSBlocked {
+                Text("Export blocked — stale GPS sidecar cleanup failed. Retry cleanup before sharing.")
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+            } else if isShowKitLockedGPS {
+                Text("GPS export paused while show-kit.json is locked. Reload or reset Show Kit first.")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+            }
+            Text(summaryLine)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        .task(id: cacheKey) {
+            cachedExportURLs = store.exportURLs(for: take)
         }
     }
 }

@@ -430,19 +430,18 @@ public struct ShowTakeSidecar: Codable, Equatable, Identifiable, Sendable {
         return try decode(from: data)
     }
 
+    private static let isoFractionalStyle = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+    private static let isoWholeSecondStyle = Date.ISO8601FormatStyle(includingFractionalSeconds: false)
+
     public static func decode(from data: Data) throws -> ShowTakeSidecar {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .custom { dec in
             let container = try dec.singleValueContainer()
             let str = try container.decode(String.self)
-            let fractional = ISO8601DateFormatter()
-            fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            if let date = fractional.date(from: str) {
+            if let date = try? Self.isoFractionalStyle.parse(str) {
                 return date
             }
-            let standard = ISO8601DateFormatter()
-            standard.formatOptions = [.withInternetDateTime]
-            if let date = standard.date(from: str) {
+            if let date = try? Self.isoWholeSecondStyle.parse(str) {
                 return date
             }
             throw DecodingError.dataCorruptedError(in: container, debugDescription: "Invalid ISO-8601 date: \(str)")
@@ -455,9 +454,14 @@ public struct ShowTakeSidecar: Codable, Equatable, Identifiable, Sendable {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .custom { date, enc in
             var container = enc.singleValueContainer()
-            let fmt = ISO8601DateFormatter()
-            fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            try container.encode(fmt.string(from: date))
+            let ref = date.timeIntervalSinceReferenceDate
+            if ref.isFinite {
+                let roundedMs = (ref * 1000.0).rounded()
+                let adjusted = Date(timeIntervalSinceReferenceDate: (roundedMs + 0.1) / 1000.0)
+                try container.encode(Self.isoFractionalStyle.format(adjusted))
+            } else {
+                try container.encode(Self.isoFractionalStyle.format(date))
+            }
         }
         return try encoder.encode(self)
     }

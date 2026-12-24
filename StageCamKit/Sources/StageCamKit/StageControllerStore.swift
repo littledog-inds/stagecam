@@ -235,7 +235,9 @@ public final class StageControllerStore {
     public private(set) var lastError: String?
     /// Non-nil when `show-kit.json` failed to load; locks `persistKit()` until reloaded or explicitly
     /// reset so corrupt/unreadable saved show-kit data is never silently overwritten.
-    public private(set) var showKitLoadError: String?
+    public private(set) var showKitLoadError: String? {
+        didSet { takeSidecarRevision &+= 1 }
+    }
     /// Preserved `.corrupt` backup file URL when `show-kit.json` failed to load, if backed by a file.
     public private(set) var showKitCorruptBackupURL: URL?
     public private(set) var isWoodstockPreviewActive = false
@@ -269,8 +271,13 @@ public final class StageControllerStore {
         let timecodeAtStop: String?
     }
 
+    /// Monotonic revision bumped whenever `activeTake`, `recentTakes`, or GPS-block/load-lock
+    /// state changes so `MediaOffloadCoordinator.clipMatchSnapshot` can validate its cache in `O(1)`.
+    @ObservationIgnored public private(set) var takeSidecarRevision: UInt64 = 0
+
     public private(set) var activeTake: ShowTakeSidecar? {
         didSet {
+            takeSidecarRevision &+= 1
             syncLocationProviderTakeState()
         }
     }
@@ -280,18 +287,26 @@ public final class StageControllerStore {
     private var activeTakeHasKnownRecordingStart = false
     private var activeTakeParticipantTokens: [UUID: ActiveTakeParticipantToken] = [:]
     private var activeTakeObservedStops: [UUID: ObservedTakeStopSnapshot] = [:]
-    public private(set) var recentTakes: [ShowTakeSidecar] = []
+    public private(set) var recentTakes: [ShowTakeSidecar] = [] {
+        didSet { takeSidecarRevision &+= 1 }
+    }
     /// Finalized or GPS-sanitized take snapshots whose sidecar persistence failed and must be retried.
     public private(set) var pendingFailedTakeSaves: [ShowTakeSidecar] = []
     /// Non-nil when finalizing or saving a take sidecar failed and retry is pending.
     public private(set) var takeSidecarSaveError: String?
     /// Take IDs whose GPS opt-out cleanup rewrite failed on disk; export is blocked until cleanup succeeds.
-    public private(set) var gpsCleanupBlockedTakeIDs: Set<UUID> = []
+    public private(set) var gpsCleanupBlockedTakeIDs: Set<UUID> = [] {
+        didSet { takeSidecarRevision &+= 1 }
+    }
     /// True when the independent GPS cleanup block file could not be read/decoded; fails closed
     /// without overwriting the unreadable file until it is recovered.
-    public private(set) var gpsCleanupStateUnreadable = false
+    public private(set) var gpsCleanupStateUnreadable = false {
+        didSet { takeSidecarRevision &+= 1 }
+    }
     /// True when persisting updated GPS cleanup blocks to the sibling file failed and needs retry.
-    public private(set) var gpsCleanupStateSaveFailed = false
+    public private(set) var gpsCleanupStateSaveFailed = false {
+        didSet { takeSidecarRevision &+= 1 }
+    }
     /// Non-nil when disabling GPS failed to rewrite/clean up sidecar files on disk.
     public private(set) var gpsCleanupError: String?
     public var cameraCatalog: CameraCatalog = .bundled
@@ -484,6 +499,9 @@ public final class StageControllerStore {
                         + self.recentTakes.filter { $0.id != active.id }.map(sanitizeIfBlocked)
                 }
                 return self.recentTakes.map(sanitizeIfBlocked)
+            },
+            takesRevisionProvider: { [weak self] in
+                self?.takeSidecarRevision ?? 0
             },
             locationTaggingEnabledProvider: { [weak self] in
                 guard let self else { return false }
@@ -1131,7 +1149,7 @@ public final class StageControllerStore {
                 if disablingGPSForActiveTake != nil {
                     gpsCleanupBlockedTakeIDs.insert(sanitized.id)
                 }
-                guard persistActiveTake() else {
+                guard persistActiveTake(includeRenderedExports: true) else {
                     if disablingGPSForActiveTake != nil {
                         markTakeBlockedForGPSCleanup(sanitized, underlyingError: lastError)
                     }
@@ -2445,7 +2463,7 @@ public final class StageControllerStore {
                 handledIDs.insert(active.id)
                 let sanitized = active.sanitizedForPrivacy(locationTaggingEnabled: false)
                 activeTake = sanitized
-                if persistActiveTake() {
+                if persistActiveTake(includeRenderedExports: true) {
                     pendingFailedTakeSaves.removeAll { $0.id == sanitized.id }
                     clearGPSCleanupBlock(for: sanitized.id)
                 } else {
@@ -2543,7 +2561,7 @@ public final class StageControllerStore {
             if active.stoppedAtUTC != nil {
                 return finalizeActiveTake()
             }
-            guard persistActiveTake() else {
+            guard persistActiveTake(includeRenderedExports: true) else {
                 markTakeBlockedForGPSCleanup(sanitized, underlyingError: lastError)
                 return false
             }
@@ -2967,8 +2985,8 @@ public final class StageControllerStore {
     private func recordLocationSample(_ sample: LocationSample) {
         // Freeze finalized take snapshots awaiting save retry: never append GPS samples after Stop.
         guard kit.preferences.locationTaggingEnabled,
-              var take = activeTake,
-              take.stoppedAtUTC == nil
+              _activeTake != nil,
+              _activeTake?.stoppedAtUTC == nil
         else { return }
         guard LocationFixValidator.accepts(
             timestamp: sample.timestampUTC,
@@ -2978,15 +2996,28 @@ public final class StageControllerStore {
         ) else {
             return
         }
-        take.appendLocation(sample)
-        activeTake = take
+        // Mutate `_activeTake` directly in place to avoid Copy-on-Write duplication of
+        // `locationTrack` on every 1 Hz GPS tick; publish an `@Observable` notification only when
+        // the first fix populates `startLocation`.
+        let hadStartLocation = _activeTake?.startLocation != nil
+        if hadStartLocation {
+            _activeTake?.appendLocation(sample)
+        } else {
+            withMutation(keyPath: \.activeTake) {
+                _activeTake?.appendLocation(sample)
+            }
+        }
     }
 
     @discardableResult
-    private func persistActiveTake() -> Bool {
+    private func persistActiveTake(includeRenderedExports: Bool = false) -> Bool {
         guard let take = activeTake else { return true }
         do {
-            _ = try takeSidecars.save(take)
+            if includeRenderedExports {
+                _ = try takeSidecars.save(take)
+            } else {
+                _ = try takeSidecars.saveManifestOnly(take)
+            }
             if let idx = recentTakes.firstIndex(where: { $0.id == take.id }) {
                 recentTakes[idx] = take
             } else {

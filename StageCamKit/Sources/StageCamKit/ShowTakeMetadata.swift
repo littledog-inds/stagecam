@@ -576,11 +576,19 @@ public struct ShowTakeSidecar: Codable, Equatable, Identifiable, Sendable {
     }
 
     public var folderName: String {
-        let fmt = DateFormatter()
-        fmt.locale = Locale(identifier: "en_US_POSIX")
-        fmt.timeZone = TimeZone(secondsFromGMT: 0)
-        fmt.dateFormat = "yyyyMMdd-HHmmss"
-        let stamp = fmt.string(from: startedAtUTC)
+        let comps = ShowTakeISO8601Codec.utcCalendar.dateComponents(
+            [.year, .month, .day, .hour, .minute, .second],
+            from: startedAtUTC
+        )
+        let stamp = String(
+            format: "%04d%02d%02d-%02d%02d%02d",
+            comps.year ?? 1970,
+            comps.month ?? 1,
+            comps.day ?? 1,
+            comps.hour ?? 0,
+            comps.minute ?? 0,
+            comps.second ?? 0
+        )
         let shortID = id.uuidString.prefix(8).lowercased()
         return "\(stamp)_\(shortID)"
     }
@@ -618,6 +626,50 @@ public struct ShowTakeSidecar: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
+/// Shared zero-allocation `Date.ISO8601FormatStyle` encoder/decoder preserving 100% exact
+/// backwards-compatible UTC ISO-8601 strings (`.SSS` fractional milliseconds + `Z`, or whole
+/// seconds + `Z`) across `StageCamKit`, `StageCamSync`, and `StageCamAI`.
+public enum ShowTakeISO8601Codec {
+    public static let fractionalStyle = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+    public static let wholeSecondStyle = Date.ISO8601FormatStyle(includingFractionalSeconds: false)
+
+    static let utcCalendar: Calendar = {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        return cal
+    }()
+
+    /// Formats `date` as UTC ISO-8601 with 3-digit fractional milliseconds (`YYYY-MM-DDTHH:MM:SS.sssZ`),
+    /// matching `ISO8601DateFormatter`'s nearest-millisecond rounding.
+    public static func formatFractional(_ date: Date) -> String {
+        let ref = date.timeIntervalSinceReferenceDate
+        guard ref.isFinite else { return fractionalStyle.format(date) }
+        // Match ISO8601DateFormatter's nearest-millisecond rounding and prevent IEEE-754
+        // representation drift (e.g. .1229999...) from truncating down by 1 ms.
+        let roundedMs = (ref * 1000.0).rounded()
+        let adjusted = Date(timeIntervalSinceReferenceDate: (roundedMs + 0.1) / 1000.0)
+        return fractionalStyle.format(adjusted)
+    }
+
+    /// Formats `date` as whole-second UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`), matching
+    /// `ISO8601DateFormatter`'s internal millisecond rounding at `.9995+` boundaries.
+    public static func formatWholeSeconds(_ date: Date) -> String {
+        let ref = date.timeIntervalSinceReferenceDate
+        guard ref.isFinite else { return wholeSecondStyle.format(date) }
+        let roundedMs = (ref * 1000.0).rounded()
+        let adjusted = Date(timeIntervalSinceReferenceDate: (roundedMs + 0.1) / 1000.0)
+        return wholeSecondStyle.format(adjusted)
+    }
+
+    /// Parses fractional or whole-second ISO-8601 timestamps (UTC `Z` or explicit timezone offset).
+    public static func parse(_ string: String) -> Date? {
+        if let date = try? fractionalStyle.parse(string) {
+            return date
+        }
+        return try? wholeSecondStyle.parse(string)
+    }
+}
+
 /// Pure GPX 1.1 exporter for DJI Mimo Data Import, Telemetry Overlay, and archival GPS logs.
 /// Strictly returns `nil` when location tagging is disabled or no samples were recorded.
 public enum GPXTrackExporter {
@@ -629,21 +681,20 @@ public enum GPXTrackExporter {
         }
         guard !samples.isEmpty else { return nil }
 
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let samplesAreMonotonic = isMonotonicByTimestamp(samples)
 
         var lines: [String] = [
             #"<?xml version="1.0" encoding="UTF-8"?>"#,
             #"<gpx version="1.1" creator="StageCam" xmlns="http://www.topografix.com/GPX/1/1" xmlns:stagecam="https://stagecam.littledog-inds.org/gpx/1">"#,
             "  <metadata>",
             "    <name>\(xmlEscape(take.displayTitle))</name>",
-            "    <time>\(iso.string(from: take.startedAtUTC))</time>",
+            "    <time>\(ShowTakeISO8601Codec.formatFractional(take.startedAtUTC))</time>",
             "  </metadata>",
         ]
 
         // Emit cue markers as GPX waypoints snapped to the nearest track point in time.
         for marker in take.markers {
-            if let nearest = nearestSample(to: marker.timestampUTC, in: samples) {
+            if let nearest = nearestSample(to: marker.timestampUTC, in: samples, monotonic: samplesAreMonotonic) {
                 lines.append(
                     String(
                         format: #"  <wpt lat="%.7f" lon="%.7f">"#,
@@ -653,7 +704,7 @@ public enum GPXTrackExporter {
                 if let alt = nearest.altitudeMeters {
                     lines.append(String(format: "    <ele>%.2f</ele>", alt))
                 }
-                lines.append("    <time>\(iso.string(from: marker.timestampUTC))</time>")
+                lines.append("    <time>\(ShowTakeISO8601Codec.formatFractional(marker.timestampUTC))</time>")
                 lines.append("    <name>\(xmlEscape(marker.label))</name>")
                 if let note = marker.note, !note.isEmpty {
                     lines.append("    <desc>\(xmlEscape(note))</desc>")
@@ -675,7 +726,7 @@ public enum GPXTrackExporter {
             if let alt = sample.altitudeMeters {
                 lines.append(String(format: "        <ele>%.2f</ele>", alt))
             }
-            lines.append("        <time>\(iso.string(from: sample.timestampUTC))</time>")
+            lines.append("        <time>\(ShowTakeISO8601Codec.formatFractional(sample.timestampUTC))</time>")
             if sample.speedMetersPerSecond != nil || sample.courseDegrees != nil {
                 lines.append("        <extensions>")
                 if let speed = sample.speedMetersPerSecond {
@@ -694,8 +745,55 @@ public enum GPXTrackExporter {
         return lines.joined(separator: "\n") + "\n"
     }
 
-    private static func nearestSample(to date: Date, in samples: [LocationSample]) -> LocationSample? {
-        samples.min { abs($0.timestampUTC.timeIntervalSince(date)) < abs($1.timestampUTC.timeIntervalSince(date)) }
+    private static func isMonotonicByTimestamp(_ samples: [LocationSample]) -> Bool {
+        guard samples.count > 1 else { return true }
+        for i in 1..<samples.count {
+            if samples[i].timestampUTC < samples[i - 1].timestampUTC {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func nearestSample(
+        to date: Date,
+        in samples: [LocationSample],
+        monotonic: Bool
+    ) -> LocationSample? {
+        guard !samples.isEmpty else { return nil }
+        guard monotonic, samples.count > 4 else {
+            return samples.min { abs($0.timestampUTC.timeIntervalSince(date)) < abs($1.timestampUTC.timeIntervalSince(date)) }
+        }
+        // Binary search for the first index with timestampUTC >= date; preserve exact `<` tie-breaking
+        // (preferring the earliest sample on equal distance).
+        var lo = 0
+        var hi = samples.count
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if samples[mid].timestampUTC < date {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        if lo == 0 { return samples[0] }
+        if lo >= samples.count {
+            // Walk back across any identical trailing timestamps to match `.min`'s earliest tie-break.
+            var bestIdx = samples.count - 1
+            let bestDist = abs(samples[bestIdx].timestampUTC.timeIntervalSince(date))
+            while bestIdx > 0 && abs(samples[bestIdx - 1].timestampUTC.timeIntervalSince(date)) == bestDist {
+                bestIdx -= 1
+            }
+            return samples[bestIdx]
+        }
+        let leftDist = abs(samples[lo - 1].timestampUTC.timeIntervalSince(date))
+        let rightDist = abs(samples[lo].timestampUTC.timeIntervalSince(date))
+        var bestIdx = (rightDist < leftDist) ? lo : (lo - 1)
+        let bestDist = min(leftDist, rightDist)
+        while bestIdx > 0 && abs(samples[bestIdx - 1].timestampUTC.timeIntervalSince(date)) == bestDist {
+            bestIdx -= 1
+        }
+        return samples[bestIdx]
     }
 }
 
@@ -804,9 +902,6 @@ public enum FCPXMLTakeExporter {
         totalFrames: Int,
         recordedFrameLimit: Int
     ) -> String {
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime]
-
         let angles: [MulticamAngleSpec] = take.cameras.enumerated().map { idx, cam in
             let angleID = String(format: "angle-%02d", idx + 1)
             var parts = [cam.angleDisplayName, cam.modelName]
@@ -828,12 +923,27 @@ public enum FCPXMLTakeExporter {
             return MulticamAngleSpec(angleID: angleID, camera: cam, note: parts.joined(separator: " | "))
         }
 
+        // Pre-index angles for O(1) lookup while preserving first-match precedence on duplicate IDs/names.
+        var anglesByID: [UUID: MulticamAngleSpec] = [:]
+        anglesByID.reserveCapacity(angles.count)
+        var anglesByLowerName: [String: MulticamAngleSpec] = [:]
+        anglesByLowerName.reserveCapacity(angles.count)
+        for spec in angles {
+            if anglesByID[spec.camera.cameraID] == nil {
+                anglesByID[spec.camera.cameraID] = spec
+            }
+            let lowerName = spec.camera.angleDisplayName.lowercased()
+            if anglesByLowerName[lowerName] == nil {
+                anglesByLowerName[lowerName] = spec
+            }
+        }
+
         func resolveAngle(cameraID: UUID?, angleName: String? = nil) -> MulticamAngleSpec {
-            if let cameraID, let exact = angles.first(where: { $0.camera.cameraID == cameraID }) {
+            if let cameraID, let exact = anglesByID[cameraID] {
                 return exact
             }
             if let angleName, !angleName.isEmpty,
-               let byName = angles.first(where: { $0.camera.angleDisplayName.caseInsensitiveCompare(angleName) == .orderedSame })
+               let byName = anglesByLowerName[angleName.lowercased()]
             {
                 return byName
             }
@@ -1017,13 +1127,73 @@ public enum FCPXMLTakeExporter {
             resolvedFCPXMLRange(for: marker, fps: safeFPS, maxEndFrame: recordedFrameLimit)
         }
 
+        // Linear-time indexing for point markers, director cues, and overlapping keyword ranges:
+        // 1. Bucket point markers into their unique containing segment via monotonic cursor + binary
+        //    search, preserving exact original `take.markers` emission order within every segment.
+        struct IndexedPointMarker {
+            let startFrame: Int
+            let marker: ShowCueMarker
+            let resolvedRange: ResolvedFCPXMLRange?
+        }
+        var markersBySegment: [[IndexedPointMarker]] = Array(repeating: [], count: segments.count)
+        let maxMarkerFrame = max(0, recordedFrameLimit - 1)
+        var lastMarkerSegmentIdx = 0
+        for (marker, resolvedRange) in zip(take.markers, resolvedRanges) {
+            let safeElapsed = clampSeconds(marker.elapsedSeconds)
+            let startFrame = min(
+                max(0, Int((safeElapsed * Double(safeFPS)).rounded())),
+                maxMarkerFrame
+            )
+            if let segIdx = segmentIndex(containing: startFrame, in: segments, hint: lastMarkerSegmentIdx) {
+                lastMarkerSegmentIdx = segIdx
+                markersBySegment[segIdx].append(
+                    IndexedPointMarker(
+                        startFrame: startFrame,
+                        marker: marker,
+                        resolvedRange: resolvedRange
+                    )
+                )
+            }
+        }
+
+        // 2. Sort ranged keywords by `(startFrame, originalIndex)` for a single forward sweep across
+        //    monotonic segments while keeping active overlapping slices in original marker order.
+        struct IndexedKeywordRange {
+            let originalIndex: Int
+            let marker: ShowCueMarker
+            let startFrame: Int
+            let endFrame: Int
+        }
+        var sortedKeywords: [IndexedKeywordRange] = []
+        for (idx, pair) in zip(take.markers, resolvedRanges).enumerated() {
+            guard let resolvedRange = pair.1 else { continue }
+            sortedKeywords.append(
+                IndexedKeywordRange(
+                    originalIndex: idx,
+                    marker: pair.0,
+                    startFrame: resolvedRange.startFrame,
+                    endFrame: resolvedRange.startFrame + resolvedRange.durationFrames
+                )
+            )
+        }
+        sortedKeywords.sort { lhs, rhs in
+            if lhs.startFrame != rhs.startFrame { return lhs.startFrame < rhs.startFrame }
+            return lhs.originalIndex < rhs.originalIndex
+        }
+
         lines.append("  <library>")
         lines.append(#"    <event name="\#(xmlEscape(take.displayTitle))">"#)
-        lines.append(#"      <project name="\#(xmlEscape(take.displayTitle)) — \#(iso.string(from: take.startedAtUTC))">"#)
+        lines.append(#"      <project name="\#(xmlEscape(take.displayTitle)) — \#(ShowTakeISO8601Codec.formatWholeSeconds(take.startedAtUTC))">"#)
         lines.append(
             #"        <sequence format="r1" duration="\#(totalFrames)/\#(safeFPS)s" tcStart="0s" tcFormat="NDF" audioLayout="stereo" audioRate="48k">"#
         )
         lines.append("          <spine>")
+
+        // 3. Single forward sweep cursors for `indexedCues` (already sorted by `(frame, index)`)
+        //    and `sortedKeywords`.
+        var cueCursor = 0
+        var nextKeywordIdx = 0
+        var activeKeywords: [IndexedKeywordRange] = []
 
         for (segIdx, seg) in segments.enumerated() {
             if let dissolve = dissolvesBySegmentIndex[segIdx] {
@@ -1052,15 +1222,11 @@ public enum FCPXMLTakeExporter {
             }
 
             // Emit typed cue markers whose start frame lies in [seg.startFrame, seg.endFrame).
-            for (marker, resolvedRange) in zip(take.markers, resolvedRanges) {
-                let safeElapsed = clampSeconds(marker.elapsedSeconds)
-                let startFrame = min(
-                    max(0, Int((safeElapsed * Double(safeFPS)).rounded())),
-                    max(0, recordedFrameLimit - 1)
-                )
-                guard startFrame >= seg.startFrame && startFrame < seg.endFrame else { continue }
+            for item in markersBySegment[segIdx] {
+                let marker = item.marker
+                let startFrame = item.startFrame
                 let markerValue = fcpxmlMarkerValue(for: marker)
-                let noteText = fcpxmlMarkerNote(for: marker, resolvedRange: resolvedRange)
+                let noteText = fcpxmlMarkerNote(for: marker, resolvedRange: item.resolvedRange)
                 let noteAttr = noteText.map { #" note="\#(xmlEscape($0))""# } ?? ""
                 switch marker.effectiveCueType {
                 case .segment:
@@ -1078,26 +1244,45 @@ public enum FCPXMLTakeExporter {
                 }
             }
 
-            // Emit live director / switcher cut markers falling inside this <mc-clip> segment.
-            for entry in indexedCues {
-                guard entry.frame >= seg.startFrame && entry.frame < seg.endFrame else { continue }
+            // Emit live director / switcher cut markers falling inside this <mc-clip> segment (linear sweep).
+            while cueCursor < indexedCues.count && indexedCues[cueCursor].frame < seg.startFrame {
+                cueCursor += 1
+            }
+            while cueCursor < indexedCues.count && indexedCues[cueCursor].frame < seg.endFrame {
+                let entry = indexedCues[cueCursor]
                 let noteText = entry.cue.fcpxmlMarkerNote
                 let noteAttr = noteText.isEmpty ? "" : #" note="\#(xmlEscape(noteText))""#
                 lines.append(
                     #"              <marker start="\#(entry.frame)/\#(safeFPS)s" duration="\#(frameDuration)" value="\#(xmlEscape(entry.cue.fcpxmlMarkerValue))"\#(noteAttr)/>"#
                 )
+                cueCursor += 1
             }
 
-            // Emit ranged typed cue <keyword> slices intersecting this <mc-clip> segment.
-            for (marker, resolvedRange) in zip(take.markers, resolvedRanges) {
-                guard let resolvedRange else { continue }
-                let rangeStart = resolvedRange.startFrame
-                let rangeEnd = resolvedRange.startFrame + resolvedRange.durationFrames
-                let clippedStart = max(rangeStart, seg.startFrame)
-                let clippedEnd = min(rangeEnd, seg.endFrame)
+            // Emit ranged typed cue <keyword> slices intersecting this <mc-clip> segment (active-interval sweep).
+            if !activeKeywords.isEmpty {
+                activeKeywords.removeAll { $0.endFrame <= seg.startFrame }
+            }
+            while nextKeywordIdx < sortedKeywords.count && sortedKeywords[nextKeywordIdx].startFrame < seg.endFrame {
+                let candidate = sortedKeywords[nextKeywordIdx]
+                nextKeywordIdx += 1
+                if candidate.endFrame > seg.startFrame {
+                    // Maintain ascending `originalIndex` order so emission order is 100% identical
+                    // to scanning `take.markers` sequentially.
+                    if let last = activeKeywords.last, last.originalIndex > candidate.originalIndex {
+                        let insertPos = activeKeywords.firstIndex { $0.originalIndex > candidate.originalIndex }
+                            ?? activeKeywords.endIndex
+                        activeKeywords.insert(candidate, at: insertPos)
+                    } else {
+                        activeKeywords.append(candidate)
+                    }
+                }
+            }
+            for kw in activeKeywords {
+                let clippedStart = max(kw.startFrame, seg.startFrame)
+                let clippedEnd = min(kw.endFrame, seg.endFrame)
                 guard clippedEnd > clippedStart else { continue }
-                let keywordValue = marker.effectiveCueType.fcpxmlKeywordValue
-                let keywordNote = fcpxmlKeywordNote(for: marker, keywordValue: keywordValue)
+                let keywordValue = kw.marker.effectiveCueType.fcpxmlKeywordValue
+                let keywordNote = fcpxmlKeywordNote(for: kw.marker, keywordValue: keywordValue)
                 let noteAttr = keywordNote.map { #" note="\#(xmlEscape($0))""# } ?? ""
                 lines.append(
                     #"              <keyword start="\#(clippedStart)/\#(safeFPS)s" duration="\#(clippedEnd - clippedStart)/\#(safeFPS)s" value="\#(xmlEscape(keywordValue))"\#(noteAttr)/>"#
@@ -1116,6 +1301,41 @@ public enum FCPXMLTakeExporter {
         return lines.joined(separator: "\n") + "\n"
     }
 
+    private static func segmentIndex(
+        containing frame: Int,
+        in segments: [CutSegment],
+        hint: Int
+    ) -> Int? {
+        guard !segments.isEmpty else { return nil }
+        if hint >= 0 && hint < segments.count {
+            let h = segments[hint]
+            if frame >= h.startFrame && frame < h.endFrame {
+                return hint
+            }
+            let nextHint = hint + 1
+            if nextHint < segments.count {
+                let n = segments[nextHint]
+                if frame >= n.startFrame && frame < n.endFrame {
+                    return nextHint
+                }
+            }
+        }
+        var lo = 0
+        var hi = segments.count - 1
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2
+            let seg = segments[mid]
+            if frame < seg.startFrame {
+                hi = mid - 1
+            } else if frame >= seg.endFrame {
+                lo = mid + 1
+            } else {
+                return mid
+            }
+        }
+        return nil
+    }
+
     private static func renderGapTimeline(
         take: ShowTakeSidecar,
         fps safeFPS: Int,
@@ -1123,9 +1343,6 @@ public enum FCPXMLTakeExporter {
         totalFrames: Int,
         recordedFrameLimit: Int
     ) -> String {
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime]
-
         var lines: [String] = [
             #"<?xml version="1.0" encoding="UTF-8"?>"#,
             #"<!DOCTYPE fcpxml>"#,
@@ -1135,7 +1352,7 @@ public enum FCPXMLTakeExporter {
             "  </resources>",
             "  <library>",
             #"    <event name="\#(xmlEscape(take.displayTitle))">"#,
-            #"      <project name="\#(xmlEscape(take.displayTitle)) — \#(iso.string(from: take.startedAtUTC))">"#,
+            #"      <project name="\#(xmlEscape(take.displayTitle)) — \#(ShowTakeISO8601Codec.formatWholeSeconds(take.startedAtUTC))">"#,
             #"        <sequence format="r1" duration="\#(totalFrames)/\#(safeFPS)s" tcStart="0s" tcFormat="NDF">"#,
             "          <spine>",
             #"            <gap name="Show Take Spine" offset="0s" duration="\#(totalFrames)/\#(safeFPS)s" start="0s">"#,
@@ -1335,9 +1552,17 @@ public enum FCPXMLTakeExporter {
 /// Persistence contract for per-take sidecars (`show-take.json`, optional `track.gpx`, `take.fcpxml`).
 public protocol ShowTakeSidecarPersistence: Sendable {
     func save(_ take: ShowTakeSidecar) throws -> URL
+    func saveManifestOnly(_ take: ShowTakeSidecar) throws -> URL
     func loadAll() throws -> [ShowTakeSidecar]
     func exportURLs(for take: ShowTakeSidecar) -> [URL]
     func delete(_ take: ShowTakeSidecar) throws
+}
+
+public extension ShowTakeSidecarPersistence {
+    @discardableResult
+    func saveManifestOnly(_ take: ShowTakeSidecar) throws -> URL {
+        try save(take)
+    }
 }
 
 /// File-backed atomic store under `Library/Application Support/StageCam/Takes/`.
@@ -1361,6 +1586,71 @@ public final class FileShowTakeSidecarStore: ShowTakeSidecarPersistence, @unchec
 
     public func takeDirectory(for take: ShowTakeSidecar) -> URL {
         baseDirectory.appendingPathComponent(take.folderName, isDirectory: true)
+    }
+
+    private static func makeJSONEncoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .custom { date, enc in
+            var container = enc.singleValueContainer()
+            try container.encode(ShowTakeISO8601Codec.formatFractional(date))
+        }
+        return encoder
+    }
+
+    private static func makeJSONDecoder() -> JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .custom { dec in
+            let container = try dec.singleValueContainer()
+            let str = try container.decode(String.self)
+            if let date = ShowTakeISO8601Codec.parse(str) {
+                return date
+            }
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Invalid ISO-8601 date: \(str)")
+        }
+        return decoder
+    }
+
+    /// Persists ONLY durable `show-take.json` atomically during live cue/cut logging, deferring
+    /// `take.fcpxml` and `track.gpx` rendering until take finalization or explicit export.
+    /// Removes any previously rendered derived files so stale exports (including stale `track.gpx`)
+    /// can never be served alongside a newer manifest.
+    @discardableResult
+    public func saveManifestOnly(_ take: ShowTakeSidecar) throws -> URL {
+        let sanitized = take.sanitizedForPrivacy()
+        let bgTask = BackgroundTaskAssertion.begin(
+            name: "StageCam.SidecarManifest.\(sanitized.folderName)",
+            driver: backgroundTaskDriver
+        )
+        defer { bgTask.end() }
+
+        let fm = FileManager.default
+        let dir = takeDirectory(for: sanitized)
+        try StorageProtection.ensureDirectory(at: baseDirectory, excludeFromBackup: false, protect: true)
+        try StorageProtection.ensureDirectory(at: dir, excludeFromBackup: false, protect: true)
+
+        let encoder = Self.makeJSONEncoder()
+        let jsonURL = dir.appendingPathComponent("show-take.json")
+        try StorageProtection.writeProtectedAtomically(try encoder.encode(sanitized), to: jsonURL)
+
+        // Invalidate previously rendered derived files so `exportURLs(for:)` rebuilds them fresh
+        // from the latest `show-take.json`. Fail closed if a stale `track.gpx` cannot be removed
+        // after GPS opt-out.
+        let gpxURL = dir.appendingPathComponent("track.gpx")
+        if fm.fileExists(atPath: gpxURL.path) {
+            if !sanitized.locationTaggingEnabled {
+                try fm.removeItem(at: gpxURL)
+            } else {
+                try? fm.removeItem(at: gpxURL)
+            }
+        }
+        let fcpxmlURL = dir.appendingPathComponent("take.fcpxml")
+        if fm.fileExists(atPath: fcpxmlURL.path) {
+            try? fm.removeItem(at: fcpxmlURL)
+        }
+
+        try? StorageProtection.applyFileProtection(at: dir)
+        return jsonURL
     }
 
     @discardableResult
@@ -1391,14 +1681,7 @@ public final class FileShowTakeSidecarStore: ShowTakeSidecarPersistence, @unchec
             }
         }
 
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        encoder.dateEncodingStrategy = .custom { date, enc in
-            var container = enc.singleValueContainer()
-            let fmt = ISO8601DateFormatter()
-            fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            try container.encode(fmt.string(from: date))
-        }
+        let encoder = Self.makeJSONEncoder()
         let stagedJSONURL = stagingDir.appendingPathComponent("show-take.json")
         try StorageProtection.writeProtectedAtomically(try encoder.encode(sanitized), to: stagedJSONURL)
 
@@ -1431,22 +1714,7 @@ public final class FileShowTakeSidecarStore: ShowTakeSidecarPersistence, @unchec
             includingPropertiesForKeys: [.isDirectoryKey],
             options: [.skipsHiddenFiles]
         )
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .custom { dec in
-            let container = try dec.singleValueContainer()
-            let str = try container.decode(String.self)
-            let fractional = ISO8601DateFormatter()
-            fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            if let date = fractional.date(from: str) {
-                return date
-            }
-            let standard = ISO8601DateFormatter()
-            standard.formatOptions = [.withInternetDateTime]
-            if let date = standard.date(from: str) {
-                return date
-            }
-            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Invalid ISO-8601 date: \(str)")
-        }
+        let decoder = Self.makeJSONDecoder()
         var takes: [ShowTakeSidecar] = []
         for dir in dirs {
             let jsonURL = dir.appendingPathComponent("show-take.json")
@@ -1459,7 +1727,46 @@ public final class FileShowTakeSidecarStore: ShowTakeSidecarPersistence, @unchec
         return takes.sorted { $0.startedAtUTC > $1.startedAtUTC }
     }
 
+    /// Rebuilds missing `take.fcpxml` and opt-in `track.gpx` from the durable on-disk `show-take.json`
+    /// (for example on explicit mid-take export or after an unclean crash during live recording).
+    public func rebuildDerivedExportsIfNeeded(for take: ShowTakeSidecar) throws {
+        let fm = FileManager.default
+        let dir = takeDirectory(for: take)
+        let jsonURL = dir.appendingPathComponent("show-take.json")
+        guard fm.fileExists(atPath: jsonURL.path) else { return }
+
+        let fcpxmlURL = dir.appendingPathComponent("take.fcpxml")
+        let gpxURL = dir.appendingPathComponent("track.gpx")
+        let needsFCPXML = !fm.fileExists(atPath: fcpxmlURL.path)
+        let mightNeedGPX = take.locationTaggingEnabled
+            && (take.startLocation != nil || !take.locationTrack.isEmpty)
+            && !fm.fileExists(atPath: gpxURL.path)
+
+        guard needsFCPXML || mightNeedGPX else { return }
+
+        // Always source rebuilt exports from durable on-disk `show-take.json` AND intersect GPS
+        // consent with the caller's `take.locationTaggingEnabled` so a stale snapshot never
+        // recreates `track.gpx` after GPS opt-out.
+        let data = try Data(contentsOf: jsonURL)
+        let diskTake = try Self.makeJSONDecoder().decode(ShowTakeSidecar.self, from: data)
+        let sanitized = diskTake.sanitizedForPrivacy(
+            locationTaggingEnabled: diskTake.locationTaggingEnabled && take.locationTaggingEnabled
+        )
+
+        if needsFCPXML {
+            let fcpxml = FCPXMLTakeExporter.render(
+                sanitized,
+                fps: FCPXMLTakeExporter.resolvedFPS(for: sanitized)
+            )
+            try StorageProtection.writeProtectedAtomically(Data(fcpxml.utf8), to: fcpxmlURL)
+        }
+        if mightNeedGPX, let gpx = GPXTrackExporter.render(sanitized) {
+            try StorageProtection.writeProtectedAtomically(Data(gpx.utf8), to: gpxURL)
+        }
+    }
+
     public func exportURLs(for take: ShowTakeSidecar) -> [URL] {
+        try? rebuildDerivedExportsIfNeeded(for: take)
         let dir = takeDirectory(for: take)
         var candidates = [
             dir.appendingPathComponent("show-take.json"),
@@ -1850,9 +2157,7 @@ public enum LosslessVideoMetadataInjector {
         if effectivePrefs.sync.creationUTC {
             let created = AVMutableMetadataItem()
             created.identifier = .commonIdentifierCreationDate
-            let iso = ISO8601DateFormatter()
-            iso.formatOptions = [.withInternetDateTime]
-            created.value = iso.string(from: effectiveClipStartUTC) as NSString
+            created.value = ShowTakeISO8601Codec.formatWholeSeconds(effectiveClipStartUTC) as NSString
             items.append(created)
         }
 
