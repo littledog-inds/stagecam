@@ -1,0 +1,117 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE fcpxml>
+<fcpxml version="1.11">
+  <resources>
+    <format id="r1" name="FFVideoFormat1080p2997" frameDuration="1001/30000s" width="1920" height="1080"/>
+    <asset id="r2" name="CAM-A_Wide_Pocket3" uid="90ECA3D474968DC7AB0681E2342CE92E" start="0s" duration="1200199/30000s" hasVideo="1" format="r1" hasAudio="1" audioSources="1" audioChannels="2" audioRate="48000">
+      <media-rep kind="original-media" src="file:///tmp/stagecam-schema-fixture/CAM-A_Wide_Pocket3.mov"/>
+      <metadata>
+        <md key="com.apple.proapps.studio.reel" value="Spring_Recital_CAM-A"/>
+        <md key="com.apple.proapps.studio.scene" value="Act II"/>
+        <md key="com.apple.proapps.studio.shot" value="T004"/>
+        <md key="com.apple.proapps.studio.angle" value="Wide — Pocket 3"/>
+        <md key="com.apple.proapps.mio.cameraName" value="Pocket 3"/>
+      </metadata>
+    </asset>
+    <asset id="r3" name="CAM-B_Closeup_Pocket4P" uid="EB91EB0DA9A621B2BD9A09E009BB0905" start="0s" duration="1200199/30000s" hasVideo="1" format="r1" hasAudio="1" audioSources="1" audioChannels="2" audioRate="48000">
+      <media-rep kind="original-media" src="file:///tmp/stagecam-schema-fixture/CAM-B_Closeup_Pocket4P.mov"/>
+      <metadata>
+        <md key="com.apple.proapps.studio.reel" value="Spring_Recital_CAM-B"/>
+        <md key="com.apple.proapps.studio.scene" value="Act II"/>
+        <md key="com.apple.proapps.studio.shot" value="T004"/>
+        <md key="com.apple.proapps.studio.angle" value="Close-up — Pocket 4 Pro"/>
+        <md key="com.apple.proapps.mio.cameraName" value="Pocket 4 Pro"/>
+      </metadata>
+    </asset>
+    <asset id="r4" name="AUD-1_Master_ZoomH4" uid="135CFCDFFE223FDF1CB3B71F648B6B63" start="0s" duration="1200199/30000s" hasVideo="1" format="r1" hasAudio="1" audioSources="1" audioChannels="2" audioRate="48000">
+      <media-rep kind="original-media" src="file:///tmp/stagecam-schema-fixture/AUD-1_Master_ZoomH4.wav"/>
+      <metadata>
+        <md key="com.apple.proapps.studio.reel" value="Spring_Recital_AUD-1"/>
+        <md key="com.apple.proapps.studio.scene" value="Act II"/>
+        <md key="com.apple.proapps.studio.shot" value="T004"/>
+        <md key="com.apple.proapps.studio.angle" value="Master Audio — Zoom H4"/>
+        <md key="com.apple.proapps.mio.cameraName" value="Zoom H4"/>
+      </metadata>
+    </asset>
+    <effect id="r5" name="Cross Dissolve" uid="FxPlug:4731E73A-8DAC-4113-9A30-AE85B1761265"/>
+    <media id="r6" name="Spring Recital — Multicam" uid="3F5D5E723A446BA9E7DCA0B99A48FE06">
+      <multicam format="r1" tcStart="0s" tcFormat="DF" renderColorSpace="Rec. 709">
+        <mc-angle name="Wide — Pocket 3" angleID="angle-01">
+          <asset-clip ref="r2" offset="0s" name="CAM-A_Wide_Pocket3" start="0s" duration="1200199/30000s" format="r1" tcFormat="DF">
+            <note>Wide — Pocket 3 | DJI Osmo Pocket 3 | FW 01.04.08.02 | TC 19:30:00;00</note>
+            <metadata>
+              <md key="com.apple.proapps.studio.reel" value="Spring_Recital_CAM-A"/>
+              <md key="com.apple.proapps.studio.scene" value="Act II"/>
+              <md key="com.apple.proapps.studio.shot" value="T004"/>
+              <md key="com.apple.proapps.studio.angle" value="Wide — Pocket 3"/>
+              <md key="com.apple.proapps.mio.cameraName" value="Pocket 3"/>
+            </metadata>
+          </asset-clip>
+        </mc-angle>
+        <mc-angle name="Close-up — Pocket 4 Pro" angleID="angle-02">
+          <asset-clip ref="r3" offset="0s" name="CAM-B_Closeup_Pocket4P" start="0s" duration="1200199/30000s" format="r1" tcFormat="DF">
+            <note>Close-up — Pocket 4 Pro | DJI Osmo Pocket 4 Pro | FW 01.02.01.00 | TC 19:30:00;00</note>
+            <metadata>
+              <md key="com.apple.proapps.studio.reel" value="Spring_Recital_CAM-B"/>
+              <md key="com.apple.proapps.studio.scene" value="Act II"/>
+              <md key="com.apple.proapps.studio.shot" value="T004"/>
+              <md key="com.apple.proapps.studio.angle" value="Close-up — Pocket 4 Pro"/>
+              <md key="com.apple.proapps.mio.cameraName" value="Pocket 4 Pro"/>
+            </metadata>
+          </asset-clip>
+        </mc-angle>
+        <mc-angle name="Master Audio — Zoom H4" angleID="angle-03">
+          <asset-clip ref="r4" offset="0s" name="AUD-1_Master_ZoomH4" start="0s" duration="1200199/30000s" format="r1" tcFormat="DF">
+            <note>Master Audio — Zoom H4 | Zoom H4essential | FW 1.20 | TC 19:30:00;00</note>
+            <metadata>
+              <md key="com.apple.proapps.studio.reel" value="Spring_Recital_AUD-1"/>
+              <md key="com.apple.proapps.studio.scene" value="Act II"/>
+              <md key="com.apple.proapps.studio.shot" value="T004"/>
+              <md key="com.apple.proapps.studio.angle" value="Master Audio — Zoom H4"/>
+              <md key="com.apple.proapps.mio.cameraName" value="Zoom H4"/>
+            </metadata>
+          </asset-clip>
+        </mc-angle>
+      </multicam>
+    </media>
+  </resources>
+  <library>
+    <event name="Spring Recital">
+      <project name="Spring Recital — 2026-05-14T19:30:00Z">
+        <sequence format="r1" duration="1200199/30000s" tcStart="0s" tcFormat="DF" audioLayout="stereo" audioRate="48k">
+          <spine>
+            <mc-clip ref="r6" offset="0s" name="Spring Recital — Wide — Pocket 3" start="0s" duration="240240/30000s">
+              <mc-source angleID="angle-01" srcEnable="video"/>
+              <mc-source angleID="angle-03" srcEnable="audio"/>
+              <chapter-marker start="60060/30000s" duration="1001/30000s" value="Segment: Movement II" posterOffset="0s" note="Tempo change"/>
+              <marker start="180180/30000s" duration="1001/30000s" value="Cue 1" note="Soloist enters"/>
+            </mc-clip>
+            <mc-clip ref="r6" offset="240240/30000s" name="Spring Recital — Close-up — Pocket 4 Pro" start="240240/30000s" duration="359359/30000s">
+              <mc-source angleID="angle-02" srcEnable="video"/>
+              <mc-source angleID="angle-03" srcEnable="audio"/>
+              <marker start="450450/30000s" duration="1001/30000s" value="Highlight: Piano Cadenza" note="Window 00:10–00:17 | Best phrasing"/>
+              <marker start="240240/30000s" duration="1001/30000s" value="Switch: Close-up — Pocket 4 Pro (2x 50mm)" note="Reason: Soloist spotlight"/>
+              <keyword start="300300/30000s" duration="239239/30000s" value="Highlight" note="Piano Cadenza | Best phrasing"/>
+            </mc-clip>
+            <transition name="Cross Dissolve" offset="592592/30000s" duration="15015/30000s">
+              <filter-video ref="r5" name="Cross Dissolve"/>
+            </transition>
+            <mc-clip ref="r6" offset="599599/30000s" name="Spring Recital — Wide — Pocket 3" start="599599/30000s" duration="360360/30000s">
+              <mc-source angleID="angle-01" srcEnable="video"/>
+              <mc-source angleID="angle-03" srcEnable="audio"/>
+              <marker start="779779/30000s" duration="1001/30000s" value="Slo-Mo: Bow Flourish" note="Window 00:23–00:29 | Candidate retime"/>
+              <marker start="599599/30000s" duration="1001/30000s" value="Dissolve (0.5s): Wide — Pocket 3" note="Reason: Full ensemble swell | Transition: dissolve 0.50s | Latency Offset: -0.25s"/>
+              <keyword start="719719/30000s" duration="180180/30000s" value="Slo-Mo" note="Bow Flourish | Candidate retime"/>
+            </mc-clip>
+            <mc-clip ref="r6" offset="959959/30000s" name="Spring Recital — Wide — Pocket 3" start="959959/30000s" duration="240240/30000s">
+              <mc-source angleID="angle-01" srcEnable="video"/>
+              <mc-source angleID="angle-03" srcEnable="audio"/>
+              <marker start="1020019/30000s" duration="1001/30000s" value="Bad Take: Mic Stand Bump" completed="0" note="Check audio edit"/>
+              <marker start="959959/30000s" duration="1001/30000s" value="[Safety Wide] Wide — Pocket 3" note="Reason: Safety wide fallback | Fallback: wide-safety"/>
+            </mc-clip>
+          </spine>
+        </sequence>
+      </project>
+    </event>
+  </library>
+</fcpxml>

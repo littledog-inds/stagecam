@@ -1,0 +1,54 @@
+{
+  "cameras" : [
+    {
+      "cameraID" : "AAAA1111-2222-4333-8444-555555555501",
+      "confirmedStart" : true,
+      "confirmedStop" : true,
+      "firmwareVersion" : "01.04.08.02",
+      "frameRate" : 29.97,
+      "mixedFrameRateOverride" : false,
+      "modelName" : "DJI Osmo Pocket 3",
+      "nickname" : "Pocket 3",
+      "role" : "Wide",
+      "startedAtUTC" : "2026-05-14T19:00:00.000Z",
+      "stoppedAtUTC" : "2026-05-14T19:00:30.000Z",
+      "timecodeAtStart" : "19:00:00;00",
+      "timecodeAtStop" : "19:00:30;00"
+    },
+    {
+      "cameraID" : "AAAA1111-2222-4333-8444-555555555502",
+      "confirmedStart" : true,
+      "confirmedStop" : true,
+      "firmwareVersion" : "01.02.01.00",
+      "frameRate" : 29.97,
+      "mixedFrameRateOverride" : false,
+      "modelName" : "DJI Osmo Pocket 4 Pro",
+      "nickname" : "Pocket 4 Pro",
+      "role" : "Close-up",
+      "startedAtUTC" : "2026-05-14T19:00:00.000Z",
+      "stoppedAtUTC" : "2026-05-14T19:00:30.000Z",
+      "timecodeAtStart" : "19:00:00;00",
+      "timecodeAtStop" : "19:00:30;00"
+    }
+  ],
+  "frameRateAuditStatus" : "aligned",
+  "id" : "11111111-2222-4333-8444-555555555549",
+  "locationTaggingEnabled" : false,
+  "locationTrack" : [
+
+  ],
+  "markers" : [
+    {
+      "elapsedSeconds" : 12.5,
+      "id" : "BBBB1111-2222-4333-8444-555555555599",
+      "label" : "Cue 1",
+      "note" : "Legacy v1 mark without cueType",
+      "timestampUTC" : "2026-05-14T19:00:12.500Z"
+    }
+  ],
+  "mixedFrameRateOverrideActive" : false,
+  "schemaVersion" : 1,
+  "showTitle" : "Spring Recital Legacy",
+  "startedAtUTC" : "2026-05-14T19:00:00.000Z",
+  "stoppedAtUTC" : "2026-05-14T19:00:30.000Z"
+}

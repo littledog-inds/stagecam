@@ -390,28 +390,161 @@ private final class SoundClassificationCollector: NSObject, SNResultsObserving, 
     }
 }
 
-/// On-device Apple Silicon audio analyzer combining `AVAssetReader` PCM DSP (RMS, onset/beat flux,
+/// Runtime memory accounting captured during streaming PCM audio analysis.
+public struct StreamingPCMWindowMetrics: Equatable, Sendable {
+    public let totalSamplesProcessed: Int
+    public let totalPCMBytesStreamed: Int
+    public let peakBufferedPCMBytes: Int
+    public let chunkCount: Int
+
+    public init(
+        totalSamplesProcessed: Int,
+        totalPCMBytesStreamed: Int,
+        peakBufferedPCMBytes: Int,
+        chunkCount: Int
+    ) {
+        self.totalSamplesProcessed = totalSamplesProcessed
+        self.totalPCMBytesStreamed = totalPCMBytesStreamed
+        self.peakBufferedPCMBytes = peakBufferedPCMBytes
+        self.chunkCount = chunkCount
+    }
+}
+
+/// Incremental O(1)-working-memory accumulator computing per-window RMS linear & dB energy
+/// directly from streamed Float32 PCM chunks without retaining the full audio track in RAM.
+public struct StreamingPCMWindowAccumulator: Sendable {
+    public let samplesPerWindow: Int
+    public let windowCount: Int
+
+    private var currentWindowIndex: Int = 0
+    private var currentWindowSumSq: Double = 0
+    private var currentWindowSampleCount: Int = 0
+    private var rawRMSLinear: [Double] = []
+    private var rmsDBValues: [Double] = []
+    private var totalSamplesProcessed: Int = 0
+    private var peakBufferedPCMBytes: Int = 0
+    private var chunkCount: Int = 0
+
+    public init(samplesPerWindow: Int, windowCount: Int) {
+        self.samplesPerWindow = max(1, samplesPerWindow)
+        self.windowCount = max(1, windowCount)
+        self.rawRMSLinear.reserveCapacity(self.windowCount)
+        self.rmsDBValues.reserveCapacity(self.windowCount)
+    }
+
+    public mutating func append(_ chunk: [Float]) {
+        chunk.withUnsafeBufferPointer { append($0) }
+    }
+
+    public mutating func append(_ chunk: UnsafeBufferPointer<Float>) {
+        guard !chunk.isEmpty else { return }
+        chunkCount += 1
+        totalSamplesProcessed += chunk.count
+        let chunkBytes = chunk.count * MemoryLayout<Float>.stride
+        if chunkBytes > peakBufferedPCMBytes {
+            peakBufferedPCMBytes = chunkBytes
+        }
+
+        guard currentWindowIndex < windowCount else { return }
+
+        var offset = 0
+        while offset < chunk.count && currentWindowIndex < windowCount {
+            let needed = samplesPerWindow - currentWindowSampleCount
+            let take = min(needed, chunk.count - offset)
+            let end = offset + take
+            var partialSumSq = 0.0
+            for i in offset..<end {
+                let raw = chunk[i]
+                if raw.isFinite {
+                    let v = Double(raw)
+                    partialSumSq += v * v
+                }
+            }
+            currentWindowSumSq += partialSumSq
+            currentWindowSampleCount += take
+            offset = end
+
+            if currentWindowSampleCount == samplesPerWindow {
+                commitCurrentWindow()
+            }
+        }
+    }
+
+    public mutating func finalize() -> (
+        rawRMSLinear: [Double],
+        rmsDBValues: [Double],
+        metrics: StreamingPCMWindowMetrics
+    ) {
+        if currentWindowSampleCount > 0 && currentWindowIndex < windowCount {
+            commitCurrentWindow()
+        }
+        while currentWindowIndex < windowCount {
+            rawRMSLinear.append(0)
+            rmsDBValues.append(-96.0)
+            currentWindowIndex += 1
+        }
+        let metrics = StreamingPCMWindowMetrics(
+            totalSamplesProcessed: totalSamplesProcessed,
+            totalPCMBytesStreamed: totalSamplesProcessed * MemoryLayout<Float>.stride,
+            peakBufferedPCMBytes: peakBufferedPCMBytes,
+            chunkCount: chunkCount
+        )
+        return (rawRMSLinear, rmsDBValues, metrics)
+    }
+
+    private mutating func commitCurrentWindow() {
+        let rms = sqrt(currentWindowSumSq / Double(currentWindowSampleCount))
+        rawRMSLinear.append(rms)
+        let db = rms > 1e-6 ? max(-96.0, 20.0 * log10(rms)) : -96.0
+        rmsDBValues.append(db)
+        currentWindowIndex += 1
+        currentWindowSumSq = 0
+        currentWindowSampleCount = 0
+    }
+}
+
+/// On-device Apple Silicon audio analyzer combining `AVAssetReader` streaming PCM DSP (RMS, onset/beat flux,
 /// phrase boundaries) with `SoundAnalysis` built-in sound classification (applause, speech, music, silence).
-/// Executes 100% locally with zero network access and propagates decode errors rather than inferring silence.
+/// Executes 100% locally with zero network access, streams PCM in fixed bounded chunks without holding
+/// full-track audio in RAM, and propagates decode errors rather than inferring silence.
 public struct SoundAnalysisAudioAnalyzer: AudioActivityAnalyzer, Sendable {
+    /// Default bounded PCM chunk working buffer (64 KiB = 16,384 Float32 samples ≈ 1.024 s at 16 kHz).
+    public static let defaultMaxPCMChunkBytes: Int = 65_536
+
     public let onsetPeakThreshold: Double
     public let silenceDBThreshold: Double
     public let applauseThreshold: Double
     public let speechDeltaThreshold: Double
+    public let maxPCMChunkBytes: Int
 
     public init(
         onsetPeakThreshold: Double = 0.42,
         silenceDBThreshold: Double = -42.0,
         applauseThreshold: Double = 0.65,
-        speechDeltaThreshold: Double = 0.30
+        speechDeltaThreshold: Double = 0.30,
+        maxPCMChunkBytes: Int = SoundAnalysisAudioAnalyzer.defaultMaxPCMChunkBytes
     ) {
         self.onsetPeakThreshold = onsetPeakThreshold
         self.silenceDBThreshold = silenceDBThreshold
         self.applauseThreshold = applauseThreshold
         self.speechDeltaThreshold = speechDeltaThreshold
+        let minChunkBytes = 256 * MemoryLayout<Float>.stride
+        let aligned = max(minChunkBytes, (maxPCMChunkBytes / MemoryLayout<Float>.stride) * MemoryLayout<Float>.stride)
+        self.maxPCMChunkBytes = aligned
     }
 
     public func analyze(audioURL: URL, windowDurationSeconds: Double = 0.5) async throws -> AudioAnalysisTimeline {
+        try await analyzeWithStreamingMetrics(
+            audioURL: audioURL,
+            windowDurationSeconds: windowDurationSeconds
+        ).timeline
+    }
+
+    /// Analyzes local audio while returning streaming PCM memory-bound metrics for verification.
+    public func analyzeWithStreamingMetrics(
+        audioURL: URL,
+        windowDurationSeconds: Double = 0.5
+    ) async throws -> (timeline: AudioAnalysisTimeline, metrics: StreamingPCMWindowMetrics) {
         try LocalStoragePolicy.validateLocalURL(audioURL)
         guard FileManager.default.fileExists(atPath: audioURL.path) else {
             throw EditorError.missingMediaFile(audioURL.path)
@@ -430,39 +563,20 @@ public struct SoundAnalysisAudioAnalyzer: AudioActivityAnalyzer, Sendable {
             throw EditorError.invalidTimelineDuration(durationSeconds)
         }
 
-        // Pass 1: Local PCM Float32 energy & onset extraction via AVAssetReader.
+        // Pass 1: Bounded streaming PCM Float32 energy & onset extraction via AVAssetReader.
         let sampleRate = 16_000.0
-        let pcmSamples = try extractMonoPCM(asset: asset, track: track, targetSampleRate: sampleRate)
+        let samplesPerWindow = max(1, Int((sampleRate * windowSec).rounded()))
+        let windowCount = max(1, Int(ceil(durationSeconds / windowSec)))
+        let (rawRMSLinear, rmsValues, metrics) = try streamWindowedRMSMetrics(
+            asset: asset,
+            track: track,
+            targetSampleRate: sampleRate,
+            samplesPerWindow: samplesPerWindow,
+            windowCount: windowCount
+        )
 
         // Pass 2: Local SoundAnalysis classifier (version1 built-in Apple Silicon model).
         let classifications = runSoundAnalysis(url: audioURL, windowDuration: windowSec)
-
-        let samplesPerWindow = max(1, Int((sampleRate * windowSec).rounded()))
-        let windowCount = max(1, Int(ceil(durationSeconds / windowSec)))
-
-        var rmsValues: [Double] = []
-        rmsValues.reserveCapacity(windowCount)
-        var rawRMSLinear: [Double] = []
-        rawRMSLinear.reserveCapacity(windowCount)
-
-        for idx in 0..<windowCount {
-            let start = idx * samplesPerWindow
-            let end = min(pcmSamples.count, start + samplesPerWindow)
-            guard start < end else {
-                rawRMSLinear.append(0)
-                rmsValues.append(-96.0)
-                continue
-            }
-            var sumSq = 0.0
-            for i in start..<end {
-                let v = Double(pcmSamples[i])
-                sumSq += v * v
-            }
-            let rms = sqrt(sumSq / Double(end - start))
-            rawRMSLinear.append(rms)
-            let db = rms > 1e-6 ? max(-96.0, 20.0 * log10(rms)) : -96.0
-            rmsValues.append(db)
-        }
 
         var onsetStrengths = [Double](repeating: 0, count: windowCount)
         for i in 1..<windowCount {
@@ -517,10 +631,17 @@ public struct SoundAnalysisAudioAnalyzer: AudioActivityAnalyzer, Sendable {
             previousSpeech = speechConf
         }
 
-        return AudioAnalysisTimeline(durationSeconds: durationSeconds, samples: output)
+        let timeline = AudioAnalysisTimeline(durationSeconds: durationSeconds, samples: output)
+        return (timeline, metrics)
     }
 
-    private func extractMonoPCM(asset: AVURLAsset, track: AVAssetTrack, targetSampleRate: Double) throws -> [Float] {
+    private func streamWindowedRMSMetrics(
+        asset: AVURLAsset,
+        track: AVAssetTrack,
+        targetSampleRate: Double,
+        samplesPerWindow: Int,
+        windowCount: Int
+    ) throws -> (rawRMSLinear: [Double], rmsDBValues: [Double], metrics: StreamingPCMWindowMetrics) {
         let reader = try AVAssetReader(asset: asset)
         let settings: [String: Any] = [
             AVFormatIDKey: kAudioFormatLinearPCM,
@@ -542,29 +663,59 @@ public struct SoundAnalysisAudioAnalyzer: AudioActivityAnalyzer, Sendable {
             throw EditorError.audioDecodeFailed(reason)
         }
 
-        var samples: [Float] = []
-        while let sampleBuffer = output.copyNextSampleBuffer() {
-            guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { continue }
-            let length = CMBlockBufferGetDataLength(blockBuffer)
-            let floatCount = length / MemoryLayout<Float>.size
-            guard floatCount > 0 else { continue }
-            var chunk = [Float](repeating: 0, count: floatCount)
-            let status = chunk.withUnsafeMutableBytes { raw -> OSStatus in
-                guard let base = raw.baseAddress else { return kCMBlockBufferBadCustomBlockSourceErr }
-                return CMBlockBufferCopyDataBytes(blockBuffer, atOffset: 0, dataLength: length, destination: base)
+        let maxChunkFloats = max(256, maxPCMChunkBytes / MemoryLayout<Float>.stride)
+        var scratchChunk: [Float] = []
+        var accumulator = StreamingPCMWindowAccumulator(
+            samplesPerWindow: samplesPerWindow,
+            windowCount: windowCount
+        )
+
+        var keepReading = true
+        while keepReading {
+            try autoreleasepool {
+                guard let sampleBuffer = output.copyNextSampleBuffer() else {
+                    keepReading = false
+                    return
+                }
+                guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
+                let totalByteLength = CMBlockBufferGetDataLength(blockBuffer)
+                let totalFloats = totalByteLength / MemoryLayout<Float>.size
+                guard totalFloats > 0 else { return }
+
+                var floatOffset = 0
+                while floatOffset < totalFloats {
+                    let batchFloats = min(maxChunkFloats, totalFloats - floatOffset)
+                    if scratchChunk.count < batchFloats {
+                        scratchChunk = [Float](repeating: 0, count: batchFloats)
+                    }
+                    let byteOffset = floatOffset * MemoryLayout<Float>.size
+                    let byteLength = batchFloats * MemoryLayout<Float>.size
+                    let status = scratchChunk.withUnsafeMutableBytes { raw -> OSStatus in
+                        guard let base = raw.baseAddress else { return kCMBlockBufferBadCustomBlockSourceErr }
+                        return CMBlockBufferCopyDataBytes(
+                            blockBuffer,
+                            atOffset: byteOffset,
+                            dataLength: byteLength,
+                            destination: base
+                        )
+                    }
+                    guard status == kCMBlockBufferNoErr else {
+                        reader.cancelReading()
+                        throw EditorError.audioDecodeFailed("CMBlockBufferCopyDataBytes failed with OSStatus \(status).")
+                    }
+                    scratchChunk.withUnsafeBufferPointer { buf in
+                        accumulator.append(UnsafeBufferPointer(rebasing: buf.prefix(batchFloats)))
+                    }
+                    floatOffset += batchFloats
+                }
             }
-            guard status == kCMBlockBufferNoErr else {
-                reader.cancelReading()
-                throw EditorError.audioDecodeFailed("CMBlockBufferCopyDataBytes failed with OSStatus \(status).")
-            }
-            samples.append(contentsOf: chunk)
         }
 
         guard reader.status == .completed else {
             let reason = reader.error?.localizedDescription ?? "reader ended with status \(reader.status.rawValue)"
             throw EditorError.audioDecodeFailed("Audio decode incomplete for '\(asset.url.lastPathComponent)': \(reason)")
         }
-        return samples
+        return accumulator.finalize()
     }
 
     private func runSoundAnalysis(url: URL, windowDuration: Double) -> [Int: SoundClassificationCollector.WindowScores] {
