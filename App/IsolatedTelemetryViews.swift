@@ -297,9 +297,14 @@ struct CameraLinkStatusView: View {
     }
 }
 
-/// Pure leaf view observing ONLY `PhonePreviewPictureState` so 5–15 fps incoming JPEG preview
+/// Pure leaf view observing ONLY `PhonePreviewPictureState` so 2–15 fps incoming JPEG preview
 /// frames invalidate only the rendered picture surface without re-evaluating surrounding controls,
 /// overlays, or camera cards.
+///
+/// Strictly isolates image sizing inside `GeometryReader` + `.clipped()` so `Image.resizable()`
+/// never expands parent cards or overflows Woodstock panes, and automatically uses `.fit` when
+/// image orientation mismatches the container orientation (preventing ~3.2x zoom-crop on portrait
+/// iPhone frames inside 16:9 landscape viewports).
 struct PhonePreviewSurface: View {
     let previewPicture: PhonePreviewPictureState
     var contentMode: ContentMode = .fill
@@ -308,9 +313,18 @@ struct PhonePreviewSurface: View {
     var body: some View {
         #if canImport(UIKit)
         if let image = previewPicture.uiImage {
-            Image(uiImage: image)
-                .resizable()
-                .aspectRatio(contentMode: contentMode)
+            GeometryReader { geo in
+                let imageIsPortrait = image.size.height > image.size.width
+                let containerIsLandscape = geo.size.width > geo.size.height
+                let effectiveMode: ContentMode = (contentMode == .fill && imageIsPortrait != containerIsLandscape)
+                    ? .fit
+                    : contentMode
+                Image(uiImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: effectiveMode)
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .clipped()
+            }
         } else {
             VStack(spacing: 4) {
                 ProgressView()

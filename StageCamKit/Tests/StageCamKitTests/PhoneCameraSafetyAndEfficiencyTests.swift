@@ -523,5 +523,63 @@ struct PhoneCameraSafetyAndEfficiencyTests {
         #expect(scheduler.shouldSampleStorage(at: t0.advanced(by: .seconds(25))) == false)
         scheduler.reset()
         #expect(scheduler.shouldSampleStorage(at: t0.advanced(by: .seconds(25))) == true)
+
+        // 8. Longest-edge preview scaling bounds portrait frames to 360x640 (never 640x1138),
+        // keeps landscape frames at 640x360, and never upscales small inputs (#204).
+        let landscape = PhoneNodePreviewDemandPolicy.scaledPreviewDimensions(
+            width: 3840, height: 2160, maxDimension: 640
+        )
+        #expect(landscape.width == 640 && landscape.height == 360)
+
+        let portrait = PhoneNodePreviewDemandPolicy.scaledPreviewDimensions(
+            width: 2160, height: 3840, maxDimension: 640
+        )
+        #expect(portrait.width == 360 && portrait.height == 640)
+
+        let small = PhoneNodePreviewDemandPolicy.scaledPreviewDimensions(
+            width: 320, height: 180, maxDimension: 640
+        )
+        #expect(small.width == 320 && small.height == 180)
+    }
+
+    @Test("Issue #204: PhoneCameraSession requests 15 fps nominal preview and throttles to 2 fps under keyframeOnly policy")
+    @MainActor
+    func phoneSessionRequests15FPSNominalAnd2FPSThrottled() async throws {
+        let transport = ControlledPhoneTransport()
+        let cam = KitCamera(
+            nickname: "Stage iPhone",
+            role: "Side",
+            family: .iPhoneCamera,
+            modelName: "iPhone16,2",
+            lastKnownHost: "192.168.8.200",
+            lastKnownPort: PhoneCameraProtocol.defaultPort
+        )
+        let session = PhoneCameraSession(
+            camera: cam,
+            transport: transport,
+            timing: .init(commandTimeout: .seconds(5), keepaliveInterval: .zero, reconnectDelays: [])
+        )
+        await session.connect(explicitHost: "192.168.8.200", explicitPort: PhoneCameraProtocol.defaultPort)
+        let handle = try #require(transport.lastHandle)
+
+        session.setInlinePreviewEnabled(true)
+        try await Task.sleep(for: .milliseconds(25))
+        let startNominal = handle.sentCommands.compactMap { cmd -> (Int, Int)? in
+            if case let .startPreview(_, fps, width, _) = cmd { return (fps, width) }
+            return nil
+        }.last
+        #expect(startNominal?.0 == 15)
+        #expect(startNominal?.1 == 640)
+
+        session.applyPreviewPolicy(PreviewPanePolicy(decodeEnabled: true, keyframeOnly: true))
+        try await Task.sleep(for: .milliseconds(25))
+        let startThrottled = handle.sentCommands.compactMap { cmd -> (Int, Int)? in
+            if case let .startPreview(_, fps, width, _) = cmd { return (fps, width) }
+            return nil
+        }.last
+        #expect(startThrottled?.0 == 2)
+        #expect(startThrottled?.1 == 480)
+
+        session.disconnect()
     }
 }
