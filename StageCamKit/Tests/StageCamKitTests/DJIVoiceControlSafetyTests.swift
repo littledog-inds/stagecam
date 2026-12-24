@@ -1067,4 +1067,59 @@ struct DJIVoiceControlSafetyTests {
         store.dismissVoiceControlSummary()
         #expect(store.lastVoiceControlSummary == nil)
     }
+
+    @Test("StageControllerStore.disableAction6VoiceControl logs summary to injected activityLog rather than SessionLogStore.shared")
+    @MainActor
+    func storeBatchDisableLogsToInjectedActivityLog() async {
+        let a6Idle = KitCamera(
+            nickname: "InjectedLog A6",
+            family: .djiStation,
+            modelName: "Osmo Action 6",
+            modelId: 0x0018,
+            lastKnownHost: "192.168.8.156"
+        )
+        let transport = VoiceControlTestTransport()
+        transport.voiceControlValueByHost["192.168.8.156"] = 0x01
+
+        let tempLogURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("voice-control-log-\(UUID().uuidString).log")
+        defer { try? FileManager.default.removeItem(at: tempLogURL) }
+        let injectedLog = SessionLogStore(fileURL: tempLogURL)
+        let expectedSummary = DJIVoiceControlBatchSummary(results: [
+            DJIVoiceControlCameraResult(
+                cameraID: a6Idle.id,
+                nickname: a6Idle.nickname,
+                modelName: a6Idle.modelName,
+                status: .confirmedOff
+            )
+        ]).summaryText
+        let sharedCountBefore = SessionLogStore.shared.entries.filter {
+            $0.rawCategory == "voiceControlSafety" && $0.message == expectedSummary
+        }.count
+
+        let store = StageControllerStore(
+            transport: transport,
+            persistence: VCInMemoryKitPersistence(kit: ShowKit(cameras: [a6Idle])),
+            secrets: VCInMemorySecrets(),
+            takeSidecars: VCInMemoryTakeSidecars(),
+            timing: .init(retransmitDelay: .zero, keepaliveInterval: .zero, controlReplyTimeout: .milliseconds(80)),
+            activityLog: injectedLog
+        )
+
+        await store.sessions[a6Idle.id]?.connect(explicitHost: a6Idle.lastKnownHost, allowBLEFallback: false)
+        transport.onFrameByHost[a6Idle.lastKnownHost!]?(makeVCRecordingStatusFrame(recording: false))
+
+        let summary = await store.disableAction6VoiceControl()
+        #expect(summary.confirmedOffCount == 1)
+        #expect(summary.summaryText == expectedSummary)
+
+        let loggedToInjected = injectedLog.entries.contains { entry in
+            entry.rawCategory == "voiceControlSafety" && entry.message == summary.summaryText
+        }
+        let sharedCountAfter = SessionLogStore.shared.entries.filter {
+            $0.rawCategory == "voiceControlSafety" && $0.message == summary.summaryText
+        }.count
+        #expect(loggedToInjected)
+        #expect(sharedCountAfter == sharedCountBefore)
+    }
 }
