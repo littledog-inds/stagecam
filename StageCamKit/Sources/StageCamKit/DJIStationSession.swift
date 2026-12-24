@@ -246,6 +246,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         if normalized != structuralTelemetry {
             structuralTelemetry = normalized
         }
+        if !normalized.recording.isConfirmedStopped {
+            mediaReplyWaiter.retireRecordingSensitive()
+        }
     }
 
     /// Active storage medium backing the camera's latest fresh storage readout, matching
@@ -528,10 +531,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     public var recordRemainingTimeObservedAt: MonotonicInstant? { lastRecordRemainingTimeAt }
     internal var currentWarmPrimeAttempts: Int { warmPrimeAttempts }
     internal var currentLiveViewRecoveryAttempts: Int { liveViewRecoveryAttempts }
-    @ObservationIgnored private var awaitingSettingKeys: Set<PendingSettingKey> = []
-    @ObservationIgnored private var receivedSettingReplies: [PendingSettingKey: PendingSettingReply] = [:]
-    @ObservationIgnored private var awaitingMediaReplyKeys: Set<PendingMediaReplyKey> = []
-    @ObservationIgnored private var receivedMediaReplies: [PendingMediaReplyKey: Duml.Frame] = [:]
+    @ObservationIgnored private let settingReplyWaiter = DJIReplyWaiter<DJIPendingReplyKey, DJIPendingSettingReply>()
+    @ObservationIgnored private let mediaReplyWaiter = DJIReplyWaiter<DJIPendingReplyKey, Duml.Frame>()
     @ObservationIgnored private var zoomTelemetryRevision: UInt64 = 0
     @ObservationIgnored private var zoomCommandToken: UInt64 = 0
     @ObservationIgnored internal private(set) var readbackRevisions = ControlReadbackRevisions()
@@ -606,24 +607,6 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     @ObservationIgnored internal var lastGimbalAttitudeAt: MonotonicInstant?
     @ObservationIgnored private var shotRecallToken: UInt64 = 0
 
-    private struct PendingSettingKey: Hashable {
-        let cmdSet: UInt8
-        let cmdId: UInt8
-        let seq: UInt16
-    }
-
-    private struct PendingSettingReply {
-        let reply: CameraReply
-        let payload: [UInt8]
-        let frame: Duml.Frame
-    }
-
-    private struct PendingMediaReplyKey: Hashable {
-        let cmdSet: UInt8
-        let cmdId: UInt8
-        let seq: UInt16
-    }
-
     /// Capability-gated DJI camera controls facade for this session.
     public var controls: DJICameraControls {
         DJICameraControls(session: self)
@@ -669,7 +652,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     @ObservationIgnored private var playbackExitBaseline0280Count: UInt64?
     @ObservationIgnored private var lastArmedExitBaseline0280Count: UInt64?
     @ObservationIgnored private var lastNonPlayback0280At: MonotonicInstant?
-    @ObservationIgnored private var pendingExitPlaybackReplyKey: PendingMediaReplyKey?
+    @ObservationIgnored private var pendingExitPlaybackReplyKey: DJIPendingReplyKey?
     @ObservationIgnored private var pendingPlaybackExitGeneration: UInt64?
     @ObservationIgnored private var pendingPlaybackExitTask: Task<Void, Never>?
 
@@ -823,19 +806,21 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         }
         pendingPlaybackExitGeneration = nil
 
-        let key = PendingMediaReplyKey(cmdSet: frame.cmdSet, cmdId: frame.cmdId, seq: seq)
-        awaitingMediaReplyKeys.insert(key)
+        let key = DJIPendingReplyKey(cmdSet: frame.cmdSet, cmdId: frame.cmdId, seq: seq)
         pendingExitPlaybackReplyKey = key
         defer {
-            awaitingMediaReplyKeys.remove(key)
-            receivedMediaReplies.removeValue(forKey: key)
             if pendingExitPlaybackReplyKey == key {
                 pendingExitPlaybackReplyKey = nil
             }
         }
 
-        let deadline = sentAt + timeout
-        while !Task.isCancelled {
+        let waitOutcome = await mediaReplyWaiter.wait(
+            for: key,
+            timeout: timeout,
+            retireOnRecordingTransition: true
+        )
+        switch waitOutcome {
+        case .replied(let reply):
             guard generation == startGen, hasOpenDatalink, telemetry.recording.isConfirmedStopped else {
                 return MediaExitPlaybackResult(
                     transmitted: true,
@@ -844,60 +829,61 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                     confirmedByTelemetry: false
                 )
             }
-            if let reply = receivedMediaReplies.removeValue(forKey: key) {
-                let accepted = CameraReply.parse(reply.payload).isSuccess
-                let baseline = lastArmedExitBaseline0280Count ?? baselineAtSend
-                let confirmed = hasConfirmedPlaybackExited(since: baseline)
-                return MediaExitPlaybackResult(
-                    transmitted: true,
-                    replyAccepted: accepted,
-                    baseline0280: baseline,
-                    confirmedByTelemetry: confirmed
-                )
-            }
-            if now() >= deadline {
-                // ACK was lost on UDP: check if a fresh non-playback 0x02/0x80 arrived well after
-                // pre-exit statusHops drain, otherwise arm baseline now for the next 0x02/0x80.
-                if !isInPlaybackMode,
-                   status0280ObservationCount > baselineAtSend,
-                   let lastNonPlayback = lastNonPlayback0280At,
-                   (lastNonPlayback - sentAt) >= .milliseconds(100)
-                {
-                    isPlaybackExitUncertain = false
-                    awaitingPostExitTelemetry = false
-                    playbackExitBaseline0280Count = nil
-                    return MediaExitPlaybackResult(
-                        transmitted: true,
-                        replyAccepted: false,
-                        baseline0280: baselineAtSend,
-                        confirmedByTelemetry: true
-                    )
-                }
-                if isPlaybackExitUncertain && !awaitingPostExitTelemetry {
-                    awaitingPostExitTelemetry = true
-                    playbackExitBaseline0280Count = status0280ObservationCount
-                    lastArmedExitBaseline0280Count = status0280ObservationCount
-                }
-                let baseline = lastArmedExitBaseline0280Count ?? status0280ObservationCount
+            let accepted = CameraReply.parse(reply.payload).isSuccess
+            let baseline = lastArmedExitBaseline0280Count ?? baselineAtSend
+            let confirmed = hasConfirmedPlaybackExited(since: baseline)
+            return MediaExitPlaybackResult(
+                transmitted: true,
+                replyAccepted: accepted,
+                baseline0280: baseline,
+                confirmedByTelemetry: confirmed
+            )
+        case .timedOut:
+            guard generation == startGen, hasOpenDatalink, telemetry.recording.isConfirmedStopped else {
                 return MediaExitPlaybackResult(
                     transmitted: true,
                     replyAccepted: false,
-                    baseline0280: baseline,
-                    confirmedByTelemetry: hasConfirmedPlaybackExited(since: baseline)
+                    baseline0280: lastArmedExitBaseline0280Count,
+                    confirmedByTelemetry: false
                 )
             }
-            do {
-                try await sleep(.milliseconds(10))
-            } catch {
-                break
+            // ACK was lost on UDP: check if a fresh non-playback 0x02/0x80 arrived well after
+            // pre-exit statusHops drain, otherwise arm baseline now for the next 0x02/0x80.
+            if !isInPlaybackMode,
+               status0280ObservationCount > baselineAtSend,
+               let lastNonPlayback = lastNonPlayback0280At,
+               (lastNonPlayback - sentAt) >= .milliseconds(100)
+            {
+                isPlaybackExitUncertain = false
+                awaitingPostExitTelemetry = false
+                playbackExitBaseline0280Count = nil
+                return MediaExitPlaybackResult(
+                    transmitted: true,
+                    replyAccepted: false,
+                    baseline0280: baselineAtSend,
+                    confirmedByTelemetry: true
+                )
             }
+            if isPlaybackExitUncertain && !awaitingPostExitTelemetry {
+                awaitingPostExitTelemetry = true
+                playbackExitBaseline0280Count = status0280ObservationCount
+                lastArmedExitBaseline0280Count = status0280ObservationCount
+            }
+            let baseline = lastArmedExitBaseline0280Count ?? status0280ObservationCount
+            return MediaExitPlaybackResult(
+                transmitted: true,
+                replyAccepted: false,
+                baseline0280: baseline,
+                confirmedByTelemetry: hasConfirmedPlaybackExited(since: baseline)
+            )
+        case .retired, .cancelled:
+            return MediaExitPlaybackResult(
+                transmitted: true,
+                replyAccepted: false,
+                baseline0280: lastArmedExitBaseline0280Count,
+                confirmedByTelemetry: false
+            )
         }
-        return MediaExitPlaybackResult(
-            transmitted: true,
-            replyAccepted: false,
-            baseline0280: lastArmedExitBaseline0280Count,
-            confirmedByTelemetry: false
-        )
     }
 
     private func schedulePendingPlaybackExitRecoveryIfNeeded() {
@@ -982,26 +968,28 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         else {
             throw MediaServiceError.unavailable
         }
-        let key = PendingMediaReplyKey(cmdSet: frame.cmdSet, cmdId: frame.cmdId, seq: seq)
-        awaitingMediaReplyKeys.insert(key)
-        defer {
-            awaitingMediaReplyKeys.remove(key)
-            receivedMediaReplies.removeValue(forKey: key)
-        }
-        let deadline = now() + timeout
-        while !Task.isCancelled {
+        let key = DJIPendingReplyKey(cmdSet: frame.cmdSet, cmdId: frame.cmdId, seq: seq)
+        let waitOutcome = await mediaReplyWaiter.wait(
+            for: key,
+            timeout: timeout,
+            retireOnRecordingTransition: true
+        )
+        switch waitOutcome {
+        case .replied(let reply):
             guard generation == startGen, hasOpenDatalink, telemetry.recording.isConfirmedStopped else {
                 throw MediaServiceError.retired
             }
-            if let reply = receivedMediaReplies.removeValue(forKey: key) {
-                return reply
+            return reply
+        case .timedOut:
+            guard generation == startGen, hasOpenDatalink, telemetry.recording.isConfirmedStopped else {
+                throw MediaServiceError.retired
             }
-            if now() >= deadline {
-                throw MediaServiceError.unavailable
-            }
-            try await sleep(.milliseconds(10))
+            throw MediaServiceError.unavailable
+        case .retired:
+            throw MediaServiceError.retired
+        case .cancelled:
+            throw CancellationError()
         }
-        throw CancellationError()
     }
 
     /// True whenever any recording, start-preparation, control, zoom, shot-recall, setting,
@@ -1013,8 +1001,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             || isControlCommandInFlight
             || isZoomCommandInFlight
             || pendingShotPresetID != nil
-            || !awaitingSettingKeys.isEmpty
-            || !awaitingMediaReplyKeys.isEmpty
+            || !settingReplyWaiter.isEmpty
+            || !mediaReplyWaiter.isEmpty
             || isTestingCapabilities
     }
 
@@ -2667,7 +2655,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         if startConfirmed && stopConfirmed {
             camera.capabilities[.startStopRecording] = .confirmed
             camera.capabilities[.recordingState] = .confirmed
-        } else if Self.isUncertainOutcome(startOutcome) || (startConfirmed && Self.isUncertainOutcome(stopOutcome)) {
+        } else if startOutcome.isUncertain || (startConfirmed && stopOutcome.isUncertain) {
             camera.capabilities[.startStopRecording] = .unknown
             camera.capabilities[.recordingState] = telemetry.recording == .unknown ? .unknown : .confirmed
             lastError = "3 s test inconclusive (timeout or link interruption); check the camera body."
@@ -4249,52 +4237,36 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             return .notSent(msg)
         }
 
-        let key = PendingSettingKey(cmdSet: frame.cmdSet, cmdId: frame.cmdId, seq: seq)
-        awaitingSettingKeys.insert(key)
-        defer {
-            awaitingSettingKeys.remove(key)
-            receivedSettingReplies.removeValue(forKey: key)
-        }
+        let key = DJIPendingReplyKey(cmdSet: frame.cmdSet, cmdId: frame.cmdId, seq: seq)
+        let waitOutcome = await settingReplyWaiter.wait(
+            for: key,
+            timeout: timing.controlReplyTimeout
+        )
 
-        let deadline = now() + timing.controlReplyTimeout
-        var matchedReplyFrame: Duml.Frame?
-
-        while !Task.isCancelled {
+        let replyFrame: Duml.Frame
+        switch waitOutcome {
+        case .replied(let entry):
             guard generation == startGen, datalink != nil else {
                 appendLog(command: setting.commandName, stage: "notSent", startedAt: startedAt, detail: "connection changed")
                 return .notSent("Connection changed before \(setting.label) completed.")
             }
-            if let entry = receivedSettingReplies.removeValue(forKey: key) {
-                matchedReplyFrame = entry.frame
-                break
+            replyFrame = entry.frame
+        case .retired:
+            appendLog(command: setting.commandName, stage: "notSent", startedAt: startedAt, detail: "connection changed")
+            return .notSent("Connection changed before \(setting.label) completed.")
+        case .timedOut:
+            guard generation == startGen, datalink != nil else {
+                appendLog(command: setting.commandName, stage: "notSent", startedAt: startedAt, detail: "connection changed")
+                return .notSent("Connection changed before \(setting.label) completed.")
             }
-            if now() >= deadline {
-                clearConfirmedStealthField(for: setting)
-                appendLog(command: setting.commandName, stage: "timedOut", startedAt: startedAt, detail: setting.detail)
-                if generation == startGen {
-                    recordControlError(DJIStealthOutcome.timedOut.userMessage)
-                }
-                return .timedOut
-            }
-            do {
-                try await Task.sleep(for: .milliseconds(10))
-            } catch {
-                clearConfirmedStealthField(for: setting)
-                appendLog(command: setting.commandName, stage: "timedOut", startedAt: startedAt, detail: "cancelled")
-                return .timedOut
-            }
-        }
-
-        guard let replyFrame = matchedReplyFrame else {
             clearConfirmedStealthField(for: setting)
             appendLog(command: setting.commandName, stage: "timedOut", startedAt: startedAt, detail: setting.detail)
-            if generation == startGen {
-                recordControlError(DJIStealthOutcome.timedOut.userMessage)
-            }
+            recordControlError(DJIStealthOutcome.timedOut.userMessage)
             return .timedOut
-        }
-        guard generation == startGen else {
-            return .notSent("Connection changed before \(setting.label) completed.")
+        case .cancelled:
+            clearConfirmedStealthField(for: setting)
+            appendLog(command: setting.commandName, stage: "timedOut", startedAt: startedAt, detail: "cancelled")
+            return .timedOut
         }
 
         let decoded = DJIStealthWireCodec.decodeAckReply(
@@ -4654,31 +4626,25 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             return .notSent("Unable to send Voice Control frame to \(camera.nickname).")
         }
 
-        let key = PendingSettingKey(cmdSet: frame.cmdSet, cmdId: frame.cmdId, seq: seq)
-        awaitingSettingKeys.insert(key)
-        defer {
-            awaitingSettingKeys.remove(key)
-            receivedSettingReplies.removeValue(forKey: key)
-        }
-
-        let deadline = now() + timing.controlReplyTimeout
-        while !Task.isCancelled {
+        let key = DJIPendingReplyKey(cmdSet: frame.cmdSet, cmdId: frame.cmdId, seq: seq)
+        let waitOutcome = await settingReplyWaiter.wait(
+            for: key,
+            timeout: timing.controlReplyTimeout
+        )
+        switch waitOutcome {
+        case .replied(let entry):
             guard generation == startGen, datalink != nil else {
                 return .notSent("Connection changed before Voice Control reply arrived.")
             }
-            if let entry = receivedSettingReplies.removeValue(forKey: key) {
-                return .replied(frame: entry.frame, seq: seq)
+            return .replied(frame: entry.frame, seq: seq)
+        case .retired:
+            return .notSent("Connection changed before Voice Control reply arrived.")
+        case .timedOut, .cancelled:
+            guard generation == startGen, datalink != nil else {
+                return .notSent("Connection changed before Voice Control reply arrived.")
             }
-            if now() >= deadline {
-                return .timedOut
-            }
-            do {
-                try await Task.sleep(for: .milliseconds(10))
-            } catch {
-                return .timedOut
-            }
+            return .timedOut
         }
-        return .timedOut
     }
 
     private func sendSettingAndAwaitReply(
@@ -4705,41 +4671,36 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         else { return (.notSent, false) }
 
         let isTrackingPoll = (frame.cmdSet == 0x02 && frame.cmdId == 0xA5)
-        let deadline = now() + resolvedTimeout
         if isTrackingPoll {
-            activeTrackingPollDeadlines[seq] = deadline
+            activeTrackingPollDeadlines[seq] = now() + resolvedTimeout
         }
-        let key = PendingSettingKey(cmdSet: frame.cmdSet, cmdId: frame.cmdId, seq: seq)
-        awaitingSettingKeys.insert(key)
-        var result: SettingReplyOutcome = .timedOut
-        while !Task.isCancelled {
+        defer {
+            if isTrackingPoll {
+                activeTrackingPollDeadlines.removeValue(forKey: seq)
+            }
+        }
+        let key = DJIPendingReplyKey(cmdSet: frame.cmdSet, cmdId: frame.cmdId, seq: seq)
+        let waitOutcome = await settingReplyWaiter.wait(
+            for: key,
+            timeout: resolvedTimeout
+        )
+        switch waitOutcome {
+        case .replied(let entry):
             guard generation == expectedGeneration, datalink != nil else {
-                result = .notSent
-                break
+                return (.notSent, true)
             }
-            if let entry = receivedSettingReplies.removeValue(forKey: key) {
-                result = entry.reply.isSuccess
-                    ? .accepted(payload: entry.payload)
-                    : .refused(entry.reply.message, statusCode: entry.payload.first)
-                break
+            let outcome: SettingReplyOutcome = entry.reply.isSuccess
+                ? .accepted(payload: entry.payload)
+                : .refused(entry.reply.message, statusCode: entry.payload.first)
+            return (outcome, true)
+        case .retired:
+            return (.notSent, true)
+        case .timedOut, .cancelled:
+            guard generation == expectedGeneration, datalink != nil else {
+                return (.notSent, true)
             }
-            if now() >= deadline {
-                result = .timedOut
-                break
-            }
-            do {
-                try await Task.sleep(for: .milliseconds(10))
-            } catch {
-                result = .timedOut
-                break
-            }
+            return (.timedOut, true)
         }
-        awaitingSettingKeys.remove(key)
-        receivedSettingReplies.removeValue(forKey: key)
-        if isTrackingPoll {
-            activeTrackingPollDeadlines.removeValue(forKey: seq)
-        }
-        return (result, true)
     }
 
     /// Selects a verified alternative video format strictly from camera-advertised
@@ -5486,10 +5447,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         lastSDStorageAt = nil
         lastInternalStorageAt = nil
         lastRecordRemainingTimeAt = nil
-        awaitingSettingKeys.removeAll()
-        receivedSettingReplies.removeAll()
-        awaitingMediaReplyKeys.removeAll()
-        receivedMediaReplies.removeAll()
+        settingReplyWaiter.retireAll()
+        mediaReplyWaiter.retireAll()
         isPlaybackExitUncertain = false
         awaitingPostExitTelemetry = false
         playbackExitBaseline0280Count = nil
@@ -5628,10 +5587,11 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             return .notSent("Camera is not connected.")
         }
         if !start, let expectedToken {
-            guard connectionGeneration == expectedToken.connectionGeneration,
-                  recordingEpoch == expectedToken.recordingEpoch,
-                  telemetry.recording.isConfirmedRecording
-            else {
+            guard expectedToken.isCurrent(
+                connectionGeneration: connectionGeneration,
+                recordingEpoch: recordingEpoch,
+                isConfirmedRecording: telemetry.recording.isConfirmedRecording
+            ) else {
                 let reason = "Recording take or connection changed before Stop dispatch."
                 appendLog(
                     command: label,
@@ -5961,10 +5921,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
 
         // Capture camera ACK replies for pending media playback requests (0x02/0x0C).
         if Duml.isCommandReply(frame.flags) {
-            let mediaKey = PendingMediaReplyKey(cmdSet: frame.cmdSet, cmdId: frame.cmdId, seq: frame.seq)
-            if awaitingMediaReplyKeys.contains(mediaKey) {
-                receivedMediaReplies[mediaKey] = frame
-            }
+            let mediaKey = DJIPendingReplyKey(cmdSet: frame.cmdSet, cmdId: frame.cmdId, seq: frame.seq)
             if mediaKey == pendingExitPlaybackReplyKey {
                 pendingExitPlaybackReplyKey = nil
                 // Because `0x02/0x0C` replies and `0x02/0x80` status frames share the same FIFO
@@ -5976,19 +5933,23 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                     lastArmedExitBaseline0280Count = status0280ObservationCount
                 }
             }
+            mediaReplyWaiter.deliver(frame, for: mediaKey)
         }
 
         // Capture camera and gimbal ACK replies for pending setting and inspector commands
         // (0x02/* uses flags 0xC0; 0x04/* gimbal replies use flags 0x80).
         var matchedPendingControlReply = false
         if (frame.cmdSet == 0x02 || frame.cmdSet == 0x04), Duml.isCommandReply(frame.flags) {
-            let settingKey = PendingSettingKey(cmdSet: frame.cmdSet, cmdId: frame.cmdId, seq: frame.seq)
-            if awaitingSettingKeys.contains(settingKey) {
+            let settingKey = DJIPendingReplyKey(cmdSet: frame.cmdSet, cmdId: frame.cmdId, seq: frame.seq)
+            if settingReplyWaiter.contains(settingKey) {
                 matchedPendingControlReply = true
-                receivedSettingReplies[settingKey] = PendingSettingReply(
-                    reply: CameraReply.parse(frame.payload),
-                    payload: frame.payload,
-                    frame: frame
+                settingReplyWaiter.deliver(
+                    DJIPendingSettingReply(
+                        reply: CameraReply.parse(frame.payload),
+                        payload: frame.payload,
+                        frame: frame
+                    ),
+                    for: settingKey
                 )
             }
         }
@@ -7385,13 +7346,6 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         }
     }
 
-    private static func isUncertainOutcome(_ outcome: CameraCommandOutcome) -> Bool {
-        switch outcome {
-        case .timedOut, .outcomeUnknown, .acceptedUnconfirmed, .notSent: true
-        case .confirmed, .refused: false
-        }
-    }
-
     private func mapReceiptStage(
         _ stage: CommandStage,
         command: String,
@@ -7451,10 +7405,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     }
 
     private func elapsedMilliseconds(since startedAt: MonotonicInstant) -> Int {
-        let elapsed = now() - startedAt
-        let ms = Int((Double(elapsed.components.seconds) * 1000.0)
-            + (Double(elapsed.components.attoseconds) / 1e15))
-        return max(0, ms)
+        CommandLog.elapsedMilliseconds(from: startedAt, to: now())
     }
 
     private func appendLog(
@@ -7464,19 +7415,15 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         detail: String? = nil
     ) {
         let ms = elapsedMilliseconds(since: startedAt)
-        commandLog.insert(
-            CommandTimingEntry(
-                timestamp: dateNow(),
-                command: command,
-                stage: stage,
-                elapsedMilliseconds: ms,
-                detail: detail
-            ),
-            at: 0
+        var logBuffer = CommandLog(entries: commandLog)
+        logBuffer.append(
+            timestamp: dateNow(),
+            command: command,
+            stage: stage,
+            elapsedMilliseconds: ms,
+            detail: detail
         )
-        if commandLog.count > 40 {
-            commandLog.removeLast(commandLog.count - 40)
-        }
+        commandLog = logBuffer.entries
         log("[\(ms)ms] \(command) -> \(stage) \(detail ?? "")")
     }
 
