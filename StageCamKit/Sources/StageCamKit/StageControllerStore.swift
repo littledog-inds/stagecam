@@ -240,6 +240,7 @@ public final class StageControllerStore {
     /// Preserved `.corrupt` backup file URL when `show-kit.json` failed to load, if backed by a file.
     public private(set) var showKitCorruptBackupURL: URL?
     public private(set) var previewCoordinator: PreviewCoordinator!
+    public private(set) var sessionFactory: CameraSessionFactory!
 
     public var isWoodstockPreviewActive: Bool { previewCoordinator.isWoodstockPreviewActive }
     public var woodstockSoloCameraID: UUID? { previewCoordinator.woodstockSoloCameraID }
@@ -796,6 +797,130 @@ public final class StageControllerStore {
             },
             dateNow: dateNow,
             logStore: activityLog
+        )
+        self.sessionFactory = CameraSessionFactory(
+            djiTransport: self.transport,
+            phoneTransport: self.phoneTransport,
+            bluetoothGate: self.bluetoothGate,
+            controllerID: self.controllerID,
+            djiTiming: self.timing,
+            phoneTiming: self.phoneTiming,
+            stealthWireProfileProvider: self.stealthWireProfileProvider,
+            activityLog: self.activityLog,
+            dateNow: self.dateNow,
+            isCurrentDJISession: { [weak self] id, session in
+                self?.sessions[id] === session
+            },
+            isCurrentPhoneSession: { [weak self] id, session in
+                self?.phoneSessions[id] === session
+            },
+            claimedHostsProvider: { [weak self] excludedID in
+                self?.claimedHosts(excludingCameraID: excludedID) ?? []
+            },
+            showNetworkCredentialsProvider: { [weak self] in
+                guard let self else { return nil }
+                // Hard Direct SoftAP invariant: never fetch SHOW credentials or BLE-commission any
+                // camera while Direct SoftAP mode is active or entering.
+                guard !self.directSoftAP.isDirectModeActive && !self.directSoftAP.state.isBusy else {
+                    return nil
+                }
+                let ssid = self.kit.showNetworkSSID.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !ssid.isEmpty else { return nil }
+                let password = try self.loadShowNetworkPassword() ?? ""
+                return (ssid: ssid, password: password)
+            },
+            loadPhoneAuthToken: { [weak self] id in
+                self?.loadPhoneAuthToken(for: id)
+            },
+            onDJICameraUpdated: { [weak self] updated in
+                guard let self else { return }
+                if let idx = self.kit.cameras.firstIndex(where: { $0.id == updated.id }) {
+                    var merged = updated
+                    merged.inlinePreviewPreferenceOverride = self.kit.cameras[idx].inlinePreviewPreferenceOverride
+                    self.kit.cameras[idx] = merged
+                    self.persistKit()
+                    _ = self.reconcileGearInventory()
+                }
+            },
+            onPhoneCameraUpdated: { [weak self] updated in
+                guard let self else { return }
+                if let idx = self.kit.cameras.firstIndex(where: { $0.id == updated.id }) {
+                    var merged = updated
+                    merged.inlinePreviewPreferenceOverride = self.kit.cameras[idx].inlinePreviewPreferenceOverride
+                    self.kit.cameras[idx] = merged
+                    self.persistKit()
+                }
+            },
+            onFirmwareObserved: { [weak self] _ in
+                _ = self?.reconcileGearInventory()
+            },
+            lastSeenInventoryFirmwareProvider: { [weak self] saved in
+                guard let self else { return nil }
+                return self.gearInventory.units.first(where: { unit in
+                    unit.id == saved.id || (saved.bleIdentifier != nil && unit.bleIdentifier == saved.bleIdentifier)
+                })?.lastSeenFirmware
+            },
+            onRecordingWillStart: { [weak self] in
+                guard let self else { return }
+                self.activeRecordingPreparationCount += 1
+                defer { self.activeRecordingPreparationCount = max(0, self.activeRecordingPreparationCount - 1) }
+                await self.directSoftAP.cancelAndDrainPendingEntryForRecording()
+                await self.currentWiFiCommissioning.cancelAndDrainForRecording()
+                await self.mediaOffload.cancelAndDrainForRecording()
+            },
+            onDJIRecordingElapsedObserved: { [weak self] id, elapsedSec in
+                self?.takeCoordinator.recordParticipantElapsedObserved(cameraID: id, elapsedSeconds: elapsedSec)
+            },
+            onDJIRecordingStateChanged: { [weak self] session, nextState in
+                guard let self else { return }
+                if nextState.isConfirmedRecording || (session.linkStatus.isConnected && nextState == .unknown) {
+                    self.directSoftAP.cancelPendingEntryForRecording()
+                    let isInitialConnectHandshake = session.status0280ObservationCount == 0
+                        && self.currentWiFiCommissioning.isInternallyConnectingCamera(session.cameraID)
+                    if nextState.isConfirmedRecording || !isInitialConnectHandshake {
+                        self.currentWiFiCommissioning.cancelForRecording()
+                    }
+                    self.mediaOffload.cancelActiveTransfersForRecording()
+                } else if nextState.isConfirmedStopped {
+                    self.takeCoordinator.recordParticipantStopSnapshotIfNeeded(for: .dji(session))
+                }
+            },
+            onPhoneRecordingStateChanged: { [weak self] session, nextState in
+                guard let self else { return }
+                if nextState.isConfirmedRecording || (session.linkStatus.isConnected && nextState == .unknown) {
+                    self.directSoftAP.cancelPendingEntryForRecording()
+                    self.currentWiFiCommissioning.cancelForRecording()
+                    self.mediaOffload.cancelActiveTransfersForRecording()
+                } else if nextState.isConfirmedStopped {
+                    self.takeCoordinator.recordParticipantStopSnapshotIfNeeded(for: .phone(session))
+                }
+            },
+            phoneTakeContextProvider: { [weak self] camera in
+                self?.takeCoordinator.makePhoneTakeContext(for: camera)
+            },
+            phoneReconnectTakeReconciliationProvider: { [weak self] session, liveTakeID in
+                self?.takeCoordinator.reconnectTakeReconciliation(for: session, liveTakeID: liveTakeID)
+            },
+            onLinkDropped: { [weak self] id in
+                self?.handleSessionLinkDropped(for: id)
+            },
+            onLinkConnected: { [weak self] id in
+                self?.handleSessionLinkConnected(for: id)
+            },
+            onAlertTelemetryChanged: { [weak self] in
+                self?.handleAlertTelemetryChanged()
+            },
+            initialDJIPaneIndexProvider: { [weak self] id in
+                guard let self else { return 0 }
+                return self.kit.cameras.firstIndex(where: { $0.id == id }) ?? self.sessions.count
+            },
+            initialPhonePaneIndexProvider: { [weak self] id in
+                guard let self else { return 0 }
+                return self.kit.cameras.firstIndex(where: { $0.id == id }) ?? self.phoneSessions.count
+            },
+            thermalLevelProvider: { [weak self] in
+                self?.thermalLevel ?? .current
+            }
         )
 
         for saved in kit.cameras {
@@ -4422,189 +4547,12 @@ public final class StageControllerStore {
         virtualSwitcher?.reconcileCameras()
     }
 
-    @MainActor
-    private final class WeakSessionRef<Session: AnyObject> {
-        weak var value: Session?
+    internal func makePhoneSession(for saved: KitCamera) -> PhoneCameraSession? {
+        sessionFactory.makePhoneSession(for: saved)
     }
 
-    private func makePhoneSession(for saved: KitCamera) -> PhoneCameraSession? {
-        guard let phoneTransport else { return nil }
-        let ownerRef = WeakSessionRef<PhoneCameraSession>()
-        let session = PhoneCameraSession(
-            camera: saved,
-            transport: phoneTransport,
-            controllerID: controllerID,
-            controllerName: "StageCam Controller",
-            authTokenProvider: { [weak self] in
-                guard let self, let owner = ownerRef.value, self.phoneSessions[saved.id] === owner else {
-                    return nil
-                }
-                return self.loadPhoneAuthToken(for: saved.id)
-            },
-            onCameraUpdated: { [weak self] updated in
-                guard let self, let owner = ownerRef.value, self.phoneSessions[updated.id] === owner else {
-                    return
-                }
-                if let idx = self.kit.cameras.firstIndex(where: { $0.id == updated.id }) {
-                    var merged = updated
-                    merged.inlinePreviewPreferenceOverride = self.kit.cameras[idx].inlinePreviewPreferenceOverride
-                    self.kit.cameras[idx] = merged
-                    self.persistKit()
-                }
-            },
-            timing: phoneTiming,
-            logStore: activityLog
-        )
-        ownerRef.value = session
-        session.lastSeenInventoryFirmwareProvider = { [weak self] in
-            guard let self else { return nil }
-            return self.gearInventory.units.first(where: { unit in
-                unit.id == saved.id || (saved.bleIdentifier != nil && unit.bleIdentifier == saved.bleIdentifier)
-            })?.lastSeenFirmware
-        }
-        session.takeContextProvider = { [weak self, weak session] in
-            guard let self, let session, self.phoneSessions[saved.id] === session else { return nil }
-            return self.takeCoordinator.makePhoneTakeContext(for: session.camera)
-        }
-        session.reconnectTakeReconciliationProvider = { [weak self, weak session] liveTakeID in
-            guard let self, let session, self.phoneSessions[saved.id] === session else { return nil }
-            return self.takeCoordinator.reconnectTakeReconciliation(for: session, liveTakeID: liveTakeID)
-        }
-        session.onRecordingWillStart = { [weak self] in
-            guard let self else { return }
-            self.activeRecordingPreparationCount += 1
-            defer { self.activeRecordingPreparationCount = max(0, self.activeRecordingPreparationCount - 1) }
-            await self.directSoftAP.cancelAndDrainPendingEntryForRecording()
-            await self.currentWiFiCommissioning.cancelAndDrainForRecording()
-            await self.mediaOffload.cancelAndDrainForRecording()
-        }
-        session.onRecordingStateChanged = { [weak self, weak session] nextState in
-            guard let self, let session, self.phoneSessions[saved.id] === session else { return }
-            if nextState.isConfirmedRecording || (session.linkStatus.isConnected && nextState == .unknown) {
-                self.directSoftAP.cancelPendingEntryForRecording()
-                self.currentWiFiCommissioning.cancelForRecording()
-                self.mediaOffload.cancelActiveTransfersForRecording()
-            } else if nextState.isConfirmedStopped {
-                self.takeCoordinator.recordParticipantStopSnapshotIfNeeded(for: .phone(session))
-            }
-        }
-        session.onLinkDropped = { [weak self, weak session] in
-            guard let self, let session, self.phoneSessions[saved.id] === session else { return }
-            self.handleSessionLinkDropped(for: saved.id)
-        }
-        session.onLinkConnected = { [weak self, weak session] in
-            guard let self, let session, self.phoneSessions[saved.id] === session else { return }
-            self.handleSessionLinkConnected(for: saved.id)
-        }
-        session.onAlertTelemetryChanged = { [weak self, weak session] in
-            guard let self, let session, self.phoneSessions[saved.id] === session else { return }
-            self.handleAlertTelemetryChanged()
-        }
-        let paneIndex = kit.cameras.firstIndex(where: { $0.id == saved.id }) ?? phoneSessions.count
-        session.applyPreviewPolicy(
-            PreviewThermalPolicy.policy(
-                for: thermalLevel,
-                paneIndex: paneIndex
-            )
-        )
-        return session
-    }
-
-    private func makeSession(for saved: KitCamera) -> DJIStationSession {
-        let ownerRef = WeakSessionRef<DJIStationSession>()
-        let session = DJIStationSession(
-            camera: saved,
-            transport: transport,
-            bluetoothGate: bluetoothGate,
-            claimedHosts: { [weak self] in self?.claimedHosts(excludingCameraID: saved.id) ?? [] },
-            showNetworkCredentials: { [weak self] in
-                guard let self else { return nil }
-                // Hard Direct SoftAP invariant: never fetch SHOW credentials or BLE-commission any
-                // camera while Direct SoftAP mode is active or entering.
-                guard !self.directSoftAP.isDirectModeActive && !self.directSoftAP.state.isBusy else {
-                    return nil
-                }
-                let ssid = self.kit.showNetworkSSID.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !ssid.isEmpty else { return nil }
-                let password = try self.loadShowNetworkPassword() ?? ""
-                return (ssid: ssid, password: password)
-            },
-            onCameraUpdated: { [weak self] updated in
-                guard let self, let owner = ownerRef.value, self.sessions[updated.id] === owner else {
-                    return
-                }
-                if let idx = self.kit.cameras.firstIndex(where: { $0.id == updated.id }) {
-                    var merged = updated
-                    merged.inlinePreviewPreferenceOverride = self.kit.cameras[idx].inlinePreviewPreferenceOverride
-                    self.kit.cameras[idx] = merged
-                    self.persistKit()
-                    _ = self.reconcileGearInventory()
-                }
-            },
-            onFirmwareObserved: { [weak self] cameraID, _ in
-                guard let self, let owner = ownerRef.value, self.sessions[cameraID] === owner else {
-                    return
-                }
-                _ = self.reconcileGearInventory()
-            },
-            timing: timing,
-            logStore: activityLog,
-            stealthWireProfileOverride: stealthWireProfileProvider?(saved)
-        )
-        ownerRef.value = session
-        session.lastSeenInventoryFirmwareProvider = { [weak self] in
-            guard let self else { return nil }
-            return self.gearInventory.units.first(where: { unit in
-                unit.id == saved.id || (saved.bleIdentifier != nil && unit.bleIdentifier == saved.bleIdentifier)
-            })?.lastSeenFirmware
-        }
-        session.onRecordingWillStart = { [weak self] in
-            guard let self else { return }
-            self.activeRecordingPreparationCount += 1
-            defer { self.activeRecordingPreparationCount = max(0, self.activeRecordingPreparationCount - 1) }
-            await self.directSoftAP.cancelAndDrainPendingEntryForRecording()
-            await self.currentWiFiCommissioning.cancelAndDrainForRecording()
-            await self.mediaOffload.cancelAndDrainForRecording()
-        }
-        session.onRecordingElapsedObserved = { [weak self, weak session] elapsedSec in
-            guard let self, let session, self.sessions[saved.id] === session else { return }
-            self.takeCoordinator.recordParticipantElapsedObserved(cameraID: saved.id, elapsedSeconds: elapsedSec)
-        }
-        session.onRecordingStateChanged = { [weak self, weak session] nextState in
-            guard let self, let session, self.sessions[saved.id] === session else { return }
-            if nextState.isConfirmedRecording || (session.linkStatus.isConnected && nextState == .unknown) {
-                self.directSoftAP.cancelPendingEntryForRecording()
-                let isInitialConnectHandshake = session.status0280ObservationCount == 0
-                    && self.currentWiFiCommissioning.isInternallyConnectingCamera(session.cameraID)
-                if nextState.isConfirmedRecording || !isInitialConnectHandshake {
-                    self.currentWiFiCommissioning.cancelForRecording()
-                }
-                self.mediaOffload.cancelActiveTransfersForRecording()
-            } else if nextState.isConfirmedStopped {
-                self.takeCoordinator.recordParticipantStopSnapshotIfNeeded(for: .dji(session))
-            }
-        }
-        session.onLinkDropped = { [weak self, weak session] in
-            guard let self, let session, self.sessions[saved.id] === session else { return }
-            self.handleSessionLinkDropped(for: saved.id)
-        }
-        session.onLinkConnected = { [weak self, weak session] in
-            guard let self, let session, self.sessions[saved.id] === session else { return }
-            self.handleSessionLinkConnected(for: saved.id)
-        }
-        session.onAlertTelemetryChanged = { [weak self, weak session] in
-            guard let self, let session, self.sessions[saved.id] === session else { return }
-            self.handleAlertTelemetryChanged()
-        }
-        let paneIndex = kit.cameras.firstIndex(where: { $0.id == saved.id }) ?? sessions.count
-        session.applyPreviewPolicy(
-            PreviewThermalPolicy.policy(
-                for: thermalLevel,
-                paneIndex: paneIndex,
-                continuousDecode: session.usesContinuousWarmPreview
-            )
-        )
-        return session
+    internal func makeSession(for saved: KitCamera) -> DJIStationSession {
+        sessionFactory.makeDJISession(for: saved)
     }
 
     @discardableResult
