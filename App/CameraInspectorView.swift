@@ -112,9 +112,11 @@ struct CameraInspectorView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(session.camera.modelName)
                         .font(.subheadline.weight(.semibold))
+                        .consoleTailTruncatingLabel()
                     Text(connectionSubtitle)
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .consoleTailTruncatingLabel()
                 }
                 Spacer()
                 recordingBadge
@@ -198,11 +200,13 @@ struct CameraInspectorView: View {
                 .font(.caption2.weight(.bold))
             Text(label)
                 .font(.caption2.weight(.bold).monospacedDigit())
+                .consoleSingleLinePill()
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
         .background(color.opacity(0.22), in: Capsule())
         .foregroundStyle(color)
+        .fixedSize(horizontal: true, vertical: false)
         .accessibilityElement(children: .combine)
     }
 
@@ -495,65 +499,107 @@ struct CameraInspectorView: View {
                 }
 
                 let isKelvinDirty = confirmedKelvin != draftCustomKelvin
-                HStack {
-                    Text("Kelvin: \(draftCustomKelvin)K")
-                        .font(.caption.monospacedDigit().weight(isKelvinDirty ? .semibold : .regular))
-                        .foregroundStyle(isKelvinDirty ? ConsolePalette.amberText : .secondary)
-                        .contentTransition(.numericText(value: Double(draftCustomKelvin)))
-                    Spacer()
-                    Stepper("Kelvin", value: $draftCustomKelvin, in: 2000...10000, step: 100)
-                        .labelsHidden()
-                        .disabled(!canLiveSafe)
-                    Button("Set") {
-                        let requestedKelvin = draftCustomKelvin
-                        let tintToSend = state.whiteBalance?.tint ?? draftTint
-                        let wb = DJICameraControls.whiteBalanceCustom(kelvin: requestedKelvin, tint: tintToSend)
-                        runControl("WB \(requestedKelvin)K", onComplete: { outcome in
-                            if !outcome.isSuccess {
-                                seedWhiteBalanceDraft()
-                            }
-                        }) {
-                            await controls.setWhiteBalance(wb)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        Text("Kelvin: \(draftCustomKelvin)K")
+                            .font(.caption.monospacedDigit().weight(isKelvinDirty ? .semibold : .regular))
+                            .foregroundStyle(isKelvinDirty ? ConsolePalette.amberText : .secondary)
+                            .contentTransition(.numericText(value: Double(draftCustomKelvin)))
+                            .consoleSingleLinePill()
+                        Spacer(minLength: 6)
+                        kelvinStepperAndApply(isKelvinDirty: isKelvinDirty)
+                    }
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Kelvin: \(draftCustomKelvin)K")
+                            .font(.caption.monospacedDigit().weight(isKelvinDirty ? .semibold : .regular))
+                            .foregroundStyle(isKelvinDirty ? ConsolePalette.amberText : .secondary)
+                            .contentTransition(.numericText(value: Double(draftCustomKelvin)))
+                            .consoleSingleLinePill()
+                        HStack(spacing: 8) {
+                            kelvinStepperAndApply(isKelvinDirty: isKelvinDirty)
                         }
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(isKelvinDirty ? ConsolePalette.amberWarning : ConsolePalette.elevatedSurface)
-                    .frame(minHeight: 40)
-                    .disabled(!canLiveSafe || !isKelvinDirty)
                 }
             }
 
             let canAdjustTint = canLiveSafe && (!session.resolvedModel.isPocket3 || state.whiteBalance != nil)
             let isTintDirty = (state.whiteBalance?.tint ?? 0) != draftTint
-            HStack {
-                Text("Tint: \(draftTint)")
-                    .font(.caption.monospacedDigit().weight(isTintDirty ? .semibold : .regular))
-                    .foregroundStyle(isTintDirty ? ConsolePalette.amberText : .secondary)
-                    .contentTransition(.numericText(value: Double(draftTint)))
-                Spacer()
-                Stepper("Tint", value: $draftTint, in: -100...100, step: 5)
-                    .labelsHidden()
-                    .disabled(!canAdjustTint)
-                Button("Apply") {
-                    let requestedTint = draftTint
-                    let confirmedKelvin = state.whiteBalance?.kelvin ?? state.lastCustomKelvin
-                    let wb = isCustom
-                        ? DJICameraControls.whiteBalanceCustom(kelvin: confirmedKelvin, tint: requestedTint)
-                        : DJICameraControls.whiteBalanceAuto(tint: requestedTint)
-                    runControl("WB Tint \(requestedTint)", onComplete: { outcome in
-                        if !outcome.isSuccess {
-                            seedWhiteBalanceDraft()
-                        }
-                    }) {
-                        await controls.setWhiteBalance(wb)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    Text("Tint: \(draftTint)")
+                        .font(.caption.monospacedDigit().weight(isTintDirty ? .semibold : .regular))
+                        .foregroundStyle(isTintDirty ? ConsolePalette.amberText : .secondary)
+                        .contentTransition(.numericText(value: Double(draftTint)))
+                        .consoleSingleLinePill()
+                    Spacer(minLength: 6)
+                    tintStepperAndApply(isCustom: isCustom, canAdjustTint: canAdjustTint, isTintDirty: isTintDirty)
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Tint: \(draftTint)")
+                        .font(.caption.monospacedDigit().weight(isTintDirty ? .semibold : .regular))
+                        .foregroundStyle(isTintDirty ? ConsolePalette.amberText : .secondary)
+                        .contentTransition(.numericText(value: Double(draftTint)))
+                        .consoleSingleLinePill()
+                    HStack(spacing: 8) {
+                        tintStepperAndApply(isCustom: isCustom, canAdjustTint: canAdjustTint, isTintDirty: isTintDirty)
                     }
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(isTintDirty ? ConsolePalette.amberWarning : ConsolePalette.elevatedSurface)
-                .frame(minHeight: 40)
-                .disabled(!canAdjustTint || !isTintDirty)
             }
         }
+    }
+
+    @ViewBuilder
+    private func kelvinStepperAndApply(isKelvinDirty: Bool) -> some View {
+        Stepper("Kelvin", value: $draftCustomKelvin, in: 2000...10000, step: 100)
+            .labelsHidden()
+            .disabled(!canLiveSafe)
+        Button {
+            let requestedKelvin = draftCustomKelvin
+            let tintToSend = state.whiteBalance?.tint ?? draftTint
+            let wb = DJICameraControls.whiteBalanceCustom(kelvin: requestedKelvin, tint: tintToSend)
+            runControl("WB \(requestedKelvin)K", onComplete: { outcome in
+                if !outcome.isSuccess {
+                    seedWhiteBalanceDraft()
+                }
+            }) {
+                await controls.setWhiteBalance(wb)
+            }
+        } label: {
+            Text("Set")
+                .consoleSingleLinePill()
+                .frame(minWidth: 44, minHeight: 44)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(isKelvinDirty ? ConsolePalette.amberWarning : ConsolePalette.elevatedSurface)
+        .disabled(!canLiveSafe || !isKelvinDirty)
+    }
+
+    @ViewBuilder
+    private func tintStepperAndApply(isCustom: Bool, canAdjustTint: Bool, isTintDirty: Bool) -> some View {
+        Stepper("Tint", value: $draftTint, in: -100...100, step: 5)
+            .labelsHidden()
+            .disabled(!canAdjustTint)
+        Button {
+            let requestedTint = draftTint
+            let confirmedKelvin = state.whiteBalance?.kelvin ?? state.lastCustomKelvin
+            let wb = isCustom
+                ? DJICameraControls.whiteBalanceCustom(kelvin: confirmedKelvin, tint: requestedTint)
+                : DJICameraControls.whiteBalanceAuto(tint: requestedTint)
+            runControl("WB Tint \(requestedTint)", onComplete: { outcome in
+                if !outcome.isSuccess {
+                    seedWhiteBalanceDraft()
+                }
+            }) {
+                await controls.setWhiteBalance(wb)
+            }
+        } label: {
+            Text("Apply")
+                .consoleSingleLinePill()
+                .frame(minWidth: 44, minHeight: 44)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(isTintDirty ? ConsolePalette.amberWarning : ConsolePalette.elevatedSurface)
+        .disabled(!canAdjustTint || !isTintDirty)
     }
 
     // MARK: - Section 2: Focus & Audio
@@ -605,7 +651,8 @@ struct CameraInspectorView: View {
                         } label: {
                             Label("Track Center", systemImage: "viewfinder")
                                 .font(.caption.weight(.semibold))
-                                .frame(maxWidth: .infinity, minHeight: 42)
+                                .consoleSingleLinePill()
+                                .frame(maxWidth: .infinity, minHeight: 44)
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(ConsolePalette.steelInteractive)
@@ -616,7 +663,8 @@ struct CameraInspectorView: View {
                         } label: {
                             Label("Clear", systemImage: "xmark.circle")
                                 .font(.caption.weight(.semibold))
-                                .frame(maxWidth: .infinity, minHeight: 42)
+                                .consoleSingleLinePill()
+                                .frame(maxWidth: .infinity, minHeight: 44)
                         }
                         .buttonStyle(.bordered)
                         .disabled(!canLiveSafe)
@@ -1019,11 +1067,13 @@ struct CameraInspectorView: View {
                 .font(.caption2.weight(.bold))
             Text(label)
                 .font(.caption2.weight(.bold))
+                .consoleSingleLinePill()
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
         .background(tint.opacity(0.22), in: Capsule())
         .foregroundStyle(tint)
+        .fixedSize(horizontal: true, vertical: false)
         .accessibilityElement(children: .combine)
     }
 
@@ -1107,6 +1157,7 @@ struct CameraInspectorView: View {
         }
         Text(stealthCapability.statusBadgeText)
             .font(.caption2.weight(.bold))
+            .consoleSingleLinePill()
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
             .background(tint.opacity(0.22), in: Capsule())
@@ -1243,12 +1294,13 @@ struct CameraInspectorView: View {
             Text(label)
                 .font(monospaced ? .subheadline.monospacedDigit().weight(.medium) : .subheadline.weight(.medium))
                 .foregroundStyle(.white)
+                .consoleSingleLinePill()
             Image(systemName: "chevron.up.chevron.down")
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(.secondary)
         }
         .padding(.horizontal, 12)
-        .frame(minHeight: 44)
+        .frame(minWidth: 44, minHeight: 44)
         .background(ConsolePalette.elevatedSurface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 9, style: .continuous)

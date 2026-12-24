@@ -144,13 +144,13 @@ struct TypedCuePadView: View {
                         .font(.caption.weight(.semibold))
                     Text(buttonTitle(for: cueType))
                         .font(.caption.weight(.semibold).monospacedDigit())
-                        .lineLimit(1)
+                        .consoleSingleLinePill()
                 }
                 if let subtitle = buttonSubtitle(for: cueType) {
                     Text(subtitle)
                         .font(.caption2.weight(.medium).monospacedDigit())
                         .foregroundStyle(Color.white.opacity(0.65))
-                        .lineLimit(1)
+                        .consoleSingleLinePill()
                 }
             }
             .foregroundStyle(Color.white.opacity(0.92))
@@ -184,7 +184,7 @@ struct TypedCuePadView: View {
                     .font(.caption2.weight(.semibold))
                 Text(buttonTitle(for: cueType))
                     .font(.caption.weight(.semibold).monospacedDigit())
-                    .lineLimit(1)
+                    .consoleSingleLinePill()
                 if cueType == .sloMo, sloMoCameraSummary != nil {
                     Circle()
                         .fill(tint)
@@ -222,26 +222,26 @@ struct TypedCuePadView: View {
                 Text("Not saved ·")
                     .font(.caption2.weight(.bold))
                     .foregroundStyle(.orange)
-                    .lineLimit(1)
+                    .consoleSingleLinePill()
             }
             Text(marker.label)
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(Color.white.opacity(0.90))
-                .lineLimit(1)
+                .consoleSingleLinePill()
             Text(marker.formattedTimeSummary)
                 .font(.caption2.monospacedDigit())
                 .foregroundStyle(Color.white.opacity(0.68))
-                .lineLimit(1)
+                .consoleSingleLinePill()
             if !result.persisted {
                 Text("Sidecar write failed")
                     .font(.caption2)
                     .foregroundStyle(.orange.opacity(0.90))
-                    .lineLimit(1)
+                    .consoleTailTruncatingLabel()
             } else if cueType == .sloMo, let note = marker.note, !note.isEmpty {
                 Text("· \(note)")
                     .font(.caption2)
                     .foregroundStyle(Color.white.opacity(0.62))
-                    .lineLimit(1)
+                    .consoleTailTruncatingLabel()
             }
         }
         .padding(.horizontal, 10)

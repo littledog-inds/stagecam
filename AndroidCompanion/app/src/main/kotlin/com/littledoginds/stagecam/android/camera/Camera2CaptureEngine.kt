@@ -47,6 +47,7 @@ class Camera2CaptureEngine(
     outputRootDir: File,
     private val onPreviewFrame: (PreviewFrame) -> Unit,
     private val onAudioLevelDb: (Double?) -> Unit = {},
+    private val onCaptureSessionLost: () -> Unit = {},
 ) {
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
     private val recorder = FragmentedMp4Recorder(
@@ -74,6 +75,7 @@ class Camera2CaptureEngine(
     private var captureSession: CameraCaptureSession? = null
     private var previewImageReader: ImageReader? = null
     private var previewReaderSize: Size? = null
+    @Volatile private var previewSessionActive: Boolean = false
     private var lastPreviewEmitMs: Long = 0L
     private val previewSeq = AtomicLong(0L)
 
@@ -127,14 +129,18 @@ class Camera2CaptureEngine(
                     openError = IllegalStateException("Camera2 device disconnected during open.")
                     runCatching { camera.close() }
                     cameraDeviceRef.compareAndSet(camera, null)
+                    previewSessionActive = false
                     latch.countDown()
+                    onCaptureSessionLost()
                 }
 
                 override fun onError(camera: CameraDevice, error: Int) {
                     openError = IllegalStateException("Camera2 open error code=$error")
                     runCatching { camera.close() }
                     cameraDeviceRef.compareAndSet(camera, null)
+                    previewSessionActive = false
                     latch.countDown()
+                    onCaptureSessionLost()
                 }
             },
         )
@@ -177,13 +183,48 @@ class Camera2CaptureEngine(
         }
     }
 
-    fun updatePreviewDemand(demand: PreviewDemand) {
+    fun updatePreviewDemand(demand: PreviewDemand): PreviewApplyResult {
         synchronized(sessionLock) {
-            val changed = demand.enabled != previewDemand.enabled || demand.maxWidth != previewDemand.maxWidth
+            if (!demand.enabled) {
+                val hadReader = previewImageReader != null
+                previewDemand = demand
+                // Never disrupt an active recording capture session; halt JPEG encoding in-place
+                // (maybeEmitPreviewFrame checks previewDemand.enabled) and only detach the reader
+                // when idle so thermal cool-down during recording can resume immediately.
+                if (hadReader && cameraDeviceRef.get() != null && recorder.inputSurface == null) {
+                    recreateCaptureSessionLocked()
+                }
+                return PreviewApplyResult.STOPPED
+            }
+
+            if (recorder.inputSurface != null) {
+                // Active recording: if preview ImageReader is actively attached to the live
+                // repeating capture session, update demand in-place without rebuilding the session.
+                // Otherwise report honestly that preview is deferred rather than pretending it is streaming.
+                return if (previewSessionActive && previewImageReader != null) {
+                    previewDemand = demand
+                    PreviewApplyResult.ACTIVE
+                } else {
+                    previewDemand = PreviewDemand(enabled = false)
+                    PreviewApplyResult.DEFERRED_WHILE_RECORDING
+                }
+            }
+
+            val sizeChanged = demand.maxWidth != previewDemand.maxWidth
+            val needsRebuild = !previewSessionActive || previewImageReader == null || sizeChanged
             previewDemand = demand
-            // Never disrupt an active recording capture session when preview demand changes.
-            if (changed && cameraDeviceRef.get() != null && recorder.inputSurface == null) {
-                recreateCaptureSessionLocked()
+            if (cameraDeviceRef.get() == null) {
+                previewSessionActive = false
+                return PreviewApplyResult.UNAVAILABLE
+            }
+            if (!needsRebuild) {
+                return PreviewApplyResult.ACTIVE
+            }
+            return if (recreateCaptureSessionLocked().isSuccess && previewSessionActive) {
+                PreviewApplyResult.ACTIVE
+            } else {
+                previewDemand = PreviewDemand(enabled = false)
+                PreviewApplyResult.UNAVAILABLE
             }
         }
     }
@@ -233,6 +274,7 @@ class Camera2CaptureEngine(
             runCatching { captureSession?.abortCaptures() }
             runCatching { captureSession?.close() }
             captureSession = null
+            previewSessionActive = false
 
             val stopResult = recorder.stop()
             if (cameraDeviceRef.get() != null) {
@@ -247,7 +289,7 @@ class Camera2CaptureEngine(
         synchronized(sessionLock) {
             runCatching { captureSession?.stopRepeating() }
             closeCameraOnlyLocked()
-            recorder.stop()
+            recorder.release()
         }
         cameraThread.quitSafely()
     }
@@ -255,6 +297,7 @@ class Camera2CaptureEngine(
     private fun closeCameraOnlyLocked() {
         runCatching { captureSession?.close() }
         captureSession = null
+        previewSessionActive = false
         runCatching { previewImageReader?.close() }
         previewImageReader = null
         previewReaderSize = null
@@ -265,6 +308,7 @@ class Camera2CaptureEngine(
         val device = cameraDeviceRef.get() ?: return Result.failure(IllegalStateException("Camera2 device not open."))
         runCatching { captureSession?.close() }
         captureSession = null
+        previewSessionActive = false
 
         val outputs = mutableListOf<OutputConfiguration>()
         val targetSurfaces = mutableListOf<Surface>()
@@ -282,8 +326,12 @@ class Camera2CaptureEngine(
         localPreviewSurface?.takeIf { it.isValid }?.let(::addTarget)
         recorder.inputSurface?.takeIf { it.isValid }?.let(::addTarget)
 
+        var attachedPreviewReader = false
         if (previewDemand.enabled) {
-            ensurePreviewImageReaderLocked()?.let { addTarget(it.surface) }
+            ensurePreviewImageReaderLocked()?.let {
+                addTarget(it.surface)
+                attachedPreviewReader = true
+            }
         } else {
             runCatching { previewImageReader?.close() }
             previewImageReader = null
@@ -346,6 +394,10 @@ class Camera2CaptureEngine(
                 throw IllegalStateException("Timed out configuring Camera2 capture session.")
             }
             configError?.let { throw it }
+            previewSessionActive = attachedPreviewReader && captureSession != null && previewImageReader != null
+        }.onFailure {
+            previewSessionActive = false
+            onCaptureSessionLost()
         }
     }
 

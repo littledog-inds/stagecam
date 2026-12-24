@@ -137,9 +137,11 @@ struct PhoneCameraView: View {
                 Text(recorder.isRecording ? "REC \(formattedElapsed)" : "STANDBY")
                     .font(.headline.monospacedDigit())
                     .foregroundStyle(recorder.isRecording ? Color.red.opacity(0.65) : Color.white.opacity(0.28))
+                    .consoleSingleLinePill()
                 if !recorder.isAudioAvailable {
                     Text("NO AUDIO")
                         .font(.caption2.weight(.bold))
+                        .consoleSingleLinePill()
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(ConsolePalette.amberWarning.opacity(0.25), in: Capsule())
@@ -246,67 +248,88 @@ struct PhoneCameraView: View {
 
     /// Broadcast cinema-camera side rail for landscape tripod orientation while keeping
     /// `viewfinderCard` at a single stable SwiftUI identity across rotations.
+    /// Falls back cleanly to vertical scrolling on compact heights or larger Dynamic Type sizes
+    /// so settings, lens stops, record shutter, and blackout controls never clip.
     private var landscapeControlRail: some View {
-        VStack(spacing: 10) {
-            Button {
-                showingSettings = true
-            } label: {
-                Image(systemName: "gearshape.fill")
-                    .font(.title3)
-                    .frame(width: 52, height: 48)
+        ViewThatFits(in: .vertical) {
+            VStack(spacing: 10) {
+                landscapeRailTopControls
+                Spacer(minLength: 4)
+                landscapeRecordButton
+                Spacer(minLength: 4)
+                landscapeRailDimButton
             }
-            .buttonStyle(.bordered)
-            .tint(.white)
-            .accessibilityLabel("Camera Node Settings")
+            .padding(.vertical, 6)
+            .padding(.horizontal, 6)
 
-            if !recorder.availableLenses.isEmpty {
-                VStack(spacing: 6) {
-                    ForEach(recorder.availableLenses) { descriptor in
-                        let selected = recorder.activeLens == descriptor.lens
-                        Button {
-                            Task { _ = await recorder.selectLens(descriptor.lens) }
-                        } label: {
-                            Text(descriptor.displayLabel)
-                                .font(.caption.weight(.bold).monospacedDigit())
-                                .frame(width: 56, height: 44)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(selected ? ConsolePalette.steelInteractive : ConsolePalette.elevatedSurface)
-                        .disabled(recorder.isRecordingOrTransitioning || !recorder.isConfigured)
-                        .accessibilityLabel("\(descriptor.displayLabel) lens\(selected ? ", active" : "")")
-                        .accessibilityAddTraits(selected ? .isSelected : [])
-                    }
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: 10) {
+                    landscapeRailTopControls
+                    landscapeRecordButton
+                    landscapeRailDimButton
                 }
+                .padding(.vertical, 6)
+                .padding(.horizontal, 6)
             }
-
-            Spacer(minLength: 4)
-
-            landscapeRecordButton
-
-            Spacer(minLength: 4)
-
-            Button {
-                isScreenDimmed = true
-            } label: {
-                VStack(spacing: 2) {
-                    Image(systemName: "moon.fill")
-                        .font(.subheadline)
-                    Text("Dim")
-                        .font(.caption2.weight(.semibold))
-                }
-                .frame(width: 56, height: 48)
-            }
-            .buttonStyle(.bordered)
-            .tint(.white)
-            .accessibilityLabel("Black out screen for dark auditorium")
         }
-        .padding(.vertical, 6)
-        .padding(.horizontal, 6)
         .background(ConsolePalette.cardSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(ConsolePalette.hairline, lineWidth: 1)
         )
+    }
+
+    @ViewBuilder
+    private var landscapeRailTopControls: some View {
+        Button {
+            showingSettings = true
+        } label: {
+            Image(systemName: "gearshape.fill")
+                .font(.title3)
+                .frame(width: 52, height: 48)
+        }
+        .buttonStyle(.bordered)
+        .tint(.white)
+        .accessibilityLabel("Camera Node Settings")
+
+        if !recorder.availableLenses.isEmpty {
+            VStack(spacing: 6) {
+                ForEach(recorder.availableLenses) { descriptor in
+                    let selected = recorder.activeLens == descriptor.lens
+                    Button {
+                        Task { _ = await recorder.selectLens(descriptor.lens) }
+                    } label: {
+                        Text(descriptor.displayLabel)
+                            .font(.caption.weight(.bold).monospacedDigit())
+                            .consoleSingleLinePill()
+                            .frame(minWidth: 56, minHeight: 44)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(selected ? ConsolePalette.steelInteractive : ConsolePalette.elevatedSurface)
+                    .disabled(recorder.isRecordingOrTransitioning || !recorder.isConfigured)
+                    .accessibilityLabel("\(descriptor.displayLabel) lens\(selected ? ", active" : "")")
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+        }
+    }
+
+    private var landscapeRailDimButton: some View {
+        Button {
+            isScreenDimmed = true
+        } label: {
+            VStack(spacing: 2) {
+                Image(systemName: "moon.fill")
+                    .font(.subheadline)
+                Text("Dim")
+                    .font(.caption2.weight(.semibold))
+                    .consoleSingleLinePill()
+            }
+            .frame(minWidth: 56, minHeight: 48)
+        }
+        .buttonStyle(.bordered)
+        .tint(.white)
+        .accessibilityLabel("Black out screen for dark auditorium")
     }
 
     private var landscapeRecordButton: some View {
@@ -399,26 +422,32 @@ struct PhoneCameraView: View {
                 }
             }
 
-            HStack(spacing: 8) {
-                Text("\(recorder.resolution.label) · \(recorder.frameRate)p")
-                Text("·")
-                Text("\(Int(recorder.movieFragmentIntervalSeconds))s frag MOV")
-                if recorder.isPreviewStreaming {
-                    Text("· LAN Preview")
-                        .foregroundStyle(ConsolePalette.steelHighlight)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    Text("\(recorder.resolution.label) · \(recorder.frameRate)p")
+                        .consoleSingleLinePill()
+                    Text("·")
+                    Text("\(Int(recorder.movieFragmentIntervalSeconds))s frag MOV")
+                        .consoleSingleLinePill()
+                    if recorder.isPreviewStreaming {
+                        Text("· LAN Preview")
+                            .foregroundStyle(ConsolePalette.steelHighlight)
+                            .consoleSingleLinePill()
+                    }
                 }
-            }
-            .font(.caption2.monospacedDigit().weight(.semibold))
-            .foregroundStyle(.white.opacity(0.88))
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(ConsolePalette.pillSurface(reduceTransparency: reduceTransparency, opacity: 0.68), in: Capsule())
-            .overlay(
-                Capsule().strokeBorder(
-                    ConsolePalette.hudBorder(reduceTransparency: reduceTransparency, contrast: colorSchemeContrast),
-                    lineWidth: (reduceTransparency || colorSchemeContrast == .increased) ? ConsolePalette.borderWidth(contrast: colorSchemeContrast) : 0
+                .font(.caption2.monospacedDigit().weight(.semibold))
+                .foregroundStyle(.white.opacity(0.88))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(ConsolePalette.pillSurface(reduceTransparency: reduceTransparency, opacity: 0.68), in: Capsule())
+                .overlay(
+                    Capsule().strokeBorder(
+                        ConsolePalette.hudBorder(reduceTransparency: reduceTransparency, contrast: colorSchemeContrast),
+                        lineWidth: (reduceTransparency || colorSchemeContrast == .increased) ? ConsolePalette.borderWidth(contrast: colorSchemeContrast) : 0
+                    )
                 )
-            )
+            }
+            .fixedSize(horizontal: false, vertical: true)
             .padding(10)
         }
         .clipShape(RoundedRectangle(cornerRadius: 14))
@@ -450,10 +479,13 @@ struct PhoneCameraView: View {
                     .font(.title3.weight(.heavy).monospacedDigit())
                     .contentTransition(.numericText())
                     .foregroundStyle(recorder.isRecording ? ConsolePalette.crimsonBadge : .white)
+                    .consoleSingleLinePill()
             }
+            .fixedSize(horizontal: true, vertical: false)
+            .layoutPriority(1)
 
             if !dynamicTypeSize.isAccessibilitySize {
-                Spacer()
+                Spacer(minLength: 6)
             }
 
             VStack(alignment: dynamicTypeSize.isAccessibilitySize ? .leading : .trailing, spacing: 2) {
@@ -463,12 +495,13 @@ struct PhoneCameraView: View {
                     Text(server.connectedClientCount > 0
                         ? "\(server.connectedClientCount) Controller\(server.connectedClientCount == 1 ? "" : "s")"
                         : server.bonjourServiceName)
-                        .font(.caption.weight(.semibold))
-                        .lineLimit(1)
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .consoleTailTruncatingLabel()
                 }
                 Text(connectionAddressLabel)
-                    .font(.caption2.monospaced())
+                    .font(.caption2.monospaced().monospacedDigit())
                     .foregroundStyle(.secondary)
+                    .consoleTailTruncatingLabel()
             }
         }
         .padding(.horizontal, 12)
@@ -491,74 +524,110 @@ struct PhoneCameraView: View {
     }
 
     private var lensSelectorRow: some View {
-        HStack(spacing: 8) {
-            ForEach(recorder.availableLenses) { descriptor in
-                let selected = recorder.activeLens == descriptor.lens
-                Button {
-                    Task {
-                        _ = await recorder.selectLens(descriptor.lens)
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(descriptor.displayLabel)
-                            .font(.subheadline.weight(.bold).monospacedDigit())
-                        if recorder.isRecording && selected {
-                            Image(systemName: "lock.fill")
-                                .font(.caption2)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, minHeight: 44)
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                ForEach(recorder.availableLenses) { descriptor in
+                    portraitLensButton(descriptor, expandWidth: true)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(selected ? ConsolePalette.steelInteractive : ConsolePalette.elevatedSurface)
-                .disabled(recorder.isRecordingOrTransitioning || !recorder.isConfigured)
-                .accessibilityLabel("\(descriptor.displayLabel) lens\(selected ? ", active" : "")")
-                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(recorder.availableLenses) { descriptor in
+                        portraitLensButton(descriptor, expandWidth: false)
+                    }
+                }
             }
         }
     }
 
+    private func portraitLensButton(_ descriptor: PhoneLensDescriptor, expandWidth: Bool) -> some View {
+        let selected = recorder.activeLens == descriptor.lens
+        return Button {
+            Task {
+                _ = await recorder.selectLens(descriptor.lens)
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text(descriptor.displayLabel)
+                    .font(.subheadline.weight(.bold).monospacedDigit())
+                    .consoleSingleLinePill()
+                if recorder.isRecording && selected {
+                    Image(systemName: "lock.fill")
+                        .font(.caption2)
+                }
+            }
+            .frame(minWidth: 44, maxWidth: expandWidth ? .infinity : nil, minHeight: 44)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(selected ? ConsolePalette.steelInteractive : ConsolePalette.elevatedSurface)
+        .disabled(recorder.isRecordingOrTransitioning || !recorder.isConfigured)
+        .accessibilityLabel("\(descriptor.displayLabel) lens\(selected ? ", active" : "")")
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
     private var telemetryCard: some View {
-        HStack(spacing: 12) {
-            if let pct = recorder.batteryPercent {
-                let charging = recorder.isCharging == true
-                Label(
-                    "\(pct)%",
-                    systemImage: charging ? "battery.100.bolt" : (pct <= 20 ? "battery.25" : "battery.75")
-                )
-                .font(.caption.monospacedDigit().weight(.semibold))
-                .foregroundStyle(charging ? .green : (pct <= 15 ? .red : (pct <= 25 ? .orange : .primary)))
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                telemetryLeadingItems
+                Spacer(minLength: 6)
+                telemetryTimecodeItem
             }
 
-            if let freeMB = recorder.storageFreeMB {
-                let text = freeMB < 1024
-                    ? "\(freeMB) MB"
-                    : String(format: "%.1f GB", Double(freeMB) / 1024.0)
-                Label(text, systemImage: "internaldrive")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(freeMB < 1024 ? .red : (freeMB < 5120 ? .orange : .secondary))
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 12) {
+                    telemetryLeadingItems
+                    telemetryTimecodeItem
+                }
             }
-
-            if recorder.thermalState >= .serious {
-                Label(
-                    recorder.thermalState == .critical ? "Critical Heat" : "Warm",
-                    systemImage: "thermometer.high"
-                )
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(recorder.thermalState == .critical ? .red : .orange)
-            }
-
-            Spacer()
-
-            if let tc = recorder.timecode {
-                Text(tc)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
-            }
+            .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(Color(white: 0.09), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    @ViewBuilder
+    private var telemetryLeadingItems: some View {
+        if let pct = recorder.batteryPercent {
+            let charging = recorder.isCharging == true
+            Label(
+                "\(pct)%",
+                systemImage: charging ? "battery.100.bolt" : (pct <= 20 ? "battery.25" : "battery.75")
+            )
+            .font(.caption.monospacedDigit().weight(.semibold))
+            .foregroundStyle(charging ? .green : (pct <= 15 ? .red : (pct <= 25 ? .orange : .primary)))
+            .consoleSingleLinePill()
+        }
+
+        if let freeMB = recorder.storageFreeMB {
+            let text = freeMB < 1024
+                ? "\(freeMB) MB"
+                : String(format: "%.1f GB", Double(freeMB) / 1024.0)
+            Label(text, systemImage: "internaldrive")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(freeMB < 1024 ? .red : (freeMB < 5120 ? .orange : .secondary))
+                .consoleSingleLinePill()
+        }
+
+        if recorder.thermalState >= .serious {
+            Label(
+                recorder.thermalState == .critical ? "Critical Heat" : "Warm",
+                systemImage: "thermometer.high"
+            )
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(recorder.thermalState == .critical ? .red : .orange)
+            .consoleSingleLinePill()
+        }
+    }
+
+    @ViewBuilder
+    private var telemetryTimecodeItem: some View {
+        if let tc = recorder.timecode {
+            Text(tc)
+                .font(.caption.monospaced().monospacedDigit())
+                .foregroundStyle(.secondary)
+                .consoleSingleLinePill()
+        }
     }
 
     private var bottomControls: some View {
@@ -778,7 +847,7 @@ private struct PhoneCameraNodeSettingsSheet: View {
                 .disabled(recorder.isRecordingOrTransitioning)
 
                 if !recorder.recentClipURLs.isEmpty {
-                    Section("Recorded Clips (\(recorder.recentClipURLs.count))") {
+                    Section {
                         let visibleClips = showAllClips
                             ? recorder.recentClipURLs
                             : Array(recorder.recentClipURLs.prefix(10))
@@ -787,7 +856,7 @@ private struct PhoneCameraNodeSettingsSheet: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(url.lastPathComponent)
                                         .font(.caption.monospaced())
-                                        .lineLimit(1)
+                                        .consoleTailTruncatingLabel()
                                     if let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) {
                                         Text(ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file))
                                             .font(.caption2.monospacedDigit())
@@ -817,8 +886,11 @@ private struct PhoneCameraNodeSettingsSheet: View {
                             Button(showAllClips ? "Show Fewer Clips" : "Show All \(recorder.recentClipURLs.count) Clips") {
                                 showAllClips.toggle()
                             }
-                            .font(.caption.weight(.semibold))
+                            .font(.caption.weight(.semibold).monospacedDigit())
                         }
+                    } header: {
+                        Text("Recorded Clips (\(recorder.recentClipURLs.count))")
+                            .monospacedDigit()
                     }
                 }
             }

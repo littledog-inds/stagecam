@@ -184,6 +184,7 @@ struct VenueSoundCheckView: View {
             }()
             Text(label)
                 .font(.caption2.weight(.semibold))
+                .consoleSingleLinePill()
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)
                 .background(color.opacity(0.18), in: Capsule())
@@ -400,6 +401,7 @@ struct VenueSoundCheckView: View {
                     let remaining = max(0, sampleDurationSeconds - Int(samplingElapsedSeconds.rounded(.down)))
                     Text("Sampling · \(remaining)s")
                         .font(.caption2.weight(.bold).monospacedDigit())
+                        .consoleSingleLinePill()
                         .padding(.horizontal, 10)
                         .padding(.vertical, 4)
                         .background(ConsolePalette.steelInteractive.opacity(0.24), in: Capsule())
@@ -407,6 +409,7 @@ struct VenueSoundCheckView: View {
                 } else {
                     Text("\(connectedCameras.count) online")
                         .font(.caption2.weight(.semibold).monospacedDigit())
+                        .consoleSingleLinePill()
                         .foregroundStyle(.secondary)
                 }
             }
@@ -489,9 +492,11 @@ struct VenueSoundCheckView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(session.camera.nickname)
                                 .font(.subheadline.weight(.semibold))
+                                .consoleTailTruncatingLabel()
                             Text(session.camera.modelName)
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
+                                .consoleTailTruncatingLabel()
                         }
                         Spacer()
                         if let assessment {
@@ -618,9 +623,11 @@ struct VenueSoundCheckView: View {
             Text(title)
                 .font(.caption2)
                 .foregroundStyle(.secondary)
+                .consoleSingleLinePill()
             Text(value)
                 .font(.caption2.weight(.bold))
                 .foregroundStyle(.primary)
+                .consoleSingleLinePill()
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
@@ -641,11 +648,14 @@ struct VenueSoundCheckView: View {
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(accent)
                 Spacer()
-                Button("Dismiss") {
+                Button {
                     store.dismissVenueAudioPresetResult()
+                } label: {
+                    Text("Dismiss")
+                        .font(.caption.weight(.semibold))
+                        .consoleSingleLinePill()
+                        .consoleAccessibleHitTarget()
                 }
-                .font(.caption.weight(.semibold))
-                .frame(minWidth: 44, minHeight: 32)
             }
 
             ForEach(result.outcomes) { outcome in
@@ -692,7 +702,8 @@ struct VenueSoundCheckView: View {
                 } label: {
                     Label("New Preset", systemImage: "plus")
                         .font(.caption.weight(.semibold))
-                        .frame(minHeight: 36)
+                        .consoleSingleLinePill()
+                        .frame(minWidth: 44, minHeight: 44)
                 }
                 .buttonStyle(.bordered)
                 .accessibilityLabel("Create new venue audio preset")
@@ -880,6 +891,7 @@ struct VenueSoundCheckView: View {
         let color = loudnessColor(cls)
         return Text(cls.label)
             .font(.caption2.weight(.bold))
+            .consoleSingleLinePill()
             .padding(.horizontal, 10)
             .padding(.vertical, 4)
             .background(color.opacity(0.20), in: Capsule())
@@ -900,6 +912,7 @@ struct VenueSoundCheckView: View {
         let color = cameraStatusColor(status)
         return Text(status.label)
             .font(.caption2.weight(.bold))
+            .consoleSingleLinePill()
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
             .background(color.opacity(0.20), in: Capsule())

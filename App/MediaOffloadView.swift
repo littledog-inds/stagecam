@@ -238,64 +238,21 @@ struct MediaOffloadView: View {
 
     private var headerControls: some View {
         VStack(spacing: 10) {
-            HStack(spacing: 10) {
-                if !availableSessions.isEmpty {
-                    Menu {
-                        ForEach(availableSessions, id: \.cameraID) { session in
-                            Button {
-                                selectedCameraID = session.cameraID
-                            } label: {
-                                let isDirect = (session.cameraID == store.activeDirectDJISession?.cameraID)
-                                let status = session.linkStatus.isConnected ? (isDirect ? "Direct Wi-Fi" : "Online") : "Offline"
-                                Text("\(session.camera.nickname) (\(status))")
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "video.fill")
-                                .foregroundStyle(.secondary)
-                            Text(selectedSession?.camera.nickname ?? "Select Camera")
-                                .font(.subheadline.weight(.semibold))
-                                .lineLimit(1)
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 44)
-                        .background(Color(white: 0.12), in: RoundedRectangle(cornerRadius: 10))
-                    }
-                    .accessibilityLabel("Select camera to browse clips")
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    cameraSelectionMenu
+                    Spacer(minLength: 4)
+                    freeSpaceBadge
+                    browseClipsButton
                 }
-
-                Spacer(minLength: 4)
-
-                freeSpaceBadge
-
-                Button {
-                    guard let id = selectedSession?.cameraID else { return }
-                    Task { _ = await offload.browseClips(for: id) }
-                } label: {
-                    if offload.browsingCameraID == selectedSession?.cameraID {
-                        ProgressView()
-                            .controlSize(.small)
-                            .frame(minWidth: 76, minHeight: 44)
-                    } else {
-                        Label("Browse", systemImage: "arrow.clockwise")
-                            .font(.subheadline.weight(.semibold))
-                            .frame(minHeight: 44)
-                            .padding(.horizontal, 6)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        cameraSelectionMenu
+                        Spacer(minLength: 4)
+                        browseClipsButton
                     }
+                    freeSpaceBadge
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(ConsolePalette.steelInteractive)
-                .disabled(
-                    selectedSession == nil
-                        || selectedSession?.linkStatus.isConnected != true
-                        || blockReason != nil
-                        || offload.browsingCameraID != nil
-                )
-                .accessibilityLabel("Browse recorded clips on selected camera")
             }
 
             let pendingProxies = pendingProxyClips
@@ -310,6 +267,8 @@ struct MediaOffloadView: View {
                         systemImage: "arrow.down.circle.fill"
                     )
                     .font(.subheadline.weight(.semibold).monospacedDigit())
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
                     .frame(maxWidth: .infinity, minHeight: 44)
                 }
                 .buttonStyle(.borderedProminent)
@@ -324,45 +283,133 @@ struct MediaOffloadView: View {
                 .accessibilityLabel("Download all \(pendingProxies.count) remaining LRF proxy clips")
             }
 
-            let controlsLayout = dynamicTypeSize.isAccessibilitySize
-                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
-                : AnyLayout(HStackLayout(spacing: 10))
-            controlsLayout {
-                Picker("Quality", selection: qualityBinding) {
-                    ForEach(OffloadQuality.allCases) { quality in
-                        Text(quality.label).tag(quality)
-                    }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    qualityPicker
+                    embedMetadataToggle
                 }
-                .pickerStyle(.segmented)
-                .accessibilityLabel("Download quality")
-
-                Toggle(isOn: embedMetadataBinding) {
-                    Text("Tag Take Info")
-                        .font(.caption.weight(.semibold))
-                        .frame(minHeight: 36)
+                VStack(alignment: .leading, spacing: 8) {
+                    qualityPicker
+                    embedMetadataToggle
                 }
-                .toggleStyle(.button)
-                .tint(.blue)
-                .frame(minHeight: 44)
-                .accessibilityLabel("Embed lossless show take metadata when matching sidecar exists")
             }
 
-            HStack {
-                Text(offload.selectedQuality.detailLabel)
+            ViewThatFits(in: .horizontal) {
+                HStack {
+                    Text(offload.selectedQuality.detailLabel)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .consoleSingleLinePill()
+                    Spacer(minLength: 8)
+                    Text(
+                        offload.embedTakeMetadata
+                            ? "Lossless QuickTime metadata (GPS opt-in only)"
+                            : "Raw camera file (no metadata remux)"
+                    )
                     .font(.caption2)
                     .foregroundStyle(.secondary)
-                Spacer()
-                Text(
-                    offload.embedTakeMetadata
-                        ? "Lossless QuickTime metadata (GPS opt-in only)"
-                        : "Raw camera file (no metadata remux)"
-                )
-                .font(.caption2)
-                .foregroundStyle(.secondary)
+                    .consoleSingleLinePill()
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(offload.selectedQuality.detailLabel)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Text(
+                        offload.embedTakeMetadata
+                            ? "Lossless QuickTime metadata (GPS opt-in only)"
+                            : "Raw camera file (no metadata remux)"
+                    )
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                }
             }
         }
         .padding(12)
         .background(Color(white: 0.09), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    @ViewBuilder
+    private var cameraSelectionMenu: some View {
+        if !availableSessions.isEmpty {
+            Menu {
+                ForEach(availableSessions, id: \.cameraID) { session in
+                    Button {
+                        selectedCameraID = session.cameraID
+                    } label: {
+                        let isDirect = (session.cameraID == store.activeDirectDJISession?.cameraID)
+                        let status = session.linkStatus.isConnected ? (isDirect ? "Direct Wi-Fi" : "Online") : "Offline"
+                        Text("\(session.camera.nickname) (\(status))")
+                    }
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "video.fill")
+                        .foregroundStyle(.secondary)
+                    Text(selectedSession?.camera.nickname ?? "Select Camera")
+                        .font(.subheadline.weight(.semibold))
+                        .consoleTailTruncatingLabel()
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 12)
+                .frame(minHeight: 44)
+                .background(Color(white: 0.12), in: RoundedRectangle(cornerRadius: 10))
+                .contentShape(Rectangle())
+            }
+            .accessibilityLabel("Select camera to browse clips")
+        }
+    }
+
+    private var browseClipsButton: some View {
+        Button {
+            guard let id = selectedSession?.cameraID else { return }
+            Task { _ = await offload.browseClips(for: id) }
+        } label: {
+            if offload.browsingCameraID == selectedSession?.cameraID {
+                ProgressView()
+                    .controlSize(.small)
+                    .frame(minWidth: 76, minHeight: 44)
+            } else {
+                Label("Browse", systemImage: "arrow.clockwise")
+                    .font(.subheadline.weight(.semibold))
+                    .consoleSingleLinePill()
+                    .frame(minWidth: 44, minHeight: 44)
+                    .padding(.horizontal, 6)
+            }
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(ConsolePalette.steelInteractive)
+        .disabled(
+            selectedSession == nil
+                || selectedSession?.linkStatus.isConnected != true
+                || blockReason != nil
+                || offload.browsingCameraID != nil
+        )
+        .accessibilityLabel("Browse recorded clips on selected camera")
+    }
+
+    private var qualityPicker: some View {
+        Picker("Quality", selection: qualityBinding) {
+            ForEach(OffloadQuality.allCases) { quality in
+                Text(quality.label).tag(quality)
+            }
+        }
+        .pickerStyle(.segmented)
+        .accessibilityLabel("Download quality")
+    }
+
+    private var embedMetadataToggle: some View {
+        Toggle(isOn: embedMetadataBinding) {
+            Text("Tag Take Info")
+                .font(.caption.weight(.semibold))
+                .consoleSingleLinePill()
+                .frame(minHeight: 36)
+        }
+        .toggleStyle(.button)
+        .tint(.blue)
+        .frame(minHeight: 44)
+        .accessibilityLabel("Embed lossless show take metadata when matching sidecar exists")
     }
 
     private var freeSpaceBadge: some View {
@@ -380,6 +427,7 @@ struct MediaOffloadView: View {
         }
         return Label(labelText, systemImage: "internaldrive")
             .font(.caption.weight(.semibold).monospacedDigit())
+            .consoleSingleLinePill()
             .foregroundStyle(tint)
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
@@ -393,27 +441,16 @@ struct MediaOffloadView: View {
     @ViewBuilder
     private var directSoftAPBanner: some View {
         if let direct = store.directSoftAP.activeSession {
-            HStack(spacing: 8) {
-                Image(systemName: "antenna.radiowaves.left.and.right")
-                    .foregroundStyle(.green)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Direct Wi-Fi: \(direct.cameraName) (\(direct.gatewayHost))")
-                        .font(.caption.weight(.semibold))
-                    Text(direct.joinPath.displayLabel)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    directSoftAPBannerInfo(direct)
+                    Spacer(minLength: 4)
+                    directSoftAPDisconnectButton
                 }
-                Spacer(minLength: 4)
-                Button(role: .destructive) {
-                    Task { await store.directSoftAP.disconnectDirectSoftAP() }
-                } label: {
-                    Text("Disconnect")
-                        .font(.caption.weight(.semibold))
-                        .frame(minHeight: 44)
-                        .padding(.horizontal, 4)
+                VStack(alignment: .leading, spacing: 8) {
+                    directSoftAPBannerInfo(direct)
+                    directSoftAPDisconnectButton
                 }
-                .buttonStyle(.bordered)
-                .disabled(store.directSoftAP.state.isBusy)
             }
             .padding(10)
             .background(Color.green.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
@@ -422,6 +459,36 @@ struct MediaOffloadView: View {
                     .strokeBorder(Color.green.opacity(0.35), lineWidth: 1)
             )
         }
+    }
+
+    private func directSoftAPBannerInfo(_ direct: DirectSoftAPSession) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "antenna.radiowaves.left.and.right")
+                .foregroundStyle(.green)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Direct Wi-Fi: \(direct.cameraName) (\(direct.gatewayHost))")
+                    .font(.caption.weight(.semibold))
+                    .consoleTailTruncatingLabel()
+                Text(direct.joinPath.displayLabel)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .consoleTailTruncatingLabel()
+            }
+        }
+    }
+
+    private var directSoftAPDisconnectButton: some View {
+        Button(role: .destructive) {
+            Task { await store.directSoftAP.disconnectDirectSoftAP() }
+        } label: {
+            Text("Disconnect")
+                .font(.caption.weight(.semibold))
+                .consoleSingleLinePill()
+                .frame(minWidth: 44, minHeight: 44)
+                .padding(.horizontal, 4)
+        }
+        .buttonStyle(.bordered)
+        .disabled(store.directSoftAP.state.isBusy)
     }
 
     @ViewBuilder
@@ -501,9 +568,10 @@ struct MediaOffloadView: View {
                 HStack(spacing: 6) {
                     Text(record.clip.fileName)
                         .font(.subheadline.weight(.semibold).monospaced())
-                        .lineLimit(1)
+                        .consoleTailTruncatingLabel()
                     Text(record.clip.cameraNickname)
                         .font(.caption2.weight(.semibold))
+                        .consoleTailTruncatingLabel()
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(Color.white.opacity(0.10), in: Capsule())
@@ -517,6 +585,8 @@ struct MediaOffloadView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.bordered)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
                     .accessibilityLabel("Remove temporary downloaded copy of \(record.clip.fileName)")
                 }
 
@@ -559,9 +629,10 @@ struct MediaOffloadView: View {
                     HStack(spacing: 6) {
                         Text(clip.fileName)
                             .font(.subheadline.weight(.semibold).monospaced())
-                            .lineLimit(1)
+                            .consoleTailTruncatingLabel()
                         Text(clip.storageLabel)
                             .font(.caption2.weight(.semibold))
+                            .consoleSingleLinePill()
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(Color.white.opacity(0.10), in: Capsule())
@@ -569,6 +640,7 @@ struct MediaOffloadView: View {
                         if clip.hasProxy {
                             Text(".LRF")
                                 .font(.caption2.weight(.bold))
+                                .consoleSingleLinePill()
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
                                 .background(Color.blue.opacity(0.24), in: Capsule())
@@ -674,6 +746,7 @@ struct MediaOffloadView: View {
                     } label: {
                         Text("Discard")
                             .font(.caption.weight(.semibold))
+                            .consoleSingleLinePill()
                             .frame(minWidth: 44, minHeight: 44)
                             .padding(.horizontal, 6)
                             .contentShape(Rectangle())
@@ -725,7 +798,8 @@ struct MediaOffloadView: View {
             } label: {
                 Label("Cancel", systemImage: "xmark.circle.fill")
                     .font(.caption.weight(.semibold))
-                    .frame(minHeight: 44)
+                    .consoleSingleLinePill()
+                    .frame(minWidth: 44, minHeight: 44)
             }
             .buttonStyle(.bordered)
 
@@ -735,7 +809,8 @@ struct MediaOffloadView: View {
             } label: {
                 Label("Resume", systemImage: "play.fill")
                     .font(.caption.weight(.semibold))
-                    .frame(minHeight: 44)
+                    .consoleSingleLinePill()
+                    .frame(minWidth: 44, minHeight: 44)
             }
             .buttonStyle(.borderedProminent)
             .tint(ConsolePalette.steelInteractive)
@@ -760,7 +835,8 @@ struct MediaOffloadView: View {
                     systemImage: "arrow.down.circle.fill"
                 )
                 .font(.caption.weight(.semibold))
-                .frame(minHeight: 44)
+                .consoleSingleLinePill()
+                .frame(minWidth: 44, minHeight: 44)
             }
             .buttonStyle(.borderedProminent)
             .tint((proxyMissing || !inCurrentManifest) ? .gray : ConsolePalette.steelInteractive)
@@ -812,8 +888,27 @@ struct MediaOffloadView: View {
             }
             return "Ready on iPad (raw)"
         }()
-        let isCompact = horizontalSizeClass != .regular || dynamicTypeSize.isAccessibilitySize
-        if isCompact {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                Label(
+                    readyLabel,
+                    systemImage: "checkmark.circle.fill"
+                )
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(ConsolePalette.emeraldText)
+                .consoleSingleLinePill()
+
+                Spacer(minLength: 6)
+
+                completedExportButtons(
+                    localURL: localURL,
+                    isVideo: isVideo,
+                    fileName: fileName,
+                    filesTitle: "Files / SSD",
+                    expandButtons: false
+                )
+            }
+
             VStack(alignment: .leading, spacing: 8) {
                 Label(
                     readyLabel,
@@ -822,78 +917,69 @@ struct MediaOffloadView: View {
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(ConsolePalette.emeraldText)
 
-                HStack(spacing: 8) {
-                    Button {
-                        Task { await saveToPhotos(url: localURL, isVideo: isVideo, fileName: fileName) }
-                    } label: {
-                        Label("Photos", systemImage: "photo.on.rectangle.angled")
-                            .font(.caption.weight(.semibold))
-                            .frame(maxWidth: .infinity, minHeight: 44)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        completedExportButtons(
+                            localURL: localURL,
+                            isVideo: isVideo,
+                            fileName: fileName,
+                            filesTitle: "Files",
+                            expandButtons: true
+                        )
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(ConsolePalette.steelInteractive)
-                    .disabled(isSavingToPhotos)
-                    .accessibilityLabel("Save \(fileName) to Apple Photos")
-
-                    Button {
-                        exportingFileURL = localURL
-                    } label: {
-                        Label("Files", systemImage: "externaldrive.badge.plus")
-                            .font(.caption.weight(.semibold))
-                            .frame(maxWidth: .infinity, minHeight: 44)
+                    VStack(spacing: 6) {
+                        completedExportButtons(
+                            localURL: localURL,
+                            isVideo: isVideo,
+                            fileName: fileName,
+                            filesTitle: "Files / SSD",
+                            expandButtons: true
+                        )
                     }
-                    .buttonStyle(.bordered)
-                    .accessibilityLabel("Export \(fileName) to Files, iCloud Drive, or USB-C SSD")
-
-                    ShareLink(item: localURL) {
-                        Label("Share", systemImage: "square.and.arrow.up")
-                            .font(.caption.weight(.semibold))
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                    }
-                    .buttonStyle(.bordered)
                 }
-            }
-        } else {
-            HStack(spacing: 8) {
-                Label(
-                    readyLabel,
-                    systemImage: "checkmark.circle.fill"
-                )
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(ConsolePalette.emeraldText)
-
-                Spacer()
-
-                Button {
-                    Task { await saveToPhotos(url: localURL, isVideo: isVideo, fileName: fileName) }
-                } label: {
-                    Label("Photos", systemImage: "photo.on.rectangle.angled")
-                        .font(.caption.weight(.semibold))
-                        .frame(minHeight: 44)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(ConsolePalette.steelInteractive)
-                .disabled(isSavingToPhotos)
-                .accessibilityLabel("Save \(fileName) to Apple Photos")
-
-                Button {
-                    exportingFileURL = localURL
-                } label: {
-                    Label("Files / SSD", systemImage: "externaldrive.badge.plus")
-                        .font(.caption.weight(.semibold))
-                        .frame(minHeight: 44)
-                }
-                .buttonStyle(.bordered)
-                .accessibilityLabel("Export \(fileName) to Files, iCloud Drive, or USB-C SSD")
-
-                ShareLink(item: localURL) {
-                    Label("Share", systemImage: "square.and.arrow.up")
-                        .font(.caption.weight(.semibold))
-                        .frame(minHeight: 44)
-                }
-                .buttonStyle(.bordered)
             }
         }
+    }
+
+    @ViewBuilder
+    private func completedExportButtons(
+        localURL: URL,
+        isVideo: Bool,
+        fileName: String,
+        filesTitle: String,
+        expandButtons: Bool
+    ) -> some View {
+        Button {
+            Task { await saveToPhotos(url: localURL, isVideo: isVideo, fileName: fileName) }
+        } label: {
+            Label("Photos", systemImage: "photo.on.rectangle.angled")
+                .font(.caption.weight(.semibold))
+                .consoleSingleLinePill()
+                .frame(minWidth: 44, maxWidth: expandButtons ? .infinity : nil, minHeight: 44)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(ConsolePalette.steelInteractive)
+        .disabled(isSavingToPhotos)
+        .accessibilityLabel("Save \(fileName) to Apple Photos")
+
+        Button {
+            exportingFileURL = localURL
+        } label: {
+            Label(filesTitle, systemImage: "externaldrive.badge.plus")
+                .font(.caption.weight(.semibold))
+                .consoleSingleLinePill()
+                .frame(minWidth: 44, maxWidth: expandButtons ? .infinity : nil, minHeight: 44)
+        }
+        .buttonStyle(.bordered)
+        .accessibilityLabel("Export \(fileName) to Files, iCloud Drive, or USB-C SSD")
+
+        ShareLink(item: localURL) {
+            Label("Share", systemImage: "square.and.arrow.up")
+                .font(.caption.weight(.semibold))
+                .consoleSingleLinePill()
+                .frame(minWidth: 44, maxWidth: expandButtons ? .infinity : nil, minHeight: 44)
+        }
+        .buttonStyle(.bordered)
     }
 
     @ViewBuilder
@@ -930,38 +1016,28 @@ struct MediaOffloadView: View {
                     .foregroundStyle(.secondary)
 
                     if needsTakeConfirmation || (resolvedMatch != nil && canRePullTagged) {
-                        HStack(spacing: 6) {
-                            if needsTakeConfirmation {
-                                Menu(resolvedMatch == nil ? "Confirm Take" : "Take: \(resolvedMatch!.take.displayTitle)") {
-                                    ForEach(candidates) { candidate in
-                                        Button {
-                                            offload.confirmTakeMatch(candidate.take.id, for: clip)
-                                        } label: {
-                                            Text(takeCandidateLabel(candidate))
-                                        }
-                                    }
-                                    if resolvedMatch != nil || hasStaleConfirmedTake {
-                                        Divider()
-                                        Button("Clear Take Selection", role: .destructive) {
-                                            offload.clearConfirmedTakeMatch(for: clip)
-                                        }
-                                    }
-                                }
-                                .font(.caption2.weight(.semibold))
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 6) {
+                                completedTakeRePullControls(
+                                    clip: clip,
+                                    quality: quality,
+                                    candidates: candidates,
+                                    needsTakeConfirmation: needsTakeConfirmation,
+                                    resolvedMatch: resolvedMatch,
+                                    hasStaleConfirmedTake: hasStaleConfirmedTake,
+                                    canRePullTagged: canRePullTagged
+                                )
                             }
-
-                            if resolvedMatch != nil, canRePullTagged {
-                                Button {
-                                    Task { _ = await offload.downloadClip(clip, quality: quality) }
-                                } label: {
-                                    Text("Re-pull Tagged")
-                                        .font(.caption.weight(.semibold))
-                                        .frame(minWidth: 44, minHeight: 44)
-                                        .padding(.horizontal, 6)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.bordered)
-                                .accessibilityLabel("Re-pull \(clip.fileName) with embedded take metadata")
+                            VStack(alignment: .leading, spacing: 6) {
+                                completedTakeRePullControls(
+                                    clip: clip,
+                                    quality: quality,
+                                    candidates: candidates,
+                                    needsTakeConfirmation: needsTakeConfirmation,
+                                    resolvedMatch: resolvedMatch,
+                                    hasStaleConfirmedTake: hasStaleConfirmedTake,
+                                    canRePullTagged: canRePullTagged
+                                )
                             }
                         }
                     }
@@ -977,7 +1053,7 @@ struct MediaOffloadView: View {
                 .foregroundStyle(.blue)
 
                 if resolution.isAmbiguous {
-                    Menu("Change") {
+                    Menu {
                         ForEach(candidates) { candidate in
                             Button {
                                 offload.confirmTakeMatch(candidate.take.id, for: clip)
@@ -989,8 +1065,12 @@ struct MediaOffloadView: View {
                         Button("Skip Take Tagging", role: .destructive) {
                             offload.clearConfirmedTakeMatch(for: clip)
                         }
+                    } label: {
+                        Text("Change")
+                            .font(.caption2.weight(.semibold))
+                            .consoleSingleLinePill()
+                            .consoleAccessibleHitTarget()
                     }
-                    .font(.caption2.weight(.semibold))
                     .disabled(status.isInFlight)
                 }
             }
@@ -1005,7 +1085,7 @@ struct MediaOffloadView: View {
                 .font(.caption2)
                 .foregroundStyle(.orange)
 
-                Menu("Confirm Take") {
+                Menu {
                     ForEach(candidates) { candidate in
                         Button {
                             offload.confirmTakeMatch(candidate.take.id, for: clip)
@@ -1019,11 +1099,67 @@ struct MediaOffloadView: View {
                             offload.clearConfirmedTakeMatch(for: clip)
                         }
                     }
+                } label: {
+                    Text("Confirm Take")
+                        .font(.caption2.weight(.semibold))
+                        .consoleSingleLinePill()
+                        .consoleAccessibleHitTarget()
                 }
-                .font(.caption2.weight(.semibold))
                 .disabled(status.isInFlight)
                 .accessibilityLabel("Confirm matching take for \(clip.fileName)")
             }
+        }
+    }
+
+    @ViewBuilder
+    private func completedTakeRePullControls(
+        clip: CameraMediaClip,
+        quality: OffloadQuality,
+        candidates: [TakeSidecarMatchCandidate],
+        needsTakeConfirmation: Bool,
+        resolvedMatch: (take: ShowTakeSidecar, camera: TakeCameraRecord?)?,
+        hasStaleConfirmedTake: Bool,
+        canRePullTagged: Bool
+    ) -> some View {
+        if needsTakeConfirmation {
+            Menu {
+                ForEach(candidates) { candidate in
+                    Button {
+                        offload.confirmTakeMatch(candidate.take.id, for: clip)
+                    } label: {
+                        Text(takeCandidateLabel(candidate))
+                    }
+                }
+                if resolvedMatch != nil || hasStaleConfirmedTake {
+                    Divider()
+                    Button("Clear Take Selection", role: .destructive) {
+                        offload.clearConfirmedTakeMatch(for: clip)
+                    }
+                }
+            } label: {
+                Text(resolvedMatch == nil ? "Confirm Take" : "Take: \(resolvedMatch!.take.displayTitle)")
+                    .font(.caption2.weight(.semibold))
+                    .consoleTailTruncatingLabel()
+                    .frame(minWidth: 44, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+        }
+
+        if resolvedMatch != nil, canRePullTagged {
+            Button {
+                Task { _ = await offload.downloadClip(clip, quality: quality) }
+            } label: {
+                Text("Re-pull Tagged")
+                    .font(.caption.weight(.semibold))
+                    .consoleSingleLinePill()
+                    .frame(minWidth: 44, minHeight: 44)
+                    .padding(.horizontal, 6)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.bordered)
+            .fixedSize(horizontal: true, vertical: false)
+            .layoutPriority(1)
+            .accessibilityLabel("Re-pull \(clip.fileName) with embedded take metadata")
         }
     }
 
@@ -1204,6 +1340,7 @@ private struct TransferProgressSectionView: View {
                 Button(action: onPause) {
                     Text("Pause")
                         .font(.caption.weight(.semibold))
+                        .consoleSingleLinePill()
                         .frame(minWidth: 44, minHeight: 44)
                         .padding(.horizontal, 6)
                         .contentShape(Rectangle())
@@ -1214,6 +1351,7 @@ private struct TransferProgressSectionView: View {
                 Button(role: .destructive, action: onCancel) {
                     Text("Cancel")
                         .font(.caption.weight(.semibold))
+                        .consoleSingleLinePill()
                         .frame(minWidth: 44, minHeight: 44)
                         .padding(.horizontal, 6)
                         .contentShape(Rectangle())
