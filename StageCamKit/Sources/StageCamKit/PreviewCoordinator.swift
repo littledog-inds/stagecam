@@ -40,6 +40,7 @@ public final class PreviewCoordinator {
     private var manuallyDismissedInlinePreviewIDs: Set<UUID> = []
     public private(set) var expandedInlinePreviewCameraID: UUID?
     public private(set) var thermalLevel: PreviewThermalLevel = .current
+    public private(set) var isAppInBackground = false
 
     @ObservationIgnored internal private(set) var thermalPolicyRefreshCount: UInt64 = 0
 
@@ -326,7 +327,36 @@ public final class PreviewCoordinator {
         refreshLivePreviewPolicies()
     }
 
-    // MARK: - Role Switch & Memory Warning Shedding
+    // MARK: - Background Suspension, Role Switch & Memory Warning Shedding
+
+    /// Suspends or resumes local VideoToolbox/CoreAnimation preview decoders when iOS transitions
+    /// the app into or out of `.background`, preventing background GPU termination while preserving
+    /// active recordings, camera datalinks, and user preview selections.
+    public func setAppInBackground(_ inBackground: Bool) {
+        guard isAppInBackground != inBackground else { return }
+        isAppInBackground = inBackground
+        let djiSessions = djiSessionsProvider().values
+        for dji in djiSessions {
+            dji.liveVideo.setBackgroundSuspended(inBackground)
+        }
+        if let direct = activeDirectDJISessionProvider() {
+            direct.liveVideo.setBackgroundSuspended(inBackground)
+        }
+        if inBackground {
+            activityLog.append(
+                "system",
+                "paused local preview decoders for background (recordings and links preserved)",
+                severity: .info
+            )
+        } else {
+            refreshLivePreviewPolicies()
+            activityLog.append(
+                "system",
+                "resumed local preview decoders after foreground return",
+                severity: .info
+            )
+        }
+    }
 
     /// Suspends all optional controller preview demand when switching device role from Controller
     /// to Camera Node so controller previews do not compete with local `AVCaptureSession` capture.

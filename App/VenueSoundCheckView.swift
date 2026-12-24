@@ -103,17 +103,22 @@ struct VenueSoundCheckView: View {
             }
         }
         .preferredColorScheme(.dark)
+        .onChange(of: ambientMonitor.isListening || isSamplingCameras) { _, active in
+            store.setSoundCheckActive(active)
+        }
         .onChange(of: scenePhase) { _, newPhase in
             // Only stop on true background transition — `.inactive` occurs transiently while iOS
             // displays the first-run Microphone permission alert and must not cancel `start()`.
             if newPhase == .background {
                 ambientMonitor.handleEnteredBackground()
                 stopCameraSampling(produceRecommendation: false)
+                store.setSoundCheckActive(false)
             }
         }
         .onDisappear {
             ambientMonitor.stop()
             stopCameraSampling(produceRecommendation: false)
+            store.setSoundCheckActive(false)
         }
     }
 

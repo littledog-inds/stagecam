@@ -1326,6 +1326,9 @@ public final class LiveVideoStreamController {
     public private(set) var isWarmDecodingActive: Bool = false
     public private(set) var isPresentationActive: Bool = false
     public private(set) var hasWarmDecodedOutput: Bool = false
+    /// True while iOS has moved the app into `.background` and hardware decode / display layer
+    /// submission is paused to prevent background GPU termination.
+    public private(set) var isBackgroundSuspended: Bool = false
 
     @ObservationIgnored public var onFirstPictureRendered: (@MainActor () -> Void)?
     @ObservationIgnored public var onStreamRecoveredFromStall: (@MainActor () -> Void)?
@@ -1771,10 +1774,10 @@ public final class LiveVideoStreamController {
     /// Synchronizes parser queue state when controller flags change on `@MainActor`.
     private func syncParserState(invalidateQueuedAUs: Bool = false) {
         parserState.lock.withLock {
-            parserState.active = active
-            parserState.isWarmDecodingActive = isWarmDecodingActive
+            parserState.active = active && !isBackgroundSuspended
+            parserState.isWarmDecodingActive = isWarmDecodingActive && !isBackgroundSuspended
             parserState.policy = policy
-            parserState.warmDecoder = warmDecoder
+            parserState.warmDecoder = isBackgroundSuspended ? nil : warmDecoder
             if invalidateQueuedAUs {
                 parserState.generation &+= 1
                 parserState.pendingRawAUs.removeAll(keepingCapacity: false)
@@ -1785,6 +1788,31 @@ public final class LiveVideoStreamController {
                         pending(nil)
                     }
                 }
+            }
+        }
+    }
+
+    /// Suspends or resumes local VideoToolbox/CoreAnimation preview decoding across iOS background
+    /// transitions without sending any camera wire commands or disturbing active recordings.
+    public func setBackgroundSuspended(_ suspended: Bool) {
+        guard isBackgroundSuspended != suspended else { return }
+        isBackgroundSuspended = suspended
+        if suspended {
+            syncParserState(invalidateQueuedAUs: true)
+            parserState.lock.withLock {
+                parserState.parser.resetForDiscontinuity()
+            }
+            warmDecoder?.setPresenting(false)
+            warmDecoder?.reset()
+            hasWarmDecodedOutput = false
+            #if canImport(AVFoundation) && canImport(CoreMedia)
+            _displayLayer?.sampleBufferRenderer.flush(removingDisplayedImage: false)
+            #endif
+        } else {
+            syncParserState(invalidateQueuedAUs: true)
+            warmDecoder?.setPresenting(isPresentationActive && policy.canPresentVideo)
+            if (active || isPresentationActive) && policy.canPresentVideo {
+                state = .waitingForKeyframe
             }
         }
     }
@@ -2288,7 +2316,7 @@ public final class LiveVideoStreamController {
 
     #if canImport(AVFoundation) && canImport(CoreMedia)
     private func presentDecodedPixelBuffer(_ pixelBuffer: CVPixelBuffer) {
-        guard isWarmDecodingActive, isPresentationActive, policy.canPresentVideo else { return }
+        guard !isBackgroundSuspended, isWarmDecodingActive, isPresentationActive, policy.canPresentVideo else { return }
         let renderer = displayLayer.sampleBufferRenderer
         if renderer.status == .failed {
             renderer.flush(removingDisplayedImage: false)
@@ -2377,6 +2405,7 @@ public final class LiveVideoStreamController {
         _ parsed: LiveVideoFrameParser.ParsedAccessUnit,
         prepackedBytes: [UInt8]? = nil
     ) -> Bool {
+        guard !isBackgroundSuspended else { return false }
         let renderer = displayLayer.sampleBufferRenderer
         if renderer.status == .failed || renderer.requiresFlushToResumeDecoding {
             let needsFlushOnly = renderer.status != .failed && renderer.requiresFlushToResumeDecoding

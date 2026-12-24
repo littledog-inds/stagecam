@@ -85,6 +85,8 @@ public final class StageControllerStore {
     public internal(set) var isApplyingVoiceControlKillSwitch = false
     public internal(set) var lastVenueAudioPresetResult: VenueAudioPresetApplyResult?
     public internal(set) var isApplyingVenueAudioPreset = false
+    /// True while the Venue Sound Check ambient dB monitor or camera PPM sampler is actively running.
+    public internal(set) var isSoundCheckActive = false
     public internal(set) var takeCoordinator: TakeCoordinator!
 
     /// Monotonic revision bumped whenever `activeTake`, `recentTakes`, or GPS-block/load-lock
@@ -999,18 +1001,77 @@ public final class StageControllerStore {
         allOrderedSessions.map(\.asGroupSession)
     }
 
-    /// Keeps the iPad display awake whenever enabled in Preferences and at least one camera is
-    /// connected or confirmed recording (including an active Direct SoftAP session).
-    public var shouldKeepScreenAwake: Bool {
-        let kitActive = allOrderedSessions.contains {
-            let status = $0.presentation.rosterStatus
-            return status.isConnected || status.recordingPhase.isConfirmedRecording
+    /// Human-readable reason StageCam should prevent iPad auto-lock right now, or `nil` when idle.
+    ///
+    /// Active recording, unresolved active takes, and in-progress Media Offload transfers ALWAYS
+    /// keep the screen awake so iOS never suspends sockets or aborts transfers mid-show. Other
+    /// active work (connected cameras, connecting/reconnecting, commissioning, Direct SoftAP,
+    /// scanning, commands, Sound Check) keeps the screen awake when `keepScreenAwake` is enabled.
+    /// Reads only low-frequency `@Observable` slices (never 1 Hz timers, battery, audio, or links).
+    public var screenWakeReason: String? {
+        let sessions = allOrderedSessions
+        let direct = activeDirectDJISession
+
+        // Mandatory safety wake locks: active recording, unresolved take, or active media offload.
+        if sessions.contains(where: { $0.presentation.rosterStatus.recordingPhase.isConfirmedRecording })
+            || direct?.presentation.rosterStatus.recordingPhase.isConfirmedRecording == true
+        {
+            return "recording"
         }
-        let directActive = activeDirectDJISession.map {
-            let status = $0.presentation.rosterStatus
-            return status.isConnected || status.recordingPhase.isConfirmedRecording
-        } ?? false
-        return kit.preferences.keepScreenAwake && (kitActive || directActive)
+        if let activeTake = takeCoordinator?.activeTake, activeTake.stoppedAtUTC == nil {
+            return "active-take"
+        }
+        if mediaOffload?.hasActiveTransfers == true {
+            return "media-offload"
+        }
+
+        guard kit.preferences.keepScreenAwake else { return nil }
+
+        if sessions.contains(where: { $0.presentation.rosterStatus.isConnected })
+            || direct?.presentation.rosterStatus.isConnected == true
+        {
+            return "connected"
+        }
+        if isConnectingAll
+            || sessions.contains(where: { $0.presentation.rosterStatus.linkStatus.isAttemptingConnection })
+            || direct?.presentation.rosterStatus.linkStatus.isAttemptingConnection == true
+        {
+            return "connecting"
+        }
+        if directSoftAP?.isDirectModeActive == true || directSoftAP?.state.isBusy == true {
+            return "direct-softap"
+        }
+        if isCommissioning || currentWiFiCommissioning?.state.isBusy == true {
+            return "commissioning"
+        }
+        if isGroupCommandInFlight
+            || !restoringCameraIDs.isEmpty
+            || isApplyingStealthMode
+            || isApplyingVoiceControlKillSwitch
+            || isApplyingVenueAudioPreset
+            || sessions.contains(where: {
+                let status = $0.presentation.rosterStatus
+                return status.isCommandInFlight || status.isTestingCapabilities || status.isFormatPokeInFlight
+            })
+            || (direct.map {
+                let status = $0.presentation.rosterStatus
+                return status.isCommandInFlight || status.isTestingCapabilities || status.isFormatPokeInFlight
+            } ?? false)
+        {
+            return "command"
+        }
+        if isScanningBLE || isBrowsingPhoneNodes {
+            return "scanning"
+        }
+        if isSoundCheckActive {
+            return "sound-check"
+        }
+        return nil
+    }
+
+    /// Keeps the iPad display awake whenever StageCam is actively working.
+    public var shouldKeepScreenAwake: Bool {
+        screenWakeReason != nil
     }
 
     /// True when Auditorium Dim Mode is enabled and at least one camera is confirmed recording,
@@ -1163,10 +1224,20 @@ public final class StageControllerStore {
         }
     }
 
-    /// Propagates iOS scene background/foreground transitions to `LocationTaggingProvider` so GPS
-    /// hardware stays stopped while idle/backgrounded and resumes cleanly for active takes.
+    /// Updates whether Venue Sound Check is actively sampling room or camera audio.
+    public func setSoundCheckActive(_ active: Bool) {
+        if isSoundCheckActive != active {
+            isSoundCheckActive = active
+        }
+    }
+
+    /// Propagates iOS scene background/foreground transitions to `LocationTaggingProvider` and
+    /// `PreviewCoordinator` so GPS stays stopped and local VideoToolbox/CoreAnimation preview
+    /// decoders pause cleanly in `.background` (preventing iOS background GPU kills) without ever
+    /// stopping active recordings or sending camera wire commands.
     public func setAppInBackground(_ inBackground: Bool) {
         takeCoordinator.setAppInBackground(inBackground)
+        previewCoordinator.setAppInBackground(inBackground)
     }
 
     /// True when any configured camera is currently confirmed recording, executing a command,

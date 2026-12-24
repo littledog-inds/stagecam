@@ -205,6 +205,9 @@ private struct StageCamSceneRoot: View {
     @State private var sceneID = UUID()
     @State private var commandRouter = StageCamCommandRouter()
     @State private var windowRef = WeakWindowBox()
+    @State private var screenWake = ScreenWakeController(log: { message, severity in
+        SessionLogStore.shared.append("system", message, severity: severity)
+    })
 
     private var activeRole: DeviceRole {
         #if DEBUG
@@ -215,6 +218,19 @@ private struct StageCamSceneRoot: View {
 
     private var isPrimaryScene: Bool {
         coordinator.isPrimaryOrUnclaimed(sceneID)
+    }
+
+    private var desiredWakeReason: String? {
+        switch activeRole {
+        case .controller:
+            return coordinator.controllerStore?.screenWakeReason
+        case .camera:
+            return coordinator.cameraNodeHost != nil ? "camera-node" : nil
+        }
+    }
+
+    private var desiredKeepScreenAwake: Bool {
+        desiredWakeReason != nil
     }
 
     var body: some View {
@@ -235,11 +251,13 @@ private struct StageCamSceneRoot: View {
 
     @ViewBuilder
     private var primaryContent: some View {
+        let wantAwake = desiredKeepScreenAwake
+        let wakeReason = desiredWakeReason
+        let wakeWatchdogActive = wantAwake && scenePhase == .active
         Group {
             switch activeRole {
             case .controller:
                 if let store = coordinator.controllerStore {
-                    let keepAwake = scenePhase == .active && store.shouldKeepScreenAwake
                     #if DEBUG
                     ControllerView(
                         store: store,
@@ -254,12 +272,6 @@ private struct StageCamSceneRoot: View {
                         await demoPopulate?()
                     }
                     .modifier(ControllerAccessibilityAnnouncementObserver(store: store))
-                    .onAppear {
-                        UIApplication.shared.isIdleTimerDisabled = keepAwake
-                    }
-                    .onChange(of: keepAwake) { _, next in
-                        UIApplication.shared.isIdleTimerDisabled = next
-                    }
                     #else
                     ControllerView(
                         store: store,
@@ -268,12 +280,6 @@ private struct StageCamSceneRoot: View {
                         onRoleOverrideChanged: { coordinator.applyRoleOverride($0) }
                     )
                     .modifier(ControllerAccessibilityAnnouncementObserver(store: store))
-                    .onAppear {
-                        UIApplication.shared.isIdleTimerDisabled = keepAwake
-                    }
-                    .onChange(of: keepAwake) { _, next in
-                        UIApplication.shared.isIdleTimerDisabled = next
-                    }
                     #endif
                 } else {
                     Color.black.ignoresSafeArea()
@@ -282,7 +288,6 @@ private struct StageCamSceneRoot: View {
 
             case .camera:
                 if let host = coordinator.cameraNodeHost {
-                    let keepAwake = scenePhase == .active
                     PhoneCameraView(
                         recorder: host.recorder,
                         server: host.server,
@@ -296,12 +301,6 @@ private struct StageCamSceneRoot: View {
                         if nextPhase == .active {
                             Task { await host.ensureActiveAfterForeground() }
                         }
-                    }
-                    .onAppear {
-                        UIApplication.shared.isIdleTimerDisabled = keepAwake
-                    }
-                    .onChange(of: keepAwake) { _, next in
-                        UIApplication.shared.isIdleTimerDisabled = next
                     }
                 } else {
                     Color.black.ignoresSafeArea()
@@ -323,19 +322,68 @@ private struct StageCamSceneRoot: View {
             commandRouter.modalPresentationProbe = { workspace in
                 Self.hasCoveringPresentation(in: box.window, for: workspace)
             }
+            screenWake.update(
+                shouldKeepAwake: wantAwake,
+                sceneActive: scenePhase == .active,
+                reason: wakeReason
+            )
+        }
+        .onDisappear {
+            screenWake.retire()
+        }
+        .onChange(of: wantAwake) { _, nextAwake in
+            screenWake.update(
+                shouldKeepAwake: nextAwake,
+                sceneActive: scenePhase == .active,
+                reason: desiredWakeReason
+            )
+        }
+        .onChange(of: wakeReason) { _, nextReason in
+            screenWake.update(
+                shouldKeepAwake: nextReason != nil,
+                sceneActive: scenePhase == .active,
+                reason: nextReason
+            )
         }
         .onChange(of: activeRole) { _, nextRole in
             commandRouter.isControllerActive = (nextRole == .controller)
             commandRouter.clearTextFieldEditing()
             coordinator.handleActiveRoleChange(nextRole)
+            screenWake.update(
+                shouldKeepAwake: desiredKeepScreenAwake,
+                sceneActive: scenePhase == .active,
+                reason: desiredWakeReason
+            )
         }
         .onChange(of: scenePhase) { _, nextPhase in
             coordinator.controllerStore?.setAppInBackground(nextPhase == .background)
+            screenWake.update(
+                shouldKeepAwake: desiredKeepScreenAwake,
+                sceneActive: nextPhase == .active,
+                reason: desiredWakeReason
+            )
             if nextPhase == .active {
                 commandRouter.reconcileTextFieldEditing(
                     activeID: Self.activeFirstResponderTextInputID(in: windowRef.window)
                 )
             }
+        }
+        .task(id: wakeWatchdogActive) {
+            guard wakeWatchdogActive else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(30))
+                guard !Task.isCancelled else { break }
+                screenWake.verifyWhileActive()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            screenWake.reassertIfNeededForForegroundActivation()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIScene.didActivateNotification)) { _ in
+            screenWake.reassertIfNeededForForegroundActivation()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            screenWake.handleWillResignActive()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
             coordinator.handleMemoryWarning()
