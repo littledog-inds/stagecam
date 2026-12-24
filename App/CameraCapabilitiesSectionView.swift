@@ -37,6 +37,7 @@ struct CameraCapabilitiesSectionView: View {
                     Text(sourcesSummary)
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(ConsolePalette.steelHighlight)
+                        .consoleSingleLinePill()
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3)
                         .background(ConsolePalette.steelInteractive.opacity(0.18), in: Capsule())
@@ -78,11 +79,13 @@ struct CameraCapabilitiesSectionView: View {
                             .frame(width: 18)
                         Text(section.title)
                             .font(.subheadline.weight(.medium))
+                            .consoleTailTruncatingLabel()
                         Spacer(minLength: 6)
                         let activeCount = section.rows.filter(\.state.isInteractive).count
                         Text("\(activeCount)/\(section.rows.count)")
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(.secondary)
+                            .consoleSingleLinePill()
                     }
                 }
             }
@@ -99,6 +102,7 @@ struct CameraCapabilitiesSectionView: View {
                 Text(row.title)
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.primary)
+                    .consoleTailTruncatingLabel()
                 Spacer(minLength: 6)
                 stateBadge(row.state)
             }
@@ -129,7 +133,8 @@ struct CameraCapabilitiesSectionView: View {
             .secondary
         }
         return Text(state.badgeLabel)
-            .font(.system(size: 10, weight: .bold))
+            .consoleMicroBadgeFont(.bold)
+            .consoleSingleLinePill()
             .foregroundStyle(tint)
             .padding(.horizontal, 7)
             .padding(.vertical, 2)

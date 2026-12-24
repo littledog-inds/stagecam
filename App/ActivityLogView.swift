@@ -224,9 +224,11 @@ struct ActivityLogView: View {
                 }
                 Text(filter.label)
                     .font(.caption.weight(.semibold))
+                    .consoleSingleLinePill()
                 if filter == .warningsAndErrors && warningAndErrorCount > 0 {
                     Text("\(warningAndErrorCount)")
                         .font(.caption2.monospacedDigit().weight(.bold))
+                        .consoleSingleLinePill()
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
                         .background(accent.opacity(0.22), in: Capsule())
@@ -286,6 +288,7 @@ struct ActivityLogView: View {
                     .font(.caption2.weight(.semibold))
                 Text(title)
                     .font(.caption.weight(.semibold))
+                    .consoleSingleLinePill()
             }
             .foregroundStyle(isSelected ? .white : .secondary)
             .padding(.horizontal, 10)
@@ -314,32 +317,73 @@ struct ActivityLogView: View {
         totalCount: Int,
         proxy: ScrollViewProxy
     ) -> some View {
-        HStack(spacing: 8) {
-            Text(
-                hasActiveFilters
-                    ? "Showing \(filteredCount) of \(totalCount)"
-                    : "\(totalCount) event\(totalCount == 1 ? "" : "s")"
-            )
-            .font(.caption2.monospacedDigit())
-            .foregroundStyle(.secondary)
-
-            if hasActiveFilters {
-                Button {
-                    selectedSeverity = .all
-                    selectedCategory = nil
-                    searchText = ""
-                } label: {
-                    Text("Clear Filters")
-                        .font(.caption2.weight(.semibold))
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                navigationCountCluster(filteredCount: filteredCount, totalCount: totalCount)
+                Spacer(minLength: 6)
+                navigationJumpButtons(filteredCount: filteredCount, proxy: proxy)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                navigationCountCluster(filteredCount: filteredCount, totalCount: totalCount)
+                HStack(spacing: 8) {
+                    Spacer(minLength: 0)
+                    navigationJumpButtons(filteredCount: filteredCount, proxy: proxy)
                 }
-                .buttonStyle(.plain)
-                .foregroundStyle(isDimmed ? ActivityLogPalette.dimmedInfoAccent : ActivityLogPalette.infoAccent)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func navigationCountCluster(filteredCount: Int, totalCount: Int) -> some View {
+        let countText = hasActiveFilters
+            ? "Showing \(filteredCount) of \(totalCount)"
+            : "\(totalCount) event\(totalCount == 1 ? "" : "s")"
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                Text(countText)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .consoleSingleLinePill()
+
+                if hasActiveFilters {
+                    clearFiltersButton
+                }
             }
 
-            Spacer()
+            VStack(alignment: .leading, spacing: 2) {
+                Text(countText)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
 
+                if hasActiveFilters {
+                    clearFiltersButton
+                }
+            }
+        }
+    }
+
+    private var clearFiltersButton: some View {
+        Button {
+            selectedSeverity = .all
+            selectedCategory = nil
+            searchText = ""
+        } label: {
+            Text("Clear Filters")
+                .font(.caption2.weight(.semibold))
+                .consoleSingleLinePill()
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Color.white.opacity(0.06), in: Capsule())
+                .consoleAccessibleHitTarget()
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(isDimmed ? ActivityLogPalette.dimmedInfoAccent : ActivityLogPalette.infoAccent)
+    }
+
+    @ViewBuilder
+    private func navigationJumpButtons(filteredCount: Int, proxy: ScrollViewProxy) -> some View {
+        HStack(spacing: 6) {
             Button {
                 if reduceMotion {
                     proxy.scrollTo(topAnchorID, anchor: .top)
@@ -351,11 +395,11 @@ struct ActivityLogView: View {
             } label: {
                 Label("Top", systemImage: "arrow.up.to.line")
                     .font(.caption2.weight(.semibold))
+                    .consoleSingleLinePill()
                     .padding(.horizontal, 10)
                     .frame(minHeight: 36)
                     .background(ActivityLogPalette.chipSurface, in: Capsule())
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
+                    .consoleAccessibleHitTarget()
             }
             .buttonStyle(.plain)
             .disabled(filteredCount == 0)
@@ -372,11 +416,11 @@ struct ActivityLogView: View {
             } label: {
                 Label("Latest", systemImage: "arrow.down.to.line")
                     .font(.caption2.weight(.semibold))
+                    .consoleSingleLinePill()
                     .padding(.horizontal, 10)
                     .frame(minHeight: 36)
                     .background(ActivityLogPalette.chipSurface, in: Capsule())
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
+                    .consoleAccessibleHitTarget()
             }
             .buttonStyle(.plain)
             .disabled(filteredCount == 0)
@@ -509,6 +553,7 @@ private struct ActivityLogRowView: View {
                     Text(entry.timestamp, format: Self.timestampFormat)
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
+                        .consoleSingleLinePill()
 
                     Text(categoryBadgeText)
                         .font(.caption2.weight(.semibold))
@@ -516,13 +561,14 @@ private struct ActivityLogRowView: View {
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(Color.white.opacity(0.06), in: Capsule())
-                        .lineLimit(1)
+                        .consoleTailTruncatingLabel()
 
                     Spacer(minLength: 4)
 
                     if entry.severity.isHighPriority {
                         Text(entry.severity.label.uppercased())
                             .font(.caption2.weight(.bold))
+                            .consoleSingleLinePill()
                             .foregroundStyle(accentColor)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
@@ -584,7 +630,7 @@ struct ActivityToastPillView: View {
                         .foregroundStyle(isDimmed ? Color(white: 0.80) : .white)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
-                    Image(systemName: "chevron.right")
+                    Image(systemName: "chevron.forward")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.secondary)
                 }
@@ -730,10 +776,10 @@ struct ActivityHiddenAlertsChip: View {
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(ActivityLogPalette.crimsonAccent)
                 Text("+\(hiddenCount) more critical alert\(hiddenCount == 1 ? "" : "s") — Open Activity Log")
-                    .font(.caption2.weight(.semibold))
+                    .font(.caption2.weight(.semibold).monospacedDigit())
                     .foregroundStyle(.white)
                 Spacer(minLength: 4)
-                Image(systemName: "chevron.right")
+                Image(systemName: "chevron.forward")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.secondary)
             }
@@ -760,7 +806,6 @@ struct ActivityHiddenAlertsChip: View {
 /// Compact Activity Log toolbar icon with an optional unread warning/critical badge.
 struct ActivityLogBadgeIcon: View {
     let unreadCount: Int
-    @ScaledMetric(relativeTo: .caption2) private var badgeFontSize: CGFloat = 9
 
     var body: some View {
         ZStack(alignment: .topTrailing) {
@@ -769,7 +814,8 @@ struct ActivityLogBadgeIcon: View {
                 .frame(minWidth: 28, minHeight: 28)
             if unreadCount > 0 {
                 Text(unreadCount > 99 ? "99+" : "\(unreadCount)")
-                    .font(.system(size: min(badgeFontSize, 15), weight: .bold).monospacedDigit())
+                    .consoleMicroBadgeFont(.bold, monospacedDigits: true)
+                    .consoleSingleLinePill()
                     .foregroundStyle(.white)
                     .padding(.horizontal, 4)
                     .padding(.vertical, 1)

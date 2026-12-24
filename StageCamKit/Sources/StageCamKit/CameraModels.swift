@@ -326,6 +326,9 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
     /// Controls which telemetry items are displayed on Controls camera cards and in the slide-out
     /// camera info overlay, plus whether the overlay starts expanded.
     public var cardTelemetryVisibility: CameraCardTelemetryVisibility
+    /// Grouped video & show metadata preferences (profiles, offload mode, sidecar exports, and
+    /// strictly opt-in sensitive gates).
+    public var videoMetadata: VideoMetadataPreferences
 
     /// Typed Controls screen layout style backed by `woodstockAsymmetricLayout` for backward compatibility.
     public var controlsLayout: ControlsLayoutStyle {
@@ -348,7 +351,8 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
         autoShowInlinePreviewOnConnect: Bool = true,
         rememberInlinePreviewPerCamera: Bool = false,
         notificationLifespan: NotificationLifespan = .off,
-        cardTelemetryVisibility: CameraCardTelemetryVisibility = .default
+        cardTelemetryVisibility: CameraCardTelemetryVisibility = .default,
+        videoMetadata: VideoMetadataPreferences = VideoMetadataPreferences()
     ) {
         self.lowBatteryWarningPercent = lowBatteryWarningPercent
         self.lowBatteryCriticalPercent = lowBatteryCriticalPercent
@@ -365,6 +369,7 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
         self.rememberInlinePreviewPerCamera = rememberInlinePreviewPerCamera
         self.notificationLifespan = notificationLifespan
         self.cardTelemetryVisibility = cardTelemetryVisibility
+        self.videoMetadata = videoMetadata
         self.normalize()
     }
 
@@ -373,6 +378,7 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
         lowBatteryWarningPercent = min(max(lowBatteryWarningPercent, 10), 50)
         lowBatteryCriticalPercent = min(max(lowBatteryCriticalPercent, 5), lowBatteryWarningPercent - 5)
         showTitle = String(showTitle.trimmingCharacters(in: .newlines).prefix(120))
+        videoMetadata.normalize()
     }
 
     public func normalized() -> ControllerPreferences {
@@ -397,6 +403,7 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
         case rememberInlinePreviewPerCamera
         case notificationLifespan
         case cardTelemetryVisibility
+        case videoMetadata
     }
 
     public init(from decoder: any Decoder) throws {
@@ -416,6 +423,7 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
         let rememberInline = try c.decodeIfPresent(Bool.self, forKey: .rememberInlinePreviewPerCamera) ?? false
         let notificationLifespan = try c.decodeIfPresent(NotificationLifespan.self, forKey: .notificationLifespan) ?? .off
         let cardTelemetryVisibility = try c.decodeIfPresent(CameraCardTelemetryVisibility.self, forKey: .cardTelemetryVisibility) ?? .default
+        let videoMetadata = try c.decodeIfPresent(VideoMetadataPreferences.self, forKey: .videoMetadata) ?? VideoMetadataPreferences()
         self.init(
             lowBatteryWarningPercent: warn,
             lowBatteryCriticalPercent: crit,
@@ -431,7 +439,8 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
             autoShowInlinePreviewOnConnect: autoShowInline,
             rememberInlinePreviewPerCamera: rememberInline,
             notificationLifespan: notificationLifespan,
-            cardTelemetryVisibility: cardTelemetryVisibility
+            cardTelemetryVisibility: cardTelemetryVisibility,
+            videoMetadata: videoMetadata
         )
     }
 }
@@ -933,6 +942,12 @@ public struct ShowKit: Codable, Equatable, Hashable, Sendable {
     /// Named venue audio presets storing verified DJI pre-roll DSP settings, per-camera manual
     /// gain guidance, and observed sound-check loudness metadata (no secrets, no audio recordings).
     public var venueAudioPresets: [VenueAudioPreset]
+    /// Stable identifier grouping consecutive takes within the current show session.
+    public var showID: UUID?
+    /// Persistent monotonic take counter for the current show session (1-based).
+    public var nextTakeNumber: Int
+    /// Stable show-scoped camera aliases (`CAM-A`, `CAM-B`, ...) mapped by `KitCamera.id`.
+    public var cameraAliases: [UUID: String]
 
     public init(
         showNetworkSSID: String = "",
@@ -941,7 +956,10 @@ public struct ShowKit: Codable, Equatable, Hashable, Sendable {
         presets: [CameraPreset] = CameraPreset.defaults,
         woodstockPaneOrder: [UUID] = [],
         gpsCleanupBlockedTakeIDs: [UUID] = [],
-        venueAudioPresets: [VenueAudioPreset] = []
+        venueAudioPresets: [VenueAudioPreset] = [],
+        showID: UUID? = nil,
+        nextTakeNumber: Int = 1,
+        cameraAliases: [UUID: String] = [:]
     ) {
         self.showNetworkSSID = showNetworkSSID
         self.cameras = cameras
@@ -950,6 +968,9 @@ public struct ShowKit: Codable, Equatable, Hashable, Sendable {
         self.woodstockPaneOrder = woodstockPaneOrder
         self.gpsCleanupBlockedTakeIDs = gpsCleanupBlockedTakeIDs
         self.venueAudioPresets = venueAudioPresets.map { $0.normalized() }
+        self.showID = showID
+        self.nextTakeNumber = max(1, nextTakeNumber)
+        self.cameraAliases = cameraAliases
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -960,6 +981,9 @@ public struct ShowKit: Codable, Equatable, Hashable, Sendable {
         case woodstockPaneOrder
         case gpsCleanupBlockedTakeIDs
         case venueAudioPresets
+        case showID
+        case nextTakeNumber
+        case cameraAliases
     }
 
     public init(from decoder: any Decoder) throws {
@@ -973,6 +997,9 @@ public struct ShowKit: Codable, Equatable, Hashable, Sendable {
         self.gpsCleanupBlockedTakeIDs = try c.decodeIfPresent([UUID].self, forKey: .gpsCleanupBlockedTakeIDs) ?? []
         let decodedVenuePresets = try c.decodeIfPresent([VenueAudioPreset].self, forKey: .venueAudioPresets) ?? []
         self.venueAudioPresets = decodedVenuePresets.map { $0.normalized() }
+        self.showID = try c.decodeIfPresent(UUID.self, forKey: .showID)
+        self.nextTakeNumber = max(1, try c.decodeIfPresent(Int.self, forKey: .nextTakeNumber) ?? 1)
+        self.cameraAliases = try c.decodeIfPresent([UUID: String].self, forKey: .cameraAliases) ?? [:]
     }
 }
 

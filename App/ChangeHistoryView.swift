@@ -125,6 +125,7 @@ struct ChangeHistoryView: View {
         Text(info.versionDisplay)
             .font(.caption.monospaced().weight(.semibold))
             .monospacedDigit()
+            .consoleSingleLinePill()
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
             .background(ConsolePalette.elevatedSurface, in: Capsule())
@@ -133,6 +134,7 @@ struct ChangeHistoryView: View {
         if let metadata, metadata.validatedShortCommitSHA != nil {
             Text(metadata.shortCommitDisplay)
                 .font(.caption.monospaced().weight(.semibold))
+                .consoleSingleLinePill()
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3)
                 .background(
@@ -181,6 +183,7 @@ struct ChangeHistoryView: View {
                     Text("\(recentCommits.count) \(recentCommits.count == 1 ? "commit" : "commits")")
                         .font(.caption.monospaced().weight(.semibold))
                         .monospacedDigit()
+                        .consoleSingleLinePill()
                         .contentTransition(.numericText())
                         .foregroundStyle(.secondary)
                 }
@@ -223,6 +226,7 @@ struct ChangeHistoryView: View {
                     Text(tag)
                         .font(.caption2.monospaced().weight(.bold))
                         .textCase(.uppercase)
+                        .consoleSingleLinePill()
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(categoryColor(for: tag).opacity(0.18), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
@@ -262,12 +266,12 @@ struct ChangeHistoryView: View {
                         Link(destination: prURL) {
                             Text("#\(prNumber)")
                                 .font(.caption2.monospaced().weight(.semibold))
+                                .consoleSingleLinePill()
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 4)
                                 .background(ConsolePalette.elevatedSurface, in: Capsule())
                                 .foregroundStyle(ConsolePalette.steelHighlight)
-                                .frame(minWidth: 44, minHeight: 44)
-                                .contentShape(Rectangle())
+                                .consoleAccessibleHitTarget()
                         }
                         .accessibilityLabel("Open pull request \(prNumber) on GitHub")
                     } else {
@@ -341,37 +345,44 @@ struct ChangeHistoryView: View {
                     }
                 }
             } label: {
-                HStack(spacing: 10) {
-                    Text(release.displayTitle)
-                        .font(.subheadline.monospaced().weight(.bold))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(
-                            (release.isUnreleased
-                                ? ConsolePalette.amberWarning.opacity(0.20)
-                                : ConsolePalette.steelInteractive.opacity(0.22)),
-                            in: Capsule()
-                        )
-                        .foregroundStyle(release.isUnreleased ? ConsolePalette.amberText : ConsolePalette.steelHighlight)
-
-                    if let date = release.date, !date.isEmpty {
-                        Text(date)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 10) {
+                        releaseVersionBadge(release)
+                        if let date = release.date, !date.isEmpty {
+                            Text(date)
+                                .font(.caption.monospaced())
+                                .monospacedDigit()
+                                .consoleSingleLinePill()
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 4)
+                        Text("\(release.totalItemCount) \(release.totalItemCount == 1 ? "entry" : "entries")")
                             .font(.caption.monospaced())
                             .monospacedDigit()
+                            .consoleSingleLinePill()
                             .foregroundStyle(.secondary)
+                        releaseDisclosureChevron(isExpanded: isExpanded)
                     }
 
-                    Spacer(minLength: 0)
-
-                    Text("\(release.totalItemCount) \(release.totalItemCount == 1 ? "entry" : "entries")")
-                        .font(.caption.monospaced())
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            releaseVersionBadge(release)
+                            Spacer(minLength: 4)
+                            releaseDisclosureChevron(isExpanded: isExpanded)
+                        }
+                        HStack(spacing: 8) {
+                            if let date = release.date, !date.isEmpty {
+                                Text(date)
+                                    .font(.caption.monospaced())
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text("\(release.totalItemCount) \(release.totalItemCount == 1 ? "entry" : "entries")")
+                                .font(.caption.monospaced())
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
                 .padding(14)
                 .frame(minHeight: 44)
@@ -438,6 +449,28 @@ struct ChangeHistoryView: View {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(ConsolePalette.hairline, lineWidth: 1)
         )
+    }
+
+    private func releaseVersionBadge(_ release: BuildChangelogRelease) -> some View {
+        Text(release.displayTitle)
+            .font(.subheadline.monospaced().weight(.bold))
+            .consoleSingleLinePill()
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(
+                (release.isUnreleased
+                    ? ConsolePalette.amberWarning.opacity(0.20)
+                    : ConsolePalette.steelInteractive.opacity(0.22)),
+                in: Capsule()
+            )
+            .foregroundStyle(release.isUnreleased ? ConsolePalette.amberText : ConsolePalette.steelHighlight)
+    }
+
+    private func releaseDisclosureChevron(isExpanded: Bool) -> some View {
+        Image(systemName: "chevron.forward")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.secondary)
+            .rotationEffect(.degrees(isExpanded ? 90 : 0))
     }
 
     private func sectionSymbol(for title: String) -> String {

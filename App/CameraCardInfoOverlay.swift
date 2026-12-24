@@ -26,7 +26,9 @@ struct CameraCardPreviewWithInfoOverlay<Preview: View, InfoContent: View>: View 
 
             if isInfoExpanded {
                 GeometryReader { proxy in
-                    let panelWidth = min(max(proxy.size.width * 0.62, 195), 340)
+                    let minPanelWidth = min(195, proxy.size.width)
+                    let maxPanelWidth = min(340, proxy.size.width)
+                    let panelWidth = min(max(proxy.size.width * 0.62, minPanelWidth), maxPanelWidth)
                     HStack(spacing: 0) {
                         Spacer(minLength: 0)
                         overlayPanel(width: panelWidth)
@@ -52,17 +54,17 @@ struct CameraCardPreviewWithInfoOverlay<Preview: View, InfoContent: View>: View 
                     .font(.caption2.weight(.bold))
                     .foregroundStyle(.secondary)
                     .tracking(0.3)
+                    .consoleSingleLinePill()
                 Spacer(minLength: 4)
                 Button {
                     ConsolePalette.withAccessibleAnimation(reduceMotion: reduceMotion, .spring(response: 0.30, dampingFraction: 0.84)) {
                         isInfoExpanded = false
                     }
                 } label: {
-                    Image(systemName: "chevron.right.circle.fill")
+                    Image(systemName: "chevron.forward.circle.fill")
                         .font(.subheadline)
                         .foregroundStyle(Color.white.opacity(isDimmed ? 0.45 : 0.78))
-                        .frame(minWidth: 44, minHeight: 44)
-                        .contentShape(Rectangle())
+                        .consoleAccessibleHitTarget()
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Slide camera info away for \(cameraNickname)")
@@ -142,7 +144,7 @@ struct CameraCardPreviewWithInfoOverlay<Preview: View, InfoContent: View>: View 
                 Capsule()
                     .fill(Color.white.opacity(isDimmed ? 0.32 : 0.60))
                     .frame(width: 3, height: 18)
-                Image(systemName: "chevron.left")
+                Image(systemName: "chevron.backward")
                     .font(.caption2.weight(.bold))
                     .foregroundStyle(Color.white.opacity(isDimmed ? 0.42 : 0.82))
             }

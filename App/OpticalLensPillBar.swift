@@ -83,15 +83,16 @@ struct OpticalLensPillBar: View {
                         Text(lensAndZoom.zoomWriteSupport.badgeLabel)
                             .font(.caption2.weight(.bold))
                             .foregroundStyle(ConsolePalette.amberText)
+                            .consoleSingleLinePill()
                             .padding(.horizontal, 6)
                             .padding(.vertical, 3)
                             .background(ConsolePalette.amberWarning.opacity(0.16), in: Capsule())
-                            .lineLimit(1)
                     } else if hasIntermediateZoomReadout {
                         Text(OpticalLens.formatZoomLabel(currentZoomFactor))
                             .font(.caption2.weight(.medium).monospacedDigit())
                             .contentTransition(.numericText(value: currentZoomFactor))
                             .foregroundStyle(.secondary)
+                            .consoleSingleLinePill()
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(Color.white.opacity(0.08), in: Capsule())
@@ -132,7 +133,7 @@ struct OpticalLensPillBar: View {
             Text(cameraName)
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(.white.opacity(0.86))
-                .lineLimit(1)
+                .consoleTailTruncatingLabel()
         } else {
             Image(systemName: "camera.aperture")
                 .font(.caption2.weight(.semibold))
@@ -150,6 +151,7 @@ struct OpticalLensPillBar: View {
                 .font(.caption2.weight(.bold))
                 .tracking(0.8)
                 .foregroundStyle(Color.white.opacity(0.52))
+                .consoleSingleLinePill()
         }
         .padding(.horizontal, 2)
         .accessibilityHidden(true)
@@ -231,6 +233,7 @@ struct OpticalLensPillBar: View {
             }
             Text(stop.displayLabel)
                 .font(.caption.weight(isSelected ? .bold : .semibold).monospacedDigit())
+                .consoleSingleLinePill()
         }
         .foregroundStyle(foregroundColor(for: stop, isSelected: isSelected))
         .padding(.horizontal, stop.isOpticalNative ? 11 : 9)

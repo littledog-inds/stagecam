@@ -199,15 +199,11 @@ struct PreferencesView: View {
         }
     }
 
-    private var locationTaggingBinding: Binding<Bool> {
-        Binding(
-            get: { store.kit.preferences.locationTaggingEnabled },
-            set: { newValue in
-                _ = store.updatePreferences { prefs in
-                    prefs.locationTaggingEnabled = newValue
-                }
-            }
-        )
+    private var metadataProfileSummary: String {
+        let prefs = store.kit.preferences.videoMetadata
+        let mode = prefs.output.offloadMode.shortLabel
+        let gpsSuffix = store.kit.preferences.locationTaggingEnabled ? " · GPS" : ""
+        return "\(prefs.resolvedProfile.displayName) · \(mode)\(gpsSuffix)"
     }
 
     private var allowMixedFPSBinding: Binding<Bool> {
@@ -394,11 +390,11 @@ struct PreferencesView: View {
                                         .foregroundStyle(.secondary)
                                 }
                                 Spacer()
-                                Image(systemName: "chevron.right")
+                                Image(systemName: "chevron.forward")
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(.tertiary)
                             }
-                            .contentShape(Rectangle())
+                            .consoleAccessibleRowHitTarget()
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Edit preset \(preset.name), \(preset.summary)")
@@ -450,14 +446,25 @@ struct PreferencesView: View {
                         .onSubmit {
                             flushPendingShowTitleSave()
                         }
-                    Toggle("Tag Takes with GPS Location", isOn: locationTaggingBinding)
-                    if store.kit.preferences.locationTaggingEnabled,
-                       let gpsWarning = store.locationTaggingWarning
-                    {
-                        Label(gpsWarning, systemImage: "location.slash.fill")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
+                    NavigationLink {
+                        VideoMetadataPreferencesView(store: store)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Label("Video & Show Metadata", systemImage: "film.stack")
+                            Spacer()
+                            Text(metadataProfileSummary)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
                     }
+                } header: {
+                    Text("Show & Video Metadata")
+                } footer: {
+                    Text("Configure metadata profiles, offload tagging mode, sidecar exports, per-camera capability review, and strictly opt-in location settings (off by default).")
+                }
+
+                Section {
                     Toggle("Allow Mixed Frame Rates (Intentional Override)", isOn: allowMixedFPSBinding)
                     if store.kit.preferences.allowMixedFrameRates || perCameraOverrideCount > 0 {
                         Button("Reset All Frame-Rate Overrides", role: .destructive) {
@@ -465,9 +472,9 @@ struct PreferencesView: View {
                         }
                     }
                 } header: {
-                    Text("Show Metadata & Frame Rate")
+                    Text("Frame Rate Safety")
                 } footer: {
-                    Text("GPS tagging is off by default and stays local. Frame-rate warnings are always advisory and never block recording; intentional overrides are recorded in show-take.json.")
+                    Text("Frame-rate warnings are always advisory and never block recording; intentional overrides are recorded in show-take.json.")
                 }
 
                 if store.hasPendingTakeSaveRetries {
@@ -707,8 +714,10 @@ struct PreferencesView: View {
     private func takeSummaryLine(for take: ShowTakeSidecar) -> String {
         let timestamp = take.startedAtUTC.formatted(date: .abbreviated, time: .shortened)
         let cueWord = take.markers.count == 1 ? "cue" : "cues"
+        let takePrefix = take.takeNumber.map { "Take #\($0) · " } ?? ""
+        let scenePart = take.scene.map { "\($0) · " } ?? ""
         let gpsSuffix = take.startLocation != nil ? " · GPS" : ""
-        return "\(timestamp) · \(take.cameras.count) cam · \(take.markers.count) \(cueWord)\(gpsSuffix)"
+        return "\(takePrefix)\(scenePart)\(timestamp) · \(take.cameras.count) cam · \(take.markers.count) \(cueWord)\(gpsSuffix)"
     }
 
     @ViewBuilder

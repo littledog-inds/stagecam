@@ -64,6 +64,7 @@ struct LiveDirectorSheet: View {
                     HStack {
                         Text(snapshot.camera.name)
                             .font(.caption.weight(.medium))
+                            .consoleTailTruncatingLabel()
                         Spacer()
                         Text(snapshot.detail ?? (snapshot.camera.readiness.reason ?? "Ready"))
                             .font(.caption2)
@@ -89,7 +90,7 @@ struct LiveDirectorSheet: View {
                     .font(.subheadline.weight(.bold))
                     Spacer()
                 }
-                .frame(minHeight: 36)
+                .frame(minHeight: 44)
             }
             .buttonStyle(.borderedProminent)
             .tint(ConsolePalette.steelInteractive)
@@ -103,6 +104,7 @@ struct LiveDirectorSheet: View {
                         HStack {
                             Text(cam.nickname)
                                 .font(.caption.weight(.medium))
+                                .consoleTailTruncatingLabel()
                             Spacer()
                             Text(cam.detail)
                                 .font(.caption.monospacedDigit())
@@ -153,21 +155,33 @@ struct LiveDirectorSheet: View {
                 }
                 Spacer()
                 if director.isActive {
-                    Button(director.isPaused ? "Resume" : "Pause") {
+                    Button {
                         if director.isPaused {
                             director.resume()
                         } else {
                             director.pause()
                         }
+                    } label: {
+                        Text(director.isPaused ? "Resume" : "Pause")
+                            .consoleSingleLinePill()
+                            .frame(minWidth: 44, minHeight: 44)
                     }
                     .buttonStyle(.bordered)
-                    Button("Disable") {
+                    Button {
                         director.deactivate()
+                    } label: {
+                        Text("Disable")
+                            .consoleSingleLinePill()
+                            .frame(minWidth: 44, minHeight: 44)
                     }
                     .buttonStyle(.bordered)
                 } else {
-                    Button("Enable") {
+                    Button {
                         _ = director.activate()
+                    } label: {
+                        Text("Enable")
+                            .consoleSingleLinePill()
+                            .frame(minWidth: 44, minHeight: 44)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(ConsolePalette.steelInteractive)
@@ -185,7 +199,7 @@ struct LiveDirectorSheet: View {
                 } label: {
                     Label("Open Live Switcher in Woodstock", systemImage: "rectangle.split.2x2.fill")
                         .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity, minHeight: 36)
+                        .frame(maxWidth: .infinity, minHeight: 44)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(ConsolePalette.crimsonTally)
@@ -229,9 +243,11 @@ struct LiveDirectorSheet: View {
                             HStack(spacing: 6) {
                                 Text(endpoint.angleDisplayName)
                                     .font(.subheadline.weight(.medium))
+                                    .consoleTailTruncatingLabel()
                                 if endpoint.cameraID == director.safetyWideCameraID {
                                     Text("SAFETY")
                                         .font(.caption2.weight(.bold))
+                                        .consoleSingleLinePill()
                                         .foregroundStyle(ConsolePalette.steelHighlight)
                                         .padding(.horizontal, 6)
                                         .padding(.vertical, 2)
@@ -240,6 +256,7 @@ struct LiveDirectorSheet: View {
                                 if endpoint.cameraID == director.activeProgramCameraID {
                                     Text("PGM")
                                         .font(.caption2.weight(.bold))
+                                        .consoleSingleLinePill()
                                         .foregroundStyle(.white)
                                         .padding(.horizontal, 6)
                                         .padding(.vertical, 2)
@@ -247,6 +264,7 @@ struct LiveDirectorSheet: View {
                                 } else if endpoint.cameraID == store.virtualSwitcher.previewCameraID {
                                     Text("PVW")
                                         .font(.caption2.weight(.bold))
+                                        .consoleSingleLinePill()
                                         .foregroundStyle(.white)
                                         .padding(.horizontal, 6)
                                         .padding(.vertical, 2)
@@ -258,13 +276,17 @@ struct LiveDirectorSheet: View {
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Button("Cut") {
+                        Button {
                             Task {
                                 _ = await director.requestAngleSwitch(
                                     to: endpoint.cameraID,
                                     reason: switchReason
                                 )
                             }
+                        } label: {
+                            Text("Cut")
+                                .consoleSingleLinePill()
+                                .frame(minWidth: 44, minHeight: 44)
                         }
                         .buttonStyle(.bordered)
                         .disabled(director.isPaused || director.isSwitchInFlight)

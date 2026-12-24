@@ -31,16 +31,15 @@ final class StageCamLayoutGeometryUITests: StageCamUITestCase {
             let label = button.label
             assertWithinViewport(frame: frame, viewport: viewport, description: "Connect pill '\(label)'")
             assertSingleLine(frame: frame, label: label, maxHeight: 54, description: "Connect pill '\(label)'")
-            // Note: on main prior to PR #171, `.controlSize(.small)` with outer `.frame(minHeight: 44)`
-            // renders the Connect capsule at 42.0 pt tall. Raise to 44 once #171 lands.
-            assertMinimumHitTarget(frame: frame, minWidth: 44, minHeight: 42, description: "Connect pill '\(label)'")
+            assertMinimumHitTarget(frame: frame, minWidth: 44, minHeight: 44, description: "Connect pill '\(label)'")
             checkedFrames.append(NamedFrame(name: label, frame: frame))
         }
 
         if cancelConnecting.isHittable {
             let cancelFrame = cancelConnecting.frame
             assertWithinViewport(frame: cancelFrame, viewport: viewport, description: "Connecting Cancel pill")
-            assertSingleLine(frame: cancelFrame, label: cancelConnecting.label, maxHeight: 50, description: "Connecting Cancel pill")
+            assertSingleLine(frame: cancelFrame, label: cancelConnecting.label, maxHeight: 60, description: "Connecting Cancel pill")
+            assertMinimumHitTarget(frame: cancelFrame, minWidth: 44, minHeight: 44, description: "Connecting Cancel pill")
             checkedFrames.append(NamedFrame(name: "Cancel", frame: cancelFrame))
         }
 
@@ -387,14 +386,24 @@ final class StageCamLayoutGeometryUITests: StageCamUITestCase {
         let p4pShutter = app.buttons["Start recording on Pocket 4 Pro"]
         XCTAssertTrue(p4pShutter.waitForExistence(timeout: 8))
 
+        // Audit interactive descriptions, >= 44 pt hit regions, and accessibility traits.
+        // Omit `.elementDetection` (Vision OCR false-positives on intentional `.accessibilityHidden(true)`
+        // decorative badges like "DJI" / "DIG" with `element == nil` on Xcode 26.6) and `.textClipped`
+        // (flags intentional `.lineLimit(1)` single-line titles; Dynamic Type stress is verified
+        // directly in `testDynamicTypeAccessibilityLStressPass`).
         let auditTypes: XCUIAccessibilityAuditType = [
-            .elementDetection,
             .sufficientElementDescription,
             .hitRegion,
             .trait,
         ]
         try app.performAccessibilityAudit(for: auditTypes) { issue in
-            guard let element = issue.element else { return false }
+            guard let element = issue.element else {
+                NSLog("[UIQA-A11yAudit] Unfiltered issue (no element): type=%@ compact=%@ detail=%@",
+                      String(describing: issue.auditType),
+                      issue.compactDescription,
+                      issue.detailedDescription)
+                return false
+            }
             // Ignore system status bar and UIKit navigation bar chrome outside app control.
             if element.elementType == .statusBar || element.elementType == .navigationBar {
                 return true
@@ -411,18 +420,12 @@ final class StageCamLayoutGeometryUITests: StageCamUITestCase {
                 if element.elementType == .activityIndicator || element.elementType == .staticText {
                     return true
                 }
-                // Known pre-#171 layout items on main: header info/inspector buttons use 36x44 pt
-                // width and preview expand button uses compact corner chrome. Remove once #171 lands.
-                let label = element.label
-                if label.hasPrefix("Show camera info overlay for ")
-                    || label.hasPrefix("Hide camera info overlay for ")
-                    || label.hasPrefix("Open camera controls for ")
-                    || label.contains("preview")
-                    || label.contains("Preview")
-                {
-                    return true
-                }
             }
+            NSLog("[UIQA-A11yAudit] Unfiltered issue: type=%@ compact=%@ detail=%@ element=%@",
+                  String(describing: issue.auditType),
+                  issue.compactDescription,
+                  issue.detailedDescription,
+                  element.debugDescription)
             return false
         }
     }

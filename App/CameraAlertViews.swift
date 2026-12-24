@@ -144,6 +144,7 @@ struct CameraAlertGroupPopoverView: View {
                 Spacer(minLength: 8)
                 Text("\(items.count)")
                     .font(.caption2.weight(.heavy).monospacedDigit())
+                    .consoleSingleLinePill()
                     .foregroundStyle(accentColor)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2)
@@ -188,12 +189,12 @@ struct CameraAlertGroupPopoverView: View {
                     Text(item.nickname)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.primary)
-                        .lineLimit(1)
+                        .consoleTailTruncatingLabel()
                     if !item.role.isEmpty {
                         Text(item.role)
                             .font(.caption2)
                             .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                            .consoleTailTruncatingLabel()
                     }
                 }
                 Text("\(item.severityTitle) — \(item.reading)")
@@ -343,18 +344,19 @@ private struct CameraCardAlertPopoverView: View {
                     Text(summary.nickname)
                         .font(.subheadline.weight(.bold))
                         .foregroundStyle(.primary)
-                        .lineLimit(1)
+                        .consoleTailTruncatingLabel()
                     if !summary.role.isEmpty {
                         Text(summary.role)
                             .font(.caption2)
                             .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                            .consoleTailTruncatingLabel()
                     }
                 }
                 Spacer(minLength: 8)
                 Text(isCritical ? "CRITICAL" : "WARNING")
                     .font(.caption2.weight(.heavy))
                     .tracking(0.6)
+                    .consoleSingleLinePill()
                     .foregroundStyle(headerAccent)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 3)
@@ -383,11 +385,11 @@ private struct CameraCardAlertPopoverView: View {
                         } label: {
                             Label("Inspect Camera", systemImage: "slider.horizontal.3")
                                 .font(.caption.weight(.semibold))
-                                .frame(maxWidth: .infinity, minHeight: 36)
+                                .consoleSingleLinePill()
+                                .frame(maxWidth: .infinity, minHeight: 44)
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(ConsolePalette.steelInteractive)
-                        .frame(minHeight: 44)
                         .accessibilityIdentifier("camera-alert-popover.inspect")
                     }
 
@@ -397,11 +399,11 @@ private struct CameraCardAlertPopoverView: View {
                         } label: {
                             Label("Reveal Info Overlay", systemImage: "info.circle")
                                 .font(.caption.weight(.semibold))
-                                .frame(maxWidth: .infinity, minHeight: 36)
+                                .consoleSingleLinePill()
+                                .frame(maxWidth: .infinity, minHeight: 44)
                         }
                         .buttonStyle(.bordered)
                         .tint(ConsolePalette.steelHighlight)
-                        .frame(minHeight: 44)
                     }
 
                     if onInspect == nil, let onEdit {
@@ -410,11 +412,11 @@ private struct CameraCardAlertPopoverView: View {
                         } label: {
                             Label("Edit Camera", systemImage: "pencil")
                                 .font(.caption.weight(.semibold))
-                                .frame(maxWidth: .infinity, minHeight: 36)
+                                .consoleSingleLinePill()
+                                .frame(maxWidth: .infinity, minHeight: 44)
                         }
                         .buttonStyle(.bordered)
                         .tint(ConsolePalette.steelHighlight)
-                        .frame(minHeight: 44)
                     }
                 }
             }
