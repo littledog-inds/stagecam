@@ -3259,17 +3259,12 @@ public final class StageControllerStore {
     /// Toggles a per-camera intentional mixed frame-rate override (e.g., slow-mo B-cam) and persists.
     @discardableResult
     public func setCameraMixedFrameRateOverride(_ id: UUID, allow: Bool) -> Bool {
-        guard let idx = kit.cameras.firstIndex(where: { $0.id == id }) else { return false }
-        let previous = kit.cameras[idx]
-        var updated = previous
-        updated.allowMixedFrameRateOverride = allow
-        kit.cameras[idx] = updated
-        guard persistKit() else {
-            kit.cameras[idx] = previous
+        guard let updated = mutateCamera(id, { camera in
+            camera.allowMixedFrameRateOverride = allow
+            return true
+        }) else {
             return false
         }
-        sessions[id]?.applyMetadataUpdate(updated)
-        phoneSessions[id]?.applyMetadataUpdate(updated)
         activityLog.append("fps", "cameraOverride \(updated.nickname)=\(allow)", severity: .info)
         return true
     }
@@ -3294,48 +3289,50 @@ public final class StageControllerStore {
         return true
     }
 
-    /// One-tap pre-roll alignment: updates ONLY frame rate while preserving each camera's current
-    /// resolution and color profile. Touches only connected, confirmed-stopped, idle cameras whose
-    /// known reported FPS differs from `targetFPS` and that do not have a per-camera override.
-    @discardableResult
-    public func alignIdleCamerasToFrameRate(_ targetFPS: PresetFrameRate) async -> PresetBatchResult {
+    private enum IdleBatchEligibility {
+        case eligible
+        case skip(reason: String?)
+    }
+
+    private func idleSafetySkipReason(for session: ManagedCameraSession) -> String? {
+        guard !session.isCommandInFlight
+            && !session.isTestingCapabilities
+            && !isRestoringCamera(session.cameraID)
+        else {
+            return "busy"
+        }
+        guard session.telemetry.recording.isConfirmedStopped else {
+            return session.telemetry.recording.isConfirmedRecording ? "recording" : "state unknown"
+        }
+        return nil
+    }
+
+    /// Unified concurrent batch runner for idle pre-roll setting pushes (`alignIdleCamerasToFrameRate`
+    /// and `applyPresetToAllIdle`) with identical ACK/readback aggregation, summary formatting,
+    /// activity logging, and banner/toast routing.
+    private func runIdlePresetBatch(
+        presetName: String,
+        logCategory: String,
+        classify: (ManagedCameraSession) -> IdleBatchEligibility,
+        execute: @escaping @MainActor (ManagedCameraSession) async -> DJIStationSession.DJISettingWriteOutcome
+    ) async -> PresetBatchResult {
         var eligible: [ManagedCameraSession] = []
         var skipped: [String] = []
         for session in allOrderedSessions {
-            guard session.linkStatus.isConnected else { continue }
-            if session.camera.allowMixedFrameRateOverride {
-                skipped.append("\(session.camera.nickname): override")
-                continue
+            switch classify(session) {
+            case .eligible:
+                eligible.append(session)
+            case .skip(let reason):
+                if let reason {
+                    skipped.append("\(session.camera.nickname): \(reason)")
+                }
             }
-            guard let currentFPS = session.telemetry.frameRate else {
-                skipped.append("\(session.camera.nickname): FPS unknown")
-                continue
-            }
-            if abs(currentFPS - Double(targetFPS.rawValue)) <= FrameRateAudit.matchTolerance {
-                continue
-            }
-            guard !session.isCommandInFlight && !session.isTestingCapabilities && !isRestoringCamera(session.cameraID) else {
-                skipped.append("\(session.camera.nickname): busy")
-                continue
-            }
-            guard session.telemetry.recording.isConfirmedStopped else {
-                let reason = session.telemetry.recording.isConfirmedRecording ? "recording" : "state unknown"
-                skipped.append("\(session.camera.nickname): \(reason)")
-                continue
-            }
-            eligible.append(session)
         }
 
         let tasks = eligible.map { managed in
             Task { @MainActor () -> (String, DJIStationSession.DJISettingWriteOutcome) in
-                switch managed {
-                case .dji(let s):
-                    let outcome = await s.setFrameRateOutcome(targetFPS)
-                    return (s.camera.nickname, outcome)
-                case .phone(let s):
-                    let ok = await s.setFrameRate(targetFPS)
-                    return (s.camera.nickname, ok ? .confirmed : .rejected(s.lastError ?? "rejected"))
-                }
+                let outcome = await execute(managed)
+                return (managed.camera.nickname, outcome)
             }
         }
         var applied: [String] = []
@@ -3353,7 +3350,7 @@ public final class StageControllerStore {
         }
 
         let result = PresetBatchResult(
-            presetName: "Align \(targetFPS.label)",
+            presetName: presetName,
             appliedCameraNames: applied,
             pendingReadbackCameraNames: pendingReadback,
             skippedReasons: skipped
@@ -3362,20 +3359,20 @@ public final class StageControllerStore {
         lastPresetOutcomeSucceeded = result.skippedReasons.isEmpty
             && !result.appliedCameraNames.isEmpty
             && result.pendingReadbackCameraNames.isEmpty
-        let alignEntryID = UUID()
+        let entryID = UUID()
         if !lastPresetOutcomeSucceeded {
-            notifications.markEntryHandledByDedicatedBanner(alignEntryID)
+            notifications.markEntryHandledByDedicatedBanner(entryID)
             notifications.dismissInfoToast()
         }
         activityLog.append(
-            "fps",
+            logCategory,
             result.summary,
             severity: lastPresetOutcomeSucceeded ? .info : .warning,
-            id: alignEntryID
+            id: entryID
         )
         if lastPresetOutcomeSucceeded {
             notifications.post(
-                category: "fps",
+                category: logCategory,
                 message: result.summary,
                 severity: .info,
                 logToStore: false
@@ -3384,86 +3381,67 @@ public final class StageControllerStore {
         return result
     }
 
+    /// One-tap pre-roll alignment: updates ONLY frame rate while preserving each camera's current
+    /// resolution and color profile. Touches only connected, confirmed-stopped, idle cameras whose
+    /// known reported FPS differs from `targetFPS` and that do not have a per-camera override.
+    @discardableResult
+    public func alignIdleCamerasToFrameRate(_ targetFPS: PresetFrameRate) async -> PresetBatchResult {
+        await runIdlePresetBatch(
+            presetName: "Align \(targetFPS.label)",
+            logCategory: "fps",
+            classify: { session in
+                guard session.linkStatus.isConnected else { return .skip(reason: nil) }
+                if session.camera.allowMixedFrameRateOverride {
+                    return .skip(reason: "override")
+                }
+                guard let currentFPS = session.telemetry.frameRate else {
+                    return .skip(reason: "FPS unknown")
+                }
+                if abs(currentFPS - Double(targetFPS.rawValue)) <= FrameRateAudit.matchTolerance {
+                    return .skip(reason: nil)
+                }
+                if let safetySkip = idleSafetySkipReason(for: session) {
+                    return .skip(reason: safetySkip)
+                }
+                return .eligible
+            },
+            execute: { managed in
+                switch managed {
+                case .dji(let s):
+                    return await s.setFrameRateOutcome(targetFPS)
+                case .phone(let s):
+                    let ok = await s.setFrameRate(targetFPS)
+                    return ok ? .confirmed : .rejected(s.lastError ?? "rejected")
+                }
+            }
+        )
+    }
+
     /// Pushes a pre-roll camera preset concurrently to every connected, confirmed-stopped, idle
     /// camera and waits for camera ACK replies. Cameras that are recording, busy, offline, or in
     /// unknown state are skipped safely.
     @discardableResult
     public func applyPresetToAllIdle(_ preset: CameraPreset) async -> PresetBatchResult {
-        var eligible: [ManagedCameraSession] = []
-        var skipped: [String] = []
-        for session in allOrderedSessions {
-            guard session.linkStatus.isConnected else {
-                skipped.append("\(session.camera.nickname): offline")
-                continue
-            }
-            guard !session.isCommandInFlight && !session.isTestingCapabilities && !isRestoringCamera(session.cameraID) else {
-                skipped.append("\(session.camera.nickname): busy")
-                continue
-            }
-            guard session.telemetry.recording.isConfirmedStopped else {
-                let reason = session.telemetry.recording.isConfirmedRecording ? "recording" : "state unknown"
-                skipped.append("\(session.camera.nickname): \(reason)")
-                continue
-            }
-            eligible.append(session)
-        }
-
-        let tasks = eligible.map { managed in
-            Task { @MainActor () -> (String, DJIStationSession.DJISettingWriteOutcome) in
+        await runIdlePresetBatch(
+            presetName: preset.name,
+            logCategory: "preset",
+            classify: { session in
+                guard session.linkStatus.isConnected else { return .skip(reason: "offline") }
+                if let safetySkip = idleSafetySkipReason(for: session) {
+                    return .skip(reason: safetySkip)
+                }
+                return .eligible
+            },
+            execute: { managed in
                 switch managed {
                 case .dji(let s):
-                    let outcome = await s.applyPresetOutcome(preset)
-                    return (s.camera.nickname, outcome)
+                    return await s.applyPresetOutcome(preset)
                 case .phone(let s):
                     let ok = await s.applyPreset(preset)
-                    return (s.camera.nickname, ok ? .confirmed : .rejected(s.lastError ?? "rejected"))
+                    return ok ? .confirmed : .rejected(s.lastError ?? "rejected")
                 }
             }
-        }
-        var applied: [String] = []
-        var pendingReadback: [String] = []
-        for task in tasks {
-            let (name, outcome) = await task.value
-            switch outcome {
-            case .confirmed:
-                applied.append(name)
-            case .acceptedAwaitingReadback:
-                pendingReadback.append(name)
-            case .rejected(let reason):
-                skipped.append("\(name): \(reason)")
-            }
-        }
-
-        let result = PresetBatchResult(
-            presetName: preset.name,
-            appliedCameraNames: applied,
-            pendingReadbackCameraNames: pendingReadback,
-            skippedReasons: skipped
         )
-        lastPresetSummary = result.summary
-        lastPresetOutcomeSucceeded = result.skippedReasons.isEmpty
-            && !result.appliedCameraNames.isEmpty
-            && result.pendingReadbackCameraNames.isEmpty
-        let presetEntryID = UUID()
-        if !lastPresetOutcomeSucceeded {
-            notifications.markEntryHandledByDedicatedBanner(presetEntryID)
-            notifications.dismissInfoToast()
-        }
-        activityLog.append(
-            "preset",
-            result.summary,
-            severity: lastPresetOutcomeSucceeded ? .info : .warning,
-            id: presetEntryID
-        )
-        if lastPresetOutcomeSucceeded {
-            notifications.post(
-                category: "preset",
-                message: result.summary,
-                severity: .info,
-                logToStore: false
-            )
-        }
-        return result
     }
 
     public func dismissPresetSummary() {
@@ -4280,11 +4258,40 @@ public final class StageControllerStore {
         return .unsupported(reason: "Camera not found in active show kit.")
     }
 
+    /// Applies a failable in-place mutation to one `KitCamera`, atomically persisting `ShowKit`
+    /// with rollback on save failure and propagating metadata updates to active DJI/Phone sessions.
+    @discardableResult
+    internal func mutateCamera(
+        _ id: UUID,
+        missingError: String? = nil,
+        _ mutate: (inout KitCamera) -> Bool
+    ) -> KitCamera? {
+        guard let idx = kit.cameras.firstIndex(where: { $0.id == id }) else {
+            if let missingError {
+                lastError = missingError
+            }
+            return nil
+        }
+        let previous = kit.cameras[idx]
+        var updated = previous
+        guard mutate(&updated) else {
+            return nil
+        }
+        kit.cameras[idx] = updated
+        guard persistKit() else {
+            kit.cameras[idx] = previous
+            return nil
+        }
+        sessions[id]?.applyMetadataUpdate(updated)
+        phoneSessions[id]?.applyMetadataUpdate(updated)
+        return updated
+    }
+
     /// Adds a new Shot Recall preset or updates an existing one (by `id`) for `cameraID`,
     /// enforcing per-model capability sanitization, the max-5 cap, and atomic persistence.
     @discardableResult
     public func saveShotPreset(_ preset: ShotRecallPreset, for cameraID: UUID) -> Bool {
-        guard let idx = kit.cameras.firstIndex(where: { $0.id == cameraID }) else {
+        guard kit.cameras.contains(where: { $0.id == cameraID }) else {
             lastError = "Camera not found in active show kit."
             return false
         }
@@ -4304,30 +4311,25 @@ public final class StageControllerStore {
             return false
         }
 
-        let previousCamera = kit.cameras[idx]
-        var updated = previousCamera
         var framingChanged = false
-        if let existingIdx = updated.shotPresets.firstIndex(where: { $0.id == cleaned.id }) {
-            let old = updated.shotPresets[existingIdx]
-            framingChanged = old.gimbalFraming != cleaned.gimbalFraming
-                || old.opticalLensID != cleaned.opticalLensID
-                || old.zoomFactor != cleaned.zoomFactor
-            updated.shotPresets[existingIdx] = cleaned
-        } else {
-            guard updated.shotPresets.count < ShotRecallPreset.maxPresetsPerCamera else {
-                lastError = "Maximum \(ShotRecallPreset.maxPresetsPerCamera) shot presets per camera."
-                return false
+        guard let updated = mutateCamera(cameraID, missingError: "Camera not found in active show kit.", { camera in
+            if let existingIdx = camera.shotPresets.firstIndex(where: { $0.id == cleaned.id }) {
+                let old = camera.shotPresets[existingIdx]
+                framingChanged = old.gimbalFraming != cleaned.gimbalFraming
+                    || old.opticalLensID != cleaned.opticalLensID
+                    || old.zoomFactor != cleaned.zoomFactor
+                camera.shotPresets[existingIdx] = cleaned
+            } else {
+                guard camera.shotPresets.count < ShotRecallPreset.maxPresetsPerCamera else {
+                    lastError = "Maximum \(ShotRecallPreset.maxPresetsPerCamera) shot presets per camera."
+                    return false
+                }
+                camera.shotPresets.append(cleaned)
             }
-            updated.shotPresets.append(cleaned)
-        }
-
-        kit.cameras[idx] = updated
-        guard persistKit() else {
-            kit.cameras[idx] = previousCamera
+            return true
+        }) else {
             return false
         }
-        sessions[cameraID]?.applyMetadataUpdate(updated)
-        phoneSessions[cameraID]?.applyMetadataUpdate(updated)
         if framingChanged {
             sessions[cameraID]?.clearActiveShotPresetIfMatches(cleaned.id)
             phoneSessions[cameraID]?.clearActiveShotPresetIfMatches(cleaned.id)
@@ -4346,7 +4348,7 @@ public final class StageControllerStore {
     /// Renames one saved Shot Recall preset on `cameraID` with atomic persistence.
     @discardableResult
     public func renameShotPreset(_ presetID: UUID, to newName: String, for cameraID: UUID) -> Bool {
-        guard let idx = kit.cameras.firstIndex(where: { $0.id == cameraID }) else {
+        guard kit.cameras.contains(where: { $0.id == cameraID }) else {
             lastError = "Camera not found in active show kit."
             return false
         }
@@ -4355,20 +4357,16 @@ public final class StageControllerStore {
             lastError = "Shot preset name cannot be empty."
             return false
         }
-        let previousCamera = kit.cameras[idx]
-        var updated = previousCamera
-        guard let presetIdx = updated.shotPresets.firstIndex(where: { $0.id == presetID }) else {
-            lastError = "Shot preset not found."
+        guard mutateCamera(cameraID, missingError: "Camera not found in active show kit.", { camera in
+            guard let presetIdx = camera.shotPresets.firstIndex(where: { $0.id == presetID }) else {
+                lastError = "Shot preset not found."
+                return false
+            }
+            camera.shotPresets[presetIdx].name = cleanedName
+            return true
+        }) != nil else {
             return false
         }
-        updated.shotPresets[presetIdx].name = cleanedName
-        kit.cameras[idx] = updated
-        guard persistKit() else {
-            kit.cameras[idx] = previousCamera
-            return false
-        }
-        sessions[cameraID]?.applyMetadataUpdate(updated)
-        phoneSessions[cameraID]?.applyMetadataUpdate(updated)
         lastError = nil
         return true
     }
@@ -4376,26 +4374,19 @@ public final class StageControllerStore {
     /// Moves a saved Shot Recall preset up (`offset < 0`) or down (`offset > 0`) in slot order.
     @discardableResult
     public func moveShotPreset(_ presetID: UUID, offset: Int, for cameraID: UUID) -> Bool {
-        guard offset != 0,
-              let idx = kit.cameras.firstIndex(where: { $0.id == cameraID })
-        else { return false }
-        let previousCamera = kit.cameras[idx]
-        var updated = previousCamera
-        guard let currentIdx = updated.shotPresets.firstIndex(where: { $0.id == presetID }) else {
+        guard offset != 0 else { return false }
+        guard mutateCamera(cameraID, { camera in
+            guard let currentIdx = camera.shotPresets.firstIndex(where: { $0.id == presetID }) else {
+                return false
+            }
+            let targetIdx = currentIdx + offset
+            guard camera.shotPresets.indices.contains(targetIdx) else { return false }
+            let item = camera.shotPresets.remove(at: currentIdx)
+            camera.shotPresets.insert(item, at: targetIdx)
+            return true
+        }) != nil else {
             return false
         }
-        let targetIdx = currentIdx + offset
-        guard updated.shotPresets.indices.contains(targetIdx) else { return false }
-        let item = updated.shotPresets.remove(at: currentIdx)
-        updated.shotPresets.insert(item, at: targetIdx)
-
-        kit.cameras[idx] = updated
-        guard persistKit() else {
-            kit.cameras[idx] = previousCamera
-            return false
-        }
-        sessions[cameraID]?.applyMetadataUpdate(updated)
-        phoneSessions[cameraID]?.applyMetadataUpdate(updated)
         lastError = nil
         return true
     }
@@ -4403,10 +4394,9 @@ public final class StageControllerStore {
     /// Reorders all saved Shot Recall presets for `cameraID` according to `orderedIDs`.
     @discardableResult
     public func reorderShotPresets(for cameraID: UUID, orderedIDs: [UUID]) -> Bool {
-        guard let idx = kit.cameras.firstIndex(where: { $0.id == cameraID }) else { return false }
-        let previousCamera = kit.cameras[idx]
-        let existing = previousCamera.shotPresets
-        guard !existing.isEmpty else { return false }
+        guard let existing = kit.cameras.first(where: { $0.id == cameraID })?.shotPresets,
+              !existing.isEmpty
+        else { return false }
 
         let byID = Dictionary(uniqueKeysWithValues: existing.map { ($0.id, $0) })
         var seen = Set<UUID>()
@@ -4421,15 +4411,12 @@ public final class StageControllerStore {
         }
         guard reordered != existing else { return true }
 
-        var updated = previousCamera
-        updated.shotPresets = reordered
-        kit.cameras[idx] = updated
-        guard persistKit() else {
-            kit.cameras[idx] = previousCamera
+        guard mutateCamera(cameraID, { camera in
+            camera.shotPresets = reordered
+            return true
+        }) != nil else {
             return false
         }
-        sessions[cameraID]?.applyMetadataUpdate(updated)
-        phoneSessions[cameraID]?.applyMetadataUpdate(updated)
         lastError = nil
         return true
     }
@@ -4437,21 +4424,14 @@ public final class StageControllerStore {
     /// Deletes one saved Shot Recall preset from `cameraID` with atomic persistence.
     @discardableResult
     public func deleteShotPreset(_ presetID: UUID, for cameraID: UUID) -> Bool {
-        guard let idx = kit.cameras.firstIndex(where: { $0.id == cameraID }) else { return false }
-        let previousCamera = kit.cameras[idx]
-        var updated = previousCamera
-        let originalCount = updated.shotPresets.count
-        updated.shotPresets.removeAll { $0.id == presetID }
-        guard updated.shotPresets.count != originalCount else { return false }
-
-        kit.cameras[idx] = updated
-        guard persistKit() else {
-            kit.cameras[idx] = previousCamera
+        guard mutateCamera(cameraID, { camera in
+            let originalCount = camera.shotPresets.count
+            camera.shotPresets.removeAll { $0.id == presetID }
+            return camera.shotPresets.count != originalCount
+        }) != nil else {
             return false
         }
-        sessions[cameraID]?.applyMetadataUpdate(updated)
         sessions[cameraID]?.clearActiveShotPresetIfMatches(presetID)
-        phoneSessions[cameraID]?.applyMetadataUpdate(updated)
         phoneSessions[cameraID]?.clearActiveShotPresetIfMatches(presetID)
         lastError = nil
         return true
