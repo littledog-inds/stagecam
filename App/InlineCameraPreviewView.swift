@@ -308,6 +308,7 @@ struct InlineDJICameraPreviewSection: View {
                 .background(ConsolePalette.pillSurface(reduceTransparency: reduceTransparency, opacity: 0.55), in: RoundedRectangle(cornerRadius: 6))
                 .padding(6)
                 .allowsHitTesting(false)
+                .accessibilityHidden(true)
         }
     }
 
@@ -403,6 +404,7 @@ struct InlineDJICameraPreviewSection: View {
                 ProgressView()
                     .controlSize(.small)
                     .tint(.secondary)
+                    .accessibilityHidden(true)
                 Text("Waiting for video frame…")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
@@ -523,6 +525,7 @@ struct InlinePhoneCameraPreviewSection: View {
                 .background(ConsolePalette.pillSurface(reduceTransparency: reduceTransparency, opacity: 0.55), in: RoundedRectangle(cornerRadius: 6))
                 .padding(6)
                 .allowsHitTesting(false)
+                .accessibilityHidden(true)
         }
         .contentShape(Rectangle())
         .onTapGesture(perform: onExpand)

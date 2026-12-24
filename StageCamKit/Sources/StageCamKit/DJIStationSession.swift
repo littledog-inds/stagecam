@@ -7574,8 +7574,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
 
 #if DEBUG
 extension DJIStationSession {
-    /// Seeds realistic link, audio, format, color, zoom, and battery-ETA telemetry for automated simulator screenshots.
-    func applyDemoOverlay(
+    /// Seeds realistic link, audio, format, color, zoom, and battery-ETA telemetry for automated simulator screenshots and UI QA.
+    public func applyDemoOverlay(
         audioLevels: AudioChannelLevel?,
         linkMetrics: CameraLinkMetrics,
         estimatedBatteryMinutes: Int?,

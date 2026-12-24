@@ -9,6 +9,7 @@ struct StageCamApp: App {
     private let isRunningHostedUnitTests: Bool
     #if DEBUG
     private let demoScene: ScreenshotDemoScene?
+    private let qaConfiguration: UIQAConfiguration?
     private let demoPopulate: (@MainActor () async -> Void)?
     #endif
 
@@ -16,11 +17,24 @@ struct StageCamApp: App {
         let isPadDevice = UIDevice.current.userInterfaceIdiom == .pad
         let savedOverride = DeviceRoleOverrideStore.load()
 
+        #if DEBUG
+        if let qaConfig = UIQAConfiguration.fromProcessArguments() {
+            let (qaStore, populate) = UIQABootstrap.makeStore(configuration: qaConfig)
+            self.isRunningHostedUnitTests = false
+            self.demoScene = nil
+            self.qaConfiguration = qaConfig
+            self.demoPopulate = populate
+            coordinator.configureDemo(store: qaStore, roleOverride: .controller)
+            return
+        }
+        #endif
+
         let runningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
         self.isRunningHostedUnitTests = runningTests
         if runningTests {
             #if DEBUG
             self.demoScene = nil
+            self.qaConfiguration = nil
             self.demoPopulate = nil
             #endif
             return
@@ -30,11 +44,13 @@ struct StageCamApp: App {
         if let scene = ScreenshotDemoScene.fromProcessArguments() {
             let (demoStore, populate) = ScreenshotDemoBootstrap.makeStore(scene: scene)
             self.demoScene = scene
+            self.qaConfiguration = nil
             self.demoPopulate = populate
             coordinator.configureDemo(store: demoStore, roleOverride: savedOverride)
             return
         }
         self.demoScene = nil
+        self.qaConfiguration = nil
         self.demoPopulate = nil
         #endif
 
@@ -51,6 +67,7 @@ struct StageCamApp: App {
                 StageCamSceneRoot(
                     coordinator: coordinator,
                     demoScene: demoScene,
+                    qaConfiguration: qaConfiguration,
                     demoPopulate: demoPopulate
                 )
                 #else
@@ -182,6 +199,7 @@ private struct StageCamSceneRoot: View {
     let coordinator: StageCamSessionCoordinator
     #if DEBUG
     let demoScene: ScreenshotDemoScene?
+    let qaConfiguration: UIQAConfiguration?
     let demoPopulate: (@MainActor () async -> Void)?
     #endif
     @State private var sceneID = UUID()
@@ -190,7 +208,7 @@ private struct StageCamSceneRoot: View {
 
     private var activeRole: DeviceRole {
         #if DEBUG
-        if demoScene != nil { return .controller }
+        if demoScene != nil || qaConfiguration != nil { return .controller }
         #endif
         return coordinator.roleOverride.resolve(isPad: coordinator.isPad)
     }
@@ -228,9 +246,9 @@ private struct StageCamSceneRoot: View {
                         commandRouter: commandRouter,
                         roleOverride: coordinator.roleOverride,
                         onRoleOverrideChanged: { coordinator.applyRoleOverride($0) },
-                        initiallyPresentPreferences: demoScene == .preferences,
-                        initiallyPresentWoodstock: demoScene == .woodstock,
-                        demoMode: demoScene != nil
+                        initiallyPresentPreferences: demoScene == .preferences || qaConfiguration?.scenario == .preferences,
+                        initiallyPresentWoodstock: demoScene == .woodstock || qaConfiguration?.scenario == .woodstock,
+                        demoMode: demoScene != nil || qaConfiguration != nil
                     )
                     .task {
                         await demoPopulate?()
