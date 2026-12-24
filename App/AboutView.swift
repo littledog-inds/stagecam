@@ -8,6 +8,7 @@ import UIKit
 /// or wrapped in `AboutSheetView` when presented directly from the main controller toolbar.
 struct AboutView: View {
     let info: StageCamAboutInfo
+    @ScaledMetric(relativeTo: .title) private var heroBadgeSize: CGFloat = 68
     @State private var copiedBuildInfo = false
     @State private var copiedCommit = false
     @State private var copiedPin = false
@@ -63,9 +64,9 @@ struct AboutView: View {
                                 endPoint: .bottomTrailing
                             )
                         )
-                        .frame(width: 68, height: 68)
+                        .frame(width: min(heroBadgeSize, 96), height: min(heroBadgeSize, 96))
                     Image(systemName: "rectangle.split.2x2.fill")
-                        .font(.system(size: 30, weight: .semibold))
+                        .font(.title.weight(.semibold))
                         .foregroundStyle(.white)
                 }
                 .accessibilityHidden(true)
@@ -78,24 +79,12 @@ struct AboutView: View {
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
 
-                HStack(spacing: 8) {
-                    Text(info.versionDisplay)
-                        .font(.caption.monospaced().weight(.semibold))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(Color.white.opacity(0.08), in: Capsule())
-                        .foregroundStyle(.primary)
-
-                    if let metadata = info.buildMetadata, metadata.validatedShortCommitSHA != nil {
-                        Text(metadata.shortCommitDisplay)
-                            .font(.caption.monospaced().weight(.semibold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(
-                                (metadata.gitDirty ? ConsolePalette.amberWarning.opacity(0.20) : Color.white.opacity(0.08)),
-                                in: Capsule()
-                            )
-                            .foregroundStyle(metadata.gitDirty ? ConsolePalette.amberText : .secondary)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        headerVersionBadges
+                    }
+                    VStack(spacing: 6) {
+                        headerVersionBadges
                     }
                 }
             }
@@ -103,6 +92,28 @@ struct AboutView: View {
             .padding(.vertical, 8)
         }
         .listRowBackground(Color.clear)
+    }
+
+    @ViewBuilder
+    private var headerVersionBadges: some View {
+        Text(info.versionDisplay)
+            .font(.caption.monospaced().weight(.semibold))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(Color.white.opacity(0.08), in: Capsule())
+            .foregroundStyle(.primary)
+
+        if let metadata = info.buildMetadata, metadata.validatedShortCommitSHA != nil {
+            Text(metadata.shortCommitDisplay)
+                .font(.caption.monospaced().weight(.semibold))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(
+                    (metadata.gitDirty ? ConsolePalette.amberWarning.opacity(0.20) : Color.white.opacity(0.08)),
+                    in: Capsule()
+                )
+                .foregroundStyle(metadata.gitDirty ? ConsolePalette.amberText : .secondary)
+        }
     }
 
     @ViewBuilder

@@ -10,6 +10,7 @@ struct DirectSoftAPSheet: View {
     let store: StageControllerStore
     var onOpenMediaOffload: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     @State private var showingMediaOffload = false
     @State private var showingInspector = false
@@ -85,12 +86,15 @@ struct DirectSoftAPSheet: View {
                 banner(text: refusal, icon: "exclamationmark.triangle.fill", tint: .orange)
                 HStack {
                     Spacer()
-                    Button("Dismiss") {
+                    Button {
                         coordinator.clearError()
+                    } label: {
+                        Text("Dismiss")
+                            .font(.caption.weight(.semibold))
+                            .frame(minWidth: 44, minHeight: 44)
+                            .padding(.horizontal, 6)
                     }
-                    .font(.caption.weight(.semibold))
                     .buttonStyle(.bordered)
-                    .controlSize(.small)
                 }
             }
         }
@@ -106,12 +110,15 @@ struct DirectSoftAPSheet: View {
                 banner(text: message, icon: "exclamationmark.triangle.fill", tint: .orange)
                 HStack {
                     Spacer()
-                    Button("Dismiss") {
+                    Button {
                         coordinator.clearError()
+                    } label: {
+                        Text("Dismiss")
+                            .font(.caption.weight(.semibold))
+                            .frame(minWidth: 44, minHeight: 44)
+                            .padding(.horizontal, 6)
                     }
-                    .font(.caption.weight(.semibold))
                     .buttonStyle(.bordered)
-                    .controlSize(.small)
                 }
             }
         case .idle, .connected:
@@ -211,12 +218,15 @@ struct DirectSoftAPSheet: View {
                 } label: {
                     Label("Open Media Offload (.LRF / .MP4)", systemImage: "tray.and.arrow.down.fill")
                         .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity, minHeight: 36)
+                        .frame(maxWidth: .infinity, minHeight: 44)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(ConsolePalette.steelInteractive)
 
-                HStack(spacing: 8) {
+                let secondaryLayout = dynamicTypeSize.isAccessibilitySize
+                    ? AnyLayout(VStackLayout(spacing: 8))
+                    : AnyLayout(HStackLayout(spacing: 8))
+                secondaryLayout {
                     Button {
                         showingLivePreview = true
                     } label: {
@@ -327,7 +337,7 @@ struct DirectSoftAPSheet: View {
             } label: {
                 Text("Auto-Join")
                     .font(.caption.weight(.bold))
-                    .frame(minHeight: 40)
+                    .frame(minWidth: 44, minHeight: 44)
                     .padding(.horizontal, 6)
             }
             .buttonStyle(.borderedProminent)

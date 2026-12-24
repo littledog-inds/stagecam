@@ -81,7 +81,7 @@ struct OpticalLensPillBar: View {
 
                     if !lensAndZoom.zoomWriteSupport.isInteractive {
                         Text(lensAndZoom.zoomWriteSupport.badgeLabel)
-                            .font(.system(size: 9, weight: .bold))
+                            .font(.caption2.weight(.bold))
                             .foregroundStyle(ConsolePalette.amberText)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 3)
@@ -112,7 +112,7 @@ struct OpticalLensPillBar: View {
                 if showRestrictionCaption, let caption = restrictionCaption {
                     HStack(spacing: 4) {
                         Image(systemName: caption.icon)
-                            .font(.system(size: 9, weight: .semibold))
+                            .font(.caption2.weight(.semibold))
                             .foregroundStyle(caption.tint)
                             .accessibilityHidden(true)
                         Text(caption.text)
@@ -147,7 +147,7 @@ struct OpticalLensPillBar: View {
                 .fill(Color.white.opacity(0.16))
                 .frame(width: 1, height: 18)
             Text("DIG")
-                .font(.system(size: 9, weight: .bold, design: .rounded))
+                .font(.caption2.weight(.bold))
                 .tracking(0.8)
                 .foregroundStyle(Color.white.opacity(0.52))
         }
@@ -357,6 +357,9 @@ private struct OpticalLensBarBackdropModifier: ViewModifier {
     let isFloatingHUD: Bool
     let isDimmed: Bool
 
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
         if isFloatingHUD {
@@ -364,15 +367,29 @@ private struct OpticalLensBarBackdropModifier: ViewModifier {
                 .consoleHUDGlass(
                     in: shape,
                     dimmed: isDimmed,
-                    strokeColor: Color.white.opacity(0.16),
-                    strokeWidth: 1
+                    strokeColor: ConsolePalette.hudBorder(
+                        reduceTransparency: reduceTransparency,
+                        contrast: colorSchemeContrast,
+                        defaultOpacity: 0.16
+                    ),
+                    strokeWidth: ConsolePalette.borderWidth(contrast: colorSchemeContrast)
                 )
         } else {
             content
-                .background(Color.black.opacity(0.55), in: shape)
+                .background(
+                    ConsolePalette.pillSurface(reduceTransparency: reduceTransparency, opacity: 0.55),
+                    in: shape
+                )
                 .overlay(
                     shape
-                        .strokeBorder(Color.white.opacity(0.09), lineWidth: 1)
+                        .strokeBorder(
+                            ConsolePalette.hudBorder(
+                                reduceTransparency: reduceTransparency,
+                                contrast: colorSchemeContrast,
+                                defaultOpacity: 0.09
+                            ),
+                            lineWidth: ConsolePalette.borderWidth(contrast: colorSchemeContrast)
+                        )
                 )
         }
     }

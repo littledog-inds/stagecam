@@ -235,6 +235,7 @@ private struct StageCamSceneRoot: View {
                     .task {
                         await demoPopulate?()
                     }
+                    .modifier(ControllerAccessibilityAnnouncementObserver(store: store))
                     .onAppear {
                         UIApplication.shared.isIdleTimerDisabled = keepAwake
                     }
@@ -248,6 +249,7 @@ private struct StageCamSceneRoot: View {
                         roleOverride: coordinator.roleOverride,
                         onRoleOverrideChanged: { coordinator.applyRoleOverride($0) }
                     )
+                    .modifier(ControllerAccessibilityAnnouncementObserver(store: store))
                     .onAppear {
                         UIApplication.shared.isIdleTimerDisabled = keepAwake
                     }
@@ -347,8 +349,9 @@ private struct StageCamSceneRoot: View {
             Color.black.ignoresSafeArea()
             VStack(spacing: 14) {
                 Image(systemName: "rectangle.on.rectangle.slash")
-                    .font(.system(size: 40, weight: .semibold))
+                    .font(.largeTitle.weight(.semibold))
                     .foregroundStyle(.orange)
+                    .accessibilityHidden(true)
                 Text("StageCam Active in Another Window")
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(.white)
@@ -539,5 +542,76 @@ private final class PhoneCameraNodeHost {
         server.stop()
         recorder.stopCaptureIfIdle()
         started = false
+    }
+}
+
+/// Observes `StageControllerStore` recording state transitions and critical safety alerts at the
+/// app root so VoiceOver announces REC start/stop and critical failures without adding coupling
+/// inside `ControllerView`.
+private struct ControllerAccessibilityAnnouncementObserver: ViewModifier {
+    let store: StageControllerStore
+    @State private var seenCriticalAlertIDs: Set<UUID> = []
+    @State private var recordingTracker = ControllerRecordingAnnouncementTracker()
+
+    /// Tracks confirmed recording, confirmed-stopped, and configured camera IDs across BOTH DJI and
+    /// iPhone/Android Camera Nodes so VoiceOver never falsely announces stopped after a disconnect,
+    /// reconnect, or stale `.unknown` telemetry drop.
+    private var recordingSnapshot: ControllerRecordingAnnouncementSnapshot {
+        let sessions = store.allOrderedSessions
+        let recordingIDs = Set(
+            sessions.compactMap { $0.telemetry.recording.isConfirmedRecording ? $0.cameraID : nil }
+        )
+        let confirmedStoppedIDs = Set(
+            sessions.compactMap {
+                ($0.linkStatus.isConnected && $0.telemetry.recording.isConfirmedStopped) ? $0.cameraID : nil
+            }
+        )
+        let configuredIDs = Set(sessions.map(\.cameraID))
+        return ControllerRecordingAnnouncementSnapshot(
+            recordingCameraIDs: recordingIDs,
+            confirmedStoppedCameraIDs: confirmedStoppedIDs,
+            configuredCameraIDs: configuredIDs
+        )
+    }
+
+    private var currentCriticalAlerts: [ActivityNotification] {
+        store.notifications.pinnedAlerts.filter { $0.severity == .critical }
+    }
+
+    private var groupCommandState: GroupCommandAnnouncementState {
+        GroupCommandAnnouncementState(
+            sequence: store.groupOutcomeSequence,
+            summary: store.lastGroupSummary,
+            succeeded: store.lastGroupOutcomeSucceeded
+        )
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear {
+                seenCriticalAlertIDs = Set(currentCriticalAlerts.map(\.id))
+                recordingTracker = ControllerRecordingAnnouncementTracker(initialSnapshot: recordingSnapshot)
+            }
+            .onChange(of: recordingSnapshot) { _, current in
+                AccessibilityAnnouncer.announce(
+                    recordingTracker.update(with: current)
+                )
+            }
+            .onChange(of: currentCriticalAlerts.map(\.id)) { _, nextIDs in
+                let combinedAnnouncement = AccessibilityAnnouncementFormatter.combinedNewlyAddedCriticalAlertAnnouncement(
+                    previousIDs: seenCriticalAlertIDs,
+                    currentAlerts: currentCriticalAlerts
+                )
+                seenCriticalAlertIDs = Set(nextIDs)
+                AccessibilityAnnouncer.announce(combinedAnnouncement)
+            }
+            .onChange(of: groupCommandState) { previous, current in
+                AccessibilityAnnouncer.announce(
+                    AccessibilityAnnouncementFormatter.groupOutcomeTransition(
+                        previous: previous,
+                        current: current
+                    )
+                )
+            }
     }
 }

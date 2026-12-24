@@ -27,7 +27,9 @@ struct TypedCuePadView: View {
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.consoleAuditoriumDimActive) private var envAuditoriumDimActive
     @State private var recentFeedback: ShowCueAddResult?
     @State private var feedbackHideTask: Task<Void, Never>?
@@ -62,7 +64,7 @@ struct TypedCuePadView: View {
             feedbackHideTask?.cancel()
             feedbackHideTask = nil
             if !next.showsInfoToastOnMainScreen {
-                withAnimation(.easeOut(duration: 0.16)) {
+                ConsolePalette.withAccessibleAnimation(reduceMotion: reduceMotion, .easeOut(duration: 0.16)) {
                     recentFeedback = nil
                 }
             } else if let duration = next.autoDismissDuration {
@@ -121,8 +123,12 @@ struct TypedCuePadView: View {
             .consoleHUDGlass(
                 in: Capsule(),
                 dimmed: isDimmed,
-                strokeColor: Color.white.opacity(0.18),
-                strokeWidth: 1
+                strokeColor: ConsolePalette.hudBorder(
+                    reduceTransparency: reduceTransparency,
+                    contrast: colorSchemeContrast,
+                    defaultOpacity: 0.18
+                ),
+                strokeWidth: ConsolePalette.borderWidth(contrast: colorSchemeContrast)
             )
         }
     }
@@ -142,7 +148,7 @@ struct TypedCuePadView: View {
                 }
                 if let subtitle = buttonSubtitle(for: cueType) {
                     Text(subtitle)
-                        .font(.system(size: 10, weight: .medium).monospacedDigit())
+                        .font(.caption2.weight(.medium).monospacedDigit())
                         .foregroundStyle(Color.white.opacity(0.65))
                         .lineLimit(1)
                 }
@@ -151,11 +157,15 @@ struct TypedCuePadView: View {
             .padding(.horizontal, expandWidth ? 6 : 10)
             .padding(.vertical, 6)
             .frame(maxWidth: expandWidth ? .infinity : nil, minHeight: 44)
-            .background(tint.opacity(0.24), in: RoundedRectangle(cornerRadius: 10))
+            .background(tint.opacity(reduceTransparency ? 0.42 : 0.24), in: RoundedRectangle(cornerRadius: 10))
             .overlay(
                 RoundedRectangle(cornerRadius: 10)
-                    .strokeBorder(tint.opacity(0.50), lineWidth: 1)
+                    .strokeBorder(
+                        tint.opacity(colorSchemeContrast == .increased ? 0.90 : 0.50),
+                        lineWidth: ConsolePalette.borderWidth(contrast: colorSchemeContrast)
+                    )
             )
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .contentShape(.hoverEffect, RoundedRectangle(cornerRadius: 10))
@@ -236,10 +246,16 @@ struct TypedCuePadView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 4)
-        .background(Color.black.opacity(result.persisted ? 0.76 : 0.88), in: Capsule())
+        .background(
+            ConsolePalette.pillSurface(reduceTransparency: reduceTransparency, opacity: result.persisted ? 0.76 : 0.88),
+            in: Capsule()
+        )
         .overlay(
             Capsule()
-                .strokeBorder(tint.opacity(result.persisted ? 0.45 : 0.78), lineWidth: 1)
+                .strokeBorder(
+                    tint.opacity(colorSchemeContrast == .increased ? 0.95 : (result.persisted ? 0.45 : 0.78)),
+                    lineWidth: ConsolePalette.borderWidth(contrast: colorSchemeContrast)
+                )
         )
         .allowsHitTesting(false)
     }
@@ -262,14 +278,14 @@ struct TypedCuePadView: View {
                 recentFeedback = nil
                 return
             }
-            withAnimation(.easeInOut(duration: 0.16)) {
+            ConsolePalette.withAccessibleAnimation(reduceMotion: reduceMotion, .easeInOut(duration: 0.16)) {
                 recentFeedback = result
             }
             if let duration = notificationLifespan.autoDismissDuration {
                 scheduleFeedbackAutoHide(after: duration)
             }
         } else {
-            withAnimation(.easeInOut(duration: 0.16)) {
+            ConsolePalette.withAccessibleAnimation(reduceMotion: reduceMotion, .easeInOut(duration: 0.16)) {
                 recentFeedback = result
             }
             scheduleFeedbackAutoHide(after: .seconds(4.2))
@@ -281,7 +297,7 @@ struct TypedCuePadView: View {
         feedbackHideTask = Task {
             try? await Task.sleep(for: duration)
             guard !Task.isCancelled else { return }
-            withAnimation(.easeOut(duration: 0.25)) {
+            ConsolePalette.withAccessibleAnimation(reduceMotion: reduceMotion, .easeOut(duration: 0.25)) {
                 recentFeedback = nil
             }
         }

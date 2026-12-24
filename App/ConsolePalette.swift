@@ -1,3 +1,4 @@
+import StageCamKit
 import SwiftUI
 
 /// Shared dark-auditorium broadcast console color, surface, and styling tokens used across all
@@ -14,6 +15,7 @@ enum ConsolePalette {
     static let cardSurface = Color(red: 0.078, green: 0.078, blue: 0.090)
     static let cardSurfaceDimmed = Color(red: 0.055, green: 0.055, blue: 0.063)
     static let elevatedSurface = Color(red: 0.122, green: 0.122, blue: 0.141)
+    static let opaqueHUDSurface = Color(white: 0.08)
     static let smokedHUDGlass = Color(white: 0.055).opacity(0.92)
     static let hairline = Color.white.opacity(0.11)
     static let hudHairline = Color.white.opacity(0.16)
@@ -52,6 +54,78 @@ enum ConsolePalette {
     static func cardFill(dimmed: Bool) -> Color {
         dimmed ? cardSurfaceDimmed : cardSurface
     }
+
+    // MARK: - Accessibility-Adaptive Surfaces & Motion
+
+    /// Returns a solid high-contrast dark surface when Reduce Transparency is enabled,
+    /// otherwise StageCam's smoked dark-auditorium HUD glass.
+    static func hudSurface(reduceTransparency: Bool) -> Color {
+        reduceTransparency ? opaqueHUDSurface : smokedHUDGlass
+    }
+
+    /// Returns a solid dark surface when Reduce Transparency is enabled, otherwise a smoked
+    /// translucent pill background at `opacity`.
+    static func pillSurface(reduceTransparency: Bool, opacity: Double = 0.78) -> Color {
+        reduceTransparency ? opaqueHUDSurface : Color.black.opacity(opacity)
+    }
+
+    /// Returns a crisp HUD hairline that boosts opacity for Reduce Transparency or Increase Contrast.
+    static func hudBorder(
+        reduceTransparency: Bool,
+        contrast: ColorSchemeContrast = .standard,
+        defaultOpacity: Double = 0.16
+    ) -> Color {
+        let policy = AccessibilityContrastPolicy(
+            reduceTransparency: reduceTransparency,
+            isHighContrast: contrast == .increased
+        )
+        return Color.white.opacity(policy.hudBorderOpacity(defaultOpacity: defaultOpacity))
+    }
+
+    /// Returns a card hairline that boosts opacity when Increase Contrast is enabled.
+    static func cardBorder(
+        contrast: ColorSchemeContrast = .standard,
+        defaultOpacity: Double = 0.11
+    ) -> Color {
+        let policy = AccessibilityContrastPolicy(isHighContrast: contrast == .increased)
+        return Color.white.opacity(policy.cardBorderOpacity(defaultOpacity: defaultOpacity))
+    }
+
+    /// Returns border stroke width boosted for Increase Contrast.
+    static func borderWidth(
+        contrast: ColorSchemeContrast = .standard,
+        defaultWidth: CGFloat = 1
+    ) -> CGFloat {
+        let policy = AccessibilityContrastPolicy(isHighContrast: contrast == .increased)
+        return CGFloat(policy.borderLineWidth(defaultWidth: Double(defaultWidth)))
+    }
+
+    /// Runs `body` with `animation` unless Reduce Motion is enabled, in which case `fallback`
+    /// (default `nil` for instant state updates) is used instead.
+    @discardableResult
+    static func withAccessibleAnimation<Result>(
+        reduceMotion: Bool,
+        _ animation: Animation,
+        fallback: Animation? = nil,
+        _ body: () throws -> Result
+    ) rethrows -> Result {
+        if reduceMotion {
+            if let fallback {
+                return try withAnimation(fallback, body)
+            }
+            return try body()
+        }
+        return try withAnimation(animation, body)
+    }
+}
+
+/// Posts one-shot VoiceOver announcements for critical safety and recording transitions.
+@MainActor
+enum AccessibilityAnnouncer {
+    static func announce(_ message: String?) {
+        guard let message, !message.isEmpty else { return }
+        AccessibilityNotification.Announcement(message).post()
+    }
 }
 
 /// Applies StageCam's dark-auditorium console backdrop and low-glare interactive tint to SwiftUI
@@ -85,29 +159,34 @@ private struct ConsoleHUDGlassModifier<S: InsettableShape>: ViewModifier {
     let strokeWidth: CGFloat
 
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.consoleAuditoriumDimActive) private var envAuditoriumDimActive
 
     private var effectiveDimmed: Bool {
         dimmed || envAuditoriumDimActive
     }
 
+    private var effectiveStrokeWidth: CGFloat {
+        ConsolePalette.borderWidth(contrast: colorSchemeContrast, defaultWidth: strokeWidth)
+    }
+
     func body(content: Content) -> some View {
         if effectiveDimmed || reduceTransparency {
             content
                 .background(
-                    effectiveDimmed ? ConsolePalette.cardSurfaceDimmed : ConsolePalette.cardSurface,
+                    effectiveDimmed ? ConsolePalette.cardSurfaceDimmed : ConsolePalette.opaqueHUDSurface,
                     in: shape
                 )
                 .overlay(
                     shape
-                        .strokeBorder(strokeColor, lineWidth: strokeWidth)
+                        .strokeBorder(strokeColor, lineWidth: effectiveStrokeWidth)
                 )
         } else {
             content
                 .glassEffect(.regular.tint(ConsolePalette.smokedHUDGlass), in: shape)
                 .overlay(
                     shape
-                        .strokeBorder(strokeColor, lineWidth: strokeWidth)
+                        .strokeBorder(strokeColor, lineWidth: effectiveStrokeWidth)
                 )
         }
     }

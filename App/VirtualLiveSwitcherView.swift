@@ -18,6 +18,10 @@ struct VirtualLiveSwitcherView: View {
     let onExitDirectorMode: () -> Void
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var markFeedback: ShowCueAddResult?
     @State private var markFeedbackTask: Task<Void, Never>?
 
@@ -28,7 +32,7 @@ struct VirtualLiveSwitcherView: View {
     var body: some View {
         VStack(spacing: 8) {
             headerBar
-            if horizontalSizeClass != .regular {
+            if horizontalSizeClass != .regular || dynamicTypeSize.isAccessibilitySize {
                 VStack(spacing: 8) {
                     busRowsSection
                     actionBankSection
@@ -42,11 +46,11 @@ struct VirtualLiveSwitcherView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(Color(white: 0.06))
+        .background(reduceTransparency ? ConsolePalette.opaqueHUDSurface : Color(white: 0.06))
         .overlay(alignment: .top) {
             Rectangle()
-                .fill(Color.white.opacity(0.14))
-                .frame(height: 1)
+                .fill(ConsolePalette.hudBorder(reduceTransparency: reduceTransparency, contrast: colorSchemeContrast, defaultOpacity: 0.14))
+                .frame(height: ConsolePalette.borderWidth(contrast: colorSchemeContrast))
         }
         .onAppear {
             switcher.reconcileCameras()
@@ -62,9 +66,14 @@ struct VirtualLiveSwitcherView: View {
 
     @ViewBuilder
     private var headerBar: some View {
-        HStack(spacing: 8) {
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
+            : AnyLayout(HStackLayout(spacing: 8))
+        layout {
             headerStatusCluster
-            Spacer(minLength: 6)
+            if !dynamicTypeSize.isAccessibilitySize {
+                Spacer(minLength: 6)
+            }
             headerControlsCluster
         }
     }
@@ -230,7 +239,7 @@ struct VirtualLiveSwitcherView: View {
                 Text(String(format: "-%.2fs", locale: Locale(identifier: "en_US_POSIX"), switcher.previewLatencyOffsetSeconds))
                     .font(.caption2.monospacedDigit().weight(.semibold))
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 8, weight: .bold))
+                    .font(.caption2.weight(.bold))
             }
             .foregroundStyle(.white.opacity(0.88))
             .padding(.horizontal, 10)
@@ -267,7 +276,7 @@ struct VirtualLiveSwitcherView: View {
                 Text(String(format: "Mix %.2gs", locale: Locale(identifier: "en_US_POSIX"), switcher.autoDissolveDurationSeconds))
                     .font(.caption2.monospacedDigit().weight(.semibold))
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 8, weight: .bold))
+                    .font(.caption2.weight(.bold))
             }
             .foregroundStyle(.white.opacity(0.88))
             .padding(.horizontal, 10)
@@ -373,11 +382,22 @@ struct VirtualLiveSwitcherView: View {
 
     @ViewBuilder
     private var actionBankSection: some View {
-        HStack(spacing: 6) {
-            cutButton
-            autoButton
-            undoButton
-            markButton
+        if dynamicTypeSize.isAccessibilitySize {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    cutButton
+                    autoButton
+                    undoButton
+                    markButton
+                }
+            }
+        } else {
+            HStack(spacing: 6) {
+                cutButton
+                autoButton
+                undoButton
+                markButton
+            }
         }
     }
 
@@ -392,7 +412,7 @@ struct VirtualLiveSwitcherView: View {
                 Text("CUT")
                     .font(.subheadline.weight(.heavy).monospaced())
                 Text("Hard")
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.caption2.weight(.semibold))
                     .foregroundStyle(.white.opacity(0.72))
             }
             .foregroundStyle(.white)
@@ -406,6 +426,7 @@ struct VirtualLiveSwitcherView: View {
                 RoundedRectangle(cornerRadius: 10)
                     .strokeBorder(canCut ? Color(red: 1.0, green: 0.34, blue: 0.34) : Color.white.opacity(0.16), lineWidth: 1.5)
             )
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(!canCut)
@@ -423,7 +444,7 @@ struct VirtualLiveSwitcherView: View {
                 Text("AUTO")
                     .font(.subheadline.weight(.heavy).monospaced())
                 Text(String(format: "%.2gs", locale: Locale(identifier: "en_US_POSIX"), switcher.autoDissolveDurationSeconds))
-                    .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                    .font(.caption2.weight(.semibold).monospacedDigit())
                     .foregroundStyle(.white.opacity(0.78))
             }
             .foregroundStyle(.white)
@@ -437,6 +458,7 @@ struct VirtualLiveSwitcherView: View {
                 RoundedRectangle(cornerRadius: 10)
                     .strokeBorder(canAuto ? Color.orange : Color.white.opacity(0.16), lineWidth: 1.5)
             )
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(!canAuto)
@@ -453,7 +475,7 @@ struct VirtualLiveSwitcherView: View {
                 Image(systemName: "arrow.uturn.backward")
                     .font(.subheadline.weight(.bold))
                 Text("UNDO")
-                    .font(.system(size: 10, weight: .bold).monospaced())
+                    .font(.caption2.weight(.bold).monospaced())
             }
             .foregroundStyle(switcher.canUndo ? .white : .white.opacity(0.38))
             .frame(minWidth: 54, minHeight: 54)
@@ -463,6 +485,7 @@ struct VirtualLiveSwitcherView: View {
                 RoundedRectangle(cornerRadius: 10)
                     .strokeBorder(Color.white.opacity(switcher.canUndo ? 0.28 : 0.10), lineWidth: 1)
             )
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(!switcher.canUndo)
@@ -487,7 +510,7 @@ struct VirtualLiveSwitcherView: View {
                         Image(systemName: "bookmark.fill")
                             .font(.subheadline.weight(.bold))
                         Image(systemName: "chevron.up")
-                            .font(.system(size: 8, weight: .bold))
+                            .font(.caption2.weight(.bold))
                             .foregroundStyle(.white.opacity(0.75))
                     }
                     Text(markerCount > 0 ? "MARK \(markerCount)" : "MARK")
@@ -503,6 +526,7 @@ struct VirtualLiveSwitcherView: View {
                     RoundedRectangle(cornerRadius: 10)
                         .strokeBorder(ConsolePalette.steelHighlight, lineWidth: 1.2)
                 )
+                .contentShape(Rectangle())
             } primaryAction: {
                 triggerTypedCue(.mark)
             }
@@ -518,14 +542,14 @@ struct VirtualLiveSwitcherView: View {
             return
         }
         triggerHaptic(result.persisted ? .light : .error)
-        withAnimation(.easeInOut(duration: 0.16)) {
+        ConsolePalette.withAccessibleAnimation(reduceMotion: reduceMotion, .easeInOut(duration: 0.16)) {
             markFeedback = result
         }
         markFeedbackTask?.cancel()
         markFeedbackTask = Task {
             try? await Task.sleep(for: .seconds(result.persisted ? 2.4 : 4.0))
             guard !Task.isCancelled else { return }
-            withAnimation(.easeOut(duration: 0.2)) {
+            ConsolePalette.withAccessibleAnimation(reduceMotion: reduceMotion, .easeOut(duration: 0.2)) {
                 markFeedback = nil
             }
         }
@@ -568,12 +592,15 @@ private struct SwitcherBusRowView: View {
     let safetyWideCameraID: UUID?
     let onSelect: (UUID) -> Void
 
+    @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
     var body: some View {
         HStack(spacing: 6) {
             Text(busTitle)
                 .font(.caption2.weight(.heavy).monospaced())
                 .foregroundStyle(borderTint)
-                .frame(width: 34, alignment: .leading)
+                .frame(minWidth: 34, alignment: .leading)
 
             ScrollView(.horizontal) {
                 HStack(spacing: 6) {
@@ -608,13 +635,19 @@ private struct SwitcherBusRowView: View {
                     .lineLimit(1)
                 if isSafety {
                     Image(systemName: "shield.fill")
-                        .font(.system(size: 8, weight: .bold))
+                        .font(.caption2.weight(.bold))
                         .foregroundStyle(isSelected ? .white.opacity(0.9) : .blue.opacity(0.85))
                 }
                 if isRecording {
-                    Circle()
-                        .fill(Color.red)
-                        .frame(width: 5, height: 5)
+                    if differentiateWithoutColor {
+                        Image(systemName: "record.circle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.red)
+                    } else {
+                        Circle()
+                            .fill(Color.red)
+                            .frame(width: 5, height: 5)
+                    }
                 }
             }
             .padding(.horizontal, 12)
@@ -626,13 +659,14 @@ private struct SwitcherBusRowView: View {
             .overlay(
                 RoundedRectangle(cornerRadius: 8)
                     .strokeBorder(
-                        isSelected ? borderTint : Color.white.opacity(0.16),
-                        lineWidth: isSelected ? 1.5 : 1
+                        isSelected ? borderTint : ConsolePalette.hudBorder(reduceTransparency: false, contrast: colorSchemeContrast),
+                        lineWidth: isSelected ? max(1.5, ConsolePalette.borderWidth(contrast: colorSchemeContrast)) : ConsolePalette.borderWidth(contrast: colorSchemeContrast)
                     )
             )
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(busTitle) \(managed.camera.nickname)")
+        .accessibilityLabel("\(busTitle) \(managed.camera.nickname)\(isRecording ? ", recording" : "")\(isSafety ? ", safety wide" : "")")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }

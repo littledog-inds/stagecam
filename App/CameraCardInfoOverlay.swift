@@ -12,6 +12,8 @@ struct CameraCardPreviewWithInfoOverlay<Preview: View, InfoContent: View>: View 
     @ViewBuilder let infoContent: () -> InfoContent
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @State private var dragOffsetX: CGFloat = 0
 
     private var slideAnimation: Animation? {
@@ -52,14 +54,14 @@ struct CameraCardPreviewWithInfoOverlay<Preview: View, InfoContent: View>: View 
                     .tracking(0.3)
                 Spacer(minLength: 4)
                 Button {
-                    withAnimation(slideAnimation) {
+                    ConsolePalette.withAccessibleAnimation(reduceMotion: reduceMotion, .spring(response: 0.30, dampingFraction: 0.84)) {
                         isInfoExpanded = false
                     }
                 } label: {
                     Image(systemName: "chevron.right.circle.fill")
                         .font(.subheadline)
                         .foregroundStyle(Color.white.opacity(isDimmed ? 0.45 : 0.78))
-                        .frame(width: 32, height: 32)
+                        .frame(minWidth: 44, minHeight: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -87,13 +89,29 @@ struct CameraCardPreviewWithInfoOverlay<Preview: View, InfoContent: View>: View 
         .padding(.vertical, 8)
         .frame(width: width)
         .frame(maxHeight: .infinity, alignment: .topLeading)
-        .background(Color.black.opacity(isDimmed ? 0.88 : 0.80))
+        .background(
+            ConsolePalette.pillSurface(
+                reduceTransparency: reduceTransparency,
+                opacity: isDimmed ? 0.88 : 0.80
+            )
+        )
         .overlay(alignment: .leading) {
             Rectangle()
-                .fill(Color.white.opacity(isDimmed ? 0.10 : 0.18))
-                .frame(width: 1)
+                .fill(
+                    ConsolePalette.hudBorder(
+                        reduceTransparency: reduceTransparency,
+                        contrast: colorSchemeContrast,
+                        defaultOpacity: isDimmed ? 0.10 : 0.18
+                    )
+                )
+                .frame(width: ConsolePalette.borderWidth(contrast: colorSchemeContrast))
         }
         .offset(x: max(0, dragOffsetX))
+        .accessibilityAction(.escape) {
+            ConsolePalette.withAccessibleAnimation(reduceMotion: reduceMotion, .spring(response: 0.30, dampingFraction: 0.84)) {
+                isInfoExpanded = false
+            }
+        }
         .gesture(
             DragGesture(minimumDistance: 16)
                 .onChanged { value in
@@ -103,7 +121,7 @@ struct CameraCardPreviewWithInfoOverlay<Preview: View, InfoContent: View>: View 
                 }
                 .onEnded { value in
                     let shouldDismiss = value.translation.width > 40 || value.predictedEndTranslation.width > 90
-                    withAnimation(slideAnimation) {
+                    ConsolePalette.withAccessibleAnimation(reduceMotion: reduceMotion, .spring(response: 0.30, dampingFraction: 0.84)) {
                         dragOffsetX = 0
                         if shouldDismiss {
                             isInfoExpanded = false
@@ -115,7 +133,7 @@ struct CameraCardPreviewWithInfoOverlay<Preview: View, InfoContent: View>: View 
 
     private var trailingGrabTab: some View {
         Button {
-            withAnimation(slideAnimation) {
+            ConsolePalette.withAccessibleAnimation(reduceMotion: reduceMotion, .spring(response: 0.30, dampingFraction: 0.84)) {
                 isInfoExpanded = true
             }
         } label: {
@@ -124,13 +142,16 @@ struct CameraCardPreviewWithInfoOverlay<Preview: View, InfoContent: View>: View 
                     .fill(Color.white.opacity(isDimmed ? 0.32 : 0.60))
                     .frame(width: 3, height: 18)
                 Image(systemName: "chevron.left")
-                    .font(.system(size: 8, weight: .bold))
+                    .font(.caption2.weight(.bold))
                     .foregroundStyle(Color.white.opacity(isDimmed ? 0.42 : 0.82))
             }
             .padding(.horizontal, 6)
             .padding(.vertical, 8)
             .background(
-                Color.black.opacity(isDimmed ? 0.50 : 0.62),
+                ConsolePalette.pillSurface(
+                    reduceTransparency: reduceTransparency,
+                    opacity: isDimmed ? 0.50 : 0.62
+                ),
                 in: UnevenRoundedRectangle(
                     topLeadingRadius: 8,
                     bottomLeadingRadius: 8,
@@ -147,9 +168,16 @@ struct CameraCardPreviewWithInfoOverlay<Preview: View, InfoContent: View>: View 
                     topTrailingRadius: 0,
                     style: .continuous
                 )
-                .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75)
+                .strokeBorder(
+                    ConsolePalette.hudBorder(
+                        reduceTransparency: reduceTransparency,
+                        contrast: colorSchemeContrast,
+                        defaultOpacity: 0.16
+                    ),
+                    lineWidth: ConsolePalette.borderWidth(contrast: colorSchemeContrast, defaultWidth: 0.75)
+                )
             )
-            .frame(minWidth: 36, minHeight: 56, alignment: .trailing)
+            .frame(minWidth: 44, minHeight: 56, alignment: .trailing)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -157,7 +185,7 @@ struct CameraCardPreviewWithInfoOverlay<Preview: View, InfoContent: View>: View 
             DragGesture(minimumDistance: 14)
                 .onEnded { value in
                     if value.translation.width < -24 || value.predictedEndTranslation.width < -60 {
-                        withAnimation(slideAnimation) {
+                        ConsolePalette.withAccessibleAnimation(reduceMotion: reduceMotion, .spring(response: 0.30, dampingFraction: 0.84)) {
                             isInfoExpanded = true
                         }
                     }

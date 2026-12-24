@@ -229,6 +229,7 @@ public final class StageControllerStore {
     public private(set) var lastGroupSummary: String?
     public private(set) var lastGroupOutcomeSucceeded = true
     public private(set) var lastGroupExclusions: [GroupExclusion] = []
+    public private(set) var groupOutcomeSequence: UInt64 = 0
     public private(set) var pendingStopAllPlan: PendingGroupStopPlan?
     public private(set) var pendingStopAllPresenter: StopAllDialogPresenter?
     public private(set) var lastError: String?
@@ -1647,6 +1648,7 @@ public final class StageControllerStore {
         lastGroupSummary = result.summaryText
         lastGroupOutcomeSucceeded = result.isFullSuccess
         lastGroupExclusions = result.exclusions
+        groupOutcomeSequence &+= 1
         if result.isFullSuccess {
             notifications.post(
                 category: "group",
@@ -1682,6 +1684,7 @@ public final class StageControllerStore {
             lastGroupSummary = message
             lastGroupOutcomeSucceeded = false
             lastGroupExclusions = []
+            groupOutcomeSequence &+= 1
             notifications.dismissInfoToast()
             let entryID = UUID()
             notifications.markEntryHandledByDedicatedBanner(entryID)
@@ -1744,6 +1747,7 @@ public final class StageControllerStore {
             lastGroupSummary = "Cameras changed — review tiles and tap Stop All again."
             lastGroupOutcomeSucceeded = false
             lastGroupExclusions = []
+            groupOutcomeSequence &+= 1
             return nil
         }
         let stopSeverity: ActivityLogSeverity = result.isFullSuccess
@@ -1763,6 +1767,7 @@ public final class StageControllerStore {
         lastGroupSummary = result.summaryText
         lastGroupOutcomeSucceeded = result.isFullSuccess
         lastGroupExclusions = result.exclusions
+        groupOutcomeSequence &+= 1
         if result.isFullSuccess {
             notifications.post(
                 category: "group",

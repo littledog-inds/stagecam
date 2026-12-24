@@ -86,22 +86,31 @@ private struct InlineViewportThermalBadge: View {
     let label: String
     let badge: InlinePreviewThermalBadge
 
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
     var body: some View {
         let tint: Color = badge == .pausedForThermal ? .red : .orange
         HStack(spacing: 4) {
             Image(systemName: "thermometer.high")
-                .font(.system(size: 9, weight: .bold))
+                .font(.caption2.weight(.bold))
             Text(label)
-                .font(.system(size: 9, weight: .bold))
+                .font(.caption2.weight(.bold))
                 .lineLimit(1)
         }
         .foregroundStyle(tint)
         .padding(.horizontal, 6)
         .padding(.vertical, 3)
-        .background(Color.black.opacity(0.72), in: Capsule())
+        .background(
+            ConsolePalette.pillSurface(reduceTransparency: reduceTransparency, opacity: 0.72),
+            in: Capsule()
+        )
         .overlay(
             Capsule()
-                .strokeBorder(tint.opacity(0.55), lineWidth: 0.75)
+                .strokeBorder(
+                    tint.opacity(colorSchemeContrast == .increased ? 0.95 : 0.55),
+                    lineWidth: ConsolePalette.borderWidth(contrast: colorSchemeContrast, defaultWidth: 0.75)
+                )
         )
         .padding(6)
         .allowsHitTesting(false)
@@ -182,9 +191,9 @@ struct InlinePreviewToggleBar: View {
         let tint: Color = badge == .pausedForThermal ? .red : .orange
         return HStack(spacing: 4) {
             Image(systemName: "thermometer.high")
-                .font(.system(size: 9, weight: .bold))
+                .font(.caption2.weight(.bold))
             Text(label)
-                .font(.system(size: 10, weight: .semibold))
+                .font(.caption2.weight(.semibold))
                 .lineLimit(1)
         }
         .foregroundStyle(tint)
@@ -203,6 +212,9 @@ struct InlineDJICameraPreviewSection: View {
     var showToggleBar: Bool = true
     var showCodecBadge: Bool = true
     let onExpand: () -> Void
+
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
 
     private var isEnabled: Bool {
         store.isInlinePreviewEnabled(for: session.cameraID)
@@ -290,10 +302,10 @@ struct InlineDJICameraPreviewSection: View {
         }
         .overlay(alignment: .bottomTrailing) {
             Image(systemName: "arrow.up.left.and.arrow.down.right")
-                .font(.system(size: 10, weight: .bold))
+                .font(.caption2.weight(.bold))
                 .foregroundStyle(.white.opacity(0.85))
                 .padding(5)
-                .background(Color.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 6))
+                .background(ConsolePalette.pillSurface(reduceTransparency: reduceTransparency, opacity: 0.55), in: RoundedRectangle(cornerRadius: 6))
                 .padding(6)
                 .allowsHitTesting(false)
         }
@@ -305,11 +317,17 @@ struct InlineDJICameraPreviewSection: View {
         if isRecording || isStreaming || session.liveVideo.state == .pausedForThermal || session.liveVideo.state == .stalled {
             HStack(spacing: 4) {
                 if isRecording {
-                    Circle()
-                        .fill(Color.red)
-                        .frame(width: 6, height: 6)
+                    if differentiateWithoutColor {
+                        Image(systemName: "record.circle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.red)
+                    } else {
+                        Circle()
+                            .fill(Color.red)
+                            .frame(width: 6, height: 6)
+                    }
                     Text("REC")
-                        .font(.system(size: 9, weight: .bold))
+                        .font(.caption2.weight(.bold))
                 }
                 if isStreaming {
                     if !isRecording {
@@ -318,19 +336,19 @@ struct InlineDJICameraPreviewSection: View {
                             .frame(width: 6, height: 6)
                     }
                     Text(isRecording ? "· LIVE" : "LIVE")
-                        .font(.system(size: 9, weight: .bold))
+                        .font(.caption2.weight(.bold))
                     if showCodecBadge, let codec = session.liveVideo.codecLabel, !isDimmed {
                         Text("· \(codec)")
-                            .font(.system(size: 9, weight: .semibold).monospaced())
+                            .font(.caption2.weight(.semibold).monospaced())
                             .foregroundStyle(.white.opacity(0.78))
                     }
                 } else if session.liveVideo.state == .pausedForThermal {
                     Text(isRecording ? "· PAUSED" : "PAUSED")
-                        .font(.system(size: 9, weight: .bold))
+                        .font(.caption2.weight(.bold))
                         .foregroundStyle(.orange)
                 } else if session.liveVideo.state == .stalled {
                     Text(isRecording ? "· PREVIEW STALLED" : "PREVIEW STALLED")
-                        .font(.system(size: 9, weight: .bold))
+                        .font(.caption2.weight(.bold))
                         .foregroundStyle(.orange)
                 }
             }
@@ -339,7 +357,7 @@ struct InlineDJICameraPreviewSection: View {
             .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, 6)
             .padding(.vertical, 3)
-            .background(Color.black.opacity(0.65), in: Capsule())
+            .background(ConsolePalette.pillSurface(reduceTransparency: reduceTransparency, opacity: 0.65), in: Capsule())
             .padding(6)
             .allowsHitTesting(false)
         }
@@ -408,6 +426,9 @@ struct InlinePhoneCameraPreviewSection: View {
     let isDimmed: Bool
     var showToggleBar: Bool = true
     let onExpand: () -> Void
+
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
 
     private var isEnabled: Bool {
         store.isInlinePreviewEnabled(for: session.cameraID)
@@ -495,10 +516,10 @@ struct InlinePhoneCameraPreviewSection: View {
         }
         .overlay(alignment: .bottomTrailing) {
             Image(systemName: "arrow.up.left.and.arrow.down.right")
-                .font(.system(size: 10, weight: .bold))
+                .font(.caption2.weight(.bold))
                 .foregroundStyle(.white.opacity(0.85))
                 .padding(5)
-                .background(Color.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 6))
+                .background(ConsolePalette.pillSurface(reduceTransparency: reduceTransparency, opacity: 0.55), in: RoundedRectangle(cornerRadius: 6))
                 .padding(6)
                 .allowsHitTesting(false)
         }
@@ -514,11 +535,17 @@ struct InlinePhoneCameraPreviewSection: View {
         if isRecording || isStreaming || session.previewState == .pausedForThermal {
             HStack(spacing: 4) {
                 if isRecording {
-                    Circle()
-                        .fill(Color.red)
-                        .frame(width: 6, height: 6)
+                    if differentiateWithoutColor {
+                        Image(systemName: "record.circle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.red)
+                    } else {
+                        Circle()
+                            .fill(Color.red)
+                            .frame(width: 6, height: 6)
+                    }
                     Text("REC")
-                        .font(.system(size: 9, weight: .bold))
+                        .font(.caption2.weight(.bold))
                 }
                 if isStreaming {
                     if !isRecording {
@@ -527,15 +554,15 @@ struct InlinePhoneCameraPreviewSection: View {
                             .frame(width: 6, height: 6)
                     }
                     Text(isRecording ? "· LIVE" : "LIVE")
-                        .font(.system(size: 9, weight: .bold))
+                        .font(.caption2.weight(.bold))
                 } else if session.previewState == .pausedForThermal {
                     Text(isRecording ? "· PAUSED" : "PAUSED")
-                        .font(.system(size: 9, weight: .bold))
+                        .font(.caption2.weight(.bold))
                         .foregroundStyle(.orange)
                 }
                 if let lens = session.activeLens {
                     Text("· \(lens.shortLabel)")
-                        .font(.system(size: 9, weight: .semibold).monospacedDigit())
+                        .font(.caption2.weight(.semibold).monospacedDigit())
                 }
             }
             .foregroundStyle(.white)
@@ -543,7 +570,7 @@ struct InlinePhoneCameraPreviewSection: View {
             .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, 6)
             .padding(.vertical, 3)
-            .background(Color.black.opacity(0.65), in: Capsule())
+            .background(ConsolePalette.pillSurface(reduceTransparency: reduceTransparency, opacity: 0.65), in: Capsule())
             .padding(6)
             .allowsHitTesting(false)
         }

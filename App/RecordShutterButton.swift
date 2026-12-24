@@ -65,6 +65,7 @@ struct RecordShutterButton: View {
     let action: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @State private var startFeedbackTrigger = 0
     @State private var stopFeedbackTrigger = 0
 
@@ -103,7 +104,10 @@ struct RecordShutterButton: View {
         } label: {
             ZStack {
                 Circle()
-                    .strokeBorder(ringColor, lineWidth: size.ringLineWidth)
+                    .strokeBorder(
+                        ringColor,
+                        lineWidth: colorSchemeContrast == .increased ? size.ringLineWidth + 0.75 : size.ringLineWidth
+                    )
                     .frame(width: size.outerDiameter, height: size.outerDiameter)
 
                 RoundedRectangle(
@@ -146,7 +150,8 @@ private struct ShutterPressStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(configuration.isPressed ? 0.90 : 1.0)
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.90 : 1.0)
+            .opacity(configuration.isPressed && reduceMotion ? 0.78 : 1.0)
             .animation(
                 reduceMotion ? nil : .spring(response: 0.18, dampingFraction: 0.72),
                 value: configuration.isPressed

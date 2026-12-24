@@ -3846,10 +3846,25 @@ private struct AudioMeterBar: View {
         return .green.opacity(0.85)
     }
 
+    @State private var throttledA11yLabel = "Audio meter silent"
+    @State private var lastA11yUpdate: Date?
+    @State private var lastA11yClipping = false
+    @State private var trailingA11yTask: Task<Void, Never>?
+
+    private func peakSummary(from levels: AudioChannelLevel) -> (peak: Double?, isClipping: Bool) {
+        let candidates = [levels.leftPeakDBFS, levels.rightPeakDBFS, levels.leftDBFS, levels.rightDBFS]
+            .compactMap { $0 }
+            .filter(\.isFinite)
+        let peak = candidates.max()
+        let isClipping = (peak ?? -.infinity) >= -1.0
+        return (peak, isClipping)
+    }
+
     var body: some View {
         if let levels = session.audioLevels,
             levels.leftDBFS != nil || levels.rightDBFS != nil
         {
+            let summary = peakSummary(from: levels)
             VStack(spacing: 2) {
                 if let left = levels.leftDBFS {
                     meterChannel(label: "L", dbfs: left, peakDBFS: levels.leftPeakDBFS)
@@ -3860,7 +3875,60 @@ private struct AudioMeterBar: View {
             }
             .opacity(dimmed ? 0.45 : 1.0)
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel("Audio meter active")
+            .accessibilityLabel("Audio meter")
+            .accessibilityValue(throttledA11yLabel)
+            .onAppear {
+                trailingA11yTask?.cancel()
+                trailingA11yTask = nil
+                throttledA11yLabel = AudioMeterAccessibilityFormatter.label(
+                    peakDBFS: summary.peak,
+                    isClipping: summary.isClipping
+                )
+                lastA11yUpdate = Date()
+                lastA11yClipping = summary.isClipping
+            }
+            .onChange(of: levels) { _, nextLevels in
+                let next = peakSummary(from: nextLevels)
+                let now = Date()
+                let minInterval: TimeInterval = 0.75
+                if AudioMeterAccessibilityFormatter.shouldAnnounceUpdate(
+                    previousTimestamp: lastA11yUpdate,
+                    now: now,
+                    wasClipping: lastA11yClipping,
+                    isClipping: next.isClipping,
+                    minInterval: minInterval
+                ) {
+                    trailingA11yTask?.cancel()
+                    trailingA11yTask = nil
+                    throttledA11yLabel = AudioMeterAccessibilityFormatter.label(
+                        peakDBFS: next.peak,
+                        isClipping: next.isClipping
+                    )
+                    lastA11yUpdate = now
+                    lastA11yClipping = next.isClipping
+                } else {
+                    let elapsed = lastA11yUpdate.map { now.timeIntervalSince($0) } ?? 0
+                    let remaining = max(0.05, minInterval - elapsed)
+                    trailingA11yTask?.cancel()
+                    trailingA11yTask = Task {
+                        try? await Task.sleep(for: .seconds(remaining))
+                        guard !Task.isCancelled else { return }
+                        await MainActor.run {
+                            throttledA11yLabel = AudioMeterAccessibilityFormatter.label(
+                                peakDBFS: next.peak,
+                                isClipping: next.isClipping
+                            )
+                            lastA11yUpdate = Date()
+                            lastA11yClipping = next.isClipping
+                            trailingA11yTask = nil
+                        }
+                    }
+                }
+            }
+            .onDisappear {
+                trailingA11yTask?.cancel()
+                trailingA11yTask = nil
+            }
         }
     }
 

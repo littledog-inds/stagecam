@@ -9,6 +9,7 @@ struct BringToCurrentWiFiSheet: View {
     let store: StageControllerStore
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     @State private var manualSSID = ""
     @State private var passwordInput = ""
@@ -231,12 +232,15 @@ struct BringToCurrentWiFiSheet: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("Cancel") {
+                Button {
                     coordinator.cancelActiveRun()
+                } label: {
+                    Text("Cancel")
+                        .font(.caption.weight(.semibold))
+                        .frame(minWidth: 44, minHeight: 44)
+                        .padding(.horizontal, 6)
                 }
-                .font(.caption.weight(.semibold))
                 .buttonStyle(.bordered)
-                .controlSize(.small)
             }
             .padding(12)
             .background(Color.blue.opacity(0.16), in: RoundedRectangle(cornerRadius: 10))
@@ -388,35 +392,50 @@ struct BringToCurrentWiFiSheet: View {
     @ViewBuilder
     private var vaultCredentialControls: some View {
         if !effectiveSSID.isEmpty && hasSavedVaultPassword && !editingSavedPassword {
-            HStack(spacing: 8) {
-                Image(systemName: "key.fill")
-                    .foregroundStyle(.green)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Password saved in Keychain")
-                        .font(.subheadline.weight(.semibold))
-                    Text("One tap brings all idle cameras onto \(effectiveSSID).")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+            let layout = dynamicTypeSize.isAccessibilitySize
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+                : AnyLayout(HStackLayout(spacing: 8))
+            layout {
+                HStack(spacing: 8) {
+                    Image(systemName: "key.fill")
+                        .foregroundStyle(.green)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Password saved in Keychain")
+                            .font(.subheadline.weight(.semibold))
+                        Text("One tap brings all idle cameras onto \(effectiveSSID).")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
                 }
-                Spacer(minLength: 4)
-                Button("Change") {
-                    editingSavedPassword = true
-                    passwordInput = ""
-                    isOpenNetwork = false
-                    vaultStatusMessage = nil
+                if !dynamicTypeSize.isAccessibilitySize {
+                    Spacer(minLength: 4)
                 }
-                .font(.caption.weight(.semibold))
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(coordinator.state.isBusy)
+                HStack(spacing: 8) {
+                    Button {
+                        editingSavedPassword = true
+                        passwordInput = ""
+                        isOpenNetwork = false
+                        vaultStatusMessage = nil
+                    } label: {
+                        Text("Change")
+                            .font(.caption.weight(.semibold))
+                            .frame(minWidth: 44, minHeight: 44)
+                            .padding(.horizontal, 6)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(coordinator.state.isBusy)
 
-                Button("Forget", role: .destructive) {
-                    forgetSavedPassword()
+                    Button(role: .destructive) {
+                        forgetSavedPassword()
+                    } label: {
+                        Text("Forget")
+                            .font(.caption.weight(.semibold))
+                            .frame(minWidth: 44, minHeight: 44)
+                            .padding(.horizontal, 6)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(coordinator.state.isBusy)
                 }
-                .font(.caption.weight(.semibold))
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(coordinator.state.isBusy)
             }
         } else {
             VStack(alignment: .leading, spacing: 8) {
@@ -459,12 +478,16 @@ struct BringToCurrentWiFiSheet: View {
                     .disabled(coordinator.state.isBusy)
 
                 if editingSavedPassword {
-                    Button("Use Existing Saved Password") {
+                    Button {
                         editingSavedPassword = false
                         passwordInput = ""
                         isOpenNetwork = false
+                    } label: {
+                        Text("Use Existing Saved Password")
+                            .font(.caption.weight(.semibold))
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                     }
-                    .font(.caption.weight(.semibold))
                 }
             }
         }
@@ -552,10 +575,13 @@ struct BringToCurrentWiFiSheet: View {
                 Spacer()
             }
             .padding(8)
+            .frame(minHeight: 44)
             .background(Color(white: 0.13), in: RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(coordinator.state.isBusy)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     // MARK: - Live Per-Camera Progress & Results

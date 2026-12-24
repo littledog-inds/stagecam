@@ -8,6 +8,13 @@ struct WoodstockWordmarkView: View {
     var isActive: Bool = true
     var isDimmed: Bool = false
 
+    @ScaledMetric(relativeTo: .subheadline) private var scaleReference: CGFloat = 15
+
+    private var effectiveFontSize: CGFloat {
+        let factor = min(max(scaleReference / 15.0, 1.0), 1.35)
+        return fontSize * factor
+    }
+
     private struct GlyphSpec: Identifiable {
         let id: Int
         let character: String
@@ -42,14 +49,15 @@ struct WoodstockWordmarkView: View {
     }
 
     var body: some View {
-        HStack(spacing: max(-0.8, -fontSize * 0.04)) {
+        let size = effectiveFontSize
+        HStack(spacing: max(-0.8, -size * 0.04)) {
             ForEach(Self.glyphs) { glyph in
                 Text(glyph.character)
-                    .font(.system(size: fontSize, weight: .black, design: .rounded))
+                    .font(.system(size: size, weight: .black, design: .rounded))
                     .foregroundStyle(inkColor)
                     .scaleEffect(x: glyph.widthRatio, y: glyph.scaleY)
                     .rotationEffect(.degrees(glyph.angleDegrees))
-                    .offset(y: fontSize * glyph.yOffsetRatio)
+                    .offset(y: size * glyph.yOffsetRatio)
             }
         }
         .shadow(color: Color.black.opacity(0.55), radius: 1, x: 0, y: 1)

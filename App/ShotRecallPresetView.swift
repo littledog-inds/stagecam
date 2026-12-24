@@ -11,6 +11,7 @@ struct ShotRecallInspectorSection: View {
     let session: DJIStationSession
     let onStatusNote: (String?) -> Void
 
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var editorDraft: ShotRecallEditorContext?
     @State private var renamingPreset: ShotRecallPreset?
     @State private var renameText = ""
@@ -118,7 +119,10 @@ struct ShotRecallInspectorSection: View {
 
     @ViewBuilder
     private var numberedPresetButtons: some View {
-        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+        let columns = dynamicTypeSize.isAccessibilitySize
+            ? [GridItem(.flexible())]
+            : [GridItem(.flexible()), GridItem(.flexible())]
+        LazyVGrid(columns: columns, spacing: 8) {
             ForEach(Array(presets.enumerated()), id: \.element.id) { index, preset in
                 shotRecallButton(slotNumber: index + 1, index: index, preset: preset)
             }
@@ -178,6 +182,7 @@ struct ShotRecallInspectorSection: View {
             .disabled(!isConnected || isBusy || session.isInPlaybackMode || session.isPlaybackExitUncertain)
             .accessibilityLabel("Shot \(slotNumber): \(preset.name)")
             .accessibilityHint(preset.summary(lensProfile: session.opticalLensProfile))
+            .accessibilityAddTraits(isActive ? .isSelected : [])
 
             Menu {
                 shotManageMenuItems(index: index, preset: preset)
@@ -185,7 +190,7 @@ struct ShotRecallInspectorSection: View {
                 Image(systemName: "ellipsis")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(isActive ? Color.white.opacity(0.90) : .secondary)
-                    .frame(width: 36, height: 50)
+                    .frame(minWidth: 44, minHeight: 50)
                     .contentShape(Rectangle())
             }
             .accessibilityLabel("Manage shot \(preset.name)")
@@ -246,7 +251,10 @@ struct ShotRecallInspectorSection: View {
 
     @ViewBuilder
     private var actionButtonsRow: some View {
-        HStack(spacing: 8) {
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(spacing: 8))
+            : AnyLayout(HStackLayout(spacing: 8))
+        layout {
             Button {
                 let suggested = nextSuggestedName()
                 if let draft = session.captureCurrentShotPreset(name: suggested) {
@@ -260,7 +268,7 @@ struct ShotRecallInspectorSection: View {
             } label: {
                 Label("Save Current", systemImage: "camera.viewfinder")
                     .font(.caption.weight(.semibold))
-                    .frame(maxWidth: .infinity, minHeight: 36)
+                    .frame(maxWidth: .infinity, minHeight: 44)
             }
             .buttonStyle(.borderedProminent)
             .tint(.blue.opacity(0.85))
@@ -273,7 +281,7 @@ struct ShotRecallInspectorSection: View {
             } label: {
                 Label("Add Preset", systemImage: "plus")
                     .font(.caption.weight(.semibold))
-                    .frame(maxWidth: .infinity, minHeight: 36)
+                    .frame(maxWidth: .infinity, minHeight: 44)
             }
             .buttonStyle(.bordered)
             .disabled(!canAddMore)
@@ -426,11 +434,16 @@ struct ShotRecallPresetEditorSheet: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(ShotRecallPreset.suggestedNames, id: \.self) { suggestion in
-                        Button(suggestion) {
+                        Button {
                             name = suggestion
+                        } label: {
+                            Text(suggestion)
+                                .font(.caption.weight(.semibold))
+                                .frame(minWidth: 44, minHeight: 44)
+                                .padding(.horizontal, 6)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.bordered)
-                        .controlSize(.mini)
                     }
                 }
             }
@@ -664,6 +677,9 @@ struct WoodstockShotRecallHUDStrip: View {
     @Binding var selectedCameraID: UUID?
     let onInteraction: () -> Void
 
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
     private var candidateSessions: [ManagedCameraSession] {
         shownSessions.filter { managed in
             managed.shotRecallCapability.isSupported
@@ -741,11 +757,14 @@ struct WoodstockShotRecallHUDStrip: View {
                             .font(.caption2.weight(.semibold))
                             .lineLimit(1)
                         Image(systemName: "chevron.up.chevron.down")
-                            .font(.system(size: 9, weight: .semibold))
+                            .font(.caption2.weight(.semibold))
                     }
                     .foregroundStyle(.white.opacity(0.9))
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Select camera for shot presets, current \(target.camera.nickname)")
             } else {
                 HStack(spacing: 4) {
                     Image(systemName: target.shotRecallCapability.isGimbalCapable ? "scope" : "camera.aperture")
@@ -774,9 +793,12 @@ struct WoodstockShotRecallHUDStrip: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(Color.black.opacity(0.78), in: Capsule())
+        .background(ConsolePalette.hudSurface(reduceTransparency: reduceTransparency), in: Capsule())
         .overlay(
-            Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
+            Capsule().strokeBorder(
+                ConsolePalette.hudBorder(reduceTransparency: reduceTransparency, contrast: colorSchemeContrast),
+                lineWidth: ConsolePalette.borderWidth(contrast: colorSchemeContrast)
+            )
         )
     }
 
@@ -993,20 +1015,26 @@ struct PhoneShotRecallSheet: View {
             Button {
                 _ = store.moveShotPreset(preset.id, offset: -1, for: session.cameraID)
             } label: {
-                Image(systemName: "chevron.up").font(.caption2)
+                Image(systemName: "chevron.up")
+                    .font(.caption.weight(.semibold))
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.bordered)
-            .controlSize(.mini)
             .disabled(index == 0)
+            .accessibilityLabel("Move \(preset.name) earlier")
 
             Button {
                 _ = store.moveShotPreset(preset.id, offset: 1, for: session.cameraID)
             } label: {
-                Image(systemName: "chevron.down").font(.caption2)
+                Image(systemName: "chevron.down")
+                    .font(.caption.weight(.semibold))
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.bordered)
-            .controlSize(.mini)
             .disabled(index >= presets.count - 1)
+            .accessibilityLabel("Move \(preset.name) later")
 
             Menu {
                 Button("Edit") {
@@ -1021,7 +1049,10 @@ struct PhoneShotRecallSheet: View {
                 }
             } label: {
                 Image(systemName: "ellipsis.circle")
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
+            .accessibilityLabel("Manage shot \(preset.name)")
         }
     }
 
@@ -1042,7 +1073,7 @@ struct PhoneShotRecallSheet: View {
                 } label: {
                     Label("Save Current Lens", systemImage: "camera.aperture")
                         .font(.caption.weight(.semibold))
-                        .frame(maxWidth: .infinity, minHeight: 36)
+                        .frame(maxWidth: .infinity, minHeight: 44)
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(!canAddMore || session.activeLens == nil)
@@ -1056,7 +1087,7 @@ struct PhoneShotRecallSheet: View {
                 } label: {
                     Label("Add Preset", systemImage: "plus")
                         .font(.caption.weight(.semibold))
-                        .frame(maxWidth: .infinity, minHeight: 36)
+                        .frame(maxWidth: .infinity, minHeight: 44)
                 }
                 .buttonStyle(.bordered)
                 .disabled(!canAddMore)
