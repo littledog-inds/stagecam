@@ -702,4 +702,200 @@ struct DJITelemetryReducerTests {
         #expect(CameraCommandOutcome.acceptedUnconfirmed.isUncertain == true)
         #expect(CameraCommandOutcome.notSent("offline").isUncertain == true)
     }
+
+    // MARK: - DJIMediaPlaybackGate
+
+    @Test("DJIMediaPlaybackGate fences pre-exit 0x02/0x80 frames and clears uncertainty only on strictly newer post-reply telemetry")
+    func mediaPlaybackGateFencingAndOwnership() {
+        var gate = DJIMediaPlaybackGate()
+        let ownerA = UUID()
+        let ownerB = UUID()
+
+        // Generation-bound browse/wire ownership ignores stale generations and mismatched owners.
+        gate.setBrowseActive(true, ownerID: ownerA, expectedGeneration: 2, currentGeneration: 2)
+        #expect(gate.isHoldingCamera(hasOpenDatalink: true, connectionGeneration: 2) == true)
+        #expect(gate.isHoldingCamera(hasOpenDatalink: false, connectionGeneration: 2) == false)
+        gate.setBrowseActive(false, ownerID: ownerB, expectedGeneration: 2, currentGeneration: 2)
+        #expect(gate.isHoldingCamera(hasOpenDatalink: true, connectionGeneration: 2) == true)
+        gate.setBrowseActive(false, ownerID: ownerA, expectedGeneration: 2, currentGeneration: 2)
+        #expect(gate.isHoldingCamera(hasOpenDatalink: true, connectionGeneration: 2) == false)
+
+        // Pre-exit 0x02/0x80 arriving before exit reply does NOT clear uncertainty.
+        gate.notePlaybackEntered(connectionGeneration: 2)
+        #expect(gate.isPlaybackExitUncertain == true)
+        let key = DJIPendingReplyKey(cmdSet: 0x02, cmdId: 0x0C, seq: 7)
+        let baselineAtSend = gate.status0280ObservationCount
+        gate.beginExitPlaybackRequest(key: key)
+        gate.noteStatus0280Observed(inPlayback: false, at: Self.instant(seconds: 1))
+        #expect(gate.isPlaybackExitUncertain == true)
+
+        // Reply matches on FIFO queue -> arms baseline at observation #1.
+        gate.handleExitPlaybackReplyMatched(key: key)
+        let replyResult = gate.resolveExitPlaybackReply(accepted: true, baselineAtSend: baselineAtSend)
+        #expect(replyResult.replyAccepted == true)
+        #expect(replyResult.confirmedByTelemetry == false)
+        #expect(gate.isPlaybackExitUncertain == true)
+
+        // Strictly newer post-reply 0x02/0x80 with inPlayback == false clears uncertainty.
+        gate.noteStatus0280Observed(inPlayback: false, at: Self.instant(seconds: 2))
+        #expect(gate.isPlaybackExitUncertain == false)
+        #expect(gate.hasConfirmedPlaybackExited(since: 1) == true)
+
+        // Lost UDP ACK timeout fallback confirms exit when fresh non-playback arrived >= 100 ms after send.
+        gate.notePlaybackEntered(connectionGeneration: 2)
+        let sentAt = Self.instant(seconds: 10)
+        let sendBaseline = gate.status0280ObservationCount
+        gate.beginExitPlaybackRequest(key: DJIPendingReplyKey(cmdSet: 0x02, cmdId: 0x0C, seq: 8))
+        gate.noteStatus0280Observed(inPlayback: false, at: Self.instant(seconds: 10, milliseconds: 150))
+        let timeoutResult = gate.resolveExitPlaybackTimeout(baselineAtSend: sendBaseline, sentAt: sentAt)
+        #expect(timeoutResult.confirmedByTelemetry == true)
+        #expect(gate.isPlaybackExitUncertain == false)
+    }
+
+    // MARK: - DJIFormatPokeRecovery
+
+    @Test("DJIFormatPokeRecovery enforces verified kick selection, disconnect preservation, readback confirmation, and warm prime budget reset")
+    func formatPokeRecoveryLifecycle() {
+        let f4k30 = VideoFormat(resolution: .p4K, frameRate: .fps30)
+        let f1080p30 = VideoFormat(resolution: .p1080, frameRate: .fps30)
+
+        // Refuses when advertised list is empty or lacks original/distinct alternative.
+        #expect(DJIFormatPokeRecovery.selectVerifiedFirstPictureKickFormat(from: f4k30, advertised: []) == nil)
+        #expect(DJIFormatPokeRecovery.selectVerifiedFirstPictureKickFormat(from: f4k30, advertised: [f4k30]) == nil)
+        #expect(DJIFormatPokeRecovery.selectVerifiedFirstPictureKickFormat(from: f4k30, advertised: [f4k30, f1080p30]) == f1080p30)
+
+        var recovery = DJIFormatPokeRecovery()
+        let identity = Data([0xAA, 0xBB])
+        recovery.beginKick(
+            original: f4k30,
+            kick: f1080p30,
+            shootingMode: .video,
+            stationIdentity: identity,
+            hostAtKick: "192.168.8.10"
+        )
+        #expect(recovery.unresolvedFormatPoke?.phase == .kickedAwaitingRestore)
+
+        // Disconnect preserves unresolvedFormatPoke in .restoreFailed.
+        recovery.resetForTeardown()
+        #expect(recovery.unresolvedFormatPoke?.phase == .restoreFailed)
+        #expect(
+            recovery.retryCandidateIfSafe(
+                currentShootingMode: .video,
+                availableFormats: [f4k30, f1080p30],
+                currentStationIdentity: identity,
+                currentHost: "192.168.8.10"
+            ) != nil
+        )
+        // Wrong identity refuses retry.
+        #expect(
+            recovery.retryCandidateIfSafe(
+                currentShootingMode: .video,
+                availableFormats: [f4k30, f1080p30],
+                currentStationIdentity: Data([0xCC]),
+                currentHost: "192.168.8.10"
+            ) == nil
+        )
+
+        // Restore ACK keeps unresolved until fresh cam_video_param_v2 matches original.
+        recovery.beginRestoreAttempt()
+        let ackTrans = recovery.handleRestoreReply(
+            accepted: true,
+            isRetry: true,
+            failureDescription: "",
+            nickname: "Pocket 3",
+            at: Self.instant(seconds: 5)
+        )
+        #expect(ackTrans == .acknowledgedAwaitingTelemetry)
+        #expect(recovery.hasUnresolvedFormatPoke == true)
+
+        // Mismatched readback schedules bounded retry.
+        let mismatch = recovery.reconcileVideoParamReadback(exactIncomingFormat: f1080p30)
+        #expect(mismatch == .mismatchedScheduledRetry(reported: f1080p30, expected: f4k30))
+        #expect(recovery.unresolvedFormatPoke?.phase == .restoreFailed)
+        #expect(recovery.unresolvedFormatPoke?.restoreRetryAttempts == 1)
+
+        // Matching readback clears unresolvedFormatPoke.
+        let confirmed = recovery.reconcileVideoParamReadback(exactIncomingFormat: f4k30)
+        #expect(confirmed == .confirmedOriginal(f4k30))
+        #expect(recovery.hasUnresolvedFormatPoke == false)
+
+        // Warm prime budget resets only after continuous sustained output with no >= 5 s gap.
+        recovery.warmPrimeAttempts = 3
+        recovery.recordWarmHealthyOutputTick(at: Self.instant(seconds: 10))
+        recovery.recordWarmHealthyOutputTick(at: Self.instant(seconds: 20)) // >= 5 s gap restarts window at 20 s
+        let notYet = recovery.maybeResetWarmPrimeBudgetIfSustained(
+            usesContinuousWarmPreview: true,
+            hasWarmDecodedOutput: true,
+            lastFrameAt: Self.instant(seconds: 25),
+            resetWindow: .seconds(30),
+            at: Self.instant(seconds: 26)
+        )
+        #expect(notYet == false)
+        #expect(recovery.warmPrimeAttempts == 3)
+
+        let didReset = recovery.maybeResetWarmPrimeBudgetIfSustained(
+            usesContinuousWarmPreview: true,
+            hasWarmDecodedOutput: true,
+            lastFrameAt: Self.instant(seconds: 51),
+            resetWindow: .seconds(30),
+            at: Self.instant(seconds: 52)
+        )
+        #expect(didReset == true)
+        #expect(recovery.warmPrimeAttempts == 0)
+    }
+
+    // MARK: - DJIStealthAndVoice
+
+    @Test("DJIStealthAndVoice enforces pre-roll recording guards and summarizes stealth & voice outcomes honestly")
+    func stealthAndVoicePureHelpers() {
+        if case .skippedRecording = DJIStealthAndVoice.checkStealthPreconditions(
+            nickname: "P3",
+            isConnected: true,
+            hasHealthyDatalink: true,
+            isBusy: false,
+            recording: .recording(elapsedSeconds: 5)
+        ) {} else {
+            Issue.record("Expected stealth blocked while recording")
+        }
+
+        if case .skippedRecordingStateUnknown = DJIStealthAndVoice.checkVoiceControlPreconditions(
+            nickname: "Action 6",
+            isConnected: true,
+            hasHealthyDatalink: true,
+            isBusy: false,
+            recording: .unknown
+        ) {} else {
+            Issue.record("Expected voice control blocked while unknown")
+        }
+
+        let partial = DJIStealthAndVoice.summarizeAuditoriumStealth(
+            applied: [.tallyLED(.off)],
+            targetsCount: 2,
+            unsupportedReasons: [],
+            failureReason: "Timed out",
+            modelName: "Osmo Pocket 3"
+        )
+        if case .partial(let applied, let reason) = partial.status {
+            #expect(applied == [.tallyLED(.off)])
+            #expect(reason == "Timed out")
+        } else {
+            Issue.record("Expected partial stealth summary")
+        }
+
+        let confirmedOff = DJIStealthAndVoice.reduceVoiceControlDisableReadback(.readState(.off))
+        #expect(confirmedOff.outcome == .confirmedOff)
+        #expect(confirmedOff.nextState == .off)
+        #expect(confirmedOff.shouldClearControlError == true)
+
+        let mismatchOn = DJIStealthAndVoice.reduceVoiceControlDisableReadback(.readState(.on))
+        #expect(mismatchOn.outcome == .readbackMismatch(reported: .on))
+        #expect(mismatchOn.nextState == .on)
+
+        let failedTimeout = DJIStealthAndVoice.reduceVoiceControlDisableReadback(.timedOut)
+        if case .readbackFailed = failedTimeout.outcome {
+            #expect(failedTimeout.nextState == nil)
+        } else {
+            Issue.record("Expected readbackFailed on GET timeout after SET ACK")
+        }
+    }
 }

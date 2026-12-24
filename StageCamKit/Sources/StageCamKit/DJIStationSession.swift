@@ -303,7 +303,6 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     }
     public var isStopBlockedByCommandInFlight: Bool { isRecordingCommandInFlight }
     private var preRollWriteInFlightCount = 0
-    private var unresolvedFormatPokeRestoreAckedAt: MonotonicInstant?
     public private(set) var isControlCommandInFlight = false
     public private(set) var isTestingCapabilities = false {
         didSet {
@@ -467,14 +466,15 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     @ObservationIgnored private var capabilityTestLastEvidenceAt: MonotonicInstant?
     @ObservationIgnored private var capabilityTestTelemetryGapDetected = false
     @ObservationIgnored private var isPreparingStartCommand = false
-    @ObservationIgnored private var needsDiscontinuityResetAfterPlayback = false
     @ObservationIgnored private var generation = 0
 
-    // 1 Hz throughput & latency sampling state, audio metering, and storage freshness (not observed directly).
+    // 1 Hz throughput & latency sampling state, audio metering, storage freshness, and format-poke recovery (not observed directly).
     @ObservationIgnored private var linkMetricsState = DJITelemetryReducer.LinkMetricsState()
     @ObservationIgnored private var batteryDrainEstimator = BatteryDrainEstimator()
     @ObservationIgnored private var audioMeterState = DJITelemetryReducer.AudioMeterState()
     @ObservationIgnored private var storageState = DJITelemetryReducer.StorageState()
+    @ObservationIgnored private var formatPokeRecovery = DJIFormatPokeRecovery()
+    @ObservationIgnored private var mediaPlaybackGate = DJIMediaPlaybackGate()
 
     internal static let audioMeterDecayHoldDuration: Duration = DJITelemetryReducer.AudioMeterState.decayHoldDuration
     internal static let audioMeterStaleTimeout: Duration = DJITelemetryReducer.AudioMeterState.staleTimeout
@@ -487,18 +487,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     @ObservationIgnored private var lastObservedAdmissionFingerprint: AdmissionFingerprint?
     @ObservationIgnored private var lastObservedZoomStops: [Double] = []
     @ObservationIgnored private var zoomFeedbackSequence: UInt64 = 0
-    @ObservationIgnored private var lastLiveViewEnableAt: MonotonicInstant?
-    @ObservationIgnored private var lastLiveViewPresentationAttachedAt: MonotonicInstant?
-    @ObservationIgnored private var lastManualLiveViewRefreshAt: MonotonicInstant?
-    @ObservationIgnored private var liveViewRecoveryAttempts = 0
     @ObservationIgnored private var loggedFirstLiveAU = false
     @ObservationIgnored private var loggedLatchedParams = false
     @ObservationIgnored private var loggedNoPictureDiagnostic = false
-    @ObservationIgnored private var didFirstPictureFormatPoke = false
-    @ObservationIgnored private var warmNeedsPrime = false
-    @ObservationIgnored private var warmPrimeAttempts = 0
-    @ObservationIgnored private var warmHealthyOutputStartedAt: MonotonicInstant?
-    @ObservationIgnored private var lastWarmHealthyOutputAt: MonotonicInstant?
 
     /// Last monotonic instant when fresh storage capacity (`0x02/0x80` or `0x02/0xDC`) arrived.
     public var storageCapacityObservedAt: MonotonicInstant? {
@@ -506,8 +497,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     }
     /// Last monotonic instant when fresh remaining-record-time (`0x02/0x80 @17`) arrived.
     public var recordRemainingTimeObservedAt: MonotonicInstant? { storageState.lastRecordRemainingTimeAt }
-    internal var currentWarmPrimeAttempts: Int { warmPrimeAttempts }
-    internal var currentLiveViewRecoveryAttempts: Int { liveViewRecoveryAttempts }
+    internal var currentWarmPrimeAttempts: Int { formatPokeRecovery.warmPrimeAttempts }
+    internal var currentLiveViewRecoveryAttempts: Int { formatPokeRecovery.liveViewRecoveryAttempts }
     @ObservationIgnored private let settingReplyWaiter = DJIReplyWaiter<DJIPendingReplyKey, DJIPendingSettingReply>()
     @ObservationIgnored private let mediaReplyWaiter = DJIReplyWaiter<DJIPendingReplyKey, Duml.Frame>()
     @ObservationIgnored private var zoomTelemetryRevision: UInt64 = 0
@@ -619,33 +610,38 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     /// Monotonic counter incremented on every decoded `0x02/0x80` status frame (`recordingReported`).
     public private(set) var status0280ObservationCount: UInt64 = 0
 
-    @ObservationIgnored private var awaitingPostExitTelemetry = false
-    @ObservationIgnored private var playbackExitBaseline0280Count: UInt64?
-    @ObservationIgnored private var lastArmedExitBaseline0280Count: UInt64?
-    @ObservationIgnored private var lastNonPlayback0280At: MonotonicInstant?
-    @ObservationIgnored private var pendingExitPlaybackReplyKey: DJIPendingReplyKey?
-    @ObservationIgnored private var pendingPlaybackExitGeneration: UInt64?
     @ObservationIgnored private var pendingPlaybackExitTask: Task<Void, Never>?
-
-    private struct MediaBrowseOwnership: Equatable {
-        let generation: UInt64
-        let ownerID: UUID
-    }
-
-    @ObservationIgnored private var mediaBrowseOwnership: MediaBrowseOwnership?
-    @ObservationIgnored private var mediaWireOwnership: MediaBrowseOwnership?
     @ObservationIgnored private var mediaChunkHandlerToken: UUID?
     #if os(iOS)
     @ObservationIgnored private var mediaFrameHandlerToken: UUID?
     #endif
 
+    private func syncPlaybackGateState() {
+        if isInPlaybackMode != mediaPlaybackGate.isInPlaybackMode {
+            isInPlaybackMode = mediaPlaybackGate.isInPlaybackMode
+        }
+        if isPlaybackExitUncertain != mediaPlaybackGate.isPlaybackExitUncertain {
+            isPlaybackExitUncertain = mediaPlaybackGate.isPlaybackExitUncertain
+        }
+        if status0280ObservationCount != mediaPlaybackGate.status0280ObservationCount {
+            status0280ObservationCount = mediaPlaybackGate.status0280ObservationCount
+        }
+    }
+
+    private func syncUnresolvedFormatPoke() {
+        if unresolvedFormatPoke != formatPokeRecovery.unresolvedFormatPoke {
+            unresolvedFormatPoke = formatPokeRecovery.unresolvedFormatPoke
+        }
+    }
+
     /// True while a media browse or playback wire hold owns the camera on the active link
     /// generation. Blocks background inspector GETs, tracking polls, preview recovery, and
     /// Pocket 3 format pokes until playback cleanup completes or the link generation changes.
     public var isMediaBrowseHoldingCamera: Bool {
-        guard hasOpenDatalink else { return false }
-        return mediaBrowseOwnership?.generation == connectionGeneration
-            || mediaWireOwnership?.generation == connectionGeneration
+        mediaPlaybackGate.isHoldingCamera(
+            hasOpenDatalink: hasOpenDatalink,
+            connectionGeneration: connectionGeneration
+        )
     }
 
     private func syncMediaBrowsingGate() {
@@ -658,19 +654,12 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         ownerID: UUID? = nil,
         expectedGeneration: UInt64? = nil
     ) {
-        let targetGen = expectedGeneration ?? connectionGeneration
-        guard targetGen == connectionGeneration else { return }
-        if active {
-            mediaBrowseOwnership = MediaBrowseOwnership(
-                generation: targetGen,
-                ownerID: ownerID ?? UUID()
-            )
-        } else if let current = mediaBrowseOwnership,
-                  current.generation == targetGen,
-                  (ownerID == nil || current.ownerID == ownerID)
-        {
-            mediaBrowseOwnership = nil
-        }
+        mediaPlaybackGate.setBrowseActive(
+            active,
+            ownerID: ownerID,
+            expectedGeneration: expectedGeneration,
+            currentGeneration: connectionGeneration
+        )
         syncMediaBrowsingGate()
     }
 
@@ -680,19 +669,12 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         ownerID: UUID? = nil,
         expectedGeneration: UInt64? = nil
     ) {
-        let targetGen = expectedGeneration ?? connectionGeneration
-        guard targetGen == connectionGeneration else { return }
-        if held {
-            mediaWireOwnership = MediaBrowseOwnership(
-                generation: targetGen,
-                ownerID: ownerID ?? UUID()
-            )
-        } else if let current = mediaWireOwnership,
-                  current.generation == targetGen,
-                  (ownerID == nil || current.ownerID == ownerID)
-        {
-            mediaWireOwnership = nil
-        }
+        mediaPlaybackGate.setWireHeld(
+            held,
+            ownerID: ownerID,
+            expectedGeneration: expectedGeneration,
+            currentGeneration: connectionGeneration
+        )
         syncMediaBrowsingGate()
     }
 
@@ -702,48 +684,45 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         public let replyAccepted: Bool
         public let baseline0280: UInt64?
         public let confirmedByTelemetry: Bool
+
+        public init(
+            transmitted: Bool,
+            replyAccepted: Bool,
+            baseline0280: UInt64?,
+            confirmedByTelemetry: Bool
+        ) {
+            self.transmitted = transmitted
+            self.replyAccepted = replyAccepted
+            self.baseline0280 = baseline0280
+            self.confirmedByTelemetry = confirmedByTelemetry
+        }
     }
 
     /// Marks playback entry so Start Recording stays blocked until playback exit is actually
     /// transmitted AND a strictly newer post-exit `0x02/0x80` confirms `inPlayback == false`.
     public func noteMediaPlaybackEntered() {
-        isPlaybackExitUncertain = true
-        awaitingPostExitTelemetry = false
-        playbackExitBaseline0280Count = nil
-        lastArmedExitBaseline0280Count = nil
-        pendingPlaybackExitGeneration = connectionGeneration
+        mediaPlaybackGate.notePlaybackEntered(connectionGeneration: connectionGeneration)
+        syncPlaybackGateState()
     }
 
     /// Arms post-exit `0x02/0x80` verification at the current observation count (used for direct
     /// test hooks and timeout fallback after transmission).
     @discardableResult
     public func noteMediaPlaybackExitRequested() -> UInt64 {
-        let baseline = status0280ObservationCount
-        isPlaybackExitUncertain = true
-        awaitingPostExitTelemetry = true
-        playbackExitBaseline0280Count = baseline
-        lastArmedExitBaseline0280Count = baseline
-        pendingPlaybackExitGeneration = nil
+        let baseline = mediaPlaybackGate.notePlaybackExitRequested()
+        syncPlaybackGateState()
         return baseline
     }
 
     /// True only when a `0x02/0x80` observation strictly newer than `baseline` has confirmed
     /// `inPlayback == false` and cleared playback-exit uncertainty.
     public func hasConfirmedPlaybackExited(since baseline: UInt64) -> Bool {
-        status0280ObservationCount > baseline && !isInPlaybackMode && !isPlaybackExitUncertain
+        mediaPlaybackGate.hasConfirmedPlaybackExited(since: baseline)
     }
 
     public func setPlaybackExitUncertain(_ uncertain: Bool) {
-        isPlaybackExitUncertain = uncertain
-        if uncertain {
-            awaitingPostExitTelemetry = true
-            playbackExitBaseline0280Count = status0280ObservationCount
-            lastArmedExitBaseline0280Count = status0280ObservationCount
-        } else {
-            awaitingPostExitTelemetry = false
-            playbackExitBaseline0280Count = nil
-            pendingPlaybackExitGeneration = nil
-        }
+        mediaPlaybackGate.setPlaybackExitUncertain(uncertain)
+        syncPlaybackGateState()
     }
 
     /// Sends `Commands.exitPlayback(seq: 0)` and fences post-exit `0x02/0x80` verification strictly
@@ -764,7 +743,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                 confirmedByTelemetry: false
             )
         }
-        let baselineAtSend = status0280ObservationCount
+        let baselineAtSend = mediaPlaybackGate.status0280ObservationCount
         let sentAt = now()
         let frame = Commands.exitPlayback(seq: 0)
         guard let seq = datalink?.send(frame) else {
@@ -775,14 +754,11 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                 confirmedByTelemetry: false
             )
         }
-        pendingPlaybackExitGeneration = nil
 
         let key = DJIPendingReplyKey(cmdSet: frame.cmdSet, cmdId: frame.cmdId, seq: seq)
-        pendingExitPlaybackReplyKey = key
+        mediaPlaybackGate.beginExitPlaybackRequest(key: key)
         defer {
-            if pendingExitPlaybackReplyKey == key {
-                pendingExitPlaybackReplyKey = nil
-            }
+            mediaPlaybackGate.endExitPlaybackRequest(key: key)
         }
 
         let waitOutcome = await mediaReplyWaiter.wait(
@@ -796,71 +772,45 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                 return MediaExitPlaybackResult(
                     transmitted: true,
                     replyAccepted: false,
-                    baseline0280: lastArmedExitBaseline0280Count,
+                    baseline0280: mediaPlaybackGate.lastArmedExitBaseline0280Count,
                     confirmedByTelemetry: false
                 )
             }
             let accepted = CameraReply.parse(reply.payload).isSuccess
-            let baseline = lastArmedExitBaseline0280Count ?? baselineAtSend
-            let confirmed = hasConfirmedPlaybackExited(since: baseline)
-            return MediaExitPlaybackResult(
-                transmitted: true,
-                replyAccepted: accepted,
-                baseline0280: baseline,
-                confirmedByTelemetry: confirmed
+            return mediaPlaybackGate.resolveExitPlaybackReply(
+                accepted: accepted,
+                baselineAtSend: baselineAtSend
             )
         case .timedOut:
             guard generation == startGen, hasOpenDatalink, telemetry.recording.isConfirmedStopped else {
                 return MediaExitPlaybackResult(
                     transmitted: true,
                     replyAccepted: false,
-                    baseline0280: lastArmedExitBaseline0280Count,
+                    baseline0280: mediaPlaybackGate.lastArmedExitBaseline0280Count,
                     confirmedByTelemetry: false
                 )
             }
-            // ACK was lost on UDP: check if a fresh non-playback 0x02/0x80 arrived well after
-            // pre-exit statusHops drain, otherwise arm baseline now for the next 0x02/0x80.
-            if !isInPlaybackMode,
-               status0280ObservationCount > baselineAtSend,
-               let lastNonPlayback = lastNonPlayback0280At,
-               (lastNonPlayback - sentAt) >= .milliseconds(100)
-            {
-                isPlaybackExitUncertain = false
-                awaitingPostExitTelemetry = false
-                playbackExitBaseline0280Count = nil
-                return MediaExitPlaybackResult(
-                    transmitted: true,
-                    replyAccepted: false,
-                    baseline0280: baselineAtSend,
-                    confirmedByTelemetry: true
-                )
-            }
-            if isPlaybackExitUncertain && !awaitingPostExitTelemetry {
-                awaitingPostExitTelemetry = true
-                playbackExitBaseline0280Count = status0280ObservationCount
-                lastArmedExitBaseline0280Count = status0280ObservationCount
-            }
-            let baseline = lastArmedExitBaseline0280Count ?? status0280ObservationCount
-            return MediaExitPlaybackResult(
-                transmitted: true,
-                replyAccepted: false,
-                baseline0280: baseline,
-                confirmedByTelemetry: hasConfirmedPlaybackExited(since: baseline)
+            let result = mediaPlaybackGate.resolveExitPlaybackTimeout(
+                baselineAtSend: baselineAtSend,
+                sentAt: sentAt
             )
+            syncPlaybackGateState()
+            return result
         case .retired, .cancelled:
             return MediaExitPlaybackResult(
                 transmitted: true,
                 replyAccepted: false,
-                baseline0280: lastArmedExitBaseline0280Count,
+                baseline0280: mediaPlaybackGate.lastArmedExitBaseline0280Count,
                 confirmedByTelemetry: false
             )
         }
     }
 
     private func schedulePendingPlaybackExitRecoveryIfNeeded() {
-        guard isPlaybackExitUncertain,
-              pendingPlaybackExitGeneration == connectionGeneration,
-              !isMediaBrowseHoldingCamera,
+        guard mediaPlaybackGate.shouldSchedulePendingExitRecovery(
+                  connectionGeneration: connectionGeneration,
+                  hasOpenDatalink: hasOpenDatalink
+              ),
               hasHealthyDatalink,
               telemetry.recording.isConfirmedStopped,
               !isCommandInFlight,
@@ -1040,17 +990,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             return false
         }
         let currentNow = now()
-        if let lastManual = lastManualLiveViewRefreshAt, (currentNow - lastManual) < .seconds(2) {
+        guard formatPokeRecovery.tryBeginManualRefresh(at: currentNow) else {
             return false
         }
-        lastManualLiveViewRefreshAt = currentNow
-        liveViewRecoveryAttempts = 1
-        didFirstPictureFormatPoke = false
-        warmNeedsPrime = false
-        warmHealthyOutputStartedAt = nil
-        lastWarmHealthyOutputAt = nil
-        lastLiveViewEnableAt = currentNow
-        lastLiveViewPresentationAttachedAt = nil
         liveVideo.prepareForStallRecovery(resetToWaitingAt: currentNow)
         if usesContinuousWarmPreview {
             handle.startLiveView(model: resolvedModel)
@@ -1079,15 +1021,15 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         // bounded media-return retries available once >= 2 s have elapsed without a picture.
         if !usesContinuousWarmPreview,
            isCameraLiveStreamEnabled,
-           let lastEnable = lastLiveViewEnableAt,
+           let lastEnable = formatPokeRecovery.lastLiveViewEnableAt,
            (currentNow - lastEnable) < .seconds(2)
         {
             return true
         }
         liveVideo.noteDiscontinuity()
         isCameraLiveStreamEnabled = true
-        lastLiveViewEnableAt = currentNow
-        lastLiveViewPresentationAttachedAt = currentNow
+        formatPokeRecovery.lastLiveViewEnableAt = currentNow
+        formatPokeRecovery.lastLiveViewPresentationAttachedAt = currentNow
         handle.startLiveView(model: resolvedModel)
         return true
     }
@@ -2192,11 +2134,10 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                 audioLevels = audioMeterState.levels
             }
         }
-        if reassignedHostWithoutIdentity && unresolvedFormatPoke != nil {
+        if reassignedHostWithoutIdentity && formatPokeRecovery.clearUnresolvedForReassignedManualHost() {
             // Manual-IP host changed without identity verification: never auto-send the previous
             // camera's format restoration command to an unverified replacement host.
-            unresolvedFormatPoke = nil
-            unresolvedFormatPokeRestoreAckedAt = nil
+            syncUnresolvedFormatPoke()
             admissionRevision &+= 1
         }
         if verifiedChanged {
@@ -2733,35 +2674,30 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         loggedLatchedParams = false
         let initialAUs = handle.consumeInitialAccessUnits()
         if usesContinuousWarmPreview {
-            warmNeedsPrime = true
-            warmPrimeAttempts = 0
-            warmHealthyOutputStartedAt = nil
-            lastWarmHealthyOutputAt = nil
+            formatPokeRecovery.resetForAdopt(usesContinuousWarmPreview: true)
             liveVideo.onWarmDecoderFirstOutput = { [weak self] usingHardware in
                 guard let self, self.generation == myGen else { return }
                 let tickNow = self.now()
-                self.warmNeedsPrime = false
-                self.recordWarmHealthyOutputTick(at: tickNow)
+                self.formatPokeRecovery.warmNeedsPrime = false
+                self.formatPokeRecovery.recordWarmHealthyOutputTick(at: tickNow)
                 self.log("livePreview warmVT firstOutput hw=\(usingHardware) codec=\(self.liveVideo.codecLabel ?? "unknown")")
             }
             liveVideo.onWarmDecoderOutput = { [weak self] in
                 guard let self, self.generation == myGen else { return }
                 let tickNow = self.now()
-                self.warmNeedsPrime = false
-                self.recordWarmHealthyOutputTick(at: tickNow)
+                self.formatPokeRecovery.warmNeedsPrime = false
+                self.formatPokeRecovery.recordWarmHealthyOutputTick(at: tickNow)
                 self.maybeResetWarmPrimeBudgetIfSustained(at: tickNow)
             }
             liveVideo.onWarmDecoderFailure = { [weak self] status in
                 guard let self, self.generation == myGen else { return }
-                self.warmHealthyOutputStartedAt = nil
-                self.lastWarmHealthyOutputAt = nil
+                self.formatPokeRecovery.clearWarmHealthyWindow()
                 self.log("livePreview warmVT decodeError status=\(status) codec=\(self.liveVideo.codecLabel ?? "unknown")")
             }
             liveVideo.onWarmDecoderReset = { [weak self] in
                 guard let self, self.generation == myGen else { return }
-                self.warmNeedsPrime = true
-                self.warmHealthyOutputStartedAt = nil
-                self.lastWarmHealthyOutputAt = nil
+                self.formatPokeRecovery.warmNeedsPrime = true
+                self.formatPokeRecovery.clearWarmHealthyWindow()
             }
             liveVideo.startWarmDecoding()
             for au in initialAUs {
@@ -2830,12 +2766,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             guard wasRequested || liveVideo.isPresentationActive || liveVideo.state != .idle else {
                 return
             }
-            lastLiveViewPresentationAttachedAt = nil
-            lastManualLiveViewRefreshAt = nil
-            liveViewRecoveryAttempts = 0
+            formatPokeRecovery.resetForPresentationDetach()
             loggedFirstLiveAU = false
             loggedNoPictureDiagnostic = false
-            didFirstPictureFormatPoke = false
             liveVideo.onFirstPictureRendered = nil
             liveVideo.onStreamRecoveredFromStall = nil
             if usesContinuousWarmPreview {
@@ -2886,7 +2819,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                                 self.log("livePreview firstAU bytes=\(annexB.count) accepted=\(accepted) warmOut=\(self.liveVideo.hasWarmDecodedOutput) codec=\(self.liveVideo.codecLabel ?? "detecting") hasParams=\(self.liveVideo.hasLatchedParameterSets) nals=\(nals)")
                             } else if !self.liveVideo.hasRenderedPicture,
                                       !self.loggedNoPictureDiagnostic,
-                                      let started = self.lastLiveViewEnableAt,
+                                      let started = self.formatPokeRecovery.lastLiveViewEnableAt,
                                       (nowInstant - started) >= .seconds(3)
                             {
                                 self.loggedNoPictureDiagnostic = true
@@ -2904,7 +2837,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                             self.log("livePreview firstAU bytes=\(annexB.count) accepted=\(accepted) codec=\(self.liveVideo.codecLabel ?? "detecting") hasParams=\(self.liveVideo.hasLatchedParameterSets) nals=\(nals)")
                         } else if !self.liveVideo.hasRenderedPicture,
                                   !self.loggedNoPictureDiagnostic,
-                                  let started = self.lastLiveViewEnableAt,
+                                  let started = self.formatPokeRecovery.lastLiveViewEnableAt,
                                   (nowInstant - started) >= .seconds(3)
                         {
                             self.loggedNoPictureDiagnostic = true
@@ -2935,13 +2868,13 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     }
 
     private func wireLivePreview(on handle: any DJIDatalinkHandle, generation myGen: Int) {
-        lastLiveViewPresentationAttachedAt = now()
-        liveViewRecoveryAttempts = 0
+        formatPokeRecovery.lastLiveViewPresentationAttachedAt = now()
+        formatPokeRecovery.liveViewRecoveryAttempts = 0
         loggedFirstLiveAU = false
         loggedNoPictureDiagnostic = false
         liveVideo.onFirstPictureRendered = { [weak self] in
             guard let self, self.generation == myGen else { return }
-            self.liveViewRecoveryAttempts = 0
+            self.formatPokeRecovery.liveViewRecoveryAttempts = 0
             self.log("livePreview firstPicture rendered codec=\(self.liveVideo.codecLabel ?? "unknown")")
             if self.camera.capabilities[.livePreview] != .confirmed {
                 self.camera.capabilities[.livePreview] = .confirmed
@@ -2950,7 +2883,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         }
         liveVideo.onStreamRecoveredFromStall = { [weak self] in
             guard let self, self.generation == myGen else { return }
-            self.liveViewRecoveryAttempts = 0
+            self.formatPokeRecovery.liveViewRecoveryAttempts = 0
             self.log("livePreview recovered from stall codec=\(self.liveVideo.codecLabel ?? "unknown")")
         }
         if usesContinuousWarmPreview {
@@ -2965,16 +2898,16 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                 // is unknown, while a command/test is in flight, when its warm hardware decoder
                 // is already outputting decoded frames, or faster than the shared 8 s / 3-attempt
                 // priming rate limit.
-                let withinCooldown = lastLiveViewEnableAt.map { (currentNow - $0) < .seconds(8) } ?? false
+                let withinCooldown = formatPokeRecovery.lastLiveViewEnableAt.map { (currentNow - $0) < .seconds(8) } ?? false
                 let canColdStart = canSendLiveViewCommand()
                     && !liveVideo.hasWarmDecodedOutput
-                    && warmPrimeAttempts < 3
+                    && formatPokeRecovery.warmPrimeAttempts < 3
                     && !withinCooldown
                 if canColdStart {
-                    warmPrimeAttempts += 1
-                    lastLiveViewEnableAt = currentNow
+                    formatPokeRecovery.warmPrimeAttempts += 1
+                    formatPokeRecovery.lastLiveViewEnableAt = currentNow
                     handle.startLiveView(model: resolvedModel)
-                    log("livePreview started \(warmPrimeAttempts)/3 receiver=0x41 (warmVT cold)")
+                    log("livePreview started \(formatPokeRecovery.warmPrimeAttempts)/3 receiver=0x41 (warmVT cold)")
                 } else {
                     log("livePreview presentation attached (warmVT warmOut=\(liveVideo.hasWarmDecodedOutput) rec=\(telemetry.recording))")
                 }
@@ -3002,7 +2935,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         let canStartCameraStream = !isCameraLiveStreamEnabled && canSendLiveViewCommand()
         if canStartCameraStream {
             isCameraLiveStreamEnabled = true
-            lastLiveViewEnableAt = now()
+            formatPokeRecovery.lastLiveViewEnableAt = now()
             handle.startLiveView(model: resolvedModel)
             log("livePreview started receiver=0x\(String(resolvedModel.liveViewEnableReceiver, radix: 16)) (\(reason))")
         } else {
@@ -3989,34 +3922,15 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         }
 
         if let blocked = checkStealthPreconditions() {
-            let status: DJIStealthCameraResult.Status
-            switch blocked {
-            case .skippedRecording:
-                status = .skippedRecording
-            case .skippedRecordingStateUnknown:
-                status = .skippedRecordingStateUnknown
-            case .skippedDisconnected:
-                status = .skippedDisconnected
-            case .skippedBusy:
-                status = .skippedBusy
-            default:
-                status = .failed(blocked.userMessage ?? "Unavailable")
-            }
             return DJIStealthCameraResult(
                 cameraID: cameraID,
                 nickname: camera.nickname,
                 modelName: camera.modelName,
-                status: status
+                status: DJIStealthAndVoice.cameraResultStatus(forBlocked: blocked)
             )
         }
 
-        var targets: [(setting: DJIStealthSetting, command: DJIStealthWireCommand)] = []
-        if let ledCmd = capability.wireProfile.setCommand(for: .tallyLED(.off)) {
-            targets.append((.tallyLED(.off), ledCmd))
-        }
-        if let beepCmd = capability.wireProfile.setCommand(for: .beepVolume(.muted)) {
-            targets.append((.beepVolume(.muted), beepCmd))
-        }
+        let targets = DJIStealthAndVoice.auditoriumStealthTargets(from: capability)
         guard !targets.isEmpty else {
             return DJIStealthCameraResult(
                 cameraID: cameraID,
@@ -4068,59 +3982,37 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             }
         }
 
-        let status: DJIStealthCameraResult.Status
-        let ledConfirmed = applied.contains(.tallyLED(.off))
-        let beepConfirmed = applied.contains(.beepVolume(.muted))
-        let sameGeneration = (generation == startGen)
-        if applied.count == targets.count {
-            if ledConfirmed && beepConfirmed {
-                status = .applied(tallyLEDConfirmed: true, beepMutedConfirmed: true)
-                if sameGeneration { clearControlError() }
-            } else {
-                // Single-setting profile: report explicitly which half remains unverified.
-                let unverifiedHalf = ledConfirmed ? "system beep mute" : "tally LED"
-                let note = "Applied \(applied.map(\.label).joined(separator: ", ")); \(unverifiedHalf) is unverified on \(camera.modelName)."
-                status = .applied(tallyLEDConfirmed: ledConfirmed, beepMutedConfirmed: beepConfirmed)
-                if sameGeneration { recordControlError(note) }
+        let summary = DJIStealthAndVoice.summarizeAuditoriumStealth(
+            applied: applied,
+            targetsCount: targets.count,
+            unsupportedReasons: unsupportedReasons,
+            failureReason: failureReason,
+            modelName: camera.modelName
+        )
+        if generation == startGen {
+            if summary.shouldClearControlError {
+                clearControlError()
+            } else if let error = summary.controlError {
+                recordControlError(error)
             }
-        } else if !applied.isEmpty {
-            let reason = failureReason ?? unsupportedReasons.first ?? "Incomplete"
-            let done = applied.map(\.label).joined(separator: ", ")
-            status = .partial(applied: applied, failedReason: reason)
-            if sameGeneration { recordControlError("Partial stealth (\(done)); \(reason)") }
-        } else if !unsupportedReasons.isEmpty && failureReason == nil {
-            let reason = unsupportedReasons.joined(separator: " ")
-            status = .unsupported(reason)
-            if sameGeneration { recordControlError(reason) }
-        } else {
-            let reason = failureReason ?? "Stealth command failed."
-            status = .failed(reason)
-            if sameGeneration { recordControlError(reason) }
         }
 
         return DJIStealthCameraResult(
             cameraID: cameraID,
             nickname: camera.nickname,
             modelName: camera.modelName,
-            status: status
+            status: summary.status
         )
     }
 
     private func checkStealthPreconditions() -> DJIStealthOutcome? {
-        guard linkStatus.isConnected, hasHealthyDatalinkForControls else {
-            return .skippedDisconnected("\(camera.nickname) is not connected.")
-        }
-        guard !isCommandInFlight, !isControlCommandInFlight, !isTestingCapabilities, !isMediaBrowseHoldingCamera else {
-            return .skippedBusy("\(camera.nickname) is busy with another command.")
-        }
-        switch telemetry.recording {
-        case .stopped:
-            return nil
-        case .recording:
-            return .skippedRecording("Stop \(camera.nickname) before changing tally LED or beep settings.")
-        case .unknown:
-            return .skippedRecordingStateUnknown("\(camera.nickname) recording state is unknown; wait for camera status before changing stealth settings.")
-        }
+        DJIStealthAndVoice.checkStealthPreconditions(
+            nickname: camera.nickname,
+            isConnected: linkStatus.isConnected,
+            hasHealthyDatalink: hasHealthyDatalinkForControls,
+            isBusy: isCommandInFlight || isControlCommandInFlight || isTestingCapabilities || isMediaBrowseHoldingCamera,
+            recording: telemetry.recording
+        )
     }
 
     private func executeVerifiedStealthCommand(
@@ -4175,61 +4067,33 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             return .timedOut
         }
 
-        let decoded = DJIStealthWireCodec.decodeAckReply(
-            replyFrame,
-            expectedCommand: command,
-            expectedSeq: seq
+        let reduction = DJIStealthAndVoice.reduceStealthAckReply(
+            replyFrame: replyFrame,
+            command: command,
+            expectedSeq: seq,
+            setting: setting,
+            nickname: camera.nickname,
+            currentState: stealthState
         )
-        switch decoded {
-        case .accepted:
-            var next = stealthState
-            switch setting {
-            case .tallyLED(let state): next.tallyLED = state
-            case .beepVolume(let state): next.beepVolume = state
-            }
-            if next != stealthState {
-                stealthState = next
-            }
-            clearControlError()
-            appendLog(command: setting.commandName, stage: "confirmed", startedAt: startedAt, detail: setting.detail)
-            return .confirmed(setting)
-        case .unsupportedByFirmware:
-            clearConfirmedStealthField(for: setting)
-            let msg = "\(camera.nickname) firmware does not support remote \(setting.label.lowercased()) (0xE0)."
-            recordControlError(msg)
-            appendLog(command: setting.commandName, stage: "unsupported", startedAt: startedAt, detail: "\(setting.detail): 0xE0")
-            return .unsupported(msg)
-        case .rejected(let code, let reason):
-            let msg = "\(camera.nickname) refused \(setting.label) (\(reason))."
-            recordControlError(msg)
-            appendLog(
-                command: setting.commandName,
-                stage: "refused",
-                startedAt: startedAt,
-                detail: String(format: "%@: 0x%02X (%@)", setting.detail, code, reason)
-            )
-            return .refused(msg)
-        case .malformed(let reason):
-            clearConfirmedStealthField(for: setting)
-            let msg = "\(camera.nickname) returned a malformed ACK for \(setting.label): \(reason)"
-            recordControlError(msg)
-            appendLog(command: setting.commandName, stage: "malformedReply", startedAt: startedAt, detail: reason)
-            return .malformedReply(msg)
-        case .unmatched:
-            clearConfirmedStealthField(for: setting)
-            let msg = "\(camera.nickname) returned an unmatched reply for \(setting.label)."
-            recordControlError(msg)
-            appendLog(command: setting.commandName, stage: "malformedReply", startedAt: startedAt, detail: "unmatched")
-            return .malformedReply(msg)
+        if reduction.nextState != stealthState {
+            stealthState = reduction.nextState
         }
+        if reduction.shouldClearControlError {
+            clearControlError()
+        } else if let error = reduction.controlError {
+            recordControlError(error)
+        }
+        appendLog(
+            command: setting.commandName,
+            stage: reduction.logStage,
+            startedAt: startedAt,
+            detail: reduction.logDetail
+        )
+        return reduction.outcome
     }
 
     private func clearConfirmedStealthField(for setting: DJIStealthSetting) {
-        var next = stealthState
-        switch setting {
-        case .tallyLED: next.tallyLED = nil
-        case .beepVolume: next.beepVolume = nil
-        }
+        let next = DJIStealthAndVoice.clearingField(for: setting, in: stealthState)
         if next != stealthState {
             stealthState = next
         }
@@ -4262,24 +4126,17 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             startedAt: startedAt
         )
         if generation == startGen {
-            switch outcome {
-            case .readState(let reported):
-                if voiceControlState != reported {
-                    voiceControlState = reported
-                }
+            let reduction = DJIStealthAndVoice.reduceVoiceControlQueryOutcome(
+                outcome,
+                currentState: voiceControlState
+            )
+            if voiceControlState != reduction.nextState {
+                voiceControlState = reduction.nextState
+            }
+            if reduction.shouldClearControlError {
                 clearControlError()
-            case .confirmedOff:
-                clearControlError()
-            case .unsupported, .refused, .malformedReply, .timedOut,
-                 .notSent, .readbackFailed, .readbackMismatch:
-                // Never retain a stale `.off` when a fresh check fails or is refused.
-                if voiceControlState != nil {
-                    voiceControlState = nil
-                }
-                recordControlError(outcome.userMessage)
-            case .skippedRecording, .skippedRecordingStateUnknown,
-                 .skippedDisconnected, .skippedBusy:
-                recordControlError(outcome.userMessage)
+            } else {
+                recordControlError(reduction.controlError)
             }
         }
         return outcome
@@ -4336,39 +4193,18 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             guard generation == startGen else {
                 return .notSent("Connection changed before Voice Control disable completed.")
             }
-            let ack = DJIVoiceControlWireCodec.decodeSetAckReply(replyFrame, expectedSeq: seq)
-            switch ack {
-            case .accepted:
-                break
-            case .unsupportedByFirmware:
+            let ack = DJIStealthAndVoice.reduceVoiceControlSetAckReply(
+                replyFrame: replyFrame,
+                expectedSeq: seq,
+                nickname: camera.nickname
+            )
+            if !ack.accepted, let failure = ack.failureOutcome {
                 voiceControlState = nil
-                let msg = "\(camera.nickname) firmware does not support remote Voice Control disable (0xE0)."
-                recordControlError(msg)
-                appendLog(command: "disableVoiceControl", stage: "unsupported", startedAt: startedAt, detail: "0xE0")
-                return .unsupported(msg)
-            case .rejected(let code, let reason):
-                voiceControlState = nil
-                let outcome = DJIVoiceControlOutcome.refused(code: code, reason: reason)
-                recordControlError(outcome.userMessage)
-                appendLog(
-                    command: "disableVoiceControl",
-                    stage: "refused",
-                    startedAt: startedAt,
-                    detail: String(format: "0x%02X (%@)", code, reason)
-                )
-                return outcome
-            case .malformed(let reason):
-                voiceControlState = nil
-                let msg = "\(camera.nickname) returned a malformed Voice Control SET ACK: \(reason)"
-                recordControlError(msg)
-                appendLog(command: "disableVoiceControl", stage: "malformedReply", startedAt: startedAt, detail: reason)
-                return .malformedReply(msg)
-            case .unmatched:
-                voiceControlState = nil
-                let msg = "\(camera.nickname) returned an unmatched Voice Control SET reply."
-                recordControlError(msg)
-                appendLog(command: "disableVoiceControl", stage: "malformedReply", startedAt: startedAt, detail: "unmatched")
-                return .malformedReply(msg)
+                recordControlError(ack.controlError)
+                if let stage = ack.logStage {
+                    appendLog(command: "disableVoiceControl", stage: stage, startedAt: startedAt, detail: ack.logDetail)
+                }
+                return failure
             }
         }
 
@@ -4400,53 +4236,19 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         guard generation == startGen else {
             return .readbackFailed("Connection changed before Voice Control readback completed.")
         }
-        switch readback {
-        case .readState(.off):
-            if voiceControlState != .off {
-                voiceControlState = .off
-            }
-            clearControlError()
-            appendLog(command: "disableVoiceControl", stage: "confirmed", startedAt: startedAt, detail: "PID 0x000A verified 00 (Off)")
-            return .confirmedOff
-        case .readState(.on):
-            if voiceControlState != .on {
-                voiceControlState = .on
-            }
-            let outcome = DJIVoiceControlOutcome.readbackMismatch(reported: .on)
-            recordControlError(outcome.userMessage)
-            appendLog(command: "disableVoiceControl", stage: "readbackMismatch", startedAt: startedAt, detail: "readback reported 01 (On)")
-            return outcome
-        case .unsupported(let reason):
-            voiceControlState = nil
-            let msg = "Voice Control readback unsupported: \(reason)"
-            recordControlError(msg)
-            return .readbackFailed(msg)
-        case .refused(let code, let reason):
-            voiceControlState = nil
-            let msg = String(format: "Voice Control readback refused (0x%02X: %@).", code, reason)
-            recordControlError(msg)
-            return .readbackFailed(msg)
-        case .malformedReply(let reason):
-            voiceControlState = nil
-            let msg = "Voice Control readback malformed: \(reason)"
-            recordControlError(msg)
-            return .readbackFailed(msg)
-        case .timedOut:
-            voiceControlState = nil
-            let msg = "Voice Control SET was acknowledged, but GET readback timed out."
-            recordControlError(msg)
-            return .readbackFailed(msg)
-        case .notSent(let reason), .readbackFailed(let reason):
-            voiceControlState = nil
-            recordControlError(reason)
-            return .readbackFailed(reason)
-        case .confirmedOff, .readbackMismatch, .skippedRecording,
-             .skippedRecordingStateUnknown, .skippedDisconnected, .skippedBusy:
-            voiceControlState = nil
-            let msg = readback.userMessage ?? "Voice Control readback failed."
-            recordControlError(msg)
-            return .readbackFailed(msg)
+        let reduction = DJIStealthAndVoice.reduceVoiceControlDisableReadback(readback)
+        if voiceControlState != reduction.nextState {
+            voiceControlState = reduction.nextState
         }
+        if reduction.shouldClearControlError {
+            clearControlError()
+        } else {
+            recordControlError(reduction.controlError)
+        }
+        if let stage = reduction.logStage {
+            appendLog(command: "disableVoiceControl", stage: stage, startedAt: startedAt, detail: reduction.logDetail)
+        }
+        return reduction.outcome
     }
 
     private enum VoiceControlFrameWaitResult {
@@ -4456,20 +4258,13 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     }
 
     private func checkVoiceControlPreconditions() -> DJIVoiceControlOutcome? {
-        guard linkStatus.isConnected, hasHealthyDatalinkForControls else {
-            return .skippedDisconnected("\(camera.nickname) is not connected.")
-        }
-        guard !isCommandInFlight, !isControlCommandInFlight, !isTestingCapabilities else {
-            return .skippedBusy("\(camera.nickname) is busy with another command.")
-        }
-        switch telemetry.recording {
-        case .stopped:
-            return nil
-        case .recording:
-            return .skippedRecording("Stop \(camera.nickname) before accessing Action 6 Voice Control.")
-        case .unknown:
-            return .skippedRecordingStateUnknown("\(camera.nickname) recording state is unknown; wait for camera status before accessing Action 6 Voice Control.")
-        }
+        DJIStealthAndVoice.checkVoiceControlPreconditions(
+            nickname: camera.nickname,
+            isConnected: linkStatus.isConnected,
+            hasHealthyDatalink: hasHealthyDatalinkForControls,
+            isBusy: isCommandInFlight || isControlCommandInFlight || isTestingCapabilities,
+            recording: telemetry.recording
+        )
     }
 
     private func executeVoiceControlGet(
@@ -4493,32 +4288,13 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             guard generation == startGen else {
                 return .notSent("Connection changed before Voice Control query completed.")
             }
-            let decoded = DJIVoiceControlWireCodec.decodeGetReply(replyFrame, expectedSeq: seq)
-            switch decoded {
-            case .state(let state):
-                appendLog(command: commandName, stage: "confirmed", startedAt: startedAt, detail: state.label)
-                return .readState(state)
-            case .unsupportedByFirmware:
-                let msg = "\(camera.nickname) firmware does not support Voice Control query (0xE0)."
-                appendLog(command: commandName, stage: "unsupported", startedAt: startedAt, detail: "0xE0")
-                return .unsupported(msg)
-            case .rejected(let code, let reason):
-                appendLog(
-                    command: commandName,
-                    stage: "refused",
-                    startedAt: startedAt,
-                    detail: String(format: "0x%02X (%@)", code, reason)
-                )
-                return .refused(code: code, reason: reason)
-            case .malformed(let reason):
-                let msg = "\(camera.nickname) returned a malformed Voice Control GET reply: \(reason)"
-                appendLog(command: commandName, stage: "malformedReply", startedAt: startedAt, detail: reason)
-                return .malformedReply(msg)
-            case .unmatched:
-                let msg = "\(camera.nickname) returned an unmatched Voice Control GET reply."
-                appendLog(command: commandName, stage: "malformedReply", startedAt: startedAt, detail: "unmatched")
-                return .malformedReply(msg)
-            }
+            let reduction = DJIStealthAndVoice.reduceVoiceControlGetReply(
+                replyFrame: replyFrame,
+                expectedSeq: seq,
+                nickname: camera.nickname
+            )
+            appendLog(command: commandName, stage: reduction.logStage, startedAt: startedAt, detail: reduction.logDetail)
+            return reduction.outcome
         }
     }
 
@@ -4616,10 +4392,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         from original: VideoFormat,
         advertised: [VideoFormat]
     ) -> VideoFormat? {
-        guard !advertised.isEmpty, advertised.contains(original) else { return nil }
-        let candidate = VideoFormat.firstPictureEncoderKick(from: original, available: advertised)
-        guard candidate != original, advertised.contains(candidate) else { return nil }
-        return candidate
+        DJIFormatPokeRecovery.selectVerifiedFirstPictureKickFormat(from: original, advertised: advertised)
     }
 
     /// Verifies that recording status is confirmed `.stopped` AND has not expired past
@@ -4673,8 +4446,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         allowAfterRenderedPicture: Bool = false
     ) async {
         guard resolvedModel.needsFirstPictureFormatPoke,
-              !didFirstPictureFormatPoke,
-              unresolvedFormatPoke == nil,
+              !formatPokeRecovery.didFirstPictureFormatPoke,
+              !formatPokeRecovery.hasUnresolvedFormatPoke,
               !isFormatPokeInFlight,
               (allowAfterRenderedPicture ? liveVideo.state == .stalled : !liveVideo.hasRenderedPicture),
               !isCommandInFlight,
@@ -4689,27 +4462,19 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         else { return }
 
         let status = controlPort.rawStatus
-        // Reject recovery if latest explicit `videoFormat` carried an invalid/unknown FPS index
-        // (or telemetry cleared frameRate to nil): NEVER fabricate a format from older `status.fps`.
         guard telemetry.frameRate != nil else {
             log("livePreview Pocket 3 first-picture poke skipped (latest frame rate unknown)")
             return
         }
-        guard let original: VideoFormat = {
-            if let vf = status.videoFormat {
-                return vf.frameRate.fps > 0 ? vf : nil
-            }
-            if let res = status.videoResolution, let fps = VideoFrameRate.fromFps(status.fps), fps.fps > 0 {
-                return VideoFormat(resolution: res, frameRate: fps)
-            }
-            return nil
-        }() else {
+        guard let original = DJIFormatPokeRecovery.resolveOriginalFormat(
+            from: status,
+            telemetryFrameRate: telemetry.frameRate
+        ) else {
             log("livePreview Pocket 3 first-picture poke skipped (recording format unknown)")
             return
         }
 
-        // Disable unverified hardcoded fallbacks: require verified advertised `camcap_video_format`.
-        guard let kick = Self.selectVerifiedFirstPictureKickFormat(
+        guard let kick = DJIFormatPokeRecovery.selectVerifiedFirstPictureKickFormat(
             from: original,
             advertised: status.availableVideoFormats
         ) else {
@@ -4717,22 +4482,16 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             return
         }
 
-        didFirstPictureFormatPoke = true
-        isFormatPokeInFlight = true
         let mode = controlPort.currentShootingMode ?? .video
-        // Record unresolved recovery state BEFORE putting the temporary kick format on UDP so a
-        // disconnect before the ACK arrives still preserves the Start-blocking guard across reconnect.
-        unresolvedFormatPoke = UnresolvedFormatPokeState(
-            originalFormat: original,
-            kickFormat: kick,
+        isFormatPokeInFlight = true
+        formatPokeRecovery.beginKick(
+            original: original,
+            kick: kick,
             shootingMode: mode,
-            phase: .kickedAwaitingRestore,
-            restoreCommandAcknowledged: false,
-            restoreRetryAttempts: 0,
             stationIdentity: camera.stationIdentity,
             hostAtKick: datalink?.host ?? camera.lastKnownHost
         )
-        unresolvedFormatPokeRestoreAckedAt = nil
+        syncUnresolvedFormatPoke()
         admissionRevision &+= 1
         defer {
             if isFormatPokeInFlight {
@@ -4745,41 +4504,29 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             Commands.setVideoFormat(kick, shootingMode: mode),
             expectedGeneration: myGen
         )
-        switch kickOutcome {
-        case .accepted:
-            guard generation == myGen else { return }
+        let sameGen = (generation == myGen)
+        let kickTransition = formatPokeRecovery.handleKickOutcome(
+            outcome: kickOutcome,
+            transmitted: kickTransmitted,
+            sameGeneration: sameGen,
+            nickname: camera.nickname
+        )
+        syncUnresolvedFormatPoke()
+        switch kickTransition {
+        case .proceedToSettle:
+            guard sameGen else { return }
             log("livePreview Pocket 3 first-picture format poke accepted (\(kick.chipLabel))")
-        case .timedOut:
-            // Kick packet went over UDP and may have been applied despite a dropped ACK:
-            // keep unresolved so StageCam blocks Start until fresh telemetry confirms `original`.
-            if generation == myGen, var pending = unresolvedFormatPoke {
-                pending.phase = .restoreFailed
-                pending.restoreCommandAcknowledged = false
-                unresolvedFormatPoke = pending
-                admissionRevision &+= 1
-                let msg = "\(camera.nickname) preview recovery kick to \(kick.chipLabel) timed out; waiting for format confirmation of \(original.chipLabel)."
-                lastError = msg
-                log("livePreview Pocket 3 first-picture poke timed out: \(msg)")
-            }
+        case .timedOut(let msg):
+            admissionRevision &+= 1
+            lastError = msg
+            log("livePreview Pocket 3 first-picture poke timed out: \(msg)")
             return
-        case .notSent where kickTransmitted:
-            // Link dropped after the UDP kick packet was transmitted: `teardownDatalink` preserved
-            // `unresolvedFormatPoke` in `.restoreFailed` so reconnect never allows Start at `kick`.
-            if var pending = unresolvedFormatPoke, pending.phase != .restoreFailed {
-                pending.phase = .restoreFailed
-                pending.restoreCommandAcknowledged = false
-                unresolvedFormatPoke = pending
-                admissionRevision &+= 1
-            }
+        case .disconnectedAfterTransmit:
+            admissionRevision &+= 1
             log("livePreview Pocket 3 first-picture poke disconnected after transmit; preserving format recovery guard")
             return
-        case .refused, .notSent:
-            // Definite camera refusal or definite pre-transmit failure: camera format never changed.
-            if generation == myGen {
-                unresolvedFormatPoke = nil
-                unresolvedFormatPokeRestoreAckedAt = nil
-                admissionRevision &+= 1
-            }
+        case .rejectedOrNotSent:
+            if sameGen { admissionRevision &+= 1 }
             log("livePreview Pocket 3 first-picture poke rejected (\(kickOutcome.description))")
             return
         }
@@ -4800,14 +4547,15 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
               controlPort.currentShootingMode == mode,
               controlPort.rawStatus.availableVideoFormats.contains(original)
         else {
-            if generation == myGen, var pending = unresolvedFormatPoke {
-                pending.phase = .restoreFailed
-                pending.restoreCommandAcknowledged = false
-                unresolvedFormatPoke = pending
-                unresolvedFormatPokeRestoreAckedAt = nil
+            if generation == myGen {
+                let err = formatPokeRecovery.markRestoreDeferred(
+                    isRecording: telemetry.recording.isConfirmedRecording,
+                    nickname: camera.nickname
+                )
+                syncUnresolvedFormatPoke()
                 admissionRevision &+= 1
-                if telemetry.recording.isConfirmedRecording {
-                    lastError = "\(camera.nickname) started recording before preview format recovery could restore \(original.chipLabel)."
+                if let err {
+                    lastError = err
                     log("livePreview Pocket 3 format restore suppressed during active recording")
                 } else {
                     log("livePreview Pocket 3 format restore deferred (recording=\(telemetry.recording), mode=\(String(describing: controlPort.currentShootingMode)))")
@@ -4816,38 +4564,33 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             return
         }
 
-        if var pending = unresolvedFormatPoke {
-            pending.phase = .restoringAwaitingTelemetry
-            unresolvedFormatPoke = pending
-        }
+        formatPokeRecovery.beginRestoreAttempt()
+        syncUnresolvedFormatPoke()
 
         let restoreOutcome = await sendSettingAndAwaitReply(
             Commands.setVideoFormat(original, shootingMode: mode),
             expectedGeneration: myGen
         )
-        guard case .accepted = restoreOutcome else {
-            if generation == myGen {
-                if var pending = unresolvedFormatPoke {
-                    pending.phase = .restoreFailed
-                    pending.restoreCommandAcknowledged = false
-                    pending.restoreRetryAttempts += 1
-                    unresolvedFormatPoke = pending
-                    unresolvedFormatPokeRestoreAckedAt = nil
-                    admissionRevision &+= 1
-                }
-                let msg = "\(camera.nickname) preview recovery changed format to \(kick.chipLabel) and failed to restore \(original.chipLabel) (\(restoreOutcome.description))."
+        let restoreAccepted: Bool = if case .accepted = restoreOutcome { true } else { false }
+        guard generation == myGen else { return }
+        let restoreTransition = formatPokeRecovery.handleRestoreReply(
+            accepted: restoreAccepted,
+            isRetry: false,
+            failureDescription: restoreOutcome.description,
+            nickname: camera.nickname,
+            at: now()
+        )
+        syncUnresolvedFormatPoke()
+        admissionRevision &+= 1
+        switch restoreTransition {
+        case .failed(let msg):
+            if let msg {
                 lastError = msg
                 log("livePreview Pocket 3 format restore FAILED: \(msg)")
             }
             return
-        }
-
-        if generation == myGen, var pending = unresolvedFormatPoke {
-            // Keep `unresolvedFormatPoke` active until fresh `cam_video_param_v2` confirms `original`.
-            pending.restoreCommandAcknowledged = true
-            unresolvedFormatPoke = pending
-            unresolvedFormatPokeRestoreAckedAt = now()
-            admissionRevision &+= 1
+        case .acknowledgedAwaitingTelemetry:
+            break
         }
 
         await sleepForFormatPoke(settleDuration)
@@ -4860,7 +4603,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
               !isPlaybackExitUncertain,
               verifyFreshStoppedRecordingTelemetry()
         else { return }
-        lastLiveViewEnableAt = now()
+        formatPokeRecovery.lastLiveViewEnableAt = now()
         liveHandle.startLiveView(model: resolvedModel)
         log("livePreview Pocket 3 format restore ACKed (\(original.chipLabel)) + liveView re-enabled (resolved=\(unresolvedFormatPoke == nil))")
     }
@@ -4870,10 +4613,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     /// within the bounded retry ceiling, and with fresh confirmed `.stopped` telemetry.
     internal func retryPendingFormatPokeRestoreIfSafe() async {
         let startGen = generation
-        guard let pending = unresolvedFormatPoke,
-              pending.phase == .restoreFailed,
-              pending.restoreRetryAttempts < UnresolvedFormatPokeState.maxRestoreRetries,
-              !isFormatPokeInFlight,
+        guard !isFormatPokeInFlight,
               hasHealthyDatalink,
               !isCommandInFlight,
               !isControlCommandInFlight,
@@ -4882,20 +4622,13 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
               !isInPlaybackMode,
               !isPlaybackExitUncertain,
               verifyFreshStoppedRecordingTelemetry(),
-              controlPort.currentShootingMode == pending.shootingMode,
-              controlPort.rawStatus.availableVideoFormats.contains(pending.originalFormat)
+              let pending = formatPokeRecovery.retryCandidateIfSafe(
+                  currentShootingMode: controlPort.currentShootingMode,
+                  availableFormats: controlPort.rawStatus.availableVideoFormats,
+                  currentStationIdentity: camera.stationIdentity,
+                  currentHost: datalink?.host
+              )
         else { return }
-
-        let identityMatches: Bool = {
-            if let expectedIdentity = pending.stationIdentity {
-                return camera.stationIdentity == expectedIdentity
-            }
-            if let expectedHost = pending.hostAtKick {
-                return datalink?.host == expectedHost
-            }
-            return false
-        }()
-        guard identityMatches else { return }
 
         isFormatPokeInFlight = true
         admissionRevision &+= 1
@@ -4906,33 +4639,28 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             }
         }
 
-        var updating = pending
-        updating.phase = .restoringAwaitingTelemetry
-        unresolvedFormatPoke = updating
-        unresolvedFormatPokeRestoreAckedAt = nil
+        formatPokeRecovery.beginRestoreAttempt()
+        syncUnresolvedFormatPoke()
 
         let outcome = await sendSettingAndAwaitReply(
             Commands.setVideoFormat(pending.originalFormat, shootingMode: pending.shootingMode),
             expectedGeneration: startGen
         )
         guard generation == startGen else { return }
-        if case .accepted = outcome {
-            if var stillPending = unresolvedFormatPoke {
-                stillPending.restoreCommandAcknowledged = true
-                unresolvedFormatPoke = stillPending
-                unresolvedFormatPokeRestoreAckedAt = now()
-                admissionRevision &+= 1
-            }
+        let accepted: Bool = if case .accepted = outcome { true } else { false }
+        let transition = formatPokeRecovery.handleRestoreReply(
+            accepted: accepted,
+            isRetry: true,
+            failureDescription: outcome.description,
+            nickname: camera.nickname,
+            at: now()
+        )
+        syncUnresolvedFormatPoke()
+        admissionRevision &+= 1
+        switch transition {
+        case .acknowledgedAwaitingTelemetry:
             log("livePreview Pocket 3 format restore retry ACKed (\(pending.originalFormat.chipLabel)); awaiting cam_video_param_v2")
-        } else {
-            if var stillPending = unresolvedFormatPoke {
-                stillPending.phase = .restoreFailed
-                stillPending.restoreCommandAcknowledged = false
-                stillPending.restoreRetryAttempts += 1
-                unresolvedFormatPoke = stillPending
-                unresolvedFormatPokeRestoreAckedAt = nil
-                admissionRevision &+= 1
-            }
+        case .failed:
             log("livePreview Pocket 3 format restore retry failed (\(outcome.description))")
         }
     }
@@ -5122,9 +4850,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                    (!self.isLivePreviewRequested || self.liveVideo.policy.presentationPausedForThermal),
                    self.liveVideo.markStalledIfNeeded(now: currentNow)
                 {
-                    self.warmNeedsPrime = true
-                    self.warmHealthyOutputStartedAt = nil
-                    self.lastWarmHealthyOutputAt = nil
+                    self.formatPokeRecovery.warmNeedsPrime = true
+                    self.formatPokeRecovery.clearWarmHealthyWindow()
                     self.log("livePreview warmVT stalled while hidden -> re-arming prime")
                 }
                 // Prime Pocket 3's warm decoder while confirmed stopped and idle if the handshake
@@ -5132,18 +4859,18 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                 // `warmNeedsPrime` armed until real decoded output arrives (bounded to 3 attempts
                 // spaced >= 8 s apart; budget resets after sustained healthy output).
                 if self.usesContinuousWarmPreview,
-                   self.warmNeedsPrime,
+                   self.formatPokeRecovery.warmNeedsPrime,
                    !self.liveVideo.hasWarmDecodedOutput,
                    self.liveVideo.policy.decodeEnabled,
-                   self.warmPrimeAttempts < 3,
+                   self.formatPokeRecovery.warmPrimeAttempts < 3,
                    self.canSendLiveViewCommand()
                 {
-                    let canPrime = self.lastLiveViewEnableAt.map { (currentNow - $0) >= .seconds(8) } ?? true
+                    let canPrime = self.formatPokeRecovery.lastLiveViewEnableAt.map { (currentNow - $0) >= .seconds(8) } ?? true
                     if canPrime {
-                        self.warmPrimeAttempts += 1
-                        self.lastLiveViewEnableAt = currentNow
+                        self.formatPokeRecovery.warmPrimeAttempts += 1
+                        self.formatPokeRecovery.lastLiveViewEnableAt = currentNow
                         handle.startLiveView(model: self.resolvedModel)
-                        self.log("livePreview warmVT primed \(self.warmPrimeAttempts)/3 receiver=0x41 (idle stopped)")
+                        self.log("livePreview warmVT primed \(self.formatPokeRecovery.warmPrimeAttempts)/3 receiver=0x41 (idle stopped)")
                     }
                 }
                 // Always detect frozen/stalled previews honestly even while recording or unknown;
@@ -5153,30 +4880,29 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                     && self.liveVideo.policy.canPresentVideo
                     && self.liveVideo.markStalledIfNeeded(now: currentNow)
                 if self.liveVideo.state == .stalled {
-                    self.warmHealthyOutputStartedAt = nil
-                    self.lastWarmHealthyOutputAt = nil
+                    self.formatPokeRecovery.clearWarmHealthyWindow()
                 }
                 self.maybeResetWarmPrimeBudgetIfSustained(at: currentNow)
                 if previewStalled,
                    self.canSendLiveViewCommand(),
                    !self.isFormatPokeInFlight,
-                   self.liveViewRecoveryAttempts < 2
+                   self.formatPokeRecovery.liveViewRecoveryAttempts < 2
                 {
-                    let canRecoverAfterEnable = self.lastLiveViewEnableAt.map { (currentNow - $0) >= .seconds(8) } ?? true
-                    let canRecoverAfterAttach = self.lastLiveViewPresentationAttachedAt.map { (currentNow - $0) >= .seconds(8) } ?? true
+                    let canRecoverAfterEnable = self.formatPokeRecovery.lastLiveViewEnableAt.map { (currentNow - $0) >= .seconds(8) } ?? true
+                    let canRecoverAfterAttach = self.formatPokeRecovery.lastLiveViewPresentationAttachedAt.map { (currentNow - $0) >= .seconds(8) } ?? true
                     if canRecoverAfterEnable && canRecoverAfterAttach {
-                        self.liveViewRecoveryAttempts += 1
-                        self.lastLiveViewEnableAt = currentNow
+                        self.formatPokeRecovery.liveViewRecoveryAttempts += 1
+                        self.formatPokeRecovery.lastLiveViewEnableAt = currentNow
                         if self.usesContinuousWarmPreview {
                             // Pocket 3 mid-session stall recovery while confirmed stopped:
                             // reset/re-arm warm decode and send the verified 09/A8 (receiver=0x41)
                             // re-prime. If attempt 1 does not restore frames, attempt 2 escalates
                             // to the safe idle format poke even after a prior picture was rendered.
-                            self.warmNeedsPrime = false
+                            self.formatPokeRecovery.warmNeedsPrime = false
                             self.liveVideo.prepareForStallRecovery()
                             handle.startLiveView(model: self.resolvedModel)
-                            self.log("livePreview stall recovery attempt \(self.liveViewRecoveryAttempts)/2 sent receiver=0x41 (warmVT reset)")
-                            let allowMidSessionPoke = self.liveViewRecoveryAttempts >= 2 && self.liveVideo.state == .stalled
+                            self.log("livePreview stall recovery attempt \(self.formatPokeRecovery.liveViewRecoveryAttempts)/2 sent receiver=0x41 (warmVT reset)")
+                            let allowMidSessionPoke = self.formatPokeRecovery.liveViewRecoveryAttempts >= 2 && self.liveVideo.state == .stalled
                             if self.resolvedModel.needsFirstPictureFormatPoke
                                 && (!self.liveVideo.hasRenderedPicture || allowMidSessionPoke)
                             {
@@ -5188,24 +4914,18 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                         } else {
                             self.isCameraLiveStreamEnabled = true
                             handle.recoverStalledLiveView(model: self.resolvedModel)
-                            self.log("livePreview stall recovery attempt \(self.liveViewRecoveryAttempts)/2 sent")
+                            self.log("livePreview stall recovery attempt \(self.formatPokeRecovery.liveViewRecoveryAttempts)/2 sent")
                             if self.resolvedModel.needsFirstPictureFormatPoke && !self.liveVideo.hasRenderedPicture {
                                 await self.runPocket3FirstPicturePokeIfSafe(generation: myGen)
                             }
                         }
                     }
                 }
-                if var pendingPoke = self.unresolvedFormatPoke,
-                   pendingPoke.phase == .restoringAwaitingTelemetry,
-                   pendingPoke.restoreCommandAcknowledged,
-                   let ackedAt = self.unresolvedFormatPokeRestoreAckedAt,
-                   (currentNow - ackedAt) >= self.timing.controlReplyTimeout
-                {
-                    pendingPoke.phase = .restoreFailed
-                    pendingPoke.restoreCommandAcknowledged = false
-                    pendingPoke.restoreRetryAttempts += 1
-                    self.unresolvedFormatPoke = pendingPoke
-                    self.unresolvedFormatPokeRestoreAckedAt = nil
+                if self.formatPokeRecovery.expireRestoreReadbackIfNeeded(
+                    at: currentNow,
+                    timeout: self.timing.controlReplyTimeout
+                ) {
+                    self.syncUnresolvedFormatPoke()
                     self.admissionRevision &+= 1
                     self.log("livePreview Pocket 3 format restore readback deadline expired; scheduling bounded retry")
                 }
@@ -5251,7 +4971,6 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         lastConfirmedStartTakeEpoch = nil
         capabilityTestLastEvidenceAt = nil
         capabilityTestTelemetryGapDetected = false
-        needsDiscontinuityResetAfterPlayback = false
         recordingTransitionState = .unknown
         isCameraLiveStreamEnabled = false
         lastRecordingStatusAt = nil
@@ -5259,27 +4978,16 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         batteryDrainEstimator.reset()
         audioMeterState.reset()
         lastBatteryFrameAt = nil
-        lastLiveViewEnableAt = nil
-        lastLiveViewPresentationAttachedAt = nil
-        lastManualLiveViewRefreshAt = nil
-        liveViewRecoveryAttempts = 0
         loggedFirstLiveAU = false
         loggedLatchedParams = false
         loggedNoPictureDiagnostic = false
-        didFirstPictureFormatPoke = false
         activeFormatPokeSleepTask?.cancel()
         activeFormatPokeSleepTask = nil
         if isFormatPokeInFlight {
             isFormatPokeInFlight = false
         }
-        // Preserve any unresolved format-poke restoration guard across disconnects/reconnects so
-        // a link drop after a temporary kick never allows StageCam Start at the wrong format.
-        if var pendingPoke = unresolvedFormatPoke {
-            pendingPoke.phase = .restoreFailed
-            pendingPoke.restoreCommandAcknowledged = false
-            unresolvedFormatPoke = pendingPoke
-        }
-        unresolvedFormatPokeRestoreAckedAt = nil
+        formatPokeRecovery.resetForTeardown()
+        syncUnresolvedFormatPoke()
         if requestedControlState != DJIRequestedControlState() {
             requestedControlState = DJIRequestedControlState()
         }
@@ -5289,34 +4997,19 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         hasPendingZoomCapabilityConfirmation = false
         readbackRevisions = ControlReadbackRevisions()
         lastAppliedPresetName = nil
-        warmNeedsPrime = false
-        warmPrimeAttempts = 0
-        warmHealthyOutputStartedAt = nil
-        lastWarmHealthyOutputAt = nil
         observedNanoDockState = nil
         storageState.reset()
         settingReplyWaiter.retireAll()
         mediaReplyWaiter.retireAll()
-        isPlaybackExitUncertain = false
-        awaitingPostExitTelemetry = false
-        playbackExitBaseline0280Count = nil
-        lastArmedExitBaseline0280Count = nil
-        lastNonPlayback0280At = nil
-        pendingExitPlaybackReplyKey = nil
-        pendingPlaybackExitGeneration = nil
         pendingPlaybackExitTask?.cancel()
         pendingPlaybackExitTask = nil
-        status0280ObservationCount = 0
-        mediaBrowseOwnership = nil
-        mediaWireOwnership = nil
+        mediaPlaybackGate.reset()
+        syncPlaybackGateState()
         mediaChunkHandlerToken = nil
         onMediaChunkFrame = nil
         #if os(iOS)
         mediaFrameHandlerToken = nil
         #endif
-        if isInPlaybackMode {
-            isInPlaybackMode = false
-        }
         zoomCommandToken &+= 1
         shotRecallToken &+= 1
         isZoomCommandInFlight = false
@@ -5770,17 +5463,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         // Capture camera ACK replies for pending media playback requests (0x02/0x0C).
         if Duml.isCommandReply(frame.flags) {
             let mediaKey = DJIPendingReplyKey(cmdSet: frame.cmdSet, cmdId: frame.cmdId, seq: frame.seq)
-            if mediaKey == pendingExitPlaybackReplyKey {
-                pendingExitPlaybackReplyKey = nil
-                // Because `0x02/0x0C` replies and `0x02/0x80` status frames share the same FIFO
-                // ingress queue, arming the baseline right here fences every pre-exit `0x02/0x80`
-                // while immediately accepting any post-exit `0x02/0x80` that follows in the batch.
-                if isPlaybackExitUncertain && !awaitingPostExitTelemetry {
-                    awaitingPostExitTelemetry = true
-                    playbackExitBaseline0280Count = status0280ObservationCount
-                    lastArmedExitBaseline0280Count = status0280ObservationCount
-                }
-            }
+            mediaPlaybackGate.handleExitPlaybackReplyMatched(key: mediaKey)
             mediaReplyWaiter.deliver(frame, for: mediaKey)
         }
 
@@ -6026,7 +5709,6 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             if frame.cmdSet == 0x02 && frame.cmdId == 0x80,
                let decodedTransition = DJIRecordingTransitionState.fromStatus0280Payload(frame.payload)
             {
-                status0280ObservationCount &+= 1
                 recordingTransitionState = decodedTransition
                 switch decodedTransition {
                 case .idle:
@@ -6059,24 +5741,15 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                     capabilityTestLastEvidenceAt = currentNow
                 }
                 lastRecordingStatusAt = currentNow
-                if !controlPort.rawStatus.inPlayback {
-                    lastNonPlayback0280At = currentNow
-                }
                 if decodedTransition == .recording || decodedTransition == .starting || decodedTransition == .stopping {
                     // Abort any active preview format-poke settle delay immediately when recording starts/transitions.
                     activeFormatPokeSleepTask?.cancel()
                 }
-                if isPlaybackExitUncertain,
-                   awaitingPostExitTelemetry,
-                   let baseline = playbackExitBaseline0280Count,
-                   status0280ObservationCount > baseline,
-                   !controlPort.rawStatus.inPlayback
-                {
-                    isPlaybackExitUncertain = false
-                    awaitingPostExitTelemetry = false
-                    playbackExitBaseline0280Count = nil
-                    pendingPlaybackExitGeneration = nil
-                }
+                mediaPlaybackGate.noteStatus0280Observed(
+                    inPlayback: controlPort.rawStatus.inPlayback,
+                    at: currentNow
+                )
+                syncPlaybackGateState()
                 if commandStatusMessage?.hasPrefix("Recording status stale") == true
                     || (controlPort.rawStatus.recordingReported && commandStatusMessage?.hasPrefix("UNKNOWN") == true)
                 {
@@ -6149,7 +5822,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                 if frame.cmdSet == 0x02 && frame.cmdId == 0x80,
                    controlPort.rawStatus.recordingReported,
                    !controlPort.rawStatus.isRecording,
-                   pendingPlaybackExitGeneration == connectionGeneration
+                   mediaPlaybackGate.pendingPlaybackExitGeneration == connectionGeneration
                 {
                     schedulePendingPlaybackExitRecoveryIfNeeded()
                 }
@@ -6352,33 +6025,23 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                         updateRequestedControlState { $0.presetName = nil }
                     }
                 }
-                if var pendingPoke = unresolvedFormatPoke,
-                   pendingPoke.phase != .kickedAwaitingRestore,
-                   let exactIncomingFormat
-                {
-                    if exactIncomingFormat == pendingPoke.originalFormat {
-                        unresolvedFormatPoke = nil
-                        unresolvedFormatPokeRestoreAckedAt = nil
+                if let exactIncomingFormat {
+                    switch formatPokeRecovery.reconcileVideoParamReadback(exactIncomingFormat: exactIncomingFormat) {
+                    case .confirmedOriginal(let originalFormat):
+                        syncUnresolvedFormatPoke()
                         if lastError?.contains("preview recovery") == true
                             || lastError?.contains("format recovery") == true
                         {
                             lastError = nil
                         }
-                        log("livePreview Pocket 3 format restoration confirmed by fresh cam_video_param_v2 (\(pendingPoke.originalFormat.chipLabel))")
+                        log("livePreview Pocket 3 format restoration confirmed by fresh cam_video_param_v2 (\(originalFormat.chipLabel))")
                         admissionRevision &+= 1
-                    } else if pendingPoke.phase == .restoringAwaitingTelemetry,
-                              pendingPoke.restoreCommandAcknowledged
-                    {
-                        // Camera reported a different format (e.g. still on temporary kick format)
-                        // after ACKing restore: transition to `.restoreFailed` so bounded retry runs
-                        // instead of staying stuck in `.restoringAwaitingTelemetry`.
-                        pendingPoke.phase = .restoreFailed
-                        pendingPoke.restoreCommandAcknowledged = false
-                        pendingPoke.restoreRetryAttempts += 1
-                        unresolvedFormatPoke = pendingPoke
-                        unresolvedFormatPokeRestoreAckedAt = nil
+                    case .mismatchedScheduledRetry(let reported, let expected):
+                        syncUnresolvedFormatPoke()
                         admissionRevision &+= 1
-                        log("livePreview Pocket 3 restore readback reported \(exactIncomingFormat.chipLabel) instead of \(pendingPoke.originalFormat.chipLabel); marking retryable")
+                        log("livePreview Pocket 3 restore readback reported \(reported.chipLabel) instead of \(expected.chipLabel); marking retryable")
+                    case .unchanged:
+                        break
                     }
                 }
             case "cam_lens_state" where !item.value.isEmpty:
@@ -6459,38 +6122,14 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         }
     }
 
-    private func recordWarmHealthyOutputTick(at tickNow: MonotonicInstant) {
-        if let prev = lastWarmHealthyOutputAt, (tickNow - prev) >= .seconds(5) {
-            // Restart the sustained-health window after any >= 5 s output gap so two isolated
-            // frames straddling a missed stall can never reset the warm-prime retry budget.
-            warmHealthyOutputStartedAt = tickNow
-        } else if warmHealthyOutputStartedAt == nil {
-            warmHealthyOutputStartedAt = tickNow
-        }
-        lastWarmHealthyOutputAt = tickNow
-    }
-
     private func maybeResetWarmPrimeBudgetIfSustained(at currentNow: MonotonicInstant) {
-        guard usesContinuousWarmPreview,
-              (warmPrimeAttempts > 0 || (didFirstPictureFormatPoke && !hasUnresolvedFormatPoke)),
-              liveVideo.hasWarmDecodedOutput,
-              let healthyStart = warmHealthyOutputStartedAt,
-              let lastFrame = liveVideo.lastFrameAt
-        else { return }
-        let requiredWindow = max(Duration.milliseconds(1), timing.warmPrimeBudgetResetWindow)
-        // Require continuous decoded output spanning the full window AND still arriving recently
-        // so a single frame or two isolated frames across a gap can never reset the retry cap.
-        guard (lastFrame - healthyStart) >= requiredWindow,
-              (currentNow - lastFrame) < .seconds(5)
-        else { return }
-        let resetWarmAttempts = warmPrimeAttempts > 0
-        warmPrimeAttempts = 0
-        if !hasUnresolvedFormatPoke {
-            didFirstPictureFormatPoke = false
-        }
-        warmHealthyOutputStartedAt = currentNow
-        lastWarmHealthyOutputAt = currentNow
-        if resetWarmAttempts {
+        if formatPokeRecovery.maybeResetWarmPrimeBudgetIfSustained(
+            usesContinuousWarmPreview: usesContinuousWarmPreview,
+            hasWarmDecodedOutput: liveVideo.hasWarmDecodedOutput,
+            lastFrameAt: liveVideo.lastFrameAt,
+            resetWindow: timing.warmPrimeBudgetResetWindow,
+            at: currentNow
+        ) {
             log("livePreview warmVT prime budget reset after sustained healthy output")
         }
     }
@@ -6634,19 +6273,21 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         )
         let computedStorage = storageState.computeTelemetry(from: controlPort.rawStatus)
 
-        if status.inPlayback != isInPlaybackMode {
-            isInPlaybackMode = status.inPlayback
-            if status.inPlayback {
-                isCameraLiveStreamEnabled = false
-                needsDiscontinuityResetAfterPlayback = true
-                audioMeterState.resetForPlayback()
-                if audioLevels != nil {
-                    audioLevels = nil
-                }
-            } else if needsDiscontinuityResetAfterPlayback {
-                needsDiscontinuityResetAfterPlayback = false
-                liveVideo.noteDiscontinuity()
+        switch mediaPlaybackGate.syncPlaybackMode(status.inPlayback) {
+        case .enteredPlayback:
+            syncPlaybackGateState()
+            isCameraLiveStreamEnabled = false
+            audioMeterState.resetForPlayback()
+            if audioLevels != nil {
+                audioLevels = nil
             }
+        case .exitedNeedingDiscontinuityReset:
+            syncPlaybackGateState()
+            liveVideo.noteDiscontinuity()
+        case .exited:
+            syncPlaybackGateState()
+        case .unchanged:
+            break
         }
 
         if isAudioUpdate {
