@@ -83,6 +83,12 @@ extension ControllerView {
                         Label("Sound Check & Audio Presets", systemImage: "waveform.and.mic")
                     }
 
+                    Button {
+                        activeSheet = .stagePlot
+                    } label: {
+                        Label("Stage Plot & Auto-Aim", systemImage: "viewfinder.circle")
+                    }
+
                     Divider()
 
                     Menu {
@@ -298,6 +304,14 @@ extension ControllerView {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Open Sound Check and Venue Audio Presets")
+
+                Button {
+                    activeSheet = .stagePlot
+                } label: {
+                    compactUtilityChip(title: "Stage Plot", systemImage: "viewfinder.circle")
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Open Stage Plot with live FOV cones and Gimbal Auto-Aim")
 
                 Button {
                     showingActivityLogPage = true

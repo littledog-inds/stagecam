@@ -9,6 +9,9 @@ import CoreMedia
 #if canImport(VideoToolbox)
 import VideoToolbox
 #endif
+#if canImport(CoreGraphics)
+import CoreGraphics
+#endif
 
 /// Pure thermal degradation policy for running 4 simultaneous HEVC/AVC previews on A12 iPads
 /// without ever starving recording control.
@@ -572,6 +575,8 @@ internal final class WarmHardwareVideoDecoder: WarmVideoDecoding, @unchecked Sen
     private var lastHiddenHeartbeatUptime: TimeInterval = 0
     private var latestPendingPixelBuffer: CVPixelBuffer?
     private var pendingDeliveryScheduled = false
+    private var pendingSnapshotRequestID: UInt64 = 0
+    private var pendingSnapshotCallback: (@Sendable (CVPixelBuffer?) -> Void)?
 
     // Accessed strictly on `decodeQueue`:
     private var session: VTDecompressionSession?
@@ -605,7 +610,10 @@ internal final class WarmHardwareVideoDecoder: WarmVideoDecoding, @unchecked Sen
         lastHiddenHeartbeatUptime = 0
         latestPendingPixelBuffer = nil
         pendingDeliveryScheduled = false
+        let cancelledSnapshot = pendingSnapshotCallback
+        pendingSnapshotCallback = nil
         lock.unlock()
+        cancelledSnapshot?(nil)
         decodeQueue.async { [weak self] in
             self?.teardownSessionOnQueue()
         }
@@ -900,6 +908,8 @@ internal final class WarmHardwareVideoDecoder: WarmVideoDecoding, @unchecked Sen
             reportedFirstOutputForSession = true
             shouldNotifyFirst = true
         }
+        let snapshotCallback = pendingSnapshotCallback
+        pendingSnapshotCallback = nil
         if presenting {
             // Coalesce so we always present only the newest decoded frame without backlog.
             latestPendingPixelBuffer = pixelBuffer
@@ -914,6 +924,8 @@ internal final class WarmHardwareVideoDecoder: WarmVideoDecoding, @unchecked Sen
         // When `presenting == false`, `pixelBuffer` goes out of scope immediately (zero retained RAM)
         // while VideoToolbox retains its internal DPB reference chain for future P-frames.
         lock.unlock()
+
+        snapshotCallback?(pixelBuffer)
 
         if shouldNotifyFirst {
             let cb = onFirstOutput
@@ -967,6 +979,28 @@ internal final class WarmHardwareVideoDecoder: WarmVideoDecoding, @unchecked Sen
             latestPendingPixelBuffer = pixelBuffer
             pendingDeliveryScheduled = true
         }
+    }
+
+    internal func requestOneShotPixelBuffer(_ completion: @escaping @Sendable (CVPixelBuffer?) -> Void) -> UInt64 {
+        let (requestID, previous): (UInt64, (@Sendable (CVPixelBuffer?) -> Void)?) = lock.withLock {
+            let prev = pendingSnapshotCallback
+            pendingSnapshotRequestID &+= 1
+            let nextID = pendingSnapshotRequestID
+            pendingSnapshotCallback = completion
+            return (nextID, prev)
+        }
+        previous?(nil)
+        return requestID
+    }
+
+    internal func cancelPendingSnapshot(requestID: UInt64) {
+        let pending: (@Sendable (CVPixelBuffer?) -> Void)? = lock.withLock {
+            guard pendingSnapshotRequestID == requestID else { return nil }
+            let prev = pendingSnapshotCallback
+            pendingSnapshotCallback = nil
+            return prev
+        }
+        pending?(nil)
     }
 
     private func notifyError(_ status: OSStatus, generation expectedGen: UInt64) {
@@ -1042,6 +1076,8 @@ public final class LiveVideoStreamController {
         var isWarmDecodingActive = false
         var policy = PreviewPanePolicy(decodeEnabled: true, keyframeOnly: false)
         var warmDecoder: (any WarmVideoDecoding)?
+        var pendingKeyframeRequestID: UInt64 = 0
+        var pendingKeyframeCallback: (@Sendable (LiveVideoFrameParser.ParsedAccessUnit?) -> Void)?
     }
 
     @ObservationIgnored private let parserState = OffMainParserState()
@@ -1261,6 +1297,17 @@ public final class LiveVideoStreamController {
                 guard let parsed else {
                     return .dropped(prevCodec: prev, nextCodec: next)
                 }
+                var keyframeCallbackToNotify: (@Sendable (LiveVideoFrameParser.ParsedAccessUnit?) -> Void)?
+                if parsed.isKeyframe, let cb = parserState.pendingKeyframeCallback {
+                    parserState.pendingKeyframeCallback = nil
+                    keyframeCallbackToNotify = cb
+                }
+                if let keyframeCallbackToNotify {
+                    let parsedCopy = parsed
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        keyframeCallbackToNotify(parsedCopy)
+                    }
+                }
                 if parserState.isWarmDecodingActive {
                     if let warm = parserState.warmDecoder {
                         if let prev, let next, prev != next {
@@ -1416,6 +1463,12 @@ public final class LiveVideoStreamController {
                 parserState.generation &+= 1
                 parserState.pendingRawAUs.removeAll(keepingCapacity: false)
                 parserState.pendingRawBytes = 0
+                if let pending = parserState.pendingKeyframeCallback {
+                    parserState.pendingKeyframeCallback = nil
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        pending(nil)
+                    }
+                }
             }
         }
     }
@@ -1781,11 +1834,26 @@ public final class LiveVideoStreamController {
         }
 
         let effectiveKeyframeOnly = isWarmDecodingActive ? false : policy.keyframeOnly
-        let (previousCodec, parsed, nextCodec) = parserState.lock.withLock {
-            () -> (LiveVideoFrameParser.Codec?, LiveVideoFrameParser.ParsedAccessUnit?, LiveVideoFrameParser.Codec?) in
+        let (previousCodec, parsed, nextCodec, keyframeCallback) = parserState.lock.withLock {
+            () -> (
+                LiveVideoFrameParser.Codec?,
+                LiveVideoFrameParser.ParsedAccessUnit?,
+                LiveVideoFrameParser.Codec?,
+                (@Sendable (LiveVideoFrameParser.ParsedAccessUnit?) -> Void)?
+            ) in
             let prev = parserState.parser.codec
             let p = parserState.parser.parse(annexB, keyframeOnly: effectiveKeyframeOnly)
-            return (prev, p, parserState.parser.codec)
+            var cb: (@Sendable (LiveVideoFrameParser.ParsedAccessUnit?) -> Void)?
+            if let p, p.isKeyframe, let pending = parserState.pendingKeyframeCallback {
+                parserState.pendingKeyframeCallback = nil
+                cb = pending
+            }
+            return (prev, p, parserState.parser.codec, cb)
+        }
+        if let keyframeCallback, let parsed {
+            DispatchQueue.global(qos: .userInitiated).async {
+                keyframeCallback(parsed)
+            }
         }
         if let previousCodec, let nextCodec, previousCodec != nextCodec {
             resetDecoderForCodecChange(newCodec: nextCodec)
@@ -2020,6 +2088,209 @@ public final class LiveVideoStreamController {
         }
         return false
     }
+
+    #if canImport(CoreGraphics) && canImport(VideoToolbox) && canImport(AVFoundation) && canImport(CoreMedia)
+    /// Captures one fresh decoded `CGImage` on demand for Apple Vision Auto-Aim with zero
+    /// steady-state A12 overhead:
+    /// - Rejects non-streaming or thermally paused previews immediately.
+    /// - On warm-decoded streams (Pocket 3), awaits the next live decoded `CVPixelBuffer` arrived
+    ///   strictly AFTER the request starts (with request-scoped timeout cancellation).
+    /// - On periodic-GOP streams (Pocket 4 Pro), awaits the next live keyframe arrived strictly
+    ///   AFTER the request starts so Vision never aims from a stale pre-pan/pre-zoom keyframe.
+    public func captureLatestPreviewCGImage(
+        keyframeTimeoutMs: Int = 2200
+    ) async -> CGImage? {
+        guard state == .streaming, policy.canPresentVideo else {
+            return nil
+        }
+
+        if isWarmDecodingActive {
+            guard let warmHW = warmDecoder as? WarmHardwareVideoDecoder else {
+                return nil
+            }
+            return await withCheckedContinuation { continuation in
+                final class OnceBox: @unchecked Sendable {
+                    private let lock = NSLock()
+                    private var resumed = false
+                    func resume(_ continuation: CheckedContinuation<CGImage?, Never>, with value: CGImage?) {
+                        let shouldResume = lock.withLock { () -> Bool in
+                            guard !resumed else { return false }
+                            resumed = true
+                            return true
+                        }
+                        if shouldResume {
+                            continuation.resume(returning: value)
+                        }
+                    }
+                }
+                let box = OnceBox()
+                let requestID = warmHW.requestOneShotPixelBuffer { pb in
+                    var cgImage: CGImage?
+                    if let pb {
+                        _ = VTCreateCGImageFromCVPixelBuffer(pb, options: nil, imageOut: &cgImage)
+                    }
+                    box.resume(continuation, with: cgImage)
+                }
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(450)) {
+                    warmHW.cancelPendingSnapshot(requestID: requestID)
+                    box.resume(continuation, with: nil)
+                }
+            }
+        }
+
+        let stateBox = parserState
+        let keyframe: LiveVideoFrameParser.ParsedAccessUnit? = await withCheckedContinuation { continuation in
+            final class KeyframeOnceBox: @unchecked Sendable {
+                private let lock = NSLock()
+                private var resumed = false
+                func resume(
+                    _ continuation: CheckedContinuation<LiveVideoFrameParser.ParsedAccessUnit?, Never>,
+                    with value: LiveVideoFrameParser.ParsedAccessUnit?
+                ) {
+                    let shouldResume = lock.withLock { () -> Bool in
+                        guard !resumed else { return false }
+                        resumed = true
+                        return true
+                    }
+                    if shouldResume {
+                        continuation.resume(returning: value)
+                    }
+                }
+            }
+            let box = KeyframeOnceBox()
+            let (requestID, superseded): (UInt64, (@Sendable (LiveVideoFrameParser.ParsedAccessUnit?) -> Void)?) =
+                stateBox.lock.withLock {
+                    let prev = stateBox.pendingKeyframeCallback
+                    stateBox.pendingKeyframeRequestID &+= 1
+                    let id = stateBox.pendingKeyframeRequestID
+                    stateBox.pendingKeyframeCallback = { parsed in
+                        box.resume(continuation, with: parsed)
+                    }
+                    return (id, prev)
+                }
+            superseded?(nil)
+
+            let clampedMs = max(200, min(keyframeTimeoutMs, 5000))
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(clampedMs)) {
+                let expired: (@Sendable (LiveVideoFrameParser.ParsedAccessUnit?) -> Void)? =
+                    stateBox.lock.withLock {
+                        guard stateBox.pendingKeyframeRequestID == requestID else { return nil }
+                        let prev = stateBox.pendingKeyframeCallback
+                        stateBox.pendingKeyframeCallback = nil
+                        return prev
+                    }
+                expired?(nil)
+                box.resume(continuation, with: nil)
+            }
+        }
+        guard let keyframe else { return nil }
+
+        return await Task.detached(priority: .userInitiated) {
+            Self.decodeSingleKeyframeToCGImage(keyframe)
+        }.value
+    }
+
+    private nonisolated static func decodeSingleKeyframeToCGImage(
+        _ parsed: LiveVideoFrameParser.ParsedAccessUnit
+    ) -> CGImage? {
+        guard let format = makeFormatDescription(from: parsed.parameterSets) else { return nil }
+        let bytes = LiveVideoFrameParser.lengthPrefixedBytes(from: parsed.vclNALs)
+        guard !bytes.isEmpty else { return nil }
+
+        var blockBuffer: CMBlockBuffer?
+        guard CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault,
+            memoryBlock: nil,
+            blockLength: bytes.count,
+            blockAllocator: kCFAllocatorDefault,
+            customBlockSource: nil,
+            offsetToData: 0,
+            dataLength: bytes.count,
+            flags: 0,
+            blockBufferOut: &blockBuffer
+        ) == kCMBlockBufferNoErr, let blockBuffer else {
+            return nil
+        }
+
+        let copyStatus = bytes.withUnsafeBytes { raw in
+            CMBlockBufferReplaceDataBytes(
+                with: raw.baseAddress!,
+                blockBuffer: blockBuffer,
+                offsetIntoDestination: 0,
+                dataLength: bytes.count
+            )
+        }
+        guard copyStatus == kCMBlockBufferNoErr else { return nil }
+
+        var timing = CMSampleTimingInfo(
+            duration: CMTime(value: 1, timescale: 30),
+            presentationTimeStamp: .zero,
+            decodeTimeStamp: .invalid
+        )
+        var sampleSize = bytes.count
+        var sampleBuffer: CMSampleBuffer?
+        guard CMSampleBufferCreateReady(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: blockBuffer,
+            formatDescription: format,
+            sampleCount: 1,
+            sampleTimingEntryCount: 1,
+            sampleTimingArray: &timing,
+            sampleSizeEntryCount: 1,
+            sampleSizeArray: &sampleSize,
+            sampleBufferOut: &sampleBuffer
+        ) == noErr, let sampleBuffer else {
+            return nil
+        }
+
+        let attributes: [CFString: Any] = [
+            kCVPixelBufferPixelFormatTypeKey: Int(kCVPixelFormatType_32BGRA),
+        ]
+        var session: VTDecompressionSession?
+        guard VTDecompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            formatDescription: format,
+            decoderSpecification: nil,
+            imageBufferAttributes: attributes as CFDictionary,
+            outputCallback: nil,
+            decompressionSessionOut: &session
+        ) == noErr, let session else {
+            return nil
+        }
+        defer { VTDecompressionSessionInvalidate(session) }
+
+        final class ImageBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var image: CGImage?
+            func set(_ cgImage: CGImage?) {
+                lock.withLock { image = cgImage }
+            }
+            func get() -> CGImage? {
+                lock.withLock { image }
+            }
+        }
+        let imageBox = ImageBox()
+        let status = VTDecompressionSessionDecodeFrame(
+            session,
+            sampleBuffer: sampleBuffer,
+            flags: [],
+            infoFlagsOut: nil
+        ) { decodeStatus, _, imageBuffer, _, _ in
+            guard decodeStatus == noErr, let pb = imageBuffer else { return }
+            var cg: CGImage?
+            if VTCreateCGImageFromCVPixelBuffer(pb, options: nil, imageOut: &cg) == noErr {
+                imageBox.set(cg)
+            }
+        }
+        guard status == noErr else { return nil }
+        VTDecompressionSessionWaitForAsynchronousFrames(session)
+        return imageBox.get()
+    }
+    #elseif canImport(CoreGraphics)
+    public func captureLatestPreviewCGImage() async -> CGImage? {
+        nil
+    }
+    #endif
 
     nonisolated static func makeFormatDescription(
         from params: LiveVideoFrameParser.ParameterSets

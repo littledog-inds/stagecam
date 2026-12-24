@@ -343,6 +343,7 @@ public final class StageControllerStore {
     public private(set) var timecodeJam: TimecodeJamService!
     public private(set) var liveDirector: LiveDirectorService!
     public private(set) var virtualSwitcher: VirtualLiveSwitcherService!
+    public private(set) var gimbalAutoAim: GimbalAutoAimService!
     public struct CameraAlertHapticEvent: Equatable, Sendable {
         public let sequence: UInt64
         public let isCritical: Bool
@@ -775,6 +776,23 @@ public final class StageControllerStore {
             persistenceStatusProvider: { [weak self] in
                 self?.lastDirectorCuePersisted ?? false
             }
+        )
+        self.gimbalAutoAim = GimbalAutoAimService(
+            endpointsProvider: { [weak self] in
+                self?.orderedSessions ?? []
+            },
+            singleCameraEndpointProvider: { [weak self] cameraID in
+                guard let self else { return nil }
+                if case .dji(let session) = self.previewSession(for: cameraID) {
+                    return session
+                }
+                return self.sessions[cameraID]
+            },
+            allowWhileRecordingProvider: { [weak self] in
+                self?.kit.preferences.allowAutoAimWhileRecording ?? false
+            },
+            dateNow: dateNow,
+            logStore: activityLog
         )
         self.locationProvider.onSample = { [weak self] sample in
             self?.recordLocationSample(sample)
@@ -3958,11 +3976,14 @@ public final class StageControllerStore {
         phoneSessions[id]?.disconnect()
         let previousCameras = kit.cameras
         let previousPaneOrder = kit.woodstockPaneOrder
+        let previousStagePlot = kit.stagePlot
         kit.cameras.removeAll { $0.id == id }
         kit.woodstockPaneOrder.removeAll { $0 == id }
+        kit.stagePlot.removePlacement(for: id)
         guard persistKit() else {
             kit.cameras = previousCameras
             kit.woodstockPaneOrder = previousPaneOrder
+            kit.stagePlot = previousStagePlot
             return false
         }
         if woodstockSoloCameraID == id {
@@ -3981,6 +4002,7 @@ public final class StageControllerStore {
         timecodeJam.invalidatePreRollJam()
         liveDirector.handleCameraRemoved(id)
         virtualSwitcher.handleCameraRemoved(id)
+        gimbalAutoAim.clearUndoSnapshot(for: id)
         handleAlertTelemetryChanged()
         lastError = nil
         return true
@@ -4955,6 +4977,35 @@ public final class StageControllerStore {
             return "A venue audio preset named \"\(trimmed)\" already exists."
         }
         return nil
+    }
+
+    /// Persists an updated `StagePlotLayout` inside `ShowKit` with rollback-safe persistence.
+    @discardableResult
+    public func saveStagePlot(_ layout: StagePlotLayout) -> Bool {
+        let previous = kit.stagePlot
+        let normalized = layout.normalized()
+        kit.stagePlot = normalized
+        if !persistKit() {
+            kit.stagePlot = previous
+            return false
+        }
+        lastError = nil
+        return true
+    }
+
+    /// Applies an in-place mutation to `kit.stagePlot` and persists atomically with rollback on failure.
+    @discardableResult
+    public func updateStagePlot(_ mutate: (inout StagePlotLayout) -> Void) -> Bool {
+        var draft = kit.stagePlot
+        mutate(&draft)
+        return saveStagePlot(draft)
+    }
+
+    /// Clears in-memory Stage Plot layout and Gimbal Auto-Aim undo/status history during explicit
+    /// full local data erasure (`StageCamDataEraser.eraseAllLocalData`) without rewriting disk files.
+    public func resetStagePlotAndAutoAimAfterDataErasure() {
+        kit.stagePlot = StagePlotLayout()
+        gimbalAutoAim.resetAfterDataErasure()
     }
 
     /// Saves or updates a named `VenueAudioPreset` inside `ShowKit` with rollback-safe persistence.

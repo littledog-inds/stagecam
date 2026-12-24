@@ -1299,6 +1299,53 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         return (now() - attitudeAt) <= maxFeedbackAge
     }
 
+    /// On-demand unwrapped live gimbal yaw in degrees read directly from `@ObservationIgnored`
+    /// `0x04/0x05` telemetry (zero 50 Hz SwiftUI invalidation on A12). Returns `nil` when offline
+    /// or before attitude telemetry arrives.
+    public var liveGimbalYawDeg: Double? {
+        guard linkStatus.isConnected, let rawYaw = lastGimbalYawDeg else { return nil }
+        let unwrapped = ShotRecallGimbalFraming.unwrapLiveYaw(rawYaw, for: resolvedModel)
+        return unwrapped.isFinite ? unwrapped : nil
+    }
+
+    /// On-demand live gimbal display pitch in degrees (`+` up, `-` down) read directly from
+    /// `@ObservationIgnored` telemetry (zero SwiftUI invalidation).
+    public var liveGimbalDisplayPitchDeg: Double? {
+        guard linkStatus.isConnected, let pitch = lastGimbalDisplayPitchDeg, pitch.isFinite else { return nil }
+        return pitch
+    }
+
+    /// Slews the gimbal to a bounded display `(yawDeg, pitchDeg)` target (`0x04/0x14` timed move),
+    /// resolving native pitch dynamically from the live camera pose and enforcing model-aware
+    /// mechanical reach and `< 180°` cross-stop pan safety. Never interrupts recording.
+    @discardableResult
+    public func moveGimbalToDisplayTarget(
+        yawDeg: Double,
+        pitchDeg: Double,
+        durationSeconds: TimeInterval = 0.5
+    ) async -> DJICameraControlOutcome {
+        guard controlCapabilities.supportsGimbal else {
+            return .blockedUnsupported("\(camera.nickname) does not have a motorized gimbal.")
+        }
+        guard yawDeg.isFinite, pitchDeg.isFinite, durationSeconds.isFinite else {
+            return .invalidParameter("Gimbal target angle and duration must be finite.")
+        }
+        guard let liveNative = lastGimbalNativePitchDeg,
+              let liveDisplayPitch = lastGimbalDisplayPitchDeg
+        else {
+            return .invalidParameter("Gimbal attitude not ready yet; wait for camera pose telemetry.")
+        }
+        let clampedPitch = GimbalReach.clampTilt(pitchDeg)
+        var targetNativeInput = liveNative - (clampedPitch - liveDisplayPitch)
+        while targetNativeInput > 180.0 { targetNativeInput -= 360.0 }
+        while targetNativeInput < -180.0 { targetNativeInput += 360.0 }
+        return await controls.moveGimbalTimed(
+            yawDeg: yawDeg,
+            nativePitchDeg: targetNativeInput,
+            durationSeconds: durationSeconds
+        )
+    }
+
     /// Current live gimbal pan/tilt framing snapshot read on demand from fresh `@ObservationIgnored`
     /// `0x04/0x05` telemetry (zero 50 Hz SwiftUI invalidation on A12). Returns `nil` when attitude
     /// is missing or stale so callers never invent fabricated coordinates.
