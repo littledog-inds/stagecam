@@ -112,16 +112,75 @@ public struct LiveVideoFrameParser: Sendable {
         }
     }
 
+    /// Parsed ITU-T H.264 §7.3.2.1.1 SPS metadata needed for `frame_num` continuity validation.
+    public struct AVCSPSInfo: Equatable, Sendable {
+        public let frameNumBitWidth: Int
+        public let maxFrameNum: UInt32
+        public let separateColourPlane: Bool
+        public let gapsInFrameNumAllowed: Bool
+        public let frameMbsOnly: Bool
+
+        public init(
+            frameNumBitWidth: Int,
+            maxFrameNum: UInt32,
+            separateColourPlane: Bool,
+            gapsInFrameNumAllowed: Bool,
+            frameMbsOnly: Bool
+        ) {
+            self.frameNumBitWidth = frameNumBitWidth
+            self.maxFrameNum = maxFrameNum
+            self.separateColourPlane = separateColourPlane
+            self.gapsInFrameNumAllowed = gapsInFrameNumAllowed
+            self.frameMbsOnly = frameMbsOnly
+        }
+    }
+
+    /// Parsed ITU-T H.264 §7.3.3 VCL slice header prefix used to detect missing reference pictures.
+    public struct AVCSliceHeaderInfo: Equatable, Sendable {
+        public let isIDR: Bool
+        public let nalRefIdc: UInt8
+        public let sliceType: UInt32
+        public let frameNum: UInt32
+        public let fieldPicFlag: Bool
+
+        public init(
+            isIDR: Bool,
+            nalRefIdc: UInt8,
+            sliceType: UInt32,
+            frameNum: UInt32,
+            fieldPicFlag: Bool
+        ) {
+            self.isIDR = isIDR
+            self.nalRefIdc = nalRefIdc
+            self.sliceType = sliceType
+            self.frameNum = frameNum
+            self.fieldPicFlag = fieldPicFlag
+        }
+    }
+
     public private(set) var codec: Codec?
     public private(set) var vps: [UInt8]?
     public private(set) var sps: [UInt8]?
     public private(set) var pps: [UInt8]?
+    public private(set) var avcSPSInfo: AVCSPSInfo?
+    public private(set) var lastAVCReferenceFrameNum: UInt32?
+    public private(set) var lastReferenceLossReason: String?
     public private(set) var awaitingKeyframe = true
 
     public init() {}
 
     public mutating func resetForDiscontinuity() {
         awaitingKeyframe = true
+        lastAVCReferenceFrameNum = nil
+    }
+
+    /// Releases an `awaitingKeyframe` hold on a no-periodic-IDR stream while recording so live
+    /// motion resumes instead of freezing permanently; next accepted reference frame re-seeds
+    /// `lastAVCReferenceFrameNum` without falsely re-tripping on the transition frame.
+    public mutating func releaseAwaitingKeyframeHoldForLiveContinuation() {
+        awaitingKeyframe = false
+        lastAVCReferenceFrameNum = nil
+        lastReferenceLossReason = nil
     }
 
     public mutating func resetAll() {
@@ -129,6 +188,9 @@ public struct LiveVideoFrameParser: Sendable {
         vps = nil
         sps = nil
         pps = nil
+        avcSPSInfo = nil
+        lastAVCReferenceFrameNum = nil
+        lastReferenceLossReason = nil
         awaitingKeyframe = true
     }
 
@@ -261,7 +323,11 @@ public struct LiveVideoFrameParser: Sendable {
                 switch Avc.nalType(annexB[range.lowerBound]) {
                 case 7:
                     let nal = Array(annexB[range])
-                    if sps != nal { sps = nal; changed = true }
+                    if sps != nal {
+                        sps = nal
+                        avcSPSInfo = Self.parseAVCSPS(nal)
+                        changed = true
+                    }
                 case 8:
                     let nal = Array(annexB[range])
                     if pps != nal { pps = nal; changed = true }
@@ -336,7 +402,11 @@ public struct LiveVideoFrameParser: Sendable {
                 let type = Avc.nalType(nal[0])
                 switch type {
                 case 7: // SPS
-                    if sps != nal { sps = nal; formatChanged = true }
+                    if sps != nal {
+                        sps = nal
+                        avcSPSInfo = Self.parseAVCSPS(nal)
+                        formatChanged = true
+                    }
                 case 8: // PPS
                     if pps != nal { pps = nal; formatChanged = true }
                 case 5: // IDR slice
@@ -354,16 +424,55 @@ public struct LiveVideoFrameParser: Sendable {
         // decodes under a new format before a matching keyframe lands.
         if formatChanged {
             awaitingKeyframe = true
+            lastAVCReferenceFrameNum = nil
         }
         guard !vclNALs.isEmpty else { return nil }
         guard let currentSPS = sps, let currentPPS = pps else { return nil }
         if activeCodec == .hevc && vps == nil { return nil }
 
+        let parsedAVCSlice: AVCSliceHeaderInfo?
+        if activeCodec == .avc, let spsInfo = avcSPSInfo, let firstVCL = vclNALs.first {
+            parsedAVCSlice = Self.parseAVCSliceHeader(firstVCL, sps: spsInfo)
+        } else {
+            parsedAVCSlice = nil
+        }
+
         if awaitingKeyframe {
             guard isKeyframe else { return nil }
             awaitingKeyframe = false
+            lastReferenceLossReason = nil
         } else if keyframeOnly && !isKeyframe {
             return nil
+        } else if activeCodec == .avc,
+                  !isKeyframe,
+                  let spsInfo = avcSPSInfo,
+                  !spsInfo.gapsInFrameNumAllowed,
+                  let prevRef = lastAVCReferenceFrameNum,
+                  let slice = parsedAVCSlice
+        {
+            let expected = (prevRef &+ 1) % spsInfo.maxFrameNum
+            let isContiguous = slice.frameNum == expected
+                || (slice.fieldPicFlag && slice.frameNum == prevRef)
+            if !isContiguous {
+                // Whole-frame UDP drop: a reference picture was lost in transit without
+                // triggering partial-fragment errors in the depacketizer. Gate on the next
+                // IDR instead of letting iOS H.264 error concealment smear/wash out the picture.
+                awaitingKeyframe = true
+                lastAVCReferenceFrameNum = nil
+                lastReferenceLossReason = "AVC frame_num gap expected=\(expected) actual=\(slice.frameNum)"
+                return nil
+            }
+        }
+
+        if activeCodec == .avc {
+            if isKeyframe {
+                lastAVCReferenceFrameNum = parsedAVCSlice?.frameNum ?? 0
+                lastReferenceLossReason = nil
+            } else if let slice = parsedAVCSlice, slice.nalRefIdc != 0 {
+                lastAVCReferenceFrameNum = slice.frameNum
+            }
+        } else if isKeyframe {
+            lastReferenceLossReason = nil
         }
 
         let params = ParameterSets(
@@ -378,6 +487,187 @@ public struct LiveVideoFrameParser: Sendable {
             formatChanged: formatChanged,
             isKeyframe: isKeyframe,
             vclNALs: vclNALs
+        )
+    }
+
+    private struct H264BitReader {
+        private let rbsp: [UInt8]
+        private var bitOffset = 0
+
+        init(nal: [UInt8], maxRBSPBytes: Int) {
+            var out: [UInt8] = []
+            out.reserveCapacity(min(max(nal.count - 1, 0), maxRBSPBytes))
+            var zeroCount = 0
+            for i in 1..<nal.count {
+                let byte = nal[i]
+                if zeroCount >= 2 && byte == 0x03 {
+                    zeroCount = 0
+                    continue
+                }
+                out.append(byte)
+                if out.count >= maxRBSPBytes { break }
+                zeroCount = (byte == 0x00) ? (zeroCount + 1) : 0
+            }
+            self.rbsp = out
+        }
+
+        mutating func readBit() -> UInt32? {
+            let totalBits = rbsp.count * 8
+            guard bitOffset < totalBits else { return nil }
+            let byte = rbsp[bitOffset >> 3]
+            let shift = 7 - (bitOffset & 7)
+            bitOffset += 1
+            return UInt32((byte >> shift) & 1)
+        }
+
+        mutating func readBits(_ count: Int) -> UInt32? {
+            guard count >= 0, count <= 32 else { return nil }
+            var value: UInt32 = 0
+            for _ in 0..<count {
+                guard let bit = readBit() else { return nil }
+                value = (value << 1) | bit
+            }
+            return value
+        }
+
+        mutating func readUE() -> UInt32? {
+            var leadingZeros = 0
+            while true {
+                guard let bit = readBit() else { return nil }
+                if bit == 1 { break }
+                leadingZeros += 1
+                if leadingZeros > 31 { return nil }
+            }
+            if leadingZeros == 0 { return 0 }
+            guard let suffix = readBits(leadingZeros) else { return nil }
+            let base = UInt32(1) << leadingZeros
+            return (base &- 1) &+ suffix
+        }
+
+        mutating func readSE() -> Int32? {
+            guard let codeNum = readUE() else { return nil }
+            if codeNum == 0 { return 0 }
+            let magnitude = Int32((codeNum + 1) / 2)
+            return (codeNum & 1) == 1 ? magnitude : -magnitude
+        }
+    }
+
+    /// Parses H.264 SPS (`nalType == 7`) per ITU-T H.264 §7.3.2.1.1 to extract `frame_num` bit
+    /// width, `gaps_in_frame_num_value_allowed_flag`, `separate_colour_plane_flag`, and
+    /// `frame_mbs_only_flag`. Returns `nil` for truncated or malformed SPS NALs.
+    public static func parseAVCSPS(_ nal: [UInt8]) -> AVCSPSInfo? {
+        guard nal.count >= 5, Avc.nalType(nal[0]) == 7 else { return nil }
+        var reader = H264BitReader(nal: nal, maxRBSPBytes: 512)
+        guard let profileIdc = reader.readBits(8),
+              reader.readBits(8) != nil, // constraint flags
+              reader.readBits(8) != nil, // level_idc
+              reader.readUE() != nil     // seq_parameter_set_id
+        else { return nil }
+
+        var separateColourPlane = false
+        let highProfiles: Set<UInt32> = [100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135]
+        if highProfiles.contains(profileIdc) {
+            guard let chromaFormatIdc = reader.readUE(), chromaFormatIdc <= 3 else { return nil }
+            if chromaFormatIdc == 3 {
+                guard let sep = reader.readBit() else { return nil }
+                separateColourPlane = (sep == 1)
+            }
+            guard reader.readUE() != nil, // bit_depth_luma_minus8
+                  reader.readUE() != nil, // bit_depth_chroma_minus8
+                  reader.readBit() != nil, // qpprime_y_zero_transform_bypass_flag
+                  let seqScalingMatrixPresent = reader.readBit()
+            else { return nil }
+            if seqScalingMatrixPresent == 1 {
+                let listCount = (chromaFormatIdc != 3) ? 8 : 12
+                for i in 0..<listCount {
+                    guard let present = reader.readBit() else { return nil }
+                    if present == 1 {
+                        let sizeOfScalingList = (i < 6) ? 16 : 64
+                        var lastScale: Int32 = 8
+                        var nextScale: Int32 = 8
+                        for _ in 0..<sizeOfScalingList {
+                            if nextScale != 0 {
+                                guard let delta = reader.readSE() else { return nil }
+                                nextScale = (lastScale + delta + 256) % 256
+                            }
+                            lastScale = (nextScale == 0) ? lastScale : nextScale
+                        }
+                    }
+                }
+            }
+        }
+
+        guard let log2MaxFrameNumMinus4 = reader.readUE(), log2MaxFrameNumMinus4 <= 12 else {
+            return nil
+        }
+        let frameNumBitWidth = Int(log2MaxFrameNumMinus4) + 4
+        let maxFrameNum = UInt32(1) << frameNumBitWidth
+
+        guard let picOrderCntType = reader.readUE() else { return nil }
+        switch picOrderCntType {
+        case 0:
+            guard reader.readUE() != nil else { return nil }
+        case 1:
+            guard reader.readBit() != nil,
+                  reader.readSE() != nil,
+                  reader.readSE() != nil,
+                  let cycleLen = reader.readUE(),
+                  cycleLen <= 255
+            else { return nil }
+            for _ in 0..<cycleLen {
+                guard reader.readSE() != nil else { return nil }
+            }
+        case 2:
+            break
+        default:
+            return nil
+        }
+
+        guard reader.readUE() != nil, // max_num_ref_frames
+              let gapsAllowed = reader.readBit(),
+              reader.readUE() != nil, // pic_width_in_mbs_minus1
+              reader.readUE() != nil, // pic_height_in_map_units_minus1
+              let frameMbsOnly = reader.readBit()
+        else { return nil }
+
+        return AVCSPSInfo(
+            frameNumBitWidth: frameNumBitWidth,
+            maxFrameNum: maxFrameNum,
+            separateColourPlane: separateColourPlane,
+            gapsInFrameNumAllowed: gapsAllowed == 1,
+            frameMbsOnly: frameMbsOnly == 1
+        )
+    }
+
+    /// Parses H.264 VCL slice header (`nalType` 1 or 5) per ITU-T H.264 §7.3.3 to extract
+    /// `nal_ref_idc`, `slice_type`, `frame_num`, and `field_pic_flag`.
+    public static func parseAVCSliceHeader(_ nal: [UInt8], sps: AVCSPSInfo) -> AVCSliceHeaderInfo? {
+        guard nal.count >= 2 else { return nil }
+        let type = Avc.nalType(nal[0])
+        guard type == 1 || type == 5 else { return nil }
+        let nalRefIdc = (nal[0] >> 5) & 0x03
+        var reader = H264BitReader(nal: nal, maxRBSPBytes: 32)
+        guard reader.readUE() != nil, // first_mb_in_slice
+              let sliceType = reader.readUE(),
+              reader.readUE() != nil  // pic_parameter_set_id
+        else { return nil }
+        if sps.separateColourPlane {
+            guard reader.readBits(2) != nil else { return nil }
+        }
+        guard let frameNum = reader.readBits(sps.frameNumBitWidth) else { return nil }
+        let fieldPicFlag: Bool
+        if !sps.frameMbsOnly {
+            guard let fieldBit = reader.readBit() else { return nil }
+            fieldPicFlag = (fieldBit == 1)
+        } else {
+            fieldPicFlag = false
+        }
+        return AVCSliceHeaderInfo(
+            isIDR: type == 5,
+            nalRefIdc: nalRefIdc,
+            sliceType: sliceType,
+            frameNum: frameNum,
+            fieldPicFlag: fieldPicFlag
         )
     }
 
@@ -1039,10 +1329,16 @@ public final class LiveVideoStreamController {
 
     @ObservationIgnored public var onFirstPictureRendered: (@MainActor () -> Void)?
     @ObservationIgnored public var onStreamRecoveredFromStall: (@MainActor () -> Void)?
+    @ObservationIgnored public var onReferenceLossDetected: (@MainActor (String) -> Void)?
+    @ObservationIgnored public var onReferenceRecovered: (@MainActor () -> Void)?
     @ObservationIgnored public var onWarmDecoderFirstOutput: (@MainActor (Bool) -> Void)?
     @ObservationIgnored public var onWarmDecoderOutput: (@MainActor () -> Void)?
     @ObservationIgnored public var onWarmDecoderFailure: (@MainActor (Int32) -> Void)?
     @ObservationIgnored public var onWarmDecoderReset: (@MainActor () -> Void)?
+    /// Monotonic timestamp when a reference loss (`frame_num` gap, UDP discontinuity, or display
+    /// layer flush requirement) armed the IDR hold. Cleared when a keyframe lands or hold releases.
+    @ObservationIgnored public private(set) var awaitingReferenceRecoverySince: MonotonicInstant?
+    @ObservationIgnored private var awaitingKeyframeAfterRecovery = false
     @ObservationIgnored private let now: @MainActor () -> MonotonicInstant
     @ObservationIgnored private let warmDecoderFactory: (@MainActor () -> any WarmVideoDecoding)?
     @ObservationIgnored private var warmDecoder: (any WarmVideoDecoding)?
@@ -1274,7 +1570,7 @@ public final class LiveVideoStreamController {
                 case stale
                 case inactive
                 case pausedForThermal(prevCodec: LiveVideoFrameParser.Codec?, nextCodec: LiveVideoFrameParser.Codec?)
-                case dropped(prevCodec: LiveVideoFrameParser.Codec?, nextCodec: LiveVideoFrameParser.Codec?)
+                case dropped(prevCodec: LiveVideoFrameParser.Codec?, nextCodec: LiveVideoFrameParser.Codec?, referenceLossReason: String?)
                 case submittedToWarm(parsed: LiveVideoFrameParser.ParsedAccessUnit, prevCodec: LiveVideoFrameParser.Codec?, nextCodec: LiveVideoFrameParser.Codec?)
                 case warmWithoutDecoder(parsed: LiveVideoFrameParser.ParsedAccessUnit, prevCodec: LiveVideoFrameParser.Codec?, nextCodec: LiveVideoFrameParser.Codec?)
                 case readyForDisplay(parsed: LiveVideoFrameParser.ParsedAccessUnit, lengthPrefixedBytes: [UInt8], prevCodec: LiveVideoFrameParser.Codec?, nextCodec: LiveVideoFrameParser.Codec?)
@@ -1292,10 +1588,15 @@ public final class LiveVideoStreamController {
                 }
                 let effectiveKeyframeOnly = parserState.isWarmDecodingActive ? false : policy.keyframeOnly
                 let prev = parserState.parser.codec
+                let prevLossReason = parserState.parser.lastReferenceLossReason
                 let parsed = parserState.parser.parse(item.annexB, keyframeOnly: effectiveKeyframeOnly)
                 let next = parserState.parser.codec
                 guard let parsed else {
-                    return .dropped(prevCodec: prev, nextCodec: next)
+                    let nextLossReason = parserState.parser.lastReferenceLossReason
+                    let newLossReason = (nextLossReason != nil && nextLossReason != prevLossReason)
+                        ? nextLossReason
+                        : nil
+                    return .dropped(prevCodec: prev, nextCodec: next, referenceLossReason: newLossReason)
                 }
                 var keyframeCallbackToNotify: (@Sendable (LiveVideoFrameParser.ParsedAccessUnit?) -> Void)?
                 if parsed.isKeyframe, let cb = parserState.pendingKeyframeCallback {
@@ -1353,11 +1654,14 @@ public final class LiveVideoStreamController {
                     self.droppedFrames += 1
                     item.onProcessed?(false)
                 }
-            case .dropped(let prevCodec, let nextCodec):
+            case .dropped(let prevCodec, let nextCodec, let referenceLossReason):
                 Task { @MainActor [weak self] in
                     guard let self, self.parserState.lock.withLock({ self.parserState.generation == item.generation }) else { return }
                     if let prevCodec, let nextCodec, prevCodec != nextCodec {
                         self.resetDecoderForCodecChange(newCodec: nextCodec)
+                    }
+                    if let referenceLossReason {
+                        self.recordReferenceLoss(reason: referenceLossReason, at: item.timestamp)
                     }
                     self.droppedFrames += 1
                     item.onProcessed?(false)
@@ -1370,6 +1674,9 @@ public final class LiveVideoStreamController {
                         // update main-actor codec/display state without evicting the new keyframe.
                         self.resetDecoderForCodecChange(newCodec: nextCodec, resetWarmDecoder: false)
                     }
+                    if parsed.isKeyframe {
+                        self.clearReferenceLossIfRecovered()
+                    }
                     if self.codecLabel != parsed.codec.rawValue {
                         self.codecLabel = parsed.codec.rawValue
                     }
@@ -1381,6 +1688,9 @@ public final class LiveVideoStreamController {
                     guard let self, self.parserState.lock.withLock({ self.parserState.generation == item.generation }) else { return }
                     if let prevCodec, let nextCodec, prevCodec != nextCodec {
                         self.resetDecoderForCodecChange(newCodec: nextCodec)
+                    }
+                    if parsed.isKeyframe {
+                        self.clearReferenceLossIfRecovered()
                     }
                     if self.codecLabel != parsed.codec.rawValue {
                         self.codecLabel = parsed.codec.rawValue
@@ -1435,6 +1745,9 @@ public final class LiveVideoStreamController {
                     }
                     self.enqueuedFrames += 1
                     self.lastFrameAt = item.timestamp
+                    if parsed.isKeyframe {
+                        self.clearReferenceLossIfRecovered()
+                    }
                     if #available(macOS 14.4, iOS 17.4, *) {
                         if self.displayLayer.isReadyForDisplay && self.displayLayer.sampleBufferRenderer.status != .failed {
                             self.confirmRenderedPicture()
@@ -1444,6 +1757,9 @@ public final class LiveVideoStreamController {
                     #else
                     self.enqueuedFrames += 1
                     self.lastFrameAt = item.timestamp
+                    if parsed.isKeyframe {
+                        self.clearReferenceLossIfRecovered()
+                    }
                     self.confirmRenderedPicture()
                     item.onProcessed?(true)
                     #endif
@@ -1652,6 +1968,8 @@ public final class LiveVideoStreamController {
         hasRenderedPicture = false
         didNotifyFirstPicture = false
         lastFrameAt = nil
+        awaitingReferenceRecoverySince = nil
+        awaitingKeyframeAfterRecovery = false
         state = .idle
         #if canImport(AVFoundation) && canImport(CoreMedia)
         formatDescription = nil
@@ -1724,10 +2042,48 @@ public final class LiveVideoStreamController {
         #endif
         if (active || isPresentationActive) && policy.canPresentVideo {
             state = .waitingForKeyframe
+            if hasRenderedPicture && awaitingReferenceRecoverySince == nil {
+                awaitingReferenceRecoverySince = now()
+            }
         }
         if isWarmDecodingActive {
             onWarmDecoderReset?()
         }
+    }
+
+    /// Releases a reference-loss IDR hold when the camera cannot be sent a wire keyframe request
+    /// (for example while actively recording on a no-periodic-IDR stream) so the preview resumes
+    /// live motion instead of freezing permanently. Never tears down warm VideoToolbox.
+    public func releaseReferenceLossHoldForLiveContinuation() {
+        guard awaitingReferenceRecoverySince != nil else { return }
+        awaitingReferenceRecoverySince = nil
+        awaitingKeyframeAfterRecovery = false
+        parserState.lock.withLock {
+            parserState.parser.releaseAwaitingKeyframeHoldForLiveContinuation()
+        }
+        if hasRenderedPicture && (active || isPresentationActive) && policy.canPresentVideo {
+            state = .streaming
+        }
+    }
+
+    private func recordReferenceLoss(reason: String, at timestamp: MonotonicInstant) {
+        let isNewEpisode = (awaitingReferenceRecoverySince == nil)
+        if isNewEpisode {
+            awaitingReferenceRecoverySince = timestamp
+        }
+        awaitingKeyframeAfterRecovery = true
+        // Keep the last clean picture visible on screen (no flush-to-black, no warm VT teardown)
+        // while awaiting a fresh IDR or bounded recording-safe hold release.
+        if isNewEpisode {
+            onReferenceLossDetected?(reason)
+        }
+    }
+
+    private func clearReferenceLossIfRecovered() {
+        guard awaitingReferenceRecoverySince != nil || awaitingKeyframeAfterRecovery else { return }
+        awaitingReferenceRecoverySince = nil
+        awaitingKeyframeAfterRecovery = false
+        onReferenceRecovered?()
     }
 
     /// Resets the parser keyframe gate and any warm VideoToolbox decoder for stall recovery
@@ -1737,6 +2093,8 @@ public final class LiveVideoStreamController {
     public func prepareForStallRecovery(resetToWaitingAt waitingSince: MonotonicInstant? = nil) {
         parserState.lock.withLock { parserState.parser.resetForDiscontinuity() }
         syncParserState(invalidateQueuedAUs: true)
+        awaitingReferenceRecoverySince = nil
+        awaitingKeyframeAfterRecovery = true
         hasWarmDecodedOutput = false
         warmDecoder?.reset()
         #if canImport(AVFoundation) && canImport(CoreMedia)
@@ -1834,21 +2192,25 @@ public final class LiveVideoStreamController {
         }
 
         let effectiveKeyframeOnly = isWarmDecodingActive ? false : policy.keyframeOnly
-        let (previousCodec, parsed, nextCodec, keyframeCallback) = parserState.lock.withLock {
+        let (previousCodec, parsed, nextCodec, keyframeCallback, newLossReason) = parserState.lock.withLock {
             () -> (
                 LiveVideoFrameParser.Codec?,
                 LiveVideoFrameParser.ParsedAccessUnit?,
                 LiveVideoFrameParser.Codec?,
-                (@Sendable (LiveVideoFrameParser.ParsedAccessUnit?) -> Void)?
+                (@Sendable (LiveVideoFrameParser.ParsedAccessUnit?) -> Void)?,
+                String?
             ) in
             let prev = parserState.parser.codec
+            let prevLoss = parserState.parser.lastReferenceLossReason
             let p = parserState.parser.parse(annexB, keyframeOnly: effectiveKeyframeOnly)
             var cb: (@Sendable (LiveVideoFrameParser.ParsedAccessUnit?) -> Void)?
             if let p, p.isKeyframe, let pending = parserState.pendingKeyframeCallback {
                 parserState.pendingKeyframeCallback = nil
                 cb = pending
             }
-            return (prev, p, parserState.parser.codec, cb)
+            let nextLoss = parserState.parser.lastReferenceLossReason
+            let triggeredLoss = (p == nil && nextLoss != nil && nextLoss != prevLoss) ? nextLoss : nil
+            return (prev, p, parserState.parser.codec, cb, triggeredLoss)
         }
         if let keyframeCallback, let parsed {
             DispatchQueue.global(qos: .userInitiated).async {
@@ -1859,8 +2221,14 @@ public final class LiveVideoStreamController {
             resetDecoderForCodecChange(newCodec: nextCodec)
         }
         guard let parsed else {
+            if let newLossReason {
+                recordReferenceLoss(reason: newLossReason, at: now)
+            }
             droppedFrames += 1
             return false
+        }
+        if parsed.isKeyframe {
+            clearReferenceLossIfRecovered()
         }
         if codecLabel != parsed.codec.rawValue {
             codecLabel = parsed.codec.rawValue
@@ -2010,10 +2378,16 @@ public final class LiveVideoStreamController {
         prepackedBytes: [UInt8]? = nil
     ) -> Bool {
         let renderer = displayLayer.sampleBufferRenderer
-        if renderer.status == .failed {
+        if renderer.status == .failed || renderer.requiresFlushToResumeDecoding {
+            let needsFlushOnly = renderer.status != .failed && renderer.requiresFlushToResumeDecoding
             renderer.flush(removingDisplayedImage: false)
             parserState.lock.withLock { parserState.parser.resetForDiscontinuity() }
-            guard parsed.isKeyframe else { return false }
+            guard parsed.isKeyframe else {
+                if needsFlushOnly {
+                    recordReferenceLoss(reason: "displayLayer requiresFlushToResumeDecoding", at: now())
+                }
+                return false
+            }
         }
 
         if formatDescription == nil || activeParameterSets != parsed.parameterSets {

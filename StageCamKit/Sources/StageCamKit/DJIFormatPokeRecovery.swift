@@ -44,6 +44,9 @@ public struct DJIFormatPokeRecovery: Equatable, Sendable {
     public var lastLiveViewEnableAt: MonotonicInstant?
     public var lastLiveViewPresentationAttachedAt: MonotonicInstant?
     public var lastManualLiveViewRefreshAt: MonotonicInstant?
+    /// Set when reference loss occurred while recording on a no-periodic-IDR stream so the
+    /// session triggers a single safe `09/A8` keyframe refresh once recording confirms stopped.
+    public var pendingPostRecordingPreviewRefresh = false
 
     public init() {}
 
@@ -338,6 +341,7 @@ public struct DJIFormatPokeRecovery: Equatable, Sendable {
         lastWarmHealthyOutputAt = nil
         lastLiveViewEnableAt = currentNow
         lastLiveViewPresentationAttachedAt = nil
+        pendingPostRecordingPreviewRefresh = false
         return true
     }
 
@@ -346,6 +350,7 @@ public struct DJIFormatPokeRecovery: Equatable, Sendable {
         lastManualLiveViewRefreshAt = nil
         liveViewRecoveryAttempts = 0
         didFirstPictureFormatPoke = false
+        pendingPostRecordingPreviewRefresh = false
     }
 
     public mutating func resetForAdopt(usesContinuousWarmPreview: Bool) {
@@ -365,6 +370,7 @@ public struct DJIFormatPokeRecovery: Equatable, Sendable {
         lastManualLiveViewRefreshAt = nil
         liveViewRecoveryAttempts = 0
         didFirstPictureFormatPoke = false
+        pendingPostRecordingPreviewRefresh = false
         if var pendingPoke = unresolvedFormatPoke {
             pendingPoke.phase = .restoreFailed
             pendingPoke.restoreCommandAcknowledged = false

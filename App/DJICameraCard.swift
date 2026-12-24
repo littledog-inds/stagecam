@@ -284,6 +284,14 @@ struct WoodstockCameraTile: View {
                     Label("Open Large Preview", systemImage: "arrow.up.left.and.arrow.down.right")
                 }
                 .disabled(!session.linkStatus.isConnected || isRestoring)
+                if session.canRefreshLivePreview {
+                    Button {
+                        _ = session.refreshLivePreviewIfSafe()
+                    } label: {
+                        Label("Refresh Preview", systemImage: "arrow.clockwise")
+                    }
+                    .disabled(isRestoring)
+                }
                 if isInlineOn {
                     Button {
                         infoOverlayOverride = !isInfoOverlayExpanded
