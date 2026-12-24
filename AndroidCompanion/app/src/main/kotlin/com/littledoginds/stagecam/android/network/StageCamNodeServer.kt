@@ -349,6 +349,7 @@ class StageCamNodeServer(
                         protocolVersion = StageCamProtocol.PROTOCOL_VERSION.toInt(),
                     ),
                 )
+                return true
             }
 
             is StageCamCommand.Hello -> {

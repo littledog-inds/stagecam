@@ -234,27 +234,39 @@ struct LocalOfflineAndAppleSiliconTests {
         let width = 160
         let height = 90
         let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
-        let settings: [String: Any] = [
-            AVVideoCodecKey: AVVideoCodecType.h264,
-            AVVideoWidthKey: width,
-            AVVideoHeightKey: height,
-        ]
-        let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
-        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
-            assetWriterInput: input,
-            sourcePixelBufferAttributes: [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-                kCVPixelBufferWidthKey as String: width,
-                kCVPixelBufferHeightKey as String: height,
-            ]
+        // Uncompressed 32BGRA passthrough avoids VideoToolbox / VTEncoderXPCService hardware
+        // encoder hangs on headless macOS CI virtual machines while remaining readable by AVAssetImageGenerator.
+        var formatDesc: CMVideoFormatDescription?
+        let descStatus = CMVideoFormatDescriptionCreate(
+            allocator: kCFAllocatorDefault,
+            codecType: kCVPixelFormatType_32BGRA,
+            width: Int32(width),
+            height: Int32(height),
+            extensions: nil,
+            formatDescriptionOut: &formatDesc
         )
+        guard descStatus == noErr, let formatDesc else {
+            throw EditorError.invalidFCPXML("Failed to create CMVideoFormatDescription (\(descStatus))")
+        }
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: nil, sourceFormatHint: formatDesc)
+        input.expectsMediaDataInRealTime = false
         writer.add(input)
-        writer.startWriting()
+        guard writer.startWriting() else {
+            throw writer.error ?? EditorError.invalidFCPXML("AVAssetWriter.startWriting failed")
+        }
         writer.startSession(atSourceTime: .zero)
 
         let totalFrames = Int((durationSeconds * Double(fps)).rounded())
         for frame in 0..<totalFrames {
+            var spins = 0
             while !input.isReadyForMoreMediaData {
+                if writer.status != .writing {
+                    throw writer.error ?? EditorError.invalidFCPXML("AVAssetWriter stopped mid-write (status=\(writer.status.rawValue))")
+                }
+                spins += 1
+                if spins > 2_000 {
+                    throw EditorError.invalidFCPXML("Timed out waiting for AVAssetWriterInput readiness")
+                }
                 try await Task.sleep(for: .milliseconds(5))
             }
             var pbOpt: CVPixelBuffer?
@@ -292,8 +304,34 @@ struct LocalOfflineAndAppleSiliconTests {
             }
             CVPixelBufferUnlockBaseAddress(pb, [])
 
-            let pts = CMTime(value: CMTimeValue(frame), timescale: CMTimeScale(fps))
-            adaptor.append(pb, withPresentationTime: pts)
+            var frameDesc: CMVideoFormatDescription?
+            let fdStatus = CMVideoFormatDescriptionCreateForImageBuffer(
+                allocator: kCFAllocatorDefault,
+                imageBuffer: pb,
+                formatDescriptionOut: &frameDesc
+            )
+            guard fdStatus == noErr, let frameDesc else {
+                throw EditorError.invalidFCPXML("CMVideoFormatDescriptionCreateForImageBuffer failed (\(fdStatus))")
+            }
+            var timing = CMSampleTimingInfo(
+                duration: CMTime(value: 1, timescale: CMTimeScale(fps)),
+                presentationTimeStamp: CMTime(value: CMTimeValue(frame), timescale: CMTimeScale(fps)),
+                decodeTimeStamp: .invalid
+            )
+            var sampleBuf: CMSampleBuffer?
+            let sbStatus = CMSampleBufferCreateReadyWithImageBuffer(
+                allocator: kCFAllocatorDefault,
+                imageBuffer: pb,
+                formatDescription: frameDesc,
+                sampleTiming: &timing,
+                sampleBufferOut: &sampleBuf
+            )
+            guard sbStatus == noErr, let sampleBuf else {
+                throw EditorError.invalidFCPXML("CMSampleBufferCreateReadyWithImageBuffer failed (\(sbStatus))")
+            }
+            guard input.append(sampleBuf) else {
+                throw writer.error ?? EditorError.invalidFCPXML("AVAssetWriterInput.append failed at frame \(frame)")
+            }
         }
 
         input.markAsFinished()

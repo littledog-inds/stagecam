@@ -90,6 +90,18 @@ private func makeTempLogURL() -> (dir: URL, file: URL) {
     return (dir, dir.appendingPathComponent("session.log"))
 }
 
+/// Runs `work` synchronously on a genuine background GCD thread while the calling `@MainActor`
+/// remains occupied, guaranteeing all background appends enqueue onto `pendingMainDelivery`
+/// before any `DispatchQueue.main.async` drain executes.
+private func runSynchronouslyOnBackgroundThread(_ work: @escaping @Sendable () -> Void) {
+    let done = DispatchSemaphore(value: 0)
+    DispatchQueue.global(qos: .userInitiated).async {
+        work()
+        done.signal()
+    }
+    done.wait()
+}
+
 @Suite("Activity Log & Notification Lifespan", .serialized)
 struct ActivityLogTests {
     @Test("Severity inference distinguishes info, warning, critical, real command failures, and ignores zero-failure summaries")
@@ -647,14 +659,39 @@ struct ActivityLogTests {
         }
         defer { store.removeObserver(token) }
 
-        await Task.detached {
+        // Enqueue both background entries while @MainActor has not yielded so the first
+        // DispatchQueue.main.async drain cannot interleave between "first" and "second-critical".
+        runSynchronouslyOnBackgroundThread {
             store.append("dji", "first", severity: .info)
             store.append("dji", "second-critical", severity: .critical)
-        }.value
+        }
 
-        for _ in 0..<50 where observed.count < 3 {
-            try? await Task.sleep(for: .milliseconds(10))
+        for _ in 0..<200 where observed.count < 3 {
+            try? await Task.sleep(for: .milliseconds(5))
         }
         #expect(observed == ["first", "second-critical", "third-reentrant"])
+    }
+
+    @Test("Nested main-actor reentrant observer appends drain strictly in FIFO order")
+    @MainActor
+    func nestedMainActorReentrantObserverPreservesFIFOOrder() {
+        let (dir, logURL) = makeTempLogURL()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = SessionLogStore(fileURL: logURL, maxEntries: 50)
+        var observed: [String] = []
+        let token = store.addObserver { entry in
+            observed.append(entry.message)
+            if entry.message == "first" {
+                store.append("dji", "second-a", severity: .info)
+                store.append("dji", "second-b", severity: .critical)
+            } else if entry.message == "second-a" {
+                store.append("dji", "third-nested", severity: .warning)
+            }
+        }
+        defer { store.removeObserver(token) }
+
+        store.append("dji", "first", severity: .info)
+        #expect(observed == ["first", "second-a", "second-b", "third-nested"])
     }
 }

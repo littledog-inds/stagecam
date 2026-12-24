@@ -6,6 +6,7 @@ import UIKit
 @main
 struct StageCamApp: App {
     private let coordinator = StageCamSessionCoordinator.shared
+    private let isRunningHostedUnitTests: Bool
     #if DEBUG
     private let demoScene: ScreenshotDemoScene?
     private let demoPopulate: (@MainActor () async -> Void)?
@@ -14,6 +15,16 @@ struct StageCamApp: App {
     init() {
         let isPadDevice = UIDevice.current.userInterfaceIdiom == .pad
         let savedOverride = DeviceRoleOverrideStore.load()
+
+        let runningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        self.isRunningHostedUnitTests = runningTests
+        if runningTests {
+            #if DEBUG
+            self.demoScene = nil
+            self.demoPopulate = nil
+            #endif
+            return
+        }
 
         #if DEBUG
         if let scene = ScreenshotDemoScene.fromProcessArguments() {
@@ -27,20 +38,25 @@ struct StageCamApp: App {
         self.demoPopulate = nil
         #endif
 
+        StageCamMetricKitSubscriber.shared.start()
         coordinator.configureIfNeeded(isPad: isPadDevice, savedOverride: savedOverride)
     }
 
     var body: some Scene {
         WindowGroup {
-            #if DEBUG
-            StageCamSceneRoot(
-                coordinator: coordinator,
-                demoScene: demoScene,
-                demoPopulate: demoPopulate
-            )
-            #else
-            StageCamSceneRoot(coordinator: coordinator)
-            #endif
+            if isRunningHostedUnitTests {
+                Color.black.ignoresSafeArea()
+            } else {
+                #if DEBUG
+                StageCamSceneRoot(
+                    coordinator: coordinator,
+                    demoScene: demoScene,
+                    demoPopulate: demoPopulate
+                )
+                #else
+                StageCamSceneRoot(coordinator: coordinator)
+                #endif
+            }
         }
         .commands {
             StageCamCommands()

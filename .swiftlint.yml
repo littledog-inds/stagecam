@@ -1,0 +1,53 @@
+# StageCam SwiftLint configuration
+# Aligned with Swift 6 strict concurrency, SwiftUI views, and hardware protocol codecs.
+
+included:
+  - App
+  - StageCamAppTests
+  - StageCamKit/Sources
+  - StageCamKit/Tests
+  - StageCamSync/Sources
+  - StageCamSync/Tests
+  - StageCamAI/Sources
+  - StageCamAI/Tests
+
+excluded:
+  - .build
+  - StageCamKit/.build
+  - StageCamSync/.build
+  - StageCamAI/.build
+  - AndroidCompanion
+
+disabled_rules:
+  - line_length
+  - file_length
+  - type_body_length
+  - function_body_length
+  - cyclomatic_complexity
+  - identifier_name
+  - trailing_comma
+  - nesting
+  - large_tuple
+  - function_parameter_count
+  - opening_brace
+
+opt_in_rules:
+  - empty_count
+  - force_unwrapping
+  - private_action
+  - redundant_nil_coalescing
+
+analyzer_rules:
+  - unused_import
+
+custom_rules:
+  no_print_in_production:
+    name: "Prefer StageCamTelemetry / SessionLogStore over print()"
+    regex: '^\s*print\('
+    match_kinds:
+      - identifier
+    included: "App/.*\\.swift|StageCamKit/Sources/.*\\.swift"
+    message: "Use StageCamTelemetry (os.Logger) or SessionLogStore instead of print()."
+    severity: warning
+
+reporter: "github-actions-logging"

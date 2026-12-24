@@ -69,14 +69,14 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
     /// storage capacity over the local network to a connected StageCam controller. Defaults to `false`.
     var shareStorageWithController: Bool {
         didSet {
-            UserDefaults.standard.set(shareStorageWithController, forKey: Self.shareStorageDefaultsKey)
+            userDefaults.set(shareStorageWithController, forKey: Self.shareStorageDefaultsKey)
         }
     }
     var nodeDisplayName: String {
         didSet {
             let trimmed = nodeDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
-                UserDefaults.standard.set(trimmed, forKey: Self.nodeNameDefaultsKey)
+                userDefaults.set(trimmed, forKey: Self.nodeNameDefaultsKey)
             }
         }
     }
@@ -94,6 +94,7 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
     @ObservationIgnored private let previewOutput = AVCaptureVideoDataOutput()
     @ObservationIgnored private let previewBridge = PreviewEncoderBridge()
     @ObservationIgnored private let secretStore: any SecretStore
+    @ObservationIgnored private let userDefaults: UserDefaults
     @ObservationIgnored private let finalizationBackgroundGuard = RecordingFinalizationBackgroundGuard(
         onExpired: {
             SessionLogStore.shared.append(
@@ -123,37 +124,41 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
     @ObservationIgnored private var telemetryTask: Task<Void, Never>?
     @ObservationIgnored nonisolated(unsafe) private var notificationTokens: [NSObjectProtocol] = []
 
-    init(secretStore: any SecretStore = KeychainSecretStore()) {
+    init(
+        secretStore: any SecretStore = KeychainSecretStore(),
+        userDefaults: UserDefaults = .standard
+    ) {
         self.secretStore = secretStore
+        self.userDefaults = userDefaults
 
-        if let storedID = UserDefaults.standard.string(forKey: Self.nodeIDDefaultsKey),
+        if let storedID = userDefaults.string(forKey: Self.nodeIDDefaultsKey),
            let parsed = UUID(uuidString: storedID)
         {
             self.nodeID = parsed
         } else {
             let fresh = UUID()
-            UserDefaults.standard.set(fresh.uuidString, forKey: Self.nodeIDDefaultsKey)
+            userDefaults.set(fresh.uuidString, forKey: Self.nodeIDDefaultsKey)
             self.nodeID = fresh
         }
 
-        let storedName = UserDefaults.standard.string(forKey: Self.nodeNameDefaultsKey)?
+        let storedName = userDefaults.string(forKey: Self.nodeNameDefaultsKey)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         self.nodeDisplayName = (storedName?.isEmpty == false) ? storedName! : UIDevice.current.name
 
-        let savedFragment = UserDefaults.standard.double(forKey: Self.fragmentIntervalDefaultsKey)
+        let savedFragment = userDefaults.double(forKey: Self.fragmentIntervalDefaultsKey)
         self.movieFragmentIntervalSeconds = savedFragment >= 1.0
             ? min(savedFragment, 30.0)
             : PhoneCameraProtocol.defaultFragmentIntervalSeconds
-        if let savedResRaw = UserDefaults.standard.string(forKey: Self.resolutionDefaultsKey),
+        if let savedResRaw = userDefaults.string(forKey: Self.resolutionDefaultsKey),
            let savedRes = PresetResolution(rawValue: savedResRaw)
         {
             self.resolution = savedRes
         }
-        let savedFPS = UserDefaults.standard.integer(forKey: Self.frameRateDefaultsKey)
+        let savedFPS = userDefaults.integer(forKey: Self.frameRateDefaultsKey)
         if [24, 25, 30, 50, 60].contains(savedFPS) {
             self.frameRate = savedFPS
         }
-        self.shareStorageWithController = UserDefaults.standard.bool(forKey: Self.shareStorageDefaultsKey)
+        self.shareStorageWithController = userDefaults.bool(forKey: Self.shareStorageDefaultsKey)
 
         self.modelName = Self.hardwareModelDisplayName()
         self.osVersion = "iOS \(UIDevice.current.systemVersion)"
@@ -247,11 +252,11 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
             throw EraseError.recordingActive
         }
         try secretStore.deleteSecret(account: Self.passcodeKeychainAccount)
-        UserDefaults.standard.removeObject(forKey: Self.nodeNameDefaultsKey)
-        UserDefaults.standard.removeObject(forKey: Self.fragmentIntervalDefaultsKey)
-        UserDefaults.standard.removeObject(forKey: Self.resolutionDefaultsKey)
-        UserDefaults.standard.removeObject(forKey: Self.frameRateDefaultsKey)
-        UserDefaults.standard.removeObject(forKey: Self.shareStorageDefaultsKey)
+        userDefaults.removeObject(forKey: Self.nodeNameDefaultsKey)
+        userDefaults.removeObject(forKey: Self.fragmentIntervalDefaultsKey)
+        userDefaults.removeObject(forKey: Self.resolutionDefaultsKey)
+        userDefaults.removeObject(forKey: Self.frameRateDefaultsKey)
+        userDefaults.removeObject(forKey: Self.shareStorageDefaultsKey)
         shareStorageWithController = false
         nodeDisplayName = UIDevice.current.name
         movieFragmentIntervalSeconds = PhoneCameraProtocol.defaultFragmentIntervalSeconds
@@ -263,9 +268,9 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
 
     func setMovieFragmentInterval(seconds: Double) {
         guard !isRecordingOrTransitioning else { return }
-        let clamped = min(max(seconds, 1.0), 30.0)
+        let clamped = ControllerLayoutMetrics.clampedFragmentInterval(seconds: seconds)
         movieFragmentIntervalSeconds = clamped
-        UserDefaults.standard.set(clamped, forKey: Self.fragmentIntervalDefaultsKey)
+        userDefaults.set(clamped, forKey: Self.fragmentIntervalDefaultsKey)
         let interval = CMTime(seconds: clamped, preferredTimescale: 600)
         let output = movieOutput
         sessionQueue.async {
@@ -637,8 +642,8 @@ final class PhoneCameraRecorder: NSObject, PhoneCameraNodeBackend {
 
         self.resolution = applied.resolution
         self.frameRate = applied.frameRate
-        UserDefaults.standard.set(applied.resolution.rawValue, forKey: Self.resolutionDefaultsKey)
-        UserDefaults.standard.set(applied.frameRate, forKey: Self.frameRateDefaultsKey)
+        userDefaults.set(applied.resolution.rawValue, forKey: Self.resolutionDefaultsKey)
+        userDefaults.set(applied.frameRate, forKey: Self.frameRateDefaultsKey)
         refreshSystemTelemetry()
         let status = currentStatus(serverPort: PhoneCameraProtocol.defaultPort)
         onStatusChanged?(status)
