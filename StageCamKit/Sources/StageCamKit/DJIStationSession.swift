@@ -1967,6 +1967,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             // Keep offline cameras in `.idle` so Woodstock and Controls show "Offline" rather than a spinner.
             liveVideo.onFirstPictureRendered = nil
             liveVideo.onStreamRecoveredFromStall = nil
+            liveVideo.onReferenceLossDetected = nil
+            liveVideo.onReferenceRecovered = nil
             if usesContinuousWarmPreview {
                 liveVideo.stopWarmDecoding()
             } else {
@@ -1990,6 +1992,8 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             loggedNoPictureDiagnostic = false
             liveVideo.onFirstPictureRendered = nil
             liveVideo.onStreamRecoveredFromStall = nil
+            liveVideo.onReferenceLossDetected = nil
+            liveVideo.onReferenceRecovered = nil
             if usesContinuousWarmPreview {
                 // Presentation-only detach: keep Pocket 3's warm VT decoder and DPB reference
                 // chain intact across Woodstock/inline toggles with ZERO commands sent to the camera.
@@ -2103,7 +2107,18 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         liveVideo.onStreamRecoveredFromStall = { [weak self] in
             guard let self, self.generation == myGen else { return }
             self.formatPokeRecovery.liveViewRecoveryAttempts = 0
+            self.formatPokeRecovery.pendingPostRecordingPreviewRefresh = false
             self.log("livePreview recovered from stall codec=\(self.liveVideo.codecLabel ?? "unknown")")
+        }
+        liveVideo.onReferenceLossDetected = { [weak self] reason in
+            guard let self, self.generation == myGen else { return }
+            self.log("livePreview reference loss detected (\(reason)); awaiting IDR")
+        }
+        liveVideo.onReferenceRecovered = { [weak self] in
+            guard let self, self.generation == myGen else { return }
+            self.formatPokeRecovery.liveViewRecoveryAttempts = 0
+            self.formatPokeRecovery.pendingPostRecordingPreviewRefresh = false
+            self.log("livePreview reference recovered via fresh IDR codec=\(self.liveVideo.codecLabel ?? "unknown")")
         }
         if usesContinuousWarmPreview {
             if !liveVideo.isWarmDecodingActive {
@@ -3154,6 +3169,55 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                         self.log("livePreview warmVT primed \(self.formatPokeRecovery.warmPrimeAttempts)/3 receiver=0x41 (idle stopped)")
                     }
                 }
+                // #200: Reference-loss IDR recovery (AVC `frame_num` gap, UDP discontinuity, or
+                // display-layer flush). While confirmed-stopped idle, wait 1.5 s for a natural
+                // periodic IDR, then send a rate-limited `09/A8` refresh to eliminate cumulative
+                // P-frame drift. While recording/unknown/in-playback, NEVER send camera commands:
+                // hold 2.5 s for a natural IDR, then release the hold so no-periodic-IDR streams
+                // keep showing live motion and queue one clean refresh after recording stops.
+                if let lossSince = self.liveVideo.awaitingReferenceRecoverySince,
+                   self.isLivePreviewRequested,
+                   self.liveVideo.policy.canPresentVideo
+                {
+                    if self.canSendLiveViewCommand(), !self.isFormatPokeInFlight {
+                        let waitedForNaturalIDR = (currentNow - lossSince) >= .milliseconds(1500)
+                        let cooldownElapsed = self.formatPokeRecovery.lastLiveViewEnableAt.map {
+                            (currentNow - $0) >= .seconds(8)
+                        } ?? true
+                        if waitedForNaturalIDR && cooldownElapsed && self.formatPokeRecovery.liveViewRecoveryAttempts < 2 {
+                            self.formatPokeRecovery.liveViewRecoveryAttempts += 1
+                            self.formatPokeRecovery.lastLiveViewEnableAt = currentNow
+                            self.formatPokeRecovery.pendingPostRecordingPreviewRefresh = false
+                            self.isCameraLiveStreamEnabled = true
+                            self.liveVideo.prepareForStallRecovery()
+                            handle.startLiveView(model: self.resolvedModel)
+                            self.log("livePreview idle IDR refresh sent after reference loss attempt \(self.formatPokeRecovery.liveViewRecoveryAttempts)/2 receiver=0x\(String(self.resolvedModel.liveViewEnableReceiver, radix: 16))")
+                        }
+                    } else if self.liveVideo.hasRenderedPicture,
+                              (currentNow - lossSince) >= .milliseconds(2500)
+                    {
+                        self.liveVideo.releaseReferenceLossHoldForLiveContinuation()
+                        self.formatPokeRecovery.pendingPostRecordingPreviewRefresh = true
+                        self.log("livePreview released reference-loss hold while recording/busy (no periodic IDR); queued post-stop refresh")
+                    }
+                } else if self.formatPokeRecovery.pendingPostRecordingPreviewRefresh,
+                          self.isLivePreviewRequested,
+                          self.liveVideo.policy.canPresentVideo,
+                          self.canSendLiveViewCommand(),
+                          !self.isFormatPokeInFlight
+                {
+                    let cooldownElapsed = self.formatPokeRecovery.lastLiveViewEnableAt.map {
+                        (currentNow - $0) >= .seconds(8)
+                    } ?? true
+                    if cooldownElapsed {
+                        self.formatPokeRecovery.pendingPostRecordingPreviewRefresh = false
+                        self.formatPokeRecovery.lastLiveViewEnableAt = currentNow
+                        self.isCameraLiveStreamEnabled = true
+                        self.liveVideo.prepareForStallRecovery()
+                        handle.startLiveView(model: self.resolvedModel)
+                        self.log("livePreview post-recording IDR refresh sent receiver=0x\(String(self.resolvedModel.liveViewEnableReceiver, radix: 16))")
+                    }
+                }
                 // Always detect frozen/stalled previews honestly even while recording or unknown;
                 // hard safety rule restricts recovery commands strictly to confirmed-stopped idle
                 // outside playback mode, with a full 8 s grace window after both enable and attach.
@@ -3164,7 +3228,11 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                     self.formatPokeRecovery.clearWarmHealthyWindow()
                 }
                 self.maybeResetWarmPrimeBudgetIfSustained(at: currentNow)
+                let inReferenceLossGraceWindow = self.liveVideo.awaitingReferenceRecoverySince.map {
+                    (currentNow - $0) < .milliseconds(1500)
+                } ?? false
                 if previewStalled,
+                   !inReferenceLossGraceWindow,
                    self.canSendLiveViewCommand(),
                    !self.isFormatPokeInFlight,
                    self.formatPokeRecovery.liveViewRecoveryAttempts < 2

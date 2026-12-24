@@ -1258,4 +1258,304 @@ struct LiveVideoAndPresetsTests {
         #expect(!session3.hasUnresolvedFormatPoke)
         session3.disconnect()
     }
+
+    // MARK: - Issue #200: Action 6 AVC frame_num reference-loss detection & safe IDR recovery
+
+    private struct TestH264BitWriter {
+        private var bytes: [UInt8] = []
+        private var currentByte: UInt8 = 0
+        private var bitsUsed = 0
+
+        mutating func writeBit(_ bit: UInt32) {
+            currentByte = (currentByte << 1) | UInt8(bit & 1)
+            bitsUsed += 1
+            if bitsUsed == 8 {
+                bytes.append(currentByte)
+                currentByte = 0
+                bitsUsed = 0
+            }
+        }
+
+        mutating func writeBits(_ value: UInt32, count: Int) {
+            for shift in stride(from: count - 1, through: 0, by: -1) {
+                writeBit((value >> shift) & 1)
+            }
+        }
+
+        mutating func writeUE(_ value: UInt32) {
+            let codeNum = value + 1
+            let leadingZeros = 31 - codeNum.leadingZeroBitCount
+            for _ in 0..<leadingZeros { writeBit(0) }
+            writeBits(codeNum, count: leadingZeros + 1)
+        }
+
+        mutating func finishRBSP() -> [UInt8] {
+            writeBit(1) // rbsp_stop_one_bit
+            while bitsUsed != 0 { writeBit(0) }
+            // Insert H.264 emulation-prevention byte 0x03 after 0x00 0x00 before 0x00..0x03.
+            var escaped: [UInt8] = []
+            var zeroCount = 0
+            for byte in bytes {
+                if zeroCount >= 2 && byte <= 0x03 {
+                    escaped.append(0x03)
+                    zeroCount = 0
+                }
+                escaped.append(byte)
+                zeroCount = (byte == 0x00) ? (zeroCount + 1) : 0
+            }
+            return escaped
+        }
+    }
+
+    private func makeTestAVCSPS(
+        profileIdc: UInt32 = 100,
+        log2MaxFrameNumMinus4: UInt32 = 0, // maxFrameNum = 16
+        gapsAllowed: Bool = false,
+        frameMbsOnly: Bool = true
+    ) -> [UInt8] {
+        var w = TestH264BitWriter()
+        w.writeBits(profileIdc, count: 8)
+        w.writeBits(0x00, count: 8) // constraint flags
+        w.writeBits(40, count: 8)   // level 4.0
+        w.writeUE(0)                // seq_parameter_set_id
+        if profileIdc == 100 {
+            w.writeUE(1) // chroma_format_idc = 4:2:0
+            w.writeUE(0) // bit_depth_luma_minus8
+            w.writeUE(0) // bit_depth_chroma_minus8
+            w.writeBit(0) // qpprime_y_zero_transform_bypass_flag
+            w.writeBit(0) // seq_scaling_matrix_present_flag
+        }
+        w.writeUE(log2MaxFrameNumMinus4)
+        w.writeUE(2) // pic_order_cnt_type = 2 (no extra POC fields)
+        w.writeUE(1) // max_num_ref_frames
+        w.writeBit(gapsAllowed ? 1 : 0)
+        w.writeUE(79) // pic_width_in_mbs_minus1 (1280)
+        w.writeUE(44) // pic_height_in_map_units_minus1 (720)
+        w.writeBit(frameMbsOnly ? 1 : 0)
+        if !frameMbsOnly {
+            w.writeBit(0) // mb_adaptive_frame_field_flag
+        }
+        w.writeBit(1) // direct_8x8_inference_flag
+        w.writeBit(0) // frame_cropping_flag
+        w.writeBit(0) // vui_parameters_present_flag
+        return [0x67] + w.finishRBSP()
+    }
+
+    private func makeTestAVCPPS() -> [UInt8] {
+        var w = TestH264BitWriter()
+        w.writeUE(0) // pic_parameter_set_id
+        w.writeUE(0) // seq_parameter_set_id
+        w.writeBit(0) // entropy_coding_mode_flag (CAVLC)
+        w.writeBit(0) // bottom_field_pic_order_in_frame_present_flag
+        w.writeUE(0) // num_slice_groups_minus1
+        w.writeUE(0) // num_ref_idx_l0_default_active_minus1
+        w.writeUE(0) // num_ref_idx_l1_default_active_minus1
+        w.writeBit(0) // weighted_pred_flag
+        w.writeBits(0, count: 2) // weighted_bipred_idc
+        w.writeUE(0) // pic_init_qp_minus26 (se(0) == ue(0))
+        w.writeUE(0) // pic_init_qs_minus26
+        w.writeUE(0) // chroma_qp_index_offset
+        w.writeBit(1) // deblocking_filter_control_present_flag
+        w.writeBit(0) // constrained_intra_pred_flag
+        w.writeBit(0) // redundant_pic_cnt_present_flag
+        return [0x68] + w.finishRBSP()
+    }
+
+    private func makeTestAVCSlice(
+        isIDR: Bool,
+        nalRefIdc: UInt8 = 2,
+        sliceType: UInt32 = 0, // 0=P, 1=B, 2=I
+        frameNum: UInt32,
+        frameNumBitWidth: Int = 4,
+        fieldPicFlag: Bool? = nil
+    ) -> [UInt8] {
+        let headerByte: UInt8 = ((nalRefIdc & 0x03) << 5) | (isIDR ? 5 : 1)
+        var w = TestH264BitWriter()
+        w.writeUE(0) // first_mb_in_slice
+        w.writeUE(isIDR ? 2 : sliceType)
+        w.writeUE(0) // pic_parameter_set_id
+        w.writeBits(frameNum, count: frameNumBitWidth)
+        if let fieldPicFlag {
+            w.writeBit(fieldPicFlag ? 1 : 0)
+        }
+        w.writeBits(0xAB, count: 8) // dummy slice payload
+        return [headerByte] + w.finishRBSP()
+    }
+
+    @Test("Issue #200: H.264 SPS & slice frame_num parser catches whole-frame reference drops without false positives")
+    func avcFrameNumReferenceGapDetection() {
+        let sps = makeTestAVCSPS(profileIdc: 100, log2MaxFrameNumMinus4: 0, gapsAllowed: false)
+        let pps = makeTestAVCPPS()
+        let spsInfo = LiveVideoFrameParser.parseAVCSPS(sps)
+        #expect(spsInfo?.frameNumBitWidth == 4)
+        #expect(spsInfo?.maxFrameNum == 16)
+        #expect(spsInfo?.gapsInFrameNumAllowed == false)
+        #expect(spsInfo?.frameMbsOnly == true)
+
+        var parser = LiveVideoFrameParser()
+        let idr0 = makeTestAVCSlice(isIDR: true, nalRefIdc: 3, frameNum: 0)
+        #expect(parser.parse(annexBNAL(sps) + annexBNAL(pps) + annexBNAL(idr0))?.isKeyframe == true)
+        #expect(parser.lastAVCReferenceFrameNum == 0)
+
+        // Contiguous reference frames 1..15 and wrap-around to 0 pass cleanly, including dropped
+        // non-reference frames (nal_ref_idc == 0).
+        for n in UInt32(1)...15 {
+            if n == 3 {
+                // Non-reference frame carries frame_num == prevRef + 1 and does not advance prevRef.
+                let nonRef = makeTestAVCSlice(isIDR: false, nalRefIdc: 0, sliceType: 1, frameNum: n)
+                #expect(parser.parse(annexBNAL(nonRef))?.isKeyframe == false)
+                #expect(parser.lastAVCReferenceFrameNum == 2)
+            }
+            let pFrame = makeTestAVCSlice(isIDR: false, nalRefIdc: 2, frameNum: n)
+            #expect(parser.parse(annexBNAL(pFrame))?.isKeyframe == false)
+            #expect(parser.lastAVCReferenceFrameNum == n)
+        }
+        // Wrap-around 15 -> 0 is contiguous (not a gap).
+        let wrap0 = makeTestAVCSlice(isIDR: false, nalRefIdc: 2, frameNum: 0)
+        #expect(parser.parse(annexBNAL(wrap0))?.isKeyframe == false)
+        #expect(parser.lastAVCReferenceFrameNum == 0)
+
+        // Dropping whole reference P-frame #1: P-frame #2 arrives with frame_num=2 (expected=1).
+        // Parser MUST reject P-frame #2 and subsequent P-frames until a fresh IDR arrives.
+        let p2AfterDrop = makeTestAVCSlice(isIDR: false, nalRefIdc: 2, frameNum: 2)
+        #expect(parser.parse(annexBNAL(p2AfterDrop)) == nil)
+        #expect(parser.awaitingKeyframe == true)
+        #expect(parser.lastReferenceLossReason == "AVC frame_num gap expected=1 actual=2")
+
+        let p3StillBroken = makeTestAVCSlice(isIDR: false, nalRefIdc: 2, frameNum: 3)
+        #expect(parser.parse(annexBNAL(p3StillBroken)) == nil)
+        #expect(parser.awaitingKeyframe == true)
+
+        // Fresh IDR(0) snaps right back and clears reference-loss state.
+        let recoveryIDR = makeTestAVCSlice(isIDR: true, nalRefIdc: 3, frameNum: 0)
+        #expect(parser.parse(annexBNAL(recoveryIDR))?.isKeyframe == true)
+        #expect(parser.awaitingKeyframe == false)
+        #expect(parser.lastReferenceLossReason == nil)
+        #expect(parser.lastAVCReferenceFrameNum == 0)
+
+        // When SPS sets gaps_in_frame_num_value_allowed_flag == 1, frame_num jumps are legal.
+        var gapsAllowedParser = LiveVideoFrameParser()
+        let gapsSPS = makeTestAVCSPS(profileIdc: 66, log2MaxFrameNumMinus4: 0, gapsAllowed: true)
+        #expect(LiveVideoFrameParser.parseAVCSPS(gapsSPS)?.gapsInFrameNumAllowed == true)
+        #expect(gapsAllowedParser.parse(annexBNAL(gapsSPS) + annexBNAL(pps) + annexBNAL(idr0))?.isKeyframe == true)
+        #expect(gapsAllowedParser.parse(annexBNAL(p2AfterDrop))?.isKeyframe == false)
+        #expect(gapsAllowedParser.awaitingKeyframe == false)
+    }
+
+    @Test("Issue #200: Idle Action 6 reference loss triggers rate-limited 09/A8 IDR refresh; recording never sends commands and refreshes cleanly after stop")
+    @MainActor
+    func action6ReferenceLossIdleRecoveryAndRecordingSafety() async throws {
+        let clock = MutableVideoClock()
+        let transport = VideoTestTransport()
+        let action6 = KitCamera(
+            nickname: "Osmo Action 6",
+            family: .djiStation,
+            modelName: "Osmo Action 6",
+            lastKnownHost: "192.168.8.108"
+        )
+        let session = DJIStationSession(
+            camera: action6,
+            transport: transport,
+            onCameraUpdated: { _ in },
+            timing: .init(
+                retransmitDelay: .zero,
+                keepaliveInterval: .milliseconds(5),
+                staleLinkTimeout: .seconds(60)
+            ),
+            now: { clock.now }
+        )
+        await session.connect(explicitHost: "192.168.8.108", allowBLEFallback: false)
+        let handle = try #require(transport.handlesByHost["192.168.8.108"])
+        transport.onFrameByHost["192.168.8.108"]?(makeVideoStatusFrame(recording: false))
+
+        session.setInlinePreviewEnabled(true)
+        #expect(handle.startLiveViewCount == 1)
+        #expect(session.canRefreshLivePreview)
+
+        let sps = makeTestAVCSPS(profileIdc: 100, log2MaxFrameNumMinus4: 0, gapsAllowed: false)
+        let pps = makeTestAVCPPS()
+        let idr0 = makeTestAVCSlice(isIDR: true, nalRefIdc: 3, frameNum: 0)
+        let p1 = makeTestAVCSlice(isIDR: false, nalRefIdc: 2, frameNum: 1)
+        let p2 = makeTestAVCSlice(isIDR: false, nalRefIdc: 2, frameNum: 2)
+        let p4Gap = makeTestAVCSlice(isIDR: false, nalRefIdc: 2, frameNum: 4)
+
+        // Seed valid initial AVC IDR + P1 directly through liveVideo controller.
+        #expect(session.liveVideo.ingestAccessUnit(annexBNAL(sps) + annexBNAL(pps) + annexBNAL(idr0), at: clock.now))
+        #expect(session.liveVideo.ingestAccessUnit(annexBNAL(p1), at: clock.now))
+        #expect(session.liveVideo.awaitingReferenceRecoverySince == nil)
+
+        // Advance past the 8 s initial enable cooldown with active streaming (P2 arrives cleanly at t=9.5 s),
+        // then inject a whole-frame drop (P3 lost -> P4 arrives with frame_num=4).
+        clock.advance(by: .milliseconds(9500))
+        transport.onFrameByHost["192.168.8.108"]?(makeVideoStatusFrame(recording: false))
+        #expect(session.liveVideo.ingestAccessUnit(annexBNAL(p2), at: clock.now))
+        clock.advance(by: .milliseconds(500))
+        #expect(!session.liveVideo.ingestAccessUnit(annexBNAL(p4Gap), at: clock.now))
+        #expect(session.liveVideo.awaitingReferenceRecoverySince == clock.now)
+
+        // Before 1.5 s natural-IDR grace window: NO premature 09/A8 sent (and NOT stalled).
+        clock.advance(by: .milliseconds(500))
+        try await Task.sleep(for: .milliseconds(25))
+        #expect(handle.startLiveViewCount == 1)
+        #expect(handle.recoverStalledCount == 0)
+
+        // Past 1.5 s while confirmed stopped: session automatically sends idle 09/A8 IDR refresh!
+        clock.advance(by: .seconds(2))
+        transport.onFrameByHost["192.168.8.108"]?(makeVideoStatusFrame(recording: false))
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(handle.startLiveViewCount == 2)
+
+        // Camera answers with fresh IDR(0) -> recovery clears cleanly.
+        #expect(session.liveVideo.ingestAccessUnit(annexBNAL(idr0), at: clock.now))
+        #expect(session.liveVideo.awaitingReferenceRecoverySince == nil)
+
+        // Manual Refresh Preview while streaming + confirmed stopped sends a safe refresh.
+        clock.advance(by: .seconds(10))
+        transport.onFrameByHost["192.168.8.108"]?(makeVideoStatusFrame(recording: false))
+        #expect(session.liveVideo.ingestAccessUnit(annexBNAL(p1), at: clock.now))
+        #expect(session.refreshLivePreviewIfSafe())
+        #expect(handle.recoverStalledCount == 1)
+        #expect(session.liveVideo.ingestAccessUnit(annexBNAL(idr0), at: clock.now))
+
+        // Now simulate recording active: reference loss MUST send ZERO wire commands!
+        clock.advance(by: .seconds(10))
+        transport.onFrameByHost["192.168.8.108"]?(makeVideoStatusFrame(recording: true))
+        #expect(session.liveVideo.ingestAccessUnit(annexBNAL(p1), at: clock.now))
+        #expect(!session.canRefreshLivePreview)
+        #expect(!session.refreshLivePreviewIfSafe())
+        let sendsWhileRecordingStart = handle.startLiveViewCount
+        #expect(!session.liveVideo.ingestAccessUnit(annexBNAL(p4Gap), at: clock.now))
+        #expect(session.liveVideo.awaitingReferenceRecoverySince != nil)
+
+        // Advance 3 s while recording: ZERO 09/A8 commands sent!
+        clock.advance(by: .seconds(3))
+        transport.onFrameByHost["192.168.8.108"]?(makeVideoStatusFrame(recording: true))
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(handle.startLiveViewCount == sendsWhileRecordingStart)
+
+        // Verify recording-safe hold release lets live P-frames resume without tearing down stream.
+        session.liveVideo.releaseReferenceLossHoldForLiveContinuation()
+        #expect(session.liveVideo.awaitingReferenceRecoverySince == nil)
+        #expect(session.liveVideo.ingestAccessUnit(annexBNAL(p4Gap), at: clock.now))
+
+        // Trigger another gap while recording, then confirm stop: idle/post-stop refresh fires!
+        let p6Gap = makeTestAVCSlice(isIDR: false, nalRefIdc: 2, frameNum: 6)
+        #expect(!session.liveVideo.ingestAccessUnit(annexBNAL(p6Gap), at: clock.now))
+        #expect(session.liveVideo.awaitingReferenceRecoverySince != nil)
+        clock.advance(by: .seconds(10))
+        transport.onFrameByHost["192.168.8.108"]?(makeVideoStatusFrame(recording: false))
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(handle.startLiveViewCount == sendsWhileRecordingStart + 1)
+
+        session.disconnect()
+    }
+}
+
+private final class MutableVideoClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: MonotonicInstant = .now()
+    var now: MonotonicInstant { lock.withLock { current } }
+    func advance(by duration: Duration) {
+        lock.withLock { current = current + duration }
+    }
 }

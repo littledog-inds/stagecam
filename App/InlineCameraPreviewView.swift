@@ -790,6 +790,22 @@ struct ExpandedCameraPreviewView: View {
 
             recordingTallyBadge(for: managed)
 
+            if case .dji(let session) = managed, session.canRefreshLivePreview {
+                Button {
+                    _ = session.refreshLivePreviewIfSafe()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .background(Color.white.opacity(0.14), in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
+                .accessibilityLabel("Refresh live preview for \(session.camera.nickname)")
+            }
+
             Button {
                 dismiss()
             } label: {
