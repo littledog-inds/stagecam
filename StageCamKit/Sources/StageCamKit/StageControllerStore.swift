@@ -5737,7 +5737,7 @@ public final class StageControllerStore {
         }
         let summary = DJIVoiceControlBatchSummary(results: orderedResults)
         lastVoiceControlSummary = summary
-        SessionLogStore.shared.append("voiceControlSafety", summary.summaryText)
+        activityLog.append("voiceControlSafety", summary.summaryText)
         return summary
     }
 
