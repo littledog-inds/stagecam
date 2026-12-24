@@ -954,6 +954,9 @@ public func defaultLosslessMediaMetadataInject(
 }
 
 /// Named default context-aware lossless metadata injector (avoids Swift 6.2 closure-literal async defaults).
+/// Routes through `QuickTimeMovieStampingEngine` so stamped `.mov` clips carry verified SMPTE `tmcd`
+/// (only when policy allows AND uncertainty is within threshold), clip-relative QuickTime `chap`
+/// chapter tracks, and ProApps studio metadata without re-encoding or breaking vendor tracks.
 public func defaultContextualLosslessMediaMetadataInject(
     sourceURL: URL,
     destinationURL: URL,
@@ -963,20 +966,77 @@ public func defaultContextualLosslessMediaMetadataInject(
     preferences: VideoMetadataPreferences?,
     allowGPSInVideo: Bool
 ) async throws {
-    #if canImport(AVFoundation)
-    try await LosslessVideoMetadataInjector.injectLosslessly(
-        sourceURL: sourceURL,
-        destinationURL: destinationURL,
+    #if canImport(AVFoundation) && canImport(CoreMedia)
+    let effectivePrefs = preferences ?? take.metadataPolicy?.asVideoMetadataPreferences ?? .nleMulticam
+    let tcRequest = buildVerifiedTimecodeStampRequest(
+        take: take,
+        camera: camera,
+        preferences: effectivePrefs
+    )
+    let studio = QuickTimeStudioMetadata.build(
+        take: take,
+        camera: camera,
+        originalFileName: sourceURL.lastPathComponent
+    )
+    let request = QuickTimeStampRequest(
         take: take,
         camera: camera,
         clipContext: clipContext,
-        preferences: preferences,
+        preferences: effectivePrefs,
         allowGPSInVideo: allowGPSInVideo,
-        fileType: .mov
+        timecode: tcRequest,
+        chapters: [],
+        studioMetadata: studio
+    )
+    _ = try await QuickTimeMovieStampingEngine.stamp(
+        sourceURL: sourceURL,
+        destinationURL: destinationURL,
+        request: request
     )
     #else
     throw MediaOffloadError.transferFailed("AVFoundation is unavailable on this platform.")
     #endif
+}
+
+private func buildVerifiedTimecodeStampRequest(
+    take: ShowTakeSidecar,
+    camera: TakeCameraRecord?,
+    preferences: VideoMetadataPreferences
+) -> QuickTimeTimecodeStampRequest? {
+    guard preferences.sync.timecodePolicy == .generateWhenVerified,
+          let camera,
+          let rawTC = camera.timecodeAtStart?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !rawTC.isEmpty
+    else {
+        return nil
+    }
+    let rate = camera.frameRate.map { QuickTimeTimecodeRate.resolve(fps: $0, preferDropFrame: rawTC.contains(";")) }
+        ?? FCPXMLTakeExporter.resolvedFrameRate(for: take)
+    guard let parsedTC = try? QuickTimeSMPTETimecode.parse(rawTC, rate: rate) else {
+        return nil
+    }
+    let source: QuickTimeTimecodeSource
+    let uncertaintyMs: Double
+    if let explicitSource = camera.timecodeSource, let explicitUnc = camera.timecodeUncertaintyMs {
+        source = explicitSource
+        uncertaintyMs = explicitUnc
+    } else if let jamCam = take.timecodeJam?.record(for: camera.cameraID),
+              jamCam.status == .verified,
+              let offsetMs = jamCam.offsetMilliseconds
+    {
+        source = .hardwareVerified
+        uncertaintyMs = abs(offsetMs)
+    } else {
+        // Honest fallback: unverified timecode stays in sidecar only.
+        source = .sidecarFallback
+        uncertaintyMs = .infinity
+    }
+    return QuickTimeTimecodeStampRequest(
+        startTimecode: parsedTC,
+        rate: rate,
+        source: source,
+        uncertaintyMs: uncertaintyMs
+    )
 }
 
 /// Coordinator enforcing recording-safety guardrails, preflight free-space checks, streaming
@@ -1019,6 +1079,7 @@ public final class MediaOffloadCoordinator {
     @ObservationIgnored private let customLegacyMetadataInjector: MediaMetadataInjector?
     @ObservationIgnored private let contextualMetadataInjector: ContextualMediaMetadataInjector
     @ObservationIgnored private let backgroundTaskDriver: any BackgroundTaskDriver
+    @ObservationIgnored private let thermalStateProvider: @Sendable () -> ProcessInfo.ThermalState
     @ObservationIgnored private let progressClock: @Sendable () -> TimeInterval
     @ObservationIgnored private let progressPublishIntervalSeconds: TimeInterval
     @ObservationIgnored private let logStore: SessionLogStore?
@@ -1122,6 +1183,7 @@ public final class MediaOffloadCoordinator {
         contextualMetadataInjector: ContextualMediaMetadataInjector? = nil,
         stagingDirectory: URL? = nil,
         backgroundTaskDriver: (any BackgroundTaskDriver)? = nil,
+        thermalStateProvider: (@Sendable () -> ProcessInfo.ThermalState)? = nil,
         progressClock: (@Sendable () -> TimeInterval)? = nil,
         progressPublishIntervalSeconds: TimeInterval = MediaOffloadCoordinator.defaultProgressPublishIntervalSeconds,
         logStore: SessionLogStore? = SessionLogStore.shared
@@ -1138,6 +1200,7 @@ public final class MediaOffloadCoordinator {
         self.customLegacyMetadataInjector = metadataInjector
         self.contextualMetadataInjector = contextualMetadataInjector ?? defaultContextualLosslessMediaMetadataInject
         self.backgroundTaskDriver = backgroundTaskDriver ?? SystemBackgroundTaskDriver.shared
+        self.thermalStateProvider = thermalStateProvider ?? defaultQuickTimeStampingThermalState
         self.progressClock = progressClock ?? { ProcessInfo.processInfo.systemUptime }
         self.progressPublishIntervalSeconds = max(0, progressPublishIntervalSeconds)
         self.logStore = logStore
@@ -2070,6 +2133,12 @@ public final class MediaOffloadCoordinator {
                         if self.recordingBlockReason() != nil {
                             self.lastNotice = "Downloaded \(clip.fileName), but skipped lossless metadata tagging because recording started."
                             self.logStore?.append("offload", "metadata injection skipped for \(clip.fileName): recording started")
+                        } else if let protectedReason = QuickTimeContainerSafety.protected360RejectionReason(for: activeURL) {
+                            self.lastNotice = "Downloaded \(clip.fileName) untouched (\(protectedReason))."
+                            self.logStore?.append("offload", "metadata injection skipped for \(clip.fileName): \(protectedReason)")
+                        } else if self.thermalStateProvider() == .serious || self.thermalStateProvider() == .critical {
+                            self.lastNotice = "Downloaded \(clip.fileName), but paused QuickTime metadata stamping because iPad thermal state is elevated."
+                            self.logStore?.append("offload", "metadata injection paused for \(clip.fileName): thermal state elevated")
                         } else {
                             // Re-verify sufficient free disk space exists for the temporary remux copy.
                             let availBeforeRemux = self.effectiveAvailableBytes(excluding: key, refresh: true)

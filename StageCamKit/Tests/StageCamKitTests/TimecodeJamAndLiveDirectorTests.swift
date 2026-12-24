@@ -1014,11 +1014,22 @@ struct TimecodeJamAndLiveDirectorTests {
         let rollingFCPXML = FCPXMLTakeExporter.render(rollingTake, fps: 30)
         #expect(rollingFCPXML.contains(#"duration="1380/30s""#))
 
-        // 24 fps take resolves native 24 fps format in take.fcpxml rather than hardcoding 30 fps.
+        // 23.976 fps take preserves exact fractional 1001/24000s format (never rounded to 1/24s or 30 fps).
+        var take23976 = take
+        take23976.id = UUID()
+        take23976.cameras[0].frameRate = 23.976
+        #expect(FCPXMLTakeExporter.resolvedFPS(for: take23976) == 24)
+        #expect(FCPXMLTakeExporter.resolvedFrameRate(for: take23976) == .fps23976)
+        _ = try fileStore.save(take23976)
+        let fcpxml23976URL = fileStore.takeDirectory(for: take23976).appendingPathComponent("take.fcpxml")
+        let fcpxml23976 = try String(contentsOf: fcpxml23976URL, encoding: .utf8)
+        #expect(fcpxml23976.contains(#"name="FFVideoFormat1080p2398""#))
+        #expect(fcpxml23976.contains(#"frameDuration="1001/24000s""#))
+
+        // True integer 24.0 fps take preserves exact 1/24s format.
         var take24 = take
         take24.id = UUID()
-        take24.cameras[0].frameRate = 23.976
-        #expect(FCPXMLTakeExporter.resolvedFPS(for: take24) == 24)
+        take24.cameras[0].frameRate = 24.0
         _ = try fileStore.save(take24)
         let fcpxml24URL = fileStore.takeDirectory(for: take24).appendingPathComponent("take.fcpxml")
         let fcpxml24 = try String(contentsOf: fcpxml24URL, encoding: .utf8)
