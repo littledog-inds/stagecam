@@ -29,6 +29,19 @@ struct PreferencesView: View {
     @State private var eraseResultMessage: String?
     @State private var hasSessionLogFileOnDisk = false
 
+    private func preferenceBinding<Value>(
+        _ keyPath: WritableKeyPath<ControllerPreferences, Value>
+    ) -> Binding<Value> {
+        Binding(
+            get: { store.kit.preferences[keyPath: keyPath] },
+            set: { newValue in
+                _ = store.updatePreferences { prefs in
+                    prefs[keyPath: keyPath] = newValue
+                }
+            }
+        )
+    }
+
     private var roleOverrideBinding: Binding<DeviceRoleOverride> {
         Binding(
             get: { roleOverride },
@@ -41,110 +54,11 @@ struct PreferencesView: View {
         )
     }
 
-    private var warningBinding: Binding<Int> {
-        Binding(
-            get: { store.kit.preferences.lowBatteryWarningPercent },
-            set: { newValue in
-                _ = store.updatePreferences { prefs in
-                    prefs.lowBatteryWarningPercent = newValue
-                }
-            }
-        )
-    }
-
-    private var criticalBinding: Binding<Int> {
-        Binding(
-            get: { store.kit.preferences.lowBatteryCriticalPercent },
-            set: { newValue in
-                _ = store.updatePreferences { prefs in
-                    prefs.lowBatteryCriticalPercent = newValue
-                }
-            }
-        )
-    }
-
-    private var hapticBinding: Binding<Bool> {
-        Binding(
-            get: { store.kit.preferences.lowBatteryHapticEnabled },
-            set: { newValue in
-                _ = store.updatePreferences { prefs in
-                    prefs.lowBatteryHapticEnabled = newValue
-                }
-            }
-        )
-    }
-
-    private var keepAwakeBinding: Binding<Bool> {
-        Binding(
-            get: { store.kit.preferences.keepScreenAwake },
-            set: { newValue in
-                _ = store.updatePreferences { prefs in
-                    prefs.keepScreenAwake = newValue
-                }
-            }
-        )
-    }
-
-    private var controlsLayoutBinding: Binding<ControlsLayoutStyle> {
-        Binding(
-            get: { store.kit.preferences.controlsLayout },
-            set: { newValue in
-                _ = store.updatePreferences { prefs in
-                    prefs.controlsLayout = newValue
-                }
-            }
-        )
-    }
-
-    private var auditoriumDimModeBinding: Binding<Bool> {
-        Binding(
-            get: { store.kit.preferences.auditoriumDimModeEnabled },
-            set: { newValue in
-                _ = store.updatePreferences { prefs in
-                    prefs.auditoriumDimModeEnabled = newValue
-                }
-            }
-        )
-    }
-
-    private var cornerRecTimerBinding: Binding<Bool> {
-        Binding(
-            get: { store.kit.preferences.woodstockCornerRecTimerEnabled },
-            set: { newValue in
-                _ = store.updatePreferences { prefs in
-                    prefs.woodstockCornerRecTimerEnabled = newValue
-                }
-            }
-        )
-    }
-
-    private var autoShowInlinePreviewBinding: Binding<Bool> {
-        Binding(
-            get: { store.kit.preferences.autoShowInlinePreviewOnConnect },
-            set: { newValue in
-                _ = store.updatePreferences { prefs in
-                    prefs.autoShowInlinePreviewOnConnect = newValue
-                }
-            }
-        )
-    }
-
     private var rememberInlinePreviewBinding: Binding<Bool> {
         Binding(
             get: { store.kit.preferences.rememberInlinePreviewPerCamera },
             set: { newValue in
                 _ = store.setRememberInlinePreviewPerCamera(newValue)
-            }
-        )
-    }
-
-    private var notificationLifespanBinding: Binding<NotificationLifespan> {
-        Binding(
-            get: { store.kit.preferences.notificationLifespan },
-            set: { newValue in
-                _ = store.updatePreferences { prefs in
-                    prefs.notificationLifespan = newValue
-                }
             }
         )
     }
@@ -248,7 +162,7 @@ struct PreferencesView: View {
 
                 Section {
                     LabeledContent("Controls Layout") {
-                        Picker("Controls Layout", selection: controlsLayoutBinding) {
+                        Picker("Controls Layout", selection: preferenceBinding(\.controlsLayout)) {
                             ForEach(ControlsLayoutStyle.allCases, id: \.self) { style in
                                 Text(style.label).tag(style)
                             }
@@ -257,10 +171,10 @@ struct PreferencesView: View {
                         .labelsHidden()
                         .frame(maxWidth: 220)
                     }
-                    Toggle("Auditorium Dim Mode", isOn: auditoriumDimModeBinding)
-                    Toggle("Keep Screen Awake During Show", isOn: keepAwakeBinding)
-                    Toggle("Woodstock Corner REC Timer", isOn: cornerRecTimerBinding)
-                    Toggle("Auto-Show Preview on Connect", isOn: autoShowInlinePreviewBinding)
+                    Toggle("Auditorium Dim Mode", isOn: preferenceBinding(\.auditoriumDimModeEnabled))
+                    Toggle("Keep Screen Awake During Show", isOn: preferenceBinding(\.keepScreenAwake))
+                    Toggle("Woodstock Corner REC Timer", isOn: preferenceBinding(\.woodstockCornerRecTimerEnabled))
+                    Toggle("Auto-Show Preview on Connect", isOn: preferenceBinding(\.autoShowInlinePreviewOnConnect))
                     Toggle("Remember Inline Previews per Camera", isOn: rememberInlinePreviewBinding)
                     NavigationLink {
                         CameraCardInfoPreferencesView(store: store)
@@ -277,7 +191,7 @@ struct PreferencesView: View {
                 }
 
                 Section {
-                    Picker("Main-Screen Notification Lifespan", selection: notificationLifespanBinding) {
+                    Picker("Main-Screen Notification Lifespan", selection: preferenceBinding(\.notificationLifespan)) {
                         ForEach(NotificationLifespan.allCases) { option in
                             Text(option.title).tag(option)
                         }
@@ -357,17 +271,17 @@ struct PreferencesView: View {
                 Section {
                     Stepper(
                         "Warning at \(store.kit.preferences.lowBatteryWarningPercent)%",
-                        value: warningBinding,
+                        value: preferenceBinding(\.lowBatteryWarningPercent),
                         in: 10...50,
                         step: 5
                     )
                     Stepper(
                         "Critical at \(store.kit.preferences.lowBatteryCriticalPercent)%",
-                        value: criticalBinding,
+                        value: preferenceBinding(\.lowBatteryCriticalPercent),
                         in: 5...max(5, store.kit.preferences.lowBatteryWarningPercent - 5),
                         step: 5
                     )
-                    Toggle("Haptic Alert on Low Battery & Critical Storage", isOn: hapticBinding)
+                    Toggle("Haptic Alert on Low Battery & Critical Storage", isOn: preferenceBinding(\.lowBatteryHapticEnabled))
                 } header: {
                     Text("Battery Alerts & Runtime")
                 } footer: {

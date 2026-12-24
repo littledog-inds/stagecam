@@ -418,23 +418,6 @@ struct WoodstockMosaicView: View {
         store.roster.woodstockSessions
     }
 
-    private var isStopAllDialogPresented: Binding<Bool> {
-        Binding(
-            get: { store.shouldPresentStopAllDialog(for: .woodstock) },
-            set: { presented in
-                if !presented && store.shouldPresentStopAllDialog(for: .woodstock) {
-                    store.cancelStopAll(for: .woodstock)
-                }
-            }
-        )
-    }
-
-    private var stopDialogMessage: String {
-        guard let plan = store.pendingStopAllPlan else { return "" }
-        let names = plan.targetNames.joined(separator: ", ")
-        return "Stops recording on: \(names)."
-    }
-
     var body: some View {
         let sessions = orderedSessions
         let sessionIDs = sessions.map(\.cameraID)
@@ -596,30 +579,12 @@ struct WoodstockMosaicView: View {
         ) {
             ActivityLogPageView(store: store)
         }
-        .confirmationDialog(
-            "Stop \(store.pendingStopAllPlan?.targetCameraIDs.count ?? 0) Recording Camera\(store.pendingStopAllPlan?.targetCameraIDs.count == 1 ? "" : "s")?",
-            isPresented: isStopAllDialogPresented,
-            titleVisibility: .visible
-        ) {
-            Button("Stop \(store.pendingStopAllPlan?.targetCameraIDs.count ?? 0) Cameras", role: .destructive) {
-                let approvedPlan = store.pendingStopAllPlan
-                Task { await store.confirmStopAll(approvedPlan) }
-                overlayState.scheduleHUDAutoHide(
-                    store: store,
-                    reduceMotion: reduceMotion,
-                    isVoiceOverRunning: isVoiceOverRunning
-                )
-            }
-            Button("Keep Recording", role: .cancel) {
-                store.cancelStopAll(for: .woodstock)
-                overlayState.scheduleHUDAutoHide(
-                    store: store,
-                    reduceMotion: reduceMotion,
-                    isVoiceOverRunning: isVoiceOverRunning
-                )
-            }
-        } message: {
-            Text(stopDialogMessage)
+        .stopAllDialog(store: store, presenter: .woodstock) {
+            overlayState.scheduleHUDAutoHide(
+                store: store,
+                reduceMotion: reduceMotion,
+                isVoiceOverRunning: isVoiceOverRunning
+            )
         }
     }
 }
@@ -1545,20 +1510,22 @@ private struct WoodstockStatusOverlay: View {
     }
 
     private func woodstockCriticalCameraBanner(_ message: String, systemImage: String) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: systemImage)
-                .foregroundStyle(ConsolePalette.crimsonBadge)
-            Text(message)
-                .font(.caption.weight(.semibold).monospacedDigit())
-                .foregroundStyle(.white)
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(ConsolePalette.smokedHUDGlass, in: RoundedRectangle(cornerRadius: 12))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .strokeBorder(ConsolePalette.crimsonBadge.opacity(0.75), lineWidth: 1)
+        ConsoleBanner(
+            systemImage: systemImage,
+            iconTint: ConsolePalette.crimsonBadge,
+            message: message,
+            messageFont: .caption.weight(.semibold).monospacedDigit(),
+            messageColor: .white,
+            surfaceStyle: .hud(
+                reduceTransparency: reduceTransparency,
+                contrast: colorSchemeContrast,
+                borderTint: ConsolePalette.crimsonBadge,
+                fillOpacity: 0.92,
+                borderOpacity: 0.75,
+                cornerRadius: 12
+            ),
+            horizontalPadding: 12,
+            verticalPadding: 8
         )
         .accessibilityElement(children: .combine)
     }
@@ -1612,14 +1579,25 @@ private struct WoodstockStatusOverlay: View {
                         )
                 )
             } else if let presetSummary = store.lastPresetSummary, !store.lastPresetOutcomeSucceeded {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(ConsolePalette.amberText)
-                    Text(presetSummary)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .lineLimit(3)
-                    Spacer()
+                ConsoleBanner(
+                    systemImage: "exclamationmark.triangle.fill",
+                    iconTint: ConsolePalette.amberText,
+                    message: presetSummary,
+                    messageFont: .caption.weight(.semibold),
+                    messageColor: .white,
+                    messageLineLimit: 3,
+                    surfaceStyle: .hud(
+                        reduceTransparency: reduceTransparency,
+                        contrast: colorSchemeContrast,
+                        borderTint: ConsolePalette.amberWarning,
+                        fillOpacity: 0.92,
+                        borderOpacity: 0.75,
+                        cornerRadius: 12
+                    ),
+                    horizontalPadding: 12,
+                    verticalPadding: 4,
+                    trailingPadding: 4
+                ) {
                     Button {
                         store.dismissPresetSummary()
                     } label: {
@@ -1632,17 +1610,6 @@ private struct WoodstockStatusOverlay: View {
                     .foregroundStyle(ConsolePalette.amberText)
                     .accessibilityLabel("Dismiss preset warning")
                 }
-                .padding(.leading, 12)
-                .padding(.trailing, 4)
-                .padding(.vertical, 4)
-                .background(ConsolePalette.hudSurface(reduceTransparency: reduceTransparency), in: RoundedRectangle(cornerRadius: 12))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12)
-                        .strokeBorder(
-                            ConsolePalette.amberWarning.opacity(colorSchemeContrast == .increased ? 0.95 : 0.75),
-                            lineWidth: ConsolePalette.borderWidth(contrast: colorSchemeContrast)
-                        )
-                )
             } else if let pinnedAlert = store.notifications.visiblePinnedAlerts.first {
                 let overflow = max(0, store.notifications.pinnedAlerts.count - 1)
                 VStack(spacing: 6) {
@@ -1926,14 +1893,25 @@ private struct WoodstockStatusOverlay: View {
         }
 
         if let presetSummary = store.lastPresetSummary, !store.lastPresetOutcomeSucceeded {
-            HStack(spacing: 8) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
-                Text(presetSummary)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.white)
-                    .lineLimit(2)
-                Spacer()
+            ConsoleBanner(
+                systemImage: "exclamationmark.triangle.fill",
+                iconTint: .orange,
+                message: presetSummary,
+                messageFont: .caption.weight(.medium),
+                messageColor: .white,
+                messageLineLimit: 2,
+                surfaceStyle: .hud(
+                    reduceTransparency: reduceTransparency,
+                    contrast: colorSchemeContrast,
+                    borderTint: .orange,
+                    fillOpacity: 0.78,
+                    borderOpacity: 0.65,
+                    cornerRadius: 10
+                ),
+                horizontalPadding: 12,
+                verticalPadding: 4,
+                trailingPadding: 4
+            ) {
                 Button {
                     store.dismissPresetSummary()
                 } label: {
@@ -1946,39 +1924,27 @@ private struct WoodstockStatusOverlay: View {
                 .foregroundStyle(.white.opacity(0.75))
                 .accessibilityLabel("Dismiss preset warning")
             }
-            .padding(.leading, 12)
-            .padding(.trailing, 4)
-            .padding(.vertical, 4)
-            .background(ConsolePalette.pillSurface(reduceTransparency: reduceTransparency, opacity: 0.78), in: RoundedRectangle(cornerRadius: 10))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10)
-                    .strokeBorder(
-                        Color.orange.opacity(colorSchemeContrast == .increased ? 0.95 : 0.65),
-                        lineWidth: ConsolePalette.borderWidth(contrast: colorSchemeContrast)
-                    )
-            )
             .padding(.horizontal, 16)
         }
 
         if let subnetWarning = store.showSubnetAudit.warningMessage(showSSID: store.kit.showNetworkSSID) {
-            HStack(spacing: 8) {
-                Image(systemName: "wifi.exclamationmark")
-                    .foregroundStyle(.orange)
-                Text(subnetWarning)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.white)
-                    .lineLimit(2)
-                Spacer()
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(ConsolePalette.pillSurface(reduceTransparency: reduceTransparency, opacity: 0.84), in: RoundedRectangle(cornerRadius: 10))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10)
-                    .strokeBorder(
-                        Color.orange.opacity(colorSchemeContrast == .increased ? 0.95 : 0.55),
-                        lineWidth: ConsolePalette.borderWidth(contrast: colorSchemeContrast)
-                    )
+            ConsoleBanner(
+                systemImage: "wifi.exclamationmark",
+                iconTint: .orange,
+                message: subnetWarning,
+                messageFont: .caption.weight(.medium),
+                messageColor: .white,
+                messageLineLimit: 2,
+                surfaceStyle: .hud(
+                    reduceTransparency: reduceTransparency,
+                    contrast: colorSchemeContrast,
+                    borderTint: .orange,
+                    fillOpacity: 0.84,
+                    borderOpacity: 0.55,
+                    cornerRadius: 10
+                ),
+                horizontalPadding: 12,
+                verticalPadding: 6
             )
             .padding(.horizontal, 16)
         }
@@ -2663,7 +2629,13 @@ private struct WoodstockPhoneVideoPane: View {
                     waitingMessage: session.presentation.rosterStatus.nickname
                 )
             } else {
-                placeholderOverlay
+                PaneStatusOverlay(
+                    state: session.previewState,
+                    nickname: session.presentation.rosterStatus.nickname,
+                    isConnected: session.presentation.rosterStatus.isConnected,
+                    idleIcon: "iphone",
+                    stalledShowsSpinner: true
+                )
             }
         }
         .clipped()
@@ -2680,35 +2652,6 @@ private struct WoodstockPhoneVideoPane: View {
                 preferences: preferences,
                 overlayState: overlayState
             )
-        }
-    }
-
-    @ViewBuilder
-    private var placeholderOverlay: some View {
-        let status = session.presentation.rosterStatus
-        VStack(spacing: 6) {
-            switch session.previewState {
-            case .pausedForThermal:
-                Image(systemName: "thermometer.high")
-                    .font(.title3)
-                    .foregroundStyle(.orange)
-                Text("Preview paused (thermal)")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            case .waitingForKeyframe, .stalled:
-                ProgressView()
-                    .tint(.secondary)
-                Text(status.nickname)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            case .idle, .streaming:
-                Image(systemName: status.isConnected ? "iphone" : "wifi.slash")
-                    .font(.title3)
-                    .foregroundStyle(.secondary)
-                Text(status.isConnected ? status.nickname : "\(status.nickname) · Offline")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
         }
     }
 }
@@ -2740,7 +2683,16 @@ private struct WoodstockVideoPane: View {
                 )
 
                 if session.liveVideo.state != .streaming {
-                    placeholderOverlay
+                    PaneStatusOverlay(
+                        state: session.liveVideo.state,
+                        nickname: session.presentation.rosterStatus.nickname,
+                        isConnected: session.presentation.rosterStatus.isConnected,
+                        idleIcon: "video",
+                        canRefresh: session.canRefreshLivePreview,
+                        onRefresh: {
+                            _ = session.refreshLivePreviewIfSafe()
+                        }
+                    )
                 }
             }
         }
@@ -2758,60 +2710,6 @@ private struct WoodstockVideoPane: View {
                 preferences: preferences,
                 overlayState: overlayState
             )
-        }
-    }
-
-    @ViewBuilder
-    private var placeholderOverlay: some View {
-        let status = session.presentation.rosterStatus
-        VStack(spacing: 6) {
-            switch session.liveVideo.state {
-            case .pausedForThermal:
-                Image(systemName: "thermometer.high")
-                    .font(.title3)
-                    .foregroundStyle(.orange)
-                Text("Preview paused (thermal)")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            case .stalled:
-                Image(systemName: "video.slash")
-                    .font(.title3)
-                    .foregroundStyle(.orange)
-                Text(status.isConnected ? "Preview stalled (camera still connected)" : "\(status.nickname) · Offline")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 8)
-                if session.canRefreshLivePreview {
-                    Button {
-                        _ = session.refreshLivePreviewIfSafe()
-                    } label: {
-                        Label("Refresh Preview", systemImage: "arrow.clockwise")
-                            .font(.caption.weight(.semibold))
-                            .consoleSingleLinePill()
-                            .frame(minWidth: 44, minHeight: 44)
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(.orange)
-                    .padding(.top, 2)
-                    .accessibilityLabel("Refresh live preview for \(status.nickname)")
-                }
-            case .waitingForKeyframe:
-                ProgressView()
-                    .tint(.secondary)
-                Text(status.nickname)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            case .idle:
-                Image(systemName: status.isConnected ? "video" : "wifi.slash")
-                    .font(.title3)
-                    .foregroundStyle(.secondary)
-                Text(status.isConnected ? status.nickname : "\(status.nickname) · Offline")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            case .streaming:
-                EmptyView()
-            }
         }
     }
 }

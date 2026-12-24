@@ -217,4 +217,53 @@ struct StageCamAppTests {
         subscriber.stop()
         #expect(!subscriber.isActive)
     }
+
+    @Test("StoragePillPresentation honors storageAlertLevel including FULL and LOW identically for Phone and DJI cards (S5)")
+    func storagePillPresentationParity() {
+        let fullByBytes = CameraStoragePresentation(freeMB: 120, totalMB: 65536)
+        let fullModel = StoragePillPresentation.resolve(from: fullByBytes)
+        #expect(fullModel?.alertLevel == .full)
+        #expect(fullModel?.iconName == "internaldrive.fill")
+        #expect(fullModel?.badgeText == "FULL")
+        #expect(fullModel?.badgeIsHeavy == true)
+
+        let fullByRemaining = CameraStoragePresentation(freeMB: 2048, totalMB: 65536, recordRemainingSeconds: 0)
+        let fullTimeModel = StoragePillPresentation.resolve(from: fullByRemaining)
+        #expect(fullTimeModel?.alertLevel == .full)
+        #expect(fullTimeModel?.badgeText == "FULL")
+
+        let criticalStorage = CameraStoragePresentation(freeMB: 512, totalMB: 65536)
+        let criticalModel = StoragePillPresentation.resolve(from: criticalStorage)
+        #expect(criticalModel?.alertLevel == .critical)
+        #expect(criticalModel?.iconName == "internaldrive")
+        #expect(criticalModel?.badgeText == "LOW")
+        #expect(criticalModel?.badgeIsHeavy == true)
+
+        let warningStorage = CameraStoragePresentation(freeMB: 3072, totalMB: 65536)
+        let warningModel = StoragePillPresentation.resolve(from: warningStorage)
+        #expect(warningModel?.alertLevel == .warning)
+        #expect(warningModel?.badgeText == "LOW")
+        #expect(warningModel?.badgeIsHeavy == false)
+
+        let normalStorage = CameraStoragePresentation(freeMB: 20480, totalMB: 65536)
+        let normalModel = StoragePillPresentation.resolve(from: normalStorage)
+        #expect(normalModel?.alertLevel == .normal)
+        #expect(normalModel?.badgeText == nil)
+
+        let emptyStorage = CameraStoragePresentation()
+        #expect(StoragePillPresentation.resolve(from: emptyStorage) == nil)
+    }
+
+    @Test("BatteryPill formats percentage, voltage, ETA, and charging/level icons")
+    func batteryPillFormattingAndIcons() {
+        #expect(BatteryPill.iconName(percent: 10, isCharging: true) == "battery.100.bolt")
+        #expect(BatteryPill.iconName(percent: 10, isCharging: false) == "battery.25")
+        #expect(BatteryPill.iconName(percent: 45, isCharging: false) == "battery.50")
+        #expect(BatteryPill.iconName(percent: 80, isCharging: false) == "battery.75")
+
+        #expect(BatteryPill.formatSummary(percent: 72, milliVolts: nil, estimatedMinutes: nil) == "72%")
+        #expect(BatteryPill.formatSummary(percent: 72, milliVolts: 7740, estimatedMinutes: 45) == "72% · 7.74V · ~45m")
+        #expect(BatteryPill.formatSummary(percent: 90, milliVolts: nil, estimatedMinutes: 120) == "90% · ~2h")
+        #expect(BatteryPill.formatSummary(percent: 90, milliVolts: nil, estimatedMinutes: 135) == "90% · ~2h15m")
+    }
 }

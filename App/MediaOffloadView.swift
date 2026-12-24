@@ -1215,18 +1215,12 @@ struct MediaOffloadView: View {
     }
 
     private func banner(_ text: String, icon: String, tint: Color) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: icon)
-                .foregroundStyle(tint)
-            Text(text)
-                .font(.caption)
-            Spacer()
-        }
-        .padding(10)
-        .background(tint.opacity(0.16), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(tint.opacity(0.35), lineWidth: 1)
+        ConsoleBanner(
+            systemImage: icon,
+            iconTint: tint,
+            message: text,
+            surfaceStyle: .tinted(tint, fillOpacity: 0.16, borderOpacity: 0.35),
+            verticalPadding: 10
         )
     }
 
