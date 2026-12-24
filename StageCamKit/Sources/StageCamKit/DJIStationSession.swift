@@ -529,7 +529,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         pendingPocket3TintCheck = nil
     }
 
-    private struct PendingPresetConfirmation {
+    internal struct PendingPresetConfirmation {
         let name: String
         let format: VideoFormat
         let color: ColorMode
@@ -1171,795 +1171,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         presentation.updateRosterStatus(makeCurrentRosterStatus())
     }
 
-    /// Model-aware usable mechanical gimbal pan range (`-62°…+218°` on Pocket 4 Pro;
-    /// `-48°…+225°` on Pocket 3 / default).
-    public var gimbalPanRange: ClosedRange<Double> {
-        DJIGimbalPanPolicy.usablePanRange(for: resolvedModel)
-    }
-
-    /// Hardware-derived Shot Recall capability profile for this DJI camera body.
-    public var shotRecallCapability: ShotRecallCapability {
-        ShotRecallCapability.make(
-            forDJIModel: resolvedModel,
-            opticalLensProfile: opticalLensProfileOverride ?? opticalLensProfile,
-            supportedZoomStops: nil
-        )
-    }
-
-    /// True when fresh `0x04/0x05` gimbal attitude telemetry has been received within the model's
-    /// feedback window (`300 ms` on DJI Pocket bodies).
-    public var hasLiveGimbalAttitude: Bool {
-        guard linkStatus.isConnected,
-              lastGimbalYawDeg != nil,
-              lastGimbalDisplayPitchDeg != nil,
-              lastGimbalNativePitchDeg != nil,
-              lastGimbalNativePitchWire != nil,
-              let attitudeAt = lastGimbalAttitudeAt
-        else { return false }
-        let maxFeedbackAge = resolvedModel.motion?.feedbackMaxAge ?? .milliseconds(300)
-        return (now() - attitudeAt) <= maxFeedbackAge
-    }
-
-    /// On-demand unwrapped live gimbal yaw in degrees read directly from `@ObservationIgnored`
-    /// `0x04/0x05` telemetry (zero 50 Hz SwiftUI invalidation on A12). Returns `nil` when offline
-    /// or before attitude telemetry arrives.
-    public var liveGimbalYawDeg: Double? {
-        guard linkStatus.isConnected, let rawYaw = lastGimbalYawDeg else { return nil }
-        let unwrapped = ShotRecallGimbalFraming.unwrapLiveYaw(rawYaw, for: resolvedModel)
-        return unwrapped.isFinite ? unwrapped : nil
-    }
-
-    /// On-demand live gimbal display pitch in degrees (`+` up, `-` down) read directly from
-    /// `@ObservationIgnored` telemetry (zero SwiftUI invalidation).
-    public var liveGimbalDisplayPitchDeg: Double? {
-        guard linkStatus.isConnected, let pitch = lastGimbalDisplayPitchDeg, pitch.isFinite else { return nil }
-        return pitch
-    }
-
-    /// Slews the gimbal to a bounded display `(yawDeg, pitchDeg)` target (`0x04/0x14` timed move),
-    /// resolving native pitch dynamically from the live camera pose and enforcing model-aware
-    /// mechanical reach and `< 180°` cross-stop pan safety. Never interrupts recording.
-    @discardableResult
-    public func moveGimbalToDisplayTarget(
-        yawDeg: Double,
-        pitchDeg: Double,
-        durationSeconds: TimeInterval = 0.5
-    ) async -> DJICameraControlOutcome {
-        guard controlCapabilities.supportsGimbal else {
-            return .blockedUnsupported("\(camera.nickname) does not have a motorized gimbal.")
-        }
-        guard yawDeg.isFinite, pitchDeg.isFinite, durationSeconds.isFinite else {
-            return .invalidParameter("Gimbal target angle and duration must be finite.")
-        }
-        guard let liveNative = lastGimbalNativePitchDeg,
-              let liveDisplayPitch = lastGimbalDisplayPitchDeg
-        else {
-            return .invalidParameter("Gimbal attitude not ready yet; wait for camera pose telemetry.")
-        }
-        let clampedPitch = GimbalReach.clampTilt(pitchDeg)
-        var targetNativeInput = liveNative - (clampedPitch - liveDisplayPitch)
-        while targetNativeInput > 180.0 { targetNativeInput -= 360.0 }
-        while targetNativeInput < -180.0 { targetNativeInput += 360.0 }
-        return await controls.moveGimbalTimed(
-            yawDeg: yawDeg,
-            nativePitchDeg: targetNativeInput,
-            durationSeconds: durationSeconds
-        )
-    }
-
-    /// Current live gimbal pan/tilt framing snapshot read on demand from fresh `@ObservationIgnored`
-    /// `0x04/0x05` telemetry (zero 50 Hz SwiftUI invalidation on A12). Returns `nil` when attitude
-    /// is missing or stale so callers never invent fabricated coordinates.
-    public var currentGimbalFramingSnapshot: ShotRecallGimbalFraming? {
-        guard shotRecallCapability.supportsGimbalFraming,
-              hasLiveGimbalAttitude,
-              let rawYaw = lastGimbalYawDeg,
-              let displayPitch = lastGimbalDisplayPitchDeg
-        else { return nil }
-        let liveYaw = ShotRecallGimbalFraming.unwrapLiveYaw(rawYaw, for: resolvedModel)
-        let panRange = DJIGimbalPanPolicy.usablePanRange(for: resolvedModel)
-        guard panRange.contains(liveYaw),
-              (ShotRecallGimbalFraming.tiltMinDeg...ShotRecallGimbalFraming.tiltMaxDeg).contains(displayPitch)
-        else { return nil }
-        return ShotRecallGimbalFraming(
-            yawDeg: liveYaw,
-            pitchDeg: displayPitch,
-            nativePitchDeg: lastGimbalNativePitchDeg,
-            useRecenterCommand: false
-        )
-    }
-
-    /// Captures the camera's live gimbal framing, optical lens, and zoom factor as a new
-    /// `ShotRecallPreset` draft. Returns `nil` if fresh required telemetry is unavailable so
-    /// Save Current never invents a centered 1x position that does not match the camera.
-    public func captureCurrentShotPreset(
-        name: String,
-        transitionDurationSeconds: Double = ShotRecallPreset.defaultTransitionDurationSeconds
-    ) -> ShotRecallPreset? {
-        guard linkStatus.isConnected else { return nil }
-        let cap = shotRecallCapability
-        guard cap.isSupported else { return nil }
-
-        let framing: ShotRecallGimbalFraming?
-        if cap.supportsGimbalFraming {
-            guard let liveFraming = currentGimbalFramingSnapshot else { return nil }
-            framing = liveFraming
-        } else {
-            framing = nil
-        }
-
-        let lensID: String? = (cap.supportsOpticalLens && hasReportedZoomFactor)
-            ? activeOpticalLens?.id
-            : nil
-        let zoom: Double? = (cap.supportsDigitalZoom && hasReportedZoomFactor)
-            ? currentZoomFactor
-            : nil
-
-        let draft = ShotRecallPreset(
-            name: name,
-            gimbalFraming: framing,
-            opticalLensID: lensID,
-            zoomFactor: zoom,
-            transitionDurationSeconds: transitionDurationSeconds
-        )
-        return draft.hasActionableTarget ? draft : nil
-    }
-
-    /// Clears `activeShotPresetID` when a manual gimbal/lens adjustment or preset deletion
-    /// invalidates the active highlight.
-    public func clearActiveShotPresetIfMatches(_ presetID: UUID? = nil) {
-        if let presetID {
-            if activeShotPresetID == presetID {
-                activeShotPresetID = nil
-            }
-            if pendingActiveShotPreset?.presetID == presetID {
-                pendingActiveShotPreset = nil
-            }
-        } else {
-            if activeShotPresetID != nil {
-                activeShotPresetID = nil
-            }
-            pendingActiveShotPreset = nil
-        }
-    }
-
-    /// Recalls a saved `ShotRecallPreset` serially through the session's live-safe control gate.
-    ///
-    /// Hard safety guarantees:
-    /// - Strictly capability-gated per camera model (never sends gimbal frames to non-gimbal bodies).
-    /// - Never collides with in-flight recording commands (`isCommandInFlight`) and never blocks or
-    ///   triggers `stopRecording`.
-    /// - Permits live-safe gimbal + optical lens/zoom recall while recording on DJI Pocket bodies,
-    ///   while honoring `OpticalLensProfile.zoomWriteBlockReason` (e.g. D-Log2) and mode/resolution
-    ///   zoom ceilings.
-    /// - Verifies camera DUML ACKs (`0x00`) for recenter and optical lens/zoom stages and returns a
-    ///   structured `ShotRecallResult`.
-    @discardableResult
-    public func recallShotPreset(_ preset: ShotRecallPreset) async -> ShotRecallResult {
-        let normalized = preset.normalized()
-        let startGen = generation
-        let startedAt = now()
-        let cap = shotRecallCapability
-
-        func finish(
-            outcome: ShotRecallOutcome,
-            gimbalStage: ShotRecallStageStatus,
-            lensOrZoomStage: ShotRecallStageStatus,
-            summary: String,
-            logStage: String,
-            recordErrors: Bool = true
-        ) -> ShotRecallResult {
-            let result = ShotRecallResult(
-                presetID: normalized.id,
-                presetName: normalized.name,
-                outcome: outcome,
-                gimbalStage: gimbalStage,
-                lensOrZoomStage: lensOrZoomStage,
-                summaryMessage: summary
-            )
-            if generation == startGen {
-                lastShotRecallResult = result
-                let awaitingLensReadback: Bool = {
-                    if case .acceptedAwaitingReadback = lensOrZoomStage { return true }
-                    return false
-                }()
-                if outcome.isSuccess {
-                    if awaitingLensReadback {
-                        // Do NOT highlight `activeShotPresetID` until fresh zoom/lens telemetry confirms.
-                        activeShotPresetID = nil
-                    } else {
-                        pendingActiveShotPreset = nil
-                        activeShotPresetID = normalized.id
-                    }
-                    lastError = nil
-                    controlError = nil
-                } else if recordErrors {
-                    pendingActiveShotPreset = nil
-                    activeShotPresetID = nil
-                    if let msg = outcome.errorMessage {
-                        lastError = msg
-                        controlError = msg
-                    }
-                }
-                appendLog(
-                    command: "recallShotPreset",
-                    stage: logStage,
-                    startedAt: startedAt,
-                    detail: "\(normalized.name): \(summary)"
-                )
-            }
-            return result
-        }
-
-        guard cap.isSupported else {
-            return finish(
-                outcome: .blockedUnsupported(cap.summaryReason),
-                gimbalStage: .skipped(reason: "Unsupported"),
-                lensOrZoomStage: .skipped(reason: "Unsupported"),
-                summary: cap.summaryReason,
-                logStage: "unsupported"
-            )
-        }
-
-        let wantsGimbal = normalized.gimbalFraming != nil && cap.supportsGimbalFraming
-        let unsupportedGimbalOnly = normalized.gimbalFraming != nil && !cap.supportsGimbalFraming
-        let wantsLensOrZoom = (normalized.opticalLensID != nil && cap.supportsOpticalLens)
-            || (normalized.zoomFactor != nil && cap.supportsDigitalZoom)
-
-        if !wantsGimbal && !wantsLensOrZoom {
-            let reason = unsupportedGimbalOnly
-                ? "\(camera.nickname) does not have a motorized gimbal."
-                : "\(camera.nickname) has no supported shot target in \(normalized.name)."
-            return finish(
-                outcome: .blockedUnsupported(reason),
-                gimbalStage: .skipped(reason: reason),
-                lensOrZoomStage: .skipped(reason: "None requested"),
-                summary: reason,
-                logStage: "unsupported"
-            )
-        }
-
-        guard linkStatus.isConnected, hasHealthyDatalink else {
-            let reason = "\(camera.nickname) is not connected."
-            return finish(
-                outcome: .blockedDisconnected(reason),
-                gimbalStage: .skipped(reason: "Disconnected"),
-                lensOrZoomStage: .skipped(reason: "Disconnected"),
-                summary: reason,
-                logStage: "notSent"
-            )
-        }
-
-        guard !isInPlaybackMode, !isPlaybackExitUncertain, !isMediaBrowseHoldingCamera else {
-            let reason = "\(camera.nickname) cannot recall shots while in playback mode."
-            return finish(
-                outcome: .blockedInPlayback(reason),
-                gimbalStage: .skipped(reason: "In playback"),
-                lensOrZoomStage: .skipped(reason: "In playback"),
-                summary: reason,
-                logStage: "rejected"
-            )
-        }
-
-        guard !isCommandInFlight,
-              !isTestingCapabilities,
-              !isControlCommandInFlight,
-              !isZoomCommandInFlight,
-              pendingShotPresetID == nil
-        else {
-            let reason = "\(camera.nickname) is busy with another command."
-            return finish(
-                outcome: .blockedBusy(reason),
-                gimbalStage: .skipped(reason: "Busy"),
-                lensOrZoomStage: .skipped(reason: "Busy"),
-                summary: reason,
-                logStage: "busy"
-            )
-        }
-
-        // Pre-flight stage planning before transmitting any wire frames.
-        enum GimbalPlan {
-            case none(reason: String)
-            case recenter
-            case timedMove(frame: Duml.Frame, detail: String)
-        }
-
-        let gimbalPlan: GimbalPlan
-        if wantsGimbal, let framing = normalized.gimbalFraming {
-            if framing.useRecenterCommand {
-                gimbalPlan = .recenter
-            } else {
-                // OpenCine `HeadTrackStop.drivenModes` / OpenPocketCine#638: absolute `0x04/0x14`
-                // targets can jump 73–124° in FPV and are unverified in Direction Lock.
-                for activeGimbalMode in [controlState.gimbalMode, requestedControlState.gimbalMode].compactMap({ $0 }) {
-                    if activeGimbalMode != .follow && activeGimbalMode != .tiltLocked {
-                        let reason = "Timed gimbal recall is unavailable in \(activeGimbalMode.label) mode; switch to Follow or Tilt Locked."
-                        return finish(
-                            outcome: .failed(reason),
-                            gimbalStage: .failed(reason: reason),
-                            lensOrZoomStage: .skipped(reason: "Aborted before lens/zoom"),
-                            summary: reason,
-                            logStage: "unsafeMode"
-                        )
-                    }
-                }
-
-                guard let wire = lastGimbalNativePitchWire,
-                      let liveNative = lastGimbalNativePitchDeg,
-                      let rawLiveYaw = lastGimbalYawDeg,
-                      let liveDisplayPitch = lastGimbalDisplayPitchDeg,
-                      let attitudeAt = lastGimbalAttitudeAt
-                else {
-                    let reason = "Gimbal attitude not ready yet; wait for camera pose telemetry."
-                    return finish(
-                        outcome: .failed(reason),
-                        gimbalStage: .failed(reason: reason),
-                        lensOrZoomStage: .skipped(reason: "Aborted before lens/zoom"),
-                        summary: reason,
-                        logStage: "invalidPose"
-                    )
-                }
-                let maxFeedbackAge = resolvedModel.motion?.feedbackMaxAge ?? .milliseconds(300)
-                guard (now() - attitudeAt) <= maxFeedbackAge else {
-                    let reason = "Gimbal attitude is stale; wait for fresh camera pose telemetry."
-                    return finish(
-                        outcome: .failed(reason),
-                        gimbalStage: .failed(reason: reason),
-                        lensOrZoomStage: .skipped(reason: "Aborted before lens/zoom"),
-                        summary: reason,
-                        logStage: "stalePose"
-                    )
-                }
-
-                // Preserve unclamped measured yaw so out-of-range live poses fail closed against
-                // the model's exact usable mechanical pan bounds (`-62°…+218°` on Pocket 4 Pro).
-                let panRange = DJIGimbalPanPolicy.usablePanRange(for: resolvedModel)
-                let liveYawUnwrapped = ShotRecallGimbalFraming.unwrapLiveYaw(rawLiveYaw, for: resolvedModel)
-                guard ShotRecallGimbalFraming.canSafelyMove(
-                    fromLiveYaw: liveYawUnwrapped,
-                    livePitchDeg: liveDisplayPitch,
-                    to: framing,
-                    for: resolvedModel
-                ) else {
-                    let liveOutOfReach = !panRange.contains(liveYawUnwrapped)
-                        || !(ShotRecallGimbalFraming.tiltMinDeg...ShotRecallGimbalFraming.tiltMaxDeg).contains(liveDisplayPitch)
-                    let targetOutOfReach = !panRange.contains(framing.yawDeg)
-                        || !(ShotRecallGimbalFraming.tiltMinDeg...ShotRecallGimbalFraming.tiltMaxDeg).contains(framing.pitchDeg)
-                    let reason: String
-                    if liveOutOfReach {
-                        reason = "Gimbal is currently outside safe pan/tilt reach; recenter before recalling \(normalized.name)."
-                    } else if targetOutOfReach {
-                        reason = "Shot \(normalized.name) pan/tilt target is outside \(resolvedModel.name)'s usable reach (\(Int(panRange.lowerBound))°…+\(Int(panRange.upperBound))°)."
-                    } else {
-                        let panDelta = Int(abs(framing.yawDeg - liveYawUnwrapped).rounded())
-                        reason = "Shot \(normalized.name) requires a \(panDelta)° pan across the gimbal stop; recenter or pan closer before recalling."
-                    }
-                    return finish(
-                        outcome: .failed(reason),
-                        gimbalStage: .failed(reason: reason),
-                        lensOrZoomStage: .skipped(reason: "Aborted before lens/zoom"),
-                        summary: reason,
-                        logStage: "unsafeArc"
-                    )
-                }
-
-                // Always recalculate target native pitch from the live camera pose (OpenCine
-                // `GimbalMoveEngine.planFromLive`) so handle tilt changes after saving never shift framing.
-                var targetNativeInput = liveNative - (framing.pitchDeg - liveDisplayPitch)
-                while targetNativeInput > 180 { targetNativeInput -= 360 }
-                while targetNativeInput < -180 { targetNativeInput += 360 }
-
-                guard let continuousPitch = wire.target(targetNativeInput, around: liveNative),
-                      let resolvedPitch = wire.wireDeg(continuousPitch, live: liveNative)
-                else {
-                    let reason = "Gimbal pitch target is outside safe reach from current attitude."
-                    return finish(
-                        outcome: .failed(reason),
-                        gimbalStage: .failed(reason: reason),
-                        lensOrZoomStage: .skipped(reason: "Aborted before lens/zoom"),
-                        summary: reason,
-                        logStage: "outOfReach"
-                    )
-                }
-
-                let clampedYaw = DJIGimbalPanPolicy.clampPan(framing.yawDeg, for: resolvedModel)
-                let duration = ShotRecallPreset.sanitizeTransitionDuration(normalized.transitionDurationSeconds)
-                guard let frame = DJIGimbalPanPolicy.makeTimedTargetFrame(
-                    yawDeg: clampedYaw,
-                    nativePitchDeg: resolvedPitch,
-                    duration: duration,
-                    for: resolvedModel,
-                    nativePitch: wire
-                ) else {
-                    let reason = "Gimbal target angle or transition duration is out of range."
-                    return finish(
-                        outcome: .failed(reason),
-                        gimbalStage: .failed(reason: reason),
-                        lensOrZoomStage: .skipped(reason: "Aborted before lens/zoom"),
-                        summary: reason,
-                        logStage: "invalidParameter"
-                    )
-                }
-                let detail = String(
-                    format: "Pan %.1f° · Tilt %.1f° (%.1fs)",
-                    locale: Locale(identifier: "en_US_POSIX"),
-                    clampedYaw,
-                    framing.pitchDeg,
-                    duration
-                )
-                gimbalPlan = .timedMove(frame: frame, detail: detail)
-            }
-        } else if unsupportedGimbalOnly {
-            gimbalPlan = .none(reason: "Camera has no motorized gimbal")
-        } else {
-            gimbalPlan = .none(reason: "Not configured in preset")
-        }
-
-        enum LensZoomPlan {
-            case none(reason: String)
-            case blocked(reason: String)
-            case setZoom(factor: Double, lens: OpticalLens?)
-        }
-
-        func evaluateLensZoomPlan() -> LensZoomPlan {
-            guard wantsLensOrZoom else {
-                return .none(reason: "Not configured in preset")
-            }
-            let profile = opticalLensProfile
-            let context = opticalCaptureContext
-            let featureZoom = featureProfile.lensAndZoom
-            if let blockReason = profile.zoomWriteBlockReason(in: context) {
-                return .blocked(reason: blockReason)
-            }
-            func firmwareCeilingBlockReason(for factor: Double) -> String? {
-                if let matched = featureZoom.matchingStop(forZoomFactor: factor), !matched.isAvailable {
-                    return matched.unavailableReason ?? "\(matched.displayLabel) is unavailable on current firmware."
-                }
-                if let maxLegal = featureZoom.legalZoomFactors.max(), factor > maxLegal + 1e-6 {
-                    if let fwBlocked = featureZoom.stops.first(where: {
-                        !$0.isAvailable && $0.firmwareRequirement != nil && factor >= $0.zoomFactor - OpticalLensProfile.zoomMatchTolerance
-                    }), let reason = fwBlocked.unavailableReason {
-                        return reason
-                    }
-                    return "\(camera.nickname) caps zoom at \(OpticalLens.formatZoomLabel(maxLegal)) on current firmware."
-                }
-                return nil
-            }
-            if let requestedLensID = normalized.opticalLensID, cap.supportsOpticalLens {
-                guard let matchedLens = profile.lenses.first(where: { $0.id == requestedLensID }) else {
-                    return .blocked(reason: "\(camera.nickname) does not have optical lens \(requestedLensID).")
-                }
-                if case .unavailable(let reason) = profile.availability(of: matchedLens, in: context) {
-                    return .blocked(reason: reason)
-                }
-                if let requestedZoom = normalized.zoomFactor, cap.supportsDigitalZoom {
-                    let targetFactor = max(matchedLens.zoomFactor, requestedZoom)
-                    if let reason = profile.zoomFactorBlockReason(
-                        targetFactor,
-                        in: context,
-                        cameraName: camera.nickname
-                    ) {
-                        return .blocked(reason: reason)
-                    }
-                    if let fwReason = firmwareCeilingBlockReason(for: targetFactor) {
-                        return .blocked(reason: fwReason)
-                    }
-                    let effectiveLens = profile.activeLens(forZoomFactor: targetFactor) ?? matchedLens
-                    return .setZoom(factor: targetFactor, lens: effectiveLens)
-                }
-                if let reason = profile.zoomFactorBlockReason(
-                    matchedLens.zoomFactor,
-                    in: context,
-                    cameraName: camera.nickname
-                ) {
-                    return .blocked(reason: reason)
-                }
-                if let fwReason = firmwareCeilingBlockReason(for: matchedLens.zoomFactor) {
-                    return .blocked(reason: fwReason)
-                }
-                return .setZoom(factor: matchedLens.zoomFactor, lens: matchedLens)
-            }
-            if let requestedZoom = normalized.zoomFactor, cap.supportsDigitalZoom {
-                if let reason = profile.zoomFactorBlockReason(
-                    requestedZoom,
-                    in: context,
-                    cameraName: camera.nickname
-                ) {
-                    return .blocked(reason: reason)
-                }
-                if let fwReason = firmwareCeilingBlockReason(for: requestedZoom) {
-                    return .blocked(reason: fwReason)
-                }
-                let effectiveLens = profile.isMultiLens ? profile.activeLens(forZoomFactor: requestedZoom) : nil
-                return .setZoom(factor: requestedZoom, lens: effectiveLens)
-            }
-            return .none(reason: "Not configured in preset")
-        }
-
-        let initialLensZoomPlan = evaluateLensZoomPlan()
-
-        // If this is a lens/zoom-only preset and preflight blocked it, fail cleanly with zero wire traffic.
-        if case .none = gimbalPlan, case .blocked(let reason) = initialLensZoomPlan {
-            return finish(
-                outcome: .failed(reason),
-                gimbalStage: .skipped(reason: unsupportedGimbalOnly ? "Camera has no motorized gimbal" : "Not configured"),
-                lensOrZoomStage: .failed(reason: reason),
-                summary: reason,
-                logStage: "rejected"
-            )
-        }
-
-        // Reserve live-safe serial shot recall gate (never holds `isCommandInFlight` so recording
-        // start/stop commands remain unblocked and top-priority).
-        shotRecallToken &+= 1
-        let myRecallToken = shotRecallToken
-        pendingShotPresetID = normalized.id
-        isControlCommandInFlight = true
-        defer {
-            if shotRecallToken == myRecallToken {
-                pendingShotPresetID = nil
-            }
-            isControlCommandInFlight = false
-        }
-
-        // Stage 1: Gimbal positioning (`0x04/0x4C FE 08` recenter ACK or `0x04/0x14` timed target).
-        let gimbalStage: ShotRecallStageStatus
-        switch gimbalPlan {
-        case .none(let reason):
-            gimbalStage = .skipped(reason: reason)
-
-        case .recenter:
-            let reply = await sendSettingAndAwaitReply(
-                Commands.gimbalRecenter(),
-                expectedGeneration: startGen,
-                timeout: timing.controlReplyTimeout
-            )
-            guard generation == startGen, shotRecallToken == myRecallToken else {
-                return finish(
-                    outcome: .failed("Connection changed during shot recall."),
-                    gimbalStage: .failed(reason: "Connection changed"),
-                    lensOrZoomStage: .skipped(reason: "Aborted"),
-                    summary: "Connection changed during shot recall.",
-                    logStage: "aborted",
-                    recordErrors: false
-                )
-            }
-            switch reply {
-            case .accepted:
-                confirmCapability(.gimbalMoves)
-                gimbalStage = .confirmed(detail: "Recentered")
-            case .refused(let reason, _):
-                let msg = "\(camera.nickname) refused gimbal recenter (\(reason))."
-                return finish(
-                    outcome: .failed(msg),
-                    gimbalStage: .failed(reason: msg),
-                    lensOrZoomStage: .skipped(reason: "Skipped after gimbal failure"),
-                    summary: msg,
-                    logStage: "refused"
-                )
-            case .timedOut:
-                let msg = "\(camera.nickname) timed out waiting for gimbal recenter ACK."
-                return finish(
-                    outcome: .failed(msg),
-                    gimbalStage: .failed(reason: msg),
-                    lensOrZoomStage: .skipped(reason: "Skipped after gimbal timeout"),
-                    summary: msg,
-                    logStage: "timedOut"
-                )
-            case .notSent:
-                let msg = "Unable to send gimbal recenter to \(camera.nickname)."
-                return finish(
-                    outcome: .failed(msg),
-                    gimbalStage: .failed(reason: msg),
-                    lensOrZoomStage: .skipped(reason: "Skipped after gimbal failure"),
-                    summary: msg,
-                    logStage: "notSent"
-                )
-            }
-
-        case .timedMove(let frame, let detail):
-            gimbalStickMapping.noteAppMotion()
-            guard sendControlFrameNoAck(frame, expectedGeneration: startGen) != nil else {
-                let msg = "Unable to send timed gimbal move to \(camera.nickname)."
-                return finish(
-                    outcome: .failed(msg),
-                    gimbalStage: .failed(reason: msg),
-                    lensOrZoomStage: .skipped(reason: "Skipped after gimbal failure"),
-                    summary: msg,
-                    logStage: "notSent"
-                )
-            }
-            gimbalStage = .sentNoAck(detail: detail)
-        }
-
-        // Stage 2: Optical lens / digital zoom (`0x02/0xB8` with DUML ACK verification).
-        // Re-evaluate against the live capture context AFTER Stage 1 so color/mode/resolution
-        // changes received during a recenter ACK wait are never bypassed.
-        let stage2LensZoomPlan = evaluateLensZoomPlan()
-        let lensOrZoomStage: ShotRecallStageStatus
-        switch stage2LensZoomPlan {
-        case .none(let reason):
-            lensOrZoomStage = .skipped(reason: reason)
-
-        case .blocked(let reason):
-            lensOrZoomStage = .failed(reason: reason)
-
-        case .setZoom(let targetFactor, let targetLens):
-            // Re-verify link and recording command priority before sending Stage 2.
-            guard generation == startGen, shotRecallToken == myRecallToken, hasHealthyDatalink else {
-                return finish(
-                    outcome: .failed("Connection changed during shot recall."),
-                    gimbalStage: gimbalStage,
-                    lensOrZoomStage: .failed(reason: "Connection changed"),
-                    summary: "Connection changed during shot recall.",
-                    logStage: "aborted",
-                    recordErrors: false
-                )
-            }
-            if isCommandInFlight || isTestingCapabilities {
-                lensOrZoomStage = .failed(reason: "Yielded lens/zoom stage to active recording command.")
-            } else if isInPlaybackMode || isPlaybackExitUncertain {
-                lensOrZoomStage = .failed(reason: "Camera entered playback mode before lens/zoom switch.")
-            } else if isZoomCommandInFlight {
-                lensOrZoomStage = .failed(reason: "Another lens/zoom command is already in flight.")
-            } else {
-                zoomCommandToken &+= 1
-                let myZoomToken = zoomCommandToken
-                isZoomCommandInFlight = true
-                pendingOpticalLensID = targetLens?.id
-                pendingZoomStopID = featureProfile.lensAndZoom.matchingStop(forZoomFactor: targetFactor)?.id
-                    ?? CameraZoomStopOption.digitalID(forZoomFactor: targetFactor)
-                defer {
-                    if zoomCommandToken == myZoomToken {
-                        isZoomCommandInFlight = false
-                        pendingOpticalLensID = nil
-                        pendingZoomStopID = nil
-                    }
-                }
-
-                let priorZoomRevision = zoomTelemetryRevision
-                let zoomFrame = Commands.setZoom(factor: targetFactor)
-                let zoomReply = await sendSettingAndAwaitReply(
-                    zoomFrame,
-                    expectedGeneration: startGen,
-                    timeout: settingReplyTimeout
-                )
-                guard generation == startGen, zoomCommandToken == myZoomToken, shotRecallToken == myRecallToken else {
-                    return finish(
-                        outcome: .failed("Connection changed during lens/zoom recall."),
-                        gimbalStage: gimbalStage,
-                        lensOrZoomStage: .failed(reason: "Connection changed"),
-                        summary: "Connection changed during lens/zoom recall.",
-                        logStage: "aborted",
-                        recordErrors: false
-                    )
-                }
-
-                switch zoomReply {
-                case .accepted:
-                    let reportedDuringWait: Double? = (zoomTelemetryRevision != priorZoomRevision)
-                        ? controlPort.rawStatus.zoomFactor
-                        : nil
-                    if let reported = reportedDuringWait {
-                        currentZoomFactor = reported
-                        hasReportedZoomFactor = true
-                        confirmCapability(.switchLensOrZoom)
-                        updateRequestedControlState {
-                            $0.zoomFactor = nil
-                            $0.opticalLensID = nil
-                        }
-                    } else {
-                        // Do NOT overwrite camera-reported zoom/lens telemetry solely on 0x00 ACK.
-                        hasPendingZoomCapabilityConfirmation = true
-                        updateRequestedControlState {
-                            $0.zoomFactor = targetFactor
-                            $0.opticalLensID = targetLens?.id
-                        }
-                    }
-
-                    if let reported = reportedDuringWait,
-                       !doesReportedZoom(reported, matchTargetFactor: targetFactor, targetLens: targetLens)
-                    {
-                        pendingActiveShotPreset = nil
-                        lensOrZoomStage = .failed(
-                            reason: "\(camera.nickname) clamped zoom to \(OpticalLens.formatZoomLabel(reported)) (requested \(OpticalLens.formatZoomLabel(targetFactor)))."
-                        )
-                    } else if let reported = reportedDuringWait {
-                        pendingActiveShotPreset = nil
-                        let label = targetLens.map {
-                            abs(reported - $0.zoomFactor) < 0.05
-                                ? $0.displayLabel
-                                : "\($0.displayLabel) / \(OpticalLens.formatZoomLabel(reported))"
-                        } ?? OpticalLens.formatZoomLabel(reported)
-                        lensOrZoomStage = .confirmed(detail: label)
-                    } else {
-                        pendingActiveShotPreset = DJITelemetryReducer.PendingShotPresetTarget(
-                            presetID: normalized.id,
-                            targetFactor: targetFactor,
-                            targetLens: targetLens
-                        )
-                        let label = targetLens.map {
-                            abs(targetFactor - $0.zoomFactor) < 0.05
-                                ? $0.displayLabel
-                                : "\($0.displayLabel) / \(OpticalLens.formatZoomLabel(targetFactor))"
-                        } ?? OpticalLens.formatZoomLabel(targetFactor)
-                        lensOrZoomStage = .acceptedAwaitingReadback(detail: label)
-                    }
-
-                case .refused(let reason, _):
-                    lensOrZoomStage = .failed(
-                        reason: "\(camera.nickname) refused zoom \(OpticalLens.formatZoomLabel(targetFactor)) (\(reason))."
-                    )
-                case .timedOut:
-                    lensOrZoomStage = .failed(
-                        reason: "\(camera.nickname) timed out waiting for lens/zoom ACK."
-                    )
-                case .notSent:
-                    lensOrZoomStage = .failed(
-                        reason: "Unable to send lens/zoom command to \(camera.nickname)."
-                    )
-                }
-            }
-        }
-
-        // Compose structured outcome.
-        if gimbalStage.isSuccess && lensOrZoomStage.isSuccess {
-            var completedParts: [String] = []
-            switch gimbalStage {
-            case .confirmed(let detail), .acceptedAwaitingReadback(let detail), .sentNoAck(let detail):
-                completedParts.append(detail)
-            case .skipped, .failed:
-                break
-            }
-            switch lensOrZoomStage {
-            case .confirmed(let detail), .acceptedAwaitingReadback(let detail), .sentNoAck(let detail):
-                completedParts.append(detail)
-            case .skipped, .failed:
-                break
-            }
-            let detailSuffix = completedParts.isEmpty ? "" : " (\(completedParts.joined(separator: " · ")))"
-            let summary = "Recalled \(normalized.name)\(detailSuffix)"
-            let stageTag: String = {
-                if case .acceptedAwaitingReadback = lensOrZoomStage { return "acceptedAwaitingReadback" }
-                if case .confirmed = lensOrZoomStage { return "confirmed" }
-                if case .confirmed = gimbalStage { return "confirmed" }
-                return "sentNoAck"
-            }()
-            return finish(
-                outcome: .succeeded,
-                gimbalStage: gimbalStage,
-                lensOrZoomStage: lensOrZoomStage,
-                summary: summary,
-                logStage: stageTag
-            )
-        }
-
-        let gimbalRan: Bool = switch gimbalStage {
-        case .confirmed, .acceptedAwaitingReadback, .sentNoAck: true
-        case .skipped, .failed: false
-        }
-        if gimbalRan && !lensOrZoomStage.isSuccess {
-            let reason = "Gimbal moved for \(normalized.name), but lens/zoom failed: \(lensOrZoomStage.detailText)"
-            return finish(
-                outcome: .partialSuccess(reason),
-                gimbalStage: gimbalStage,
-                lensOrZoomStage: lensOrZoomStage,
-                summary: reason,
-                logStage: "partialSuccess"
-            )
-        }
-
-        let failureReason = !lensOrZoomStage.isSuccess ? lensOrZoomStage.detailText : gimbalStage.detailText
-        return finish(
-            outcome: .failed(failureReason),
-            gimbalStage: gimbalStage,
-            lensOrZoomStage: lensOrZoomStage,
-            summary: failureReason,
-            logStage: "failed"
-        )
-    }
-
-    private func doesReportedZoom(
+    internal func doesReportedZoom(
         _ reported: Double,
         matchTargetFactor targetFactor: Double,
         targetLens: OpticalLens?
@@ -2943,654 +2155,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         }
     }
 
-    /// Validates `targetFormat` against camera-advertised `camcap_video_format` pairs.
-    /// - When `requireAdvertisedTable` is `true` (preset `0x02/0x18` writes), requires a non-empty
-    ///   advertised `camcap_video_format` table containing `targetFormat` so bodies without a static
-    ///   fallback table (such as Pocket 4 Pro) never receive unverified format bursts.
-    /// - When `requireAdvertisedTable` is `false` (FPS alignment), falls back to OpenCine's
-    ///   `videoFormatFallbacks` when `camcap_video_format` has not yet arrived.
-    private func videoFormatRejectionReason(
-        for targetFormat: VideoFormat,
-        mode: ShootingMode,
-        actionDescription: String,
-        requireAdvertisedTable: Bool
-    ) -> String? {
-        let profile = resolvedModel.captureProfile ?? DJICaptureCapabilityProfile.make(for: resolvedModel)
-        let advertisedFormats = controlPort.rawStatus.availableVideoFormats
-        if !advertisedFormats.isEmpty {
-            guard advertisedFormats.contains(targetFormat) else {
-                return "\(camera.nickname) does not support \(targetFormat.resolution.label) \(targetFormat.frameRate.fps)p in its current mode."
-            }
-            return nil
-        }
-        if requireAdvertisedTable {
-            return "\(camera.nickname) has not advertised supported video formats (camcap_video_format) yet; wait before \(actionDescription)."
-        }
-        if let fallbackFormats = profile.videoFormatFallbacks[mode] {
-            guard fallbackFormats.contains(targetFormat) else {
-                return "\(camera.nickname) does not support \(targetFormat.resolution.label) \(targetFormat.frameRate.fps)p in its current mode."
-            }
-            return nil
-        }
-        if mode == .slowMo || mode == .timeLapse {
-            return "Switch \(camera.nickname) to Video mode before \(actionDescription)."
-        }
-        return nil
-    }
-
-    /// Pushes a saved resolution/FPS/color preset to an idle connected camera after validating the
-    /// format against advertised `camcap_video_format` and waits for camera ACK replies (`0x00`) on
-    /// both `0x02/0x18` and `0x02/0x42`. Keeps requested values separate from camera-reported
-    /// `telemetry` and `lastAppliedPresetName` until fresh `cam_video_param_v2` + `cam_image_effect`
-    /// readback confirms.
-    @discardableResult
-    public func applyPreset(_ preset: CameraPreset) async -> Bool {
-        await applyPresetOutcome(preset).wasAccepted
-    }
-
-    /// Applies a saved preset and distinguishes fresh readback confirmation (`.confirmed`) from
-    /// `0x00` ACK acceptance awaiting telemetry (`.acceptedAwaitingReadback`).
-    @discardableResult
-    public func applyPresetOutcome(_ preset: CameraPreset) async -> DJISettingWriteOutcome {
-        let startGen = generation
-        guard hasHealthyDatalink else {
-            let reason = "\(camera.nickname) is not connected."
-            lastError = reason
-            return .rejected(reason)
-        }
-        guard !isCommandInFlight, !isControlCommandInFlight, !isTestingCapabilities,
-              !isMediaBrowseHoldingCamera, !isInPlaybackMode, !isPlaybackExitUncertain,
-              !isFormatPokeInFlight, !hasUnresolvedFormatPoke
-        else {
-            let reason: String
-            if hasUnresolvedFormatPoke || isFormatPokeInFlight {
-                reason = "\(camera.nickname) preview format recovery is unresolved; wait for format confirmation."
-            } else if isMediaBrowseHoldingCamera || isInPlaybackMode || isPlaybackExitUncertain {
-                reason = "\(camera.nickname) cannot change preset while in playback mode."
-            } else {
-                reason = "\(camera.nickname) is busy with another command."
-            }
-            lastError = reason
-            return .rejected(reason)
-        }
-        guard telemetry.recording.isConfirmedStopped else {
-            let reason = "Stop \(camera.nickname) before changing resolution, frame rate, or color profile."
-            lastError = reason
-            return .rejected(reason)
-        }
-
-        let resolution: VideoResolution = switch preset.resolution {
-        case .p1080: .p1080
-        case .p4K: .p4K
-        }
-        guard let fps = VideoFrameRate.fromFps(preset.frameRate.rawValue) else {
-            let reason = "Unsupported target frame rate \(preset.frameRate.label)."
-            lastError = reason
-            appendLog(command: "applyPreset", stage: "unsupported-format", startedAt: now(), detail: preset.summary)
-            return .rejected(reason)
-        }
-        let color: ColorMode = switch preset.colorMode {
-        case .normal: .normal
-        case .normal10: .normal10
-        case .dLogM: .dLogM
-        case .hdr: .hdr
-        }
-
-        let profile = resolvedModel.captureProfile ?? DJICaptureCapabilityProfile.make(for: resolvedModel)
-        let supportedColors = CamCapColorMode.wheel(
-            available: controlPort.rawStatus.availableColorModes,
-            order: profile.labels.colorModes ?? []
-        )
-        if !supportedColors.isEmpty && !supportedColors.contains(color) {
-            let reason = "\(camera.nickname) (\(resolvedModel.name)) does not support \(preset.colorMode.label)."
-            lastError = reason
-            appendLog(command: "applyPreset", stage: "unsupported-color", startedAt: now(), detail: preset.summary)
-            return .rejected(reason)
-        }
-
-        let mode = controlPort.currentShootingMode ?? .video
-        let targetFormat = VideoFormat(resolution: resolution, frameRate: fps)
-        if let formatRejection = videoFormatRejectionReason(
-            for: targetFormat,
-            mode: mode,
-            actionDescription: "applying \(preset.name)",
-            requireAdvertisedTable: true
-        ) {
-            lastError = formatRejection
-            appendLog(command: "applyPreset", stage: "unsupported-format", startedAt: now(), detail: preset.summary)
-            return .rejected(formatRejection)
-        }
-
-        // Reserve pre-roll write ownership across both format and color writes so Start All,
-        // concurrent presets, and preview recovery cannot interleave, WITHOUT blocking Stop Recording.
-        beginPreRollWrite()
-        defer { endPreRollWrite() }
-
-        let startedAt = now()
-        let formatRevBefore = readbackRevisions.videoFormat
-
-        let formatFrame = Commands.setVideoFormat(
-            resolution: resolution,
-            frameRate: fps,
-            shootingMode: mode
-        )
-        let formatOutcome = await sendSettingAndAwaitReply(
-            formatFrame,
-            expectedGeneration: startGen
-        )
-        guard case .accepted = formatOutcome else {
-            let reason = formatOutcome.description
-            appendLog(command: "applyPreset(format)", stage: reason, startedAt: startedAt, detail: preset.name)
-            let msg = "\(camera.nickname) rejected format change (\(reason))."
-            lastError = msg
-            return .rejected(msg)
-        }
-
-        // Re-check recording/playback/generation guards before sending the second frame.
-        guard generation == startGen,
-              !isTestingCapabilities,
-              !isMediaBrowseHoldingCamera,
-              !isInPlaybackMode,
-              !isPlaybackExitUncertain,
-              telemetry.recording.isConfirmedStopped,
-              hasOpenDatalink
-        else {
-            let msg = "\(camera.nickname) state changed after format change; color profile skipped."
-            lastError = msg
-            return .rejected(msg)
-        }
-
-        // Capture color readback baseline IMMEDIATELY before transmitting 0x02/0x42 so an earlier
-        // color push during the format wait cannot falsely confirm the color write.
-        let colorRevBefore = readbackRevisions.colorMode
-        let colorFrame = Commands.setColorMode(color, model: resolvedModel)
-        let colorOutcome = await sendSettingAndAwaitReply(
-            colorFrame,
-            expectedGeneration: startGen
-        )
-        guard case .accepted = colorOutcome else {
-            let reason = colorOutcome.description
-            appendLog(command: "applyPreset(color)", stage: reason, startedAt: startedAt, detail: preset.name)
-            let msg = "\(camera.nickname) applied format, but color profile failed (\(reason))."
-            lastError = msg
-            return .rejected(msg)
-        }
-
-        let sawFreshFormat = readbackRevisions.videoFormat != formatRevBefore
-            && controlPort.rawStatus.videoFormat == targetFormat
-        let sawFreshColor = readbackRevisions.colorMode != colorRevBefore
-            && controlPort.rawStatus.colorMode == color
-        lastError = nil
-        if sawFreshFormat && sawFreshColor {
-            pendingPresetConfirmation = nil
-            lastAppliedPresetName = preset.name
-            updateRequestedControlState {
-                $0.presetName = nil
-                $0.videoFormat = nil
-                $0.colorMode = nil
-            }
-            appendLog(command: "applyPreset", stage: "confirmed", startedAt: startedAt, detail: preset.summary)
-            return .confirmed
-        } else {
-            // Do NOT overwrite camera-reported telemetry or claim preset confirmation on 0x00 ACK alone.
-            pendingPresetConfirmation = PendingPresetConfirmation(
-                name: preset.name,
-                format: targetFormat,
-                color: color,
-                sawFormatReadback: sawFreshFormat,
-                sawColorReadback: sawFreshColor
-            )
-            updateRequestedControlState {
-                $0.presetName = preset.name
-                $0.videoFormat = sawFreshFormat ? nil : targetFormat
-                $0.colorMode = sawFreshColor ? nil : color
-            }
-            appendLog(command: "applyPreset", stage: "acceptedAwaitingReadback", startedAt: startedAt, detail: preset.summary)
-            return .acceptedAwaitingReadback
-        }
-    }
-
-    /// Changes ONLY the recording frame rate (`0x02/0x18`) while preserving the camera's current
-    /// reported resolution and leaving color profile (`0x02/0x42`) untouched. Strictly blocked
-    /// unless confirmed stopped and current resolution is known.
-    @discardableResult
-    public func setFrameRate(_ targetFPS: PresetFrameRate) async -> Bool {
-        await setFrameRateOutcome(targetFPS).wasAccepted
-    }
-
-    /// Changes recording frame rate and distinguishes fresh readback confirmation (`.confirmed`),
-    /// ACK awaiting readback (`.acceptedAwaitingReadback`), and rejection/contradiction (`.rejected`).
-    @discardableResult
-    public func setFrameRateOutcome(_ targetFPS: PresetFrameRate) async -> DJISettingWriteOutcome {
-        let startGen = generation
-        guard hasHealthyDatalink else {
-            let reason = "\(camera.nickname) is not connected."
-            lastError = reason
-            return .rejected(reason)
-        }
-        guard !isCommandInFlight, !isControlCommandInFlight, !isTestingCapabilities,
-              !isMediaBrowseHoldingCamera, !isInPlaybackMode, !isPlaybackExitUncertain,
-              !isFormatPokeInFlight, !hasUnresolvedFormatPoke
-        else {
-            let reason: String
-            if hasUnresolvedFormatPoke || isFormatPokeInFlight {
-                reason = "\(camera.nickname) preview format recovery is unresolved; wait for format confirmation."
-            } else if isMediaBrowseHoldingCamera || isInPlaybackMode || isPlaybackExitUncertain {
-                reason = "\(camera.nickname) cannot change preset while in playback mode."
-            } else {
-                reason = "\(camera.nickname) is busy with another command."
-            }
-            lastError = reason
-            return .rejected(reason)
-        }
-        guard telemetry.recording.isConfirmedStopped else {
-            let reason = "Stop \(camera.nickname) before changing frame rate."
-            lastError = reason
-            return .rejected(reason)
-        }
-        guard let currentResolution = controlPort.rawStatus.videoFormat?.resolution
-                ?? controlPort.rawStatus.videoResolution
-        else {
-            let reason = "\(camera.nickname) current resolution is unknown; cannot change FPS safely."
-            lastError = reason
-            return .rejected(reason)
-        }
-        guard let wireFPS = VideoFrameRate.fromFps(targetFPS.rawValue) else {
-            let reason = "Unsupported target frame rate \(targetFPS.label)."
-            lastError = reason
-            return .rejected(reason)
-        }
-        let mode = controlPort.currentShootingMode ?? .video
-        let targetFormat = VideoFormat(resolution: currentResolution, frameRate: wireFPS)
-        if let rejection = videoFormatRejectionReason(
-            for: targetFormat,
-            mode: mode,
-            actionDescription: "aligning to \(targetFPS.label)",
-            requireAdvertisedTable: false
-        ) {
-            lastError = rejection
-            return .rejected(rejection)
-        }
-
-        beginPreRollWrite()
-        defer { endPreRollWrite() }
-
-        let startedAt = now()
-        let formatRevBefore = readbackRevisions.videoFormat
-        let formatFrame = Commands.setVideoFormat(
-            resolution: currentResolution,
-            frameRate: wireFPS,
-            shootingMode: mode
-        )
-        let outcome = await sendSettingAndAwaitReply(formatFrame, expectedGeneration: startGen)
-        guard case .accepted = outcome else {
-            let reason = outcome.description
-            appendLog(command: "setFrameRate", stage: reason, startedAt: startedAt, detail: targetFPS.label)
-            let msg = "\(camera.nickname) rejected \(targetFPS.label) change (\(reason))."
-            lastError = msg
-            return .rejected(msg)
-        }
-
-        let sawFreshFormatReadback = readbackRevisions.videoFormat != formatRevBefore
-        if sawFreshFormatReadback {
-            if controlPort.rawStatus.videoFormat == targetFormat {
-                lastError = nil
-                updateRequestedControlState {
-                    $0.frameRate = nil
-                    $0.videoFormat = nil
-                }
-                appendLog(
-                    command: "setFrameRate",
-                    stage: "confirmed",
-                    startedAt: startedAt,
-                    detail: "\(currentResolution.label) \(targetFPS.label)"
-                )
-                return .confirmed
-            } else {
-                // Fresh contradictory readback arrived (e.g. camera stayed on 25p): preserve camera
-                // truth in telemetry/rawStatus and surface the mismatch honestly.
-                updateRequestedControlState {
-                    $0.frameRate = nil
-                    $0.videoFormat = nil
-                }
-                let reportedDesc = controlPort.rawStatus.videoFormat?.chipLabel
-                    ?? telemetry.frameRate.map { "\(Int($0.rounded()))p" }
-                    ?? "unknown format"
-                let msg = "\(camera.nickname) reported \(reportedDesc) instead of requested \(targetFPS.label)."
-                lastError = msg
-                appendLog(command: "setFrameRate", stage: "readbackMismatch", startedAt: startedAt, detail: msg)
-                return .rejected(msg)
-            }
-        }
-
-        lastError = nil
-        updateRequestedControlState {
-            $0.frameRate = targetFPS
-            $0.videoFormat = targetFormat
-        }
-        // No fresh `cam_video_param_v2` arrived yet: clear stale pre-alignment FPS (in both
-        // rawStatus and telemetry) so Start All never logs the stale pre-alignment rate and
-        // unrelated battery frames cannot resurrect it before fresh readback arrives.
-        if let currentFPS = telemetry.frameRate,
-           abs(currentFPS - Double(targetFPS.rawValue)) > FrameRateAudit.matchTolerance
-        {
-            controlPort.rawStatus.videoFormat = nil
-            controlPort.rawStatus.fps = 0
-            controlPort.rawStatus.videoResolution = currentResolution
-            var cleared = telemetry
-            cleared.frameRate = nil
-            setTelemetry(cleared)
-        }
-        appendLog(
-            command: "setFrameRate",
-            stage: "acceptedAwaitingReadback",
-            startedAt: startedAt,
-            detail: "\(currentResolution.label) \(targetFPS.label)"
-        )
-        return .acceptedAwaitingReadback
-    }
-
-    /// Switches to a specific physical optical lens stop (`0x02/0xB8`), validating capability
-    /// availability for the active shooting mode and resolution and awaiting camera ACK (`0x00`).
-    /// Never disrupts or blocks active recording; rejects unsupported stops without wire traffic.
-    @discardableResult
-    public func selectOpticalLens(_ lens: OpticalLens) async -> Bool {
-        let startGen = generation
-        let startedAt = now()
-        let profile = opticalLensProfile
-
-        guard profile.isMultiLens else {
-            let reason = "\(camera.nickname) has a single fixed optical lens."
-            lastError = reason
-            appendLog(command: "selectOpticalLens", stage: "rejected", startedAt: startedAt, detail: reason)
-            return false
-        }
-        guard let canonicalLens = profile.matchingLens(for: lens) else {
-            let reason = "\(camera.nickname) does not have a \(lens.displayLabel) optical lens."
-            lastError = reason
-            appendLog(command: "selectOpticalLens", stage: "rejected", startedAt: startedAt, detail: lens.displayLabel)
-            return false
-        }
-        if case .unavailable(let reason) = profile.availability(of: canonicalLens, in: opticalCaptureContext) {
-            lastError = "\(camera.nickname): \(reason)"
-            appendLog(
-                command: "selectOpticalLens",
-                stage: "rejected",
-                startedAt: startedAt,
-                detail: "\(canonicalLens.displayLabel) (\(reason))"
-            )
-            return false
-        }
-        if let blockReason = profile.zoomWriteBlockReason(in: opticalCaptureContext) {
-            lastError = "\(camera.nickname): \(blockReason)"
-            appendLog(
-                command: "selectOpticalLens",
-                stage: "rejected",
-                startedAt: startedAt,
-                detail: "\(canonicalLens.displayLabel) (\(blockReason))"
-            )
-            return false
-        }
-        guard !isZoomCommandInFlight, pendingShotPresetID == nil else {
-            lastError = "\(camera.nickname) is already switching zoom, lens, or recalling a shot."
-            appendLog(command: "selectOpticalLens", stage: "notSent", startedAt: startedAt, detail: "zoom/recall command in flight")
-            return false
-        }
-        guard hasHealthyDatalink else {
-            lastError = "\(camera.nickname) is not connected."
-            appendLog(command: "selectOpticalLens", stage: "notSent", startedAt: startedAt, detail: "not connected")
-            return false
-        }
-        guard !isInPlaybackMode, !isPlaybackExitUncertain, !isMediaBrowseHoldingCamera else {
-            lastError = "\(camera.nickname) cannot switch lenses while in playback mode."
-            appendLog(command: "selectOpticalLens", stage: "rejected", startedAt: startedAt, detail: "in playback")
-            return false
-        }
-        guard canonicalLens.zoomFactor.isFinite, canonicalLens.zoomFactor >= CamFov.minFactor else {
-            let reason = "\(camera.nickname) cannot address \(canonicalLens.displayLabel) over DJI zoom control."
-            lastError = reason
-            appendLog(command: "selectOpticalLens", stage: "rejected", startedAt: startedAt, detail: canonicalLens.displayLabel)
-            return false
-        }
-
-        zoomCommandToken &+= 1
-        let myZoomToken = zoomCommandToken
-        isZoomCommandInFlight = true
-        pendingOpticalLensID = canonicalLens.id
-        pendingZoomStopID = canonicalLens.id
-        defer {
-            if zoomCommandToken == myZoomToken {
-                isZoomCommandInFlight = false
-                pendingOpticalLensID = nil
-                pendingZoomStopID = nil
-            }
-        }
-
-        let priorZoomRevision = zoomTelemetryRevision
-        let frame = Commands.setZoom(factor: canonicalLens.zoomFactor)
-        let outcome = await sendSettingAndAwaitReply(
-            frame,
-            expectedGeneration: startGen,
-            timeout: settingReplyTimeout
-        )
-        // Ignore retired connections so a drop/reconnect error set by `scheduleReconnect` is never overwritten.
-        guard generation == startGen, zoomCommandToken == myZoomToken else {
-            return false
-        }
-        guard case .accepted = outcome else {
-            let reason = outcome.description
-            appendLog(command: "selectOpticalLens", stage: reason, startedAt: startedAt, detail: canonicalLens.displayLabel)
-            lastError = "\(camera.nickname) lens switch to \(canonicalLens.displayLabel) failed (\(reason))."
-            return false
-        }
-
-        if zoomTelemetryRevision != priorZoomRevision, let reported = controlPort.rawStatus.zoomFactor {
-            currentZoomFactor = reported
-            hasReportedZoomFactor = true
-            updateRequestedControlState {
-                $0.opticalLensID = nil
-                $0.zoomFactor = nil
-            }
-            let matchedTarget = doesReportedZoom(
-                reported,
-                matchTargetFactor: canonicalLens.zoomFactor,
-                targetLens: canonicalLens
-            )
-            if matchedTarget {
-                if camera.capabilities[.switchLensOrZoom] != .confirmed {
-                    camera.capabilities[.switchLensOrZoom] = .confirmed
-                    onCameraUpdated(camera)
-                }
-                appendLog(command: "selectOpticalLens", stage: "confirmed", startedAt: startedAt, detail: canonicalLens.displayLabel)
-            } else {
-                appendLog(
-                    command: "selectOpticalLens",
-                    stage: "readbackMismatch",
-                    startedAt: startedAt,
-                    detail: String(format: "%@ (reported %.1fx)", canonicalLens.displayLabel, reported)
-                )
-            }
-        } else {
-            // Keep requested lens separate from camera-reported zoom/lens telemetry until fresh
-            // `cam_lens_state` / `cam_fov` readback arrives.
-            hasPendingZoomCapabilityConfirmation = true
-            updateRequestedControlState {
-                $0.opticalLensID = canonicalLens.id
-                $0.zoomFactor = canonicalLens.zoomFactor
-            }
-            appendLog(command: "selectOpticalLens", stage: "acceptedAwaitingReadback", startedAt: startedAt, detail: canonicalLens.displayLabel)
-        }
-        pendingActiveShotPreset = nil
-        activeShotPresetID = nil
-        lastError = nil
-        return true
-    }
-
-    /// Selects any optical or digital zoom stop derived from `featureProfile`, validating
-    /// availability (mode, resolution, color, firmware, and playback/recording safety) without
-    /// disrupting active recording.
-    @discardableResult
-    public func selectZoomStop(_ stop: CameraZoomStopOption) async -> Bool {
-        let zoomCaps = featureProfile.lensAndZoom
-        guard zoomCaps.zoomWriteSupport.isInteractive else {
-            let reason = zoomCaps.zoomWriteSupport.detailText
-                ?? "\(camera.nickname) does not support remote zoom writes."
-            lastError = "\(camera.nickname): \(reason)"
-            return false
-        }
-        if let blockReason = zoomCaps.writeBlockReason {
-            lastError = "\(camera.nickname): \(blockReason)"
-            return false
-        }
-        guard let matchedStop = zoomCaps.stops.first(where: { $0.id == stop.id })
-            ?? zoomCaps.matchingStop(forZoomFactor: stop.zoomFactor)
-        else {
-            lastError = "\(camera.nickname) does not offer \(stop.displayLabel)."
-            return false
-        }
-        guard matchedStop.isAvailable else {
-            let reason = matchedStop.unavailableReason ?? "\(matchedStop.displayLabel) is currently unavailable."
-            lastError = "\(camera.nickname): \(reason)"
-            return false
-        }
-        if matchedStop.isOpticalNative, opticalLensProfile.isMultiLens, let opticalLens = matchedStop.opticalLens {
-            return await selectOpticalLens(opticalLens)
-        }
-        return await setZoom(factor: matchedStop.zoomFactor)
-    }
-
-    /// Sends a live zoom factor (`0x02/0xB8`) on zoom-capable bodies and confirms the camera reply
-    /// before marking zoom supported or updating the displayed stop. Safe while recording or stopped.
-    @discardableResult
-    public func setZoom(factor: Double) async -> Bool {
-        let startGen = generation
-        if let blockReason = opticalLensProfile.zoomWriteBlockReason(in: opticalCaptureContext) {
-            lastError = "\(camera.nickname): \(blockReason)"
-            return false
-        }
-        let allowedStops = supportedZoomStops
-        guard let maxAllowed = allowedStops.max(), maxAllowed > 1.0 else {
-            lastError = "\(camera.nickname) does not allow remote zoom in its current mode."
-            return false
-        }
-        guard !isZoomCommandInFlight, pendingShotPresetID == nil else {
-            lastError = "\(camera.nickname) is already switching zoom, lens, or recalling a shot."
-            return false
-        }
-        guard hasHealthyDatalink else {
-            lastError = "\(camera.nickname) is not connected."
-            return false
-        }
-        guard !isInPlaybackMode, !isPlaybackExitUncertain, !isMediaBrowseHoldingCamera else {
-            lastError = "\(camera.nickname) cannot zoom while in playback mode."
-            return false
-        }
-        guard factor.isFinite else { return false }
-        let clamped = min(maxAllowed, max(1.0, factor))
-        let baselineZoom = reportedZoomFactor
-        let feedbackSeqBeforeSend = zoomFeedbackSequence
-        let startedAt = now()
-
-        zoomCommandToken &+= 1
-        let myZoomToken = zoomCommandToken
-        isZoomCommandInFlight = true
-        let pendingStop = featureProfile.lensAndZoom.matchingStop(forZoomFactor: clamped)
-        pendingZoomStopID = pendingStop?.id ?? CameraZoomStopOption.digitalID(forZoomFactor: clamped)
-        defer {
-            if zoomCommandToken == myZoomToken {
-                isZoomCommandInFlight = false
-                pendingZoomStopID = nil
-            }
-        }
-
-        let priorZoomRevision = zoomTelemetryRevision
-        let frame = Commands.setZoom(factor: clamped)
-        let outcome = await sendSettingAndAwaitReply(
-            frame,
-            expectedGeneration: startGen,
-            timeout: settingReplyTimeout
-        )
-        // Ignore retired connections so a drop/reconnect error set by `scheduleReconnect` is never overwritten.
-        guard generation == startGen, zoomCommandToken == myZoomToken else {
-            return false
-        }
-        guard case .accepted = outcome else {
-            let reason = outcome.description
-            appendLog(command: "setZoom", stage: reason, startedAt: startedAt, detail: String(format: "%.1fx", clamped))
-            lastError = "\(camera.nickname) zoom failed (\(reason))."
-            return false
-        }
-        // Keep `currentZoomFactor`, `reportedZoomFactor`, and `hasReportedZoomFactor` strictly
-        // tied to live camera feedback (`cam_fov`/`cam_lens_state`) so a `0x00` ACK alone never
-        // overwrites observed lens/zoom telemetry before fresh readback arrives.
-        let currentMaxAllowed = supportedZoomStops.max()
-        let zoomLogStage: String
-        let zoomLogDetail: String
-        let requestedLens = opticalLensProfile.isMultiLens
-            ? opticalLensProfile.activeLens(forZoomFactor: clamped)
-            : nil
-        if zoomTelemetryRevision != priorZoomRevision,
-           let reported = controlPort.rawStatus.zoomFactor,
-           let currentMaxAllowed,
-           reported <= currentMaxAllowed + 0.05
-        {
-            currentZoomFactor = reported
-            reportedZoomFactor = reported
-            hasReportedZoomFactor = true
-            updateRequestedControlState {
-                $0.zoomFactor = nil
-                $0.opticalLensID = nil
-            }
-            let matchedTarget = doesReportedZoom(
-                reported,
-                matchTargetFactor: clamped,
-                targetLens: requestedLens
-            )
-            if matchedTarget {
-                if camera.capabilities[.switchLensOrZoom] != .confirmed {
-                    camera.capabilities[.switchLensOrZoom] = .confirmed
-                    onCameraUpdated(camera)
-                }
-                zoomLogStage = "confirmed"
-                zoomLogDetail = String(format: "%.1fx", reported)
-            } else {
-                zoomLogStage = "readbackMismatch"
-                zoomLogDetail = String(format: "requested %.1fx, reported %.1fx", clamped, reported)
-            }
-        } else {
-            hasPendingZoomCapabilityConfirmation = true
-            updateRequestedControlState {
-                $0.zoomFactor = clamped
-                $0.opticalLensID = requestedLens?.id
-            }
-            zoomLogStage = "acceptedAwaitingReadback"
-            zoomLogDetail = String(format: "%.1fx", clamped)
-        }
-        pendingActiveShotPreset = nil
-        activeShotPresetID = nil
-        if let baselineZoom, generation == startGen {
-            let sawFreshFeedback = zoomFeedbackSequence > feedbackSeqBeforeSend
-            if sawFreshFeedback, let live = reportedZoomFactor, abs(live - baselineZoom) >= 0.25 {
-                lastAcceptedZoomRequest = nil
-            } else {
-                lastAcceptedZoomRequest = AcceptedZoomRequest(
-                    baselineFactor: baselineZoom,
-                    requestedFactor: clamped,
-                    observedFeedbackAfterAck: sawFreshFeedback
-                )
-            }
-        }
-        lastError = nil
-        appendLog(
-            command: "setZoom",
-            stage: zoomLogStage,
-            startedAt: startedAt,
-            detail: zoomLogDetail
-        )
-        return true
-    }
-
-    private var settingReplyTimeout: Duration {
+    internal var settingReplyTimeout: Duration {
         timing.wireTimeout > .zero ? min(.seconds(2), timing.wireTimeout) : .seconds(2)
     }
 
@@ -3641,12 +2206,12 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         isCommandInFlight = isRecordingCommandInFlight || preRollWriteInFlightCount > 0
     }
 
-    private func beginPreRollWrite() {
+    internal func beginPreRollWrite() {
         preRollWriteInFlightCount += 1
         syncCommandInFlightFlag()
     }
 
-    private func endPreRollWrite() {
+    internal func endPreRollWrite() {
         preRollWriteInFlightCount = max(0, preRollWriteInFlightCount - 1)
         syncCommandInFlightFlag()
     }
@@ -3861,471 +2426,180 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         try await sleep(duration)
     }
 
-    // MARK: - Auditorium Stealth Mode (Tally LED & System Beep Mute — pre-roll only)
+    // MARK: - Narrow internal extension bridges (keeps private recording-safety state encapsulated)
 
-    /// Sets camera-body Tally LED state (`Off` / `On`) over verified DJI DUML bytes.
-    /// Strictly pre-roll only (`telemetry.recording == .stopped`); never emits unverified bytes.
-    @discardableResult
-    public func setTallyLED(_ state: DJITallyLEDState) async -> DJIStealthOutcome {
-        await applyStealthSetting(.tallyLED(state))
+    internal enum RawSettingFrameWaitResult {
+        case replied(frame: Duml.Frame, seq: UInt16)
+        case timedOut
+        case cancelled
+        case connectionChanged
+        case notSent
     }
 
-    /// Sets camera-body system beep / prompt volume over verified DJI DUML bytes.
-    /// Strictly pre-roll only (`telemetry.recording == .stopped`); never emits unverified bytes.
-    @discardableResult
-    public func setBeepVolume(_ state: DJIBeepVolumeState) async -> DJIStealthOutcome {
-        await applyStealthSetting(.beepVolume(state))
+    internal var currentZoomTelemetryRevision: UInt64 { zoomTelemetryRevision }
+    internal var currentZoomFeedbackSequence: UInt64 { zoomFeedbackSequence }
+
+    internal func setLastError(_ message: String?) {
+        lastError = message
     }
 
-    /// Applies one stealth setting with strict capability gating, pre-roll safety, command
-    /// serialization, and positive `0x00` ACK verification before confirming `stealthState`.
-    @discardableResult
-    public func applyStealthSetting(_ setting: DJIStealthSetting) async -> DJIStealthOutcome {
-        let capability = stealthCapability
-        guard capability.isSupportedBody,
-              let command = capability.wireProfile.setCommand(for: setting)
-        else {
-            let reason = capability.statusExplanation
-            recordControlError(reason)
-            return .unsupported(reason)
-        }
-        if let blocked = checkStealthPreconditions() {
-            recordControlError(blocked.userMessage)
-            return blocked
-        }
-
-        let startGen = generation
-        beginControlExecution(holdsRecordingLock: true)
-        defer { endControlExecution(holdsRecordingLock: true) }
-
-        return await executeVerifiedStealthCommand(
-            setting: setting,
-            command: command,
-            expectedGeneration: startGen
-        )
+    internal func setLastAppliedPresetName(_ name: String?) {
+        lastAppliedPresetName = name
     }
 
-    /// Applies Auditorium Stealth Mode (Tally LED Off + System Beeps Muted) to this camera if
-    /// connected, idle, confirmed stopped, and backed by verified DUML wire bytes.
-    /// Never stops recording, never interferes with active capture, and reports partial/unsupported
-    /// outcomes honestly.
-    @discardableResult
-    public func applyAuditoriumStealthMode() async -> DJIStealthCameraResult {
-        let capability = stealthCapability
-        guard capability.isSupportedBody, capability.supportsAuditoriumStealth else {
-            return DJIStealthCameraResult(
-                cameraID: cameraID,
-                nickname: camera.nickname,
-                modelName: camera.modelName,
-                status: .unsupported(capability.statusExplanation)
-            )
-        }
-
-        if let blocked = checkStealthPreconditions() {
-            return DJIStealthCameraResult(
-                cameraID: cameraID,
-                nickname: camera.nickname,
-                modelName: camera.modelName,
-                status: DJIStealthAndVoice.cameraResultStatus(forBlocked: blocked)
-            )
-        }
-
-        let targets = DJIStealthAndVoice.auditoriumStealthTargets(from: capability)
-        guard !targets.isEmpty else {
-            return DJIStealthCameraResult(
-                cameraID: cameraID,
-                nickname: camera.nickname,
-                modelName: camera.modelName,
-                status: .unsupported(capability.statusExplanation)
-            )
-        }
-
-        let startGen = generation
-        beginControlExecution(holdsRecordingLock: true)
-        defer { endControlExecution(holdsRecordingLock: true) }
-
-        var applied: [DJIStealthSetting] = []
-        var unsupportedReasons: [String] = []
-        var failureReason: String?
-
-        for (index, item) in targets.enumerated() {
-            if index > 0 {
-                // Re-verify link generation and pre-roll stopped state before the second write
-                // in case the operator pressed the physical REC button between packets.
-                guard generation == startGen, hasHealthyDatalinkForControls else {
-                    failureReason = "Connection changed during Auditorium Stealth."
-                    break
-                }
-                guard telemetry.recording.isConfirmedStopped else {
-                    failureReason = telemetry.recording.isConfirmedRecording
-                        ? "Recording started before all stealth settings completed."
-                        : "Recording state became unknown before all stealth settings completed."
-                    break
-                }
-            }
-
-            let outcome = await executeVerifiedStealthCommand(
-                setting: item.setting,
-                command: item.command,
-                expectedGeneration: startGen
-            )
-            switch outcome {
-            case .confirmed(let confirmedSetting):
-                applied.append(confirmedSetting)
-            case .unsupported(let reason):
-                unsupportedReasons.append(reason)
-            default:
-                failureReason = outcome.userMessage ?? "Command failed."
-            }
-            if failureReason != nil {
-                break
-            }
-        }
-
-        let summary = DJIStealthAndVoice.summarizeAuditoriumStealth(
-            applied: applied,
-            targetsCount: targets.count,
-            unsupportedReasons: unsupportedReasons,
-            failureReason: failureReason,
-            modelName: camera.modelName
-        )
-        if generation == startGen {
-            if summary.shouldClearControlError {
-                clearControlError()
-            } else if let error = summary.controlError {
-                recordControlError(error)
-            }
-        }
-
-        return DJIStealthCameraResult(
-            cameraID: cameraID,
-            nickname: camera.nickname,
-            modelName: camera.modelName,
-            status: summary.status
-        )
+    internal func setPendingPresetConfirmation(_ pending: PendingPresetConfirmation?) {
+        pendingPresetConfirmation = pending
     }
 
-    private func checkStealthPreconditions() -> DJIStealthOutcome? {
-        DJIStealthAndVoice.checkStealthPreconditions(
-            nickname: camera.nickname,
-            isConnected: linkStatus.isConnected,
-            hasHealthyDatalink: hasHealthyDatalinkForControls,
-            isBusy: isCommandInFlight || isControlCommandInFlight || isTestingCapabilities || isMediaBrowseHoldingCamera,
-            recording: telemetry.recording
-        )
-    }
-
-    private func executeVerifiedStealthCommand(
-        setting: DJIStealthSetting,
-        command: DJIStealthWireCommand,
-        expectedGeneration startGen: Int
-    ) async -> DJIStealthOutcome {
-        guard let frame = command.makeSetFrame() else {
-            let msg = "Malformed stealth wire specification for \(setting.label)."
-            recordControlError(msg)
-            return .notSent(msg)
-        }
-        let startedAt = now()
-        guard generation == startGen,
-              let seq = datalink?.send(frame)
-        else {
-            let msg = "Unable to send \(setting.commandName) to \(camera.nickname)."
-            if generation == startGen { recordControlError(msg) }
-            appendLog(command: setting.commandName, stage: "notSent", startedAt: startedAt, detail: setting.detail)
-            return .notSent(msg)
-        }
-
-        let key = DJIPendingReplyKey(cmdSet: frame.cmdSet, cmdId: frame.cmdId, seq: seq)
-        let waitOutcome = await settingReplyWaiter.wait(
-            for: key,
-            timeout: timing.controlReplyTimeout
-        )
-
-        let replyFrame: Duml.Frame
-        switch waitOutcome {
-        case .replied(let entry):
-            guard generation == startGen, datalink != nil else {
-                appendLog(command: setting.commandName, stage: "notSent", startedAt: startedAt, detail: "connection changed")
-                return .notSent("Connection changed before \(setting.label) completed.")
-            }
-            replyFrame = entry.frame
-        case .retired:
-            appendLog(command: setting.commandName, stage: "notSent", startedAt: startedAt, detail: "connection changed")
-            return .notSent("Connection changed before \(setting.label) completed.")
-        case .timedOut:
-            guard generation == startGen, datalink != nil else {
-                appendLog(command: setting.commandName, stage: "notSent", startedAt: startedAt, detail: "connection changed")
-                return .notSent("Connection changed before \(setting.label) completed.")
-            }
-            clearConfirmedStealthField(for: setting)
-            appendLog(command: setting.commandName, stage: "timedOut", startedAt: startedAt, detail: setting.detail)
-            recordControlError(DJIStealthOutcome.timedOut.userMessage)
-            return .timedOut
-        case .cancelled:
-            clearConfirmedStealthField(for: setting)
-            appendLog(command: setting.commandName, stage: "timedOut", startedAt: startedAt, detail: "cancelled")
-            return .timedOut
-        }
-
-        let reduction = DJIStealthAndVoice.reduceStealthAckReply(
-            replyFrame: replyFrame,
-            command: command,
-            expectedSeq: seq,
-            setting: setting,
-            nickname: camera.nickname,
-            currentState: stealthState
-        )
-        if reduction.nextState != stealthState {
-            stealthState = reduction.nextState
-        }
-        if reduction.shouldClearControlError {
-            clearControlError()
-        } else if let error = reduction.controlError {
-            recordControlError(error)
-        }
-        appendLog(
-            command: setting.commandName,
-            stage: reduction.logStage,
-            startedAt: startedAt,
-            detail: reduction.logDetail
-        )
-        return reduction.outcome
-    }
-
-    private func clearConfirmedStealthField(for setting: DJIStealthSetting) {
-        let next = DJIStealthAndVoice.clearingField(for: setting, in: stealthState)
+    internal func setStealthState(_ next: DJIStealthState) {
         if next != stealthState {
             stealthState = next
         }
     }
 
-    // MARK: - Action 6 Voice Control Pre-Show Safety (0x02/0x8E PID 0x000A)
-
-    /// Queries Action 6 (`0x0018`) Voice Control state (`00 01 0A 00`) while strictly stopped.
-    /// Never transmits to non-Action-6 bodies or when recording state is `.recording` or `.unknown`.
-    @discardableResult
-    public func queryVoiceControlState() async -> DJIVoiceControlOutcome {
-        let capability = voiceControlCapability
-        guard capability.isSupported else {
-            recordControlError(capability.statusExplanation)
-            return .unsupported(capability.statusExplanation)
+    internal func setVoiceControlState(_ next: DJIVoiceControlState?) {
+        if next != voiceControlState {
+            voiceControlState = next
         }
-        if let blocked = checkVoiceControlPreconditions() {
-            recordControlError(blocked.userMessage)
-            return blocked
-        }
-
-        let startGen = generation
-        let startedAt = now()
-        beginControlExecution(holdsRecordingLock: false)
-        defer { endControlExecution(holdsRecordingLock: false) }
-
-        let outcome = await executeVoiceControlGet(
-            expectedGeneration: startGen,
-            commandName: "getVoiceControl",
-            startedAt: startedAt
-        )
-        if generation == startGen {
-            let reduction = DJIStealthAndVoice.reduceVoiceControlQueryOutcome(
-                outcome,
-                currentState: voiceControlState
-            )
-            if voiceControlState != reduction.nextState {
-                voiceControlState = reduction.nextState
-            }
-            if reduction.shouldClearControlError {
-                clearControlError()
-            } else {
-                recordControlError(reduction.controlError)
-            }
-        }
-        return outcome
     }
 
-    /// Disables Action 6 (`0x0018`) Voice Control (`01 01 0A 00 01 00`) with strict single-byte
-    /// `0x00` ACK verification followed by a mandatory GET readback (`00 01 0A 00` -> `00`).
-    ///
-    /// Hard safety guarantees:
-    /// - Strictly gated to Osmo Action 6 (`0x0018`) only.
-    /// - Strictly pre-roll only (`telemetry.recording == .stopped` + connected + healthy datalink).
-    /// - Never sends when `.recording` or `.unknown`.
-    /// - Holds the session command lock across both SET and GET readback.
-    /// - Confirms `voiceControlState = .off` ONLY after both strict `[0x00]` SET ACK and GET `00` readback.
-    @discardableResult
-    public func disableVoiceControl() async -> DJIVoiceControlOutcome {
-        let capability = voiceControlCapability
-        guard capability.isSupported else {
-            recordControlError(capability.statusExplanation)
-            return .unsupported(capability.statusExplanation)
-        }
-        if let blocked = checkVoiceControlPreconditions() {
-            recordControlError(blocked.userMessage)
-            return blocked
-        }
-
-        let startGen = generation
-        let startedAt = now()
-        beginControlExecution(holdsRecordingLock: true)
-        defer { endControlExecution(holdsRecordingLock: true) }
-
-        // Step 1: Transmit SET PID 0x000A = 00 (`01 01 0A 00 01 00`) and verify strict 1-byte `[0x00]` ACK.
-        let setFrame = DJIVoiceControlWireCodec.encodeDisableFrame()
-        let setReply = await sendVoiceControlFrameAndAwaitReply(
-            setFrame,
-            expectedGeneration: startGen
-        )
-        switch setReply {
-        case .notSent(let reason):
-            if generation == startGen {
-                voiceControlState = nil
-                recordControlError(reason)
+    internal func clearShotPresetHighlight(matching presetID: UUID?) {
+        if let presetID {
+            if activeShotPresetID == presetID {
+                activeShotPresetID = nil
             }
-            appendLog(command: "disableVoiceControl", stage: "notSent", startedAt: startedAt, detail: reason)
-            return .notSent(reason)
-        case .timedOut:
-            if generation == startGen {
-                voiceControlState = nil
-                recordControlError(DJIVoiceControlOutcome.timedOut.userMessage)
+            if pendingActiveShotPreset?.presetID == presetID {
+                pendingActiveShotPreset = nil
             }
-            appendLog(command: "disableVoiceControl", stage: "timedOut", startedAt: startedAt, detail: "SET PID 0x000A")
-            return .timedOut
-        case .replied(let replyFrame, let seq):
-            guard generation == startGen else {
-                return .notSent("Connection changed before Voice Control disable completed.")
-            }
-            let ack = DJIStealthAndVoice.reduceVoiceControlSetAckReply(
-                replyFrame: replyFrame,
-                expectedSeq: seq,
-                nickname: camera.nickname
-            )
-            if !ack.accepted, let failure = ack.failureOutcome {
-                voiceControlState = nil
-                recordControlError(ack.controlError)
-                if let stage = ack.logStage {
-                    appendLog(command: "disableVoiceControl", stage: stage, startedAt: startedAt, detail: ack.logDetail)
-                }
-                return failure
-            }
-        }
-
-        // Step 2: Re-verify link health and `.stopped` recording state before transmitting GET readback.
-        guard generation == startGen, hasHealthyDatalinkForControls else {
-            if generation == startGen {
-                voiceControlState = nil
-                recordControlError("Connection changed before Voice Control readback completed.")
-            }
-            appendLog(command: "disableVoiceControl", stage: "readbackFailed", startedAt: startedAt, detail: "link changed")
-            return .readbackFailed("Connection changed before Voice Control readback completed.")
-        }
-        guard telemetry.recording.isConfirmedStopped else {
-            voiceControlState = nil
-            let reason = telemetry.recording.isConfirmedRecording
-                ? "Recording started before Voice Control readback could verify Off."
-                : "Recording state became unknown before Voice Control readback could verify Off."
-            recordControlError(reason)
-            appendLog(command: "disableVoiceControl", stage: "readbackFailed", startedAt: startedAt, detail: reason)
-            return .readbackFailed(reason)
-        }
-
-        // Step 3: Mandatory GET PID 0x000A (`00 01 0A 00`) readback verification.
-        let readback = await executeVoiceControlGet(
-            expectedGeneration: startGen,
-            commandName: "disableVoiceControl.readback",
-            startedAt: startedAt
-        )
-        guard generation == startGen else {
-            return .readbackFailed("Connection changed before Voice Control readback completed.")
-        }
-        let reduction = DJIStealthAndVoice.reduceVoiceControlDisableReadback(readback)
-        if voiceControlState != reduction.nextState {
-            voiceControlState = reduction.nextState
-        }
-        if reduction.shouldClearControlError {
-            clearControlError()
         } else {
-            recordControlError(reduction.controlError)
-        }
-        if let stage = reduction.logStage {
-            appendLog(command: "disableVoiceControl", stage: stage, startedAt: startedAt, detail: reduction.logDetail)
-        }
-        return reduction.outcome
-    }
-
-    private enum VoiceControlFrameWaitResult {
-        case replied(frame: Duml.Frame, seq: UInt16)
-        case timedOut
-        case notSent(String)
-    }
-
-    private func checkVoiceControlPreconditions() -> DJIVoiceControlOutcome? {
-        DJIStealthAndVoice.checkVoiceControlPreconditions(
-            nickname: camera.nickname,
-            isConnected: linkStatus.isConnected,
-            hasHealthyDatalink: hasHealthyDatalinkForControls,
-            isBusy: isCommandInFlight || isControlCommandInFlight || isTestingCapabilities,
-            recording: telemetry.recording
-        )
-    }
-
-    private func executeVoiceControlGet(
-        expectedGeneration startGen: Int,
-        commandName: String,
-        startedAt: MonotonicInstant
-    ) async -> DJIVoiceControlOutcome {
-        let getFrame = DJIVoiceControlWireCodec.encodeGetFrame()
-        let waitResult = await sendVoiceControlFrameAndAwaitReply(
-            getFrame,
-            expectedGeneration: startGen
-        )
-        switch waitResult {
-        case .notSent(let reason):
-            appendLog(command: commandName, stage: "notSent", startedAt: startedAt, detail: reason)
-            return .notSent(reason)
-        case .timedOut:
-            appendLog(command: commandName, stage: "timedOut", startedAt: startedAt, detail: "GET PID 0x000A")
-            return .timedOut
-        case .replied(let replyFrame, let seq):
-            guard generation == startGen else {
-                return .notSent("Connection changed before Voice Control query completed.")
+            if activeShotPresetID != nil {
+                activeShotPresetID = nil
             }
-            let reduction = DJIStealthAndVoice.reduceVoiceControlGetReply(
-                replyFrame: replyFrame,
-                expectedSeq: seq,
-                nickname: camera.nickname
-            )
-            appendLog(command: commandName, stage: reduction.logStage, startedAt: startedAt, detail: reduction.logDetail)
-            return reduction.outcome
+            pendingActiveShotPreset = nil
         }
     }
 
-    private func sendVoiceControlFrameAndAwaitReply(
+    internal func beginShotRecall(presetID: UUID) -> UInt64 {
+        shotRecallToken &+= 1
+        let token = shotRecallToken
+        pendingShotPresetID = presetID
+        isControlCommandInFlight = true
+        return token
+    }
+
+    internal func endShotRecall(token: UInt64) {
+        if shotRecallToken == token {
+            pendingShotPresetID = nil
+        }
+        isControlCommandInFlight = false
+    }
+
+    internal func isShotRecallTokenCurrent(_ token: UInt64) -> Bool {
+        shotRecallToken == token
+    }
+
+    internal func setActiveShotPresetID(_ presetID: UUID?) {
+        activeShotPresetID = presetID
+    }
+
+    internal func setPendingActiveShotPreset(_ target: DJITelemetryReducer.PendingShotPresetTarget?) {
+        pendingActiveShotPreset = target
+    }
+
+    internal func setLastShotRecallResult(_ result: ShotRecallResult) {
+        lastShotRecallResult = result
+    }
+
+    internal func beginZoomCommand(
+        pendingOpticalLensID: String?,
+        pendingZoomStopID: String?
+    ) -> UInt64 {
+        zoomCommandToken &+= 1
+        let token = zoomCommandToken
+        isZoomCommandInFlight = true
+        self.pendingOpticalLensID = pendingOpticalLensID
+        self.pendingZoomStopID = pendingZoomStopID
+        return token
+    }
+
+    internal func endZoomCommand(token: UInt64) {
+        if zoomCommandToken == token {
+            isZoomCommandInFlight = false
+            pendingOpticalLensID = nil
+            pendingZoomStopID = nil
+        }
+    }
+
+    internal func isZoomCommandTokenCurrent(_ token: UInt64) -> Bool {
+        zoomCommandToken == token
+    }
+
+    internal func applyConfirmedZoomFactorReadback(
+        _ reported: Double,
+        updateReportedZoomFactor: Bool
+    ) {
+        currentZoomFactor = reported
+        if updateReportedZoomFactor {
+            reportedZoomFactor = reported
+        }
+        hasReportedZoomFactor = true
+    }
+
+    internal func armPendingZoomCapabilityConfirmation() {
+        hasPendingZoomCapabilityConfirmation = true
+    }
+
+    internal func setLastAcceptedZoomRequest(_ request: AcceptedZoomRequest?) {
+        lastAcceptedZoomRequest = request
+    }
+
+    internal func clearStaleFrameRateIfMismatch(
+        targetFPS: PresetFrameRate,
+        currentResolution: VideoResolution
+    ) {
+        if let currentFPS = telemetry.frameRate,
+           abs(currentFPS - Double(targetFPS.rawValue)) > FrameRateAudit.matchTolerance
+        {
+            controlPort.rawStatus.videoFormat = nil
+            controlPort.rawStatus.fps = 0
+            controlPort.rawStatus.videoResolution = currentResolution
+            var cleared = telemetry
+            cleared.frameRate = nil
+            setTelemetry(cleared)
+        }
+    }
+
+    internal func sendRawSettingFrameAndAwaitReply(
         _ frame: Duml.Frame,
-        expectedGeneration startGen: Int
-    ) async -> VoiceControlFrameWaitResult {
+        expectedGeneration startGen: Int,
+        timeout: Duration
+    ) async -> RawSettingFrameWaitResult {
         guard generation == startGen,
               let seq = datalink?.send(frame)
         else {
-            return .notSent("Unable to send Voice Control frame to \(camera.nickname).")
+            return .notSent
         }
 
         let key = DJIPendingReplyKey(cmdSet: frame.cmdSet, cmdId: frame.cmdId, seq: seq)
         let waitOutcome = await settingReplyWaiter.wait(
             for: key,
-            timeout: timing.controlReplyTimeout
+            timeout: timeout
         )
         switch waitOutcome {
         case .replied(let entry):
             guard generation == startGen, datalink != nil else {
-                return .notSent("Connection changed before Voice Control reply arrived.")
+                return .connectionChanged
             }
             return .replied(frame: entry.frame, seq: seq)
         case .retired:
-            return .notSent("Connection changed before Voice Control reply arrived.")
-        case .timedOut, .cancelled:
+            return .connectionChanged
+        case .timedOut:
             guard generation == startGen, datalink != nil else {
-                return .notSent("Connection changed before Voice Control reply arrived.")
+                return .connectionChanged
             }
             return .timedOut
+        case .cancelled:
+            return .cancelled
         }
     }
 
