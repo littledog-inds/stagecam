@@ -225,7 +225,7 @@ struct InlineDJICameraPreviewSection: View {
     }
 
     private var isRecording: Bool {
-        session.telemetry.recording.isConfirmedRecording
+        session.presentation.rosterStatus.recordingPhase.isConfirmedRecording
     }
 
     var body: some View {
@@ -440,7 +440,7 @@ struct InlinePhoneCameraPreviewSection: View {
     }
 
     private var isRecording: Bool {
-        session.telemetry.recording.isConfirmedRecording
+        session.presentation.rosterStatus.recordingPhase.isConfirmedRecording
     }
 
     var body: some View {
@@ -479,12 +479,12 @@ struct InlinePhoneCameraPreviewSection: View {
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 8)
                 }
-            } else if session.previewState == .streaming,
-                      let image = session.latestDecodedPreviewImage
-            {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFill()
+            } else if session.previewState == .streaming {
+                PhonePreviewSurface(
+                    previewPicture: session.previewPicture,
+                    contentMode: .fill,
+                    waitingMessage: session.linkStatus.isConnected ? "Waiting for preview frames…" : "Camera offline"
+                )
             } else {
                 VStack(spacing: 4) {
                     ProgressView()
@@ -681,51 +681,15 @@ struct ExpandedCameraPreviewView: View {
     }
 
     private func recordingTallyBadge(for managed: ManagedCameraSession) -> some View {
-        Group {
-            switch managed.telemetry.recording {
-            case .recording(let sec):
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(Color.red)
-                        .frame(width: 8, height: 8)
-                    Text(sec.map { String(format: "REC %02d:%02d", $0 / 60, $0 % 60) } ?? "REC")
-                        .font(.caption.weight(.heavy).monospacedDigit())
-                        .foregroundStyle(.red)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                }
-                .fixedSize(horizontal: true, vertical: false)
-                .layoutPriority(1)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(Color.red.opacity(0.16), in: Capsule())
-            case .stopped:
-                Text("STOPPED")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .layoutPriority(1)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Color.white.opacity(0.08), in: Capsule())
-            case .unknown:
-                Label("UNKNOWN", systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(.orange)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .layoutPriority(1)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Color.orange.opacity(0.16), in: Capsule())
-            }
-        }
+        RecordingDurationLabel(
+            presentation: managed.presentation,
+            style: .expandedBadge
+        )
     }
 
     @ViewBuilder
     private func videoStage(for managed: ManagedCameraSession) -> some View {
-        let isRecording = managed.telemetry.recording.isConfirmedRecording
+        let isRecording = managed.presentation.rosterStatus.recordingPhase.isConfirmedRecording
         ZStack {
             Color(white: 0.05)
 
@@ -832,12 +796,12 @@ struct ExpandedCameraPreviewView: View {
                     .multilineTextAlignment(.center)
             }
             .padding(.horizontal, 16)
-        } else if session.previewState == .streaming,
-                  let image = session.latestDecodedPreviewImage
-        {
-            Image(uiImage: image)
-                .resizable()
-                .scaledToFit()
+        } else if session.previewState == .streaming {
+            PhonePreviewSurface(
+                previewPicture: session.previewPicture,
+                contentMode: .fit,
+                waitingMessage: session.linkStatus.isConnected ? "Waiting for camera preview…" : "Camera offline"
+            )
         } else {
             VStack(spacing: 8) {
                 ProgressView().tint(.secondary)
@@ -904,16 +868,26 @@ struct ExpandedCameraPreviewView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 8)
-                if let tc = managed.timecode {
-                    Text(tc)
-                        .font(.caption.monospaced().monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .consoleSingleLinePill()
-                }
+                ExpandedPreviewTimecodeLabel(managed: managed)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
             .background(Color(white: 0.09), in: RoundedRectangle(cornerRadius: 10))
+        }
+    }
+}
+
+/// Isolates 30 fps timecode observation so `ExpandedCameraPreviewView` chrome and lens controls
+/// never re-evaluate on every frame.
+private struct ExpandedPreviewTimecodeLabel: View {
+    let managed: ManagedCameraSession
+
+    var body: some View {
+        if let tc = managed.timecode {
+            Text(tc)
+                .font(.caption.monospaced().monospacedDigit())
+                .foregroundStyle(.secondary)
+                .consoleSingleLinePill()
         }
     }
 }

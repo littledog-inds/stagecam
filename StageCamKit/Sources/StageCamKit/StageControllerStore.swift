@@ -31,6 +31,13 @@ public enum ManagedCameraSession: Identifiable {
         }
     }
 
+    public var presentation: CameraPresentationState {
+        switch self {
+        case .dji(let s): s.presentation
+        case .phone(let s): s.presentation
+        }
+    }
+
     public var linkStatus: CameraLinkStatus {
         switch self {
         case .dji(let s): s.linkStatus
@@ -214,10 +221,25 @@ public final class StageControllerStore {
         "phone-node-auth-\(cameraID.uuidString)"
     }
 
-    public private(set) var kit: ShowKit
+    public private(set) var kit: ShowKit {
+        didSet {
+            reconcileRoster()
+        }
+    }
     public private(set) var localStationIP: String?
-    public private(set) var sessions: [UUID: DJIStationSession] = [:]
-    public private(set) var phoneSessions: [UUID: PhoneCameraSession] = [:]
+    public private(set) var sessions: [UUID: DJIStationSession] = [:] {
+        didSet {
+            reconcileRoster()
+        }
+    }
+    public private(set) var phoneSessions: [UUID: PhoneCameraSession] = [:] {
+        didSet {
+            reconcileRoster()
+        }
+    }
+    /// Structural camera roster that rebuilds and notifies observers ONLY on kit membership,
+    /// session identity, or Woodstock pane-order changes (never on telemetry, timer, or preference edits).
+    public let roster = CameraRoster()
     public private(set) var discoveredCameras: [DJIDiscoveredCamera] = []
     public private(set) var discoveredPhoneNodes: [PhoneCameraDiscoveredNode] = []
     public private(set) var isScanningBLE = false
@@ -361,7 +383,10 @@ public final class StageControllerStore {
     #if canImport(Network)
     @ObservationIgnored private var pathMonitor: NWPathMonitor?
     #endif
+    @ObservationIgnored private let notificationCenter: NotificationCenter
+    @ObservationIgnored private let thermalLevelProvider: @Sendable () -> PreviewThermalLevel
     @ObservationIgnored nonisolated(unsafe) private var thermalObserverToken: NSObjectProtocol?
+    @ObservationIgnored internal private(set) var thermalPolicyRefreshCount: UInt64 = 0
 
     public init(
         transport: any DJIStationTransport,
@@ -381,7 +406,9 @@ public final class StageControllerStore {
         phoneTiming: PhoneCameraSession.TimingPolicy = .init(),
         stealthWireProfileProvider: (@Sendable (KitCamera) -> DJIStealthWireProfile?)? = nil,
         activityLog: SessionLogStore = .shared,
-        notificationSleep: @escaping @Sendable (Duration) async throws -> Void = hostSleep(for:)
+        notificationSleep: @escaping @Sendable (Duration) async throws -> Void = hostSleep(for:),
+        notificationCenter: NotificationCenter = .default,
+        thermalLevelProvider: @escaping @Sendable () -> PreviewThermalLevel = { PreviewThermalLevel.current }
     ) {
         self.transport = transport
         #if canImport(Network)
@@ -397,6 +424,8 @@ public final class StageControllerStore {
             sidecarStore: takeSidecars,
             secretStore: secrets
         )
+        self.notificationCenter = notificationCenter
+        self.thermalLevelProvider = thermalLevelProvider
         let resolvedGearPersistence: any GearInventoryPersistence
         if let gearInventoryPersistence {
             resolvedGearPersistence = gearInventoryPersistence
@@ -779,6 +808,7 @@ public final class StageControllerStore {
                 break
             }
         }
+        reconcileRoster()
         self.virtualSwitcher.reconcileCameras()
         do {
             let loadedInventory = try gearInventoryStore.load()
@@ -812,7 +842,7 @@ public final class StageControllerStore {
         }
         startNetworkPathMonitor()
         startThermalMonitor()
-        applyThermalLevel(.current)
+        applyThermalLevel(thermalLevelProvider())
     }
 
     deinit {
@@ -820,20 +850,45 @@ public final class StageControllerStore {
         pathMonitor?.cancel()
         #endif
         if let thermalObserverToken {
-            NotificationCenter.default.removeObserver(thermalObserverToken)
+            notificationCenter.removeObserver(thermalObserverToken)
         }
     }
 
     private func startThermalMonitor() {
-        thermalObserverToken = NotificationCenter.default.addObserver(
+        thermalObserverToken = notificationCenter.addObserver(
             forName: ProcessInfo.thermalStateDidChangeNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.applyThermalLevel(.current)
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.handleThermalStateNotification()
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    self?.handleThermalStateNotification()
+                }
             }
         }
+    }
+
+    private func handleThermalStateNotification() {
+        applyThermalLevel(thermalLevelProvider())
+    }
+
+    private func reconcileRoster() {
+        let controls: [ManagedCameraSession] = kit.cameras.compactMap { cam in
+            if let dji = sessions[cam.id] { return .dji(dji) }
+            if let phone = phoneSessions[cam.id] { return .phone(phone) }
+            return nil
+        }
+        let baseIDs = controls.map(\.cameraID)
+        let resolvedIDs = WoodstockPaneOrdering.resolvedOrder(
+            savedOrder: kit.woodstockPaneOrder,
+            availableIDs: baseIDs
+        )
+        let woodstock: [ManagedCameraSession] = resolvedIDs.compactMap { managedSession(for: $0) }
+        roster.reconcile(controls: controls, woodstock: woodstock)
     }
 
     private func startNetworkPathMonitor() {
@@ -993,23 +1048,16 @@ public final class StageControllerStore {
     }
 
     /// Ordered multi-vendor camera roster across DJI station cameras and iPhone Camera Nodes.
+    /// Backed by `roster.controlsSessions` so observers rebuild ONLY on membership/identity changes.
     public var allOrderedSessions: [ManagedCameraSession] {
-        kit.cameras.compactMap { cam in
-            if let dji = sessions[cam.id] { return .dji(dji) }
-            if let phone = phoneSessions[cam.id] { return .phone(phone) }
-            return nil
-        }
+        roster.controlsSessions
     }
 
     /// Multi-vendor sessions ordered for the full-screen Woodstock mosaic (index 0 = 62% hero box),
     /// applying persisted `kit.woodstockPaneOrder` across both DJI and iPhone Camera Nodes.
+    /// Backed by `roster.woodstockSessions` so observers rebuild ONLY on membership/identity/order changes.
     public var woodstockAllOrderedSessions: [ManagedCameraSession] {
-        let baseIDs = allOrderedSessions.map(\.cameraID)
-        let resolvedIDs = WoodstockPaneOrdering.resolvedOrder(
-            savedOrder: kit.woodstockPaneOrder,
-            availableIDs: baseIDs
-        )
-        return resolvedIDs.compactMap { managedSession(for: $0) }
+        roster.woodstockSessions
     }
 
     public var allGroupSessions: [any GroupRecordableSession] {
@@ -1020,10 +1068,12 @@ public final class StageControllerStore {
     /// connected or confirmed recording (including an active Direct SoftAP session).
     public var shouldKeepScreenAwake: Bool {
         let kitActive = allOrderedSessions.contains {
-            $0.linkStatus.isConnected || $0.telemetry.recording.isConfirmedRecording
+            let status = $0.presentation.rosterStatus
+            return status.isConnected || status.recordingPhase.isConfirmedRecording
         }
         let directActive = activeDirectDJISession.map {
-            $0.linkStatus.isConnected || $0.telemetry.recording.isConfirmedRecording
+            let status = $0.presentation.rosterStatus
+            return status.isConnected || status.recordingPhase.isConfirmedRecording
         } ?? false
         return kit.preferences.keepScreenAwake && (kitActive || directActive)
     }
@@ -1033,22 +1083,25 @@ public final class StageControllerStore {
     /// while preserving REC tally, battery warnings, and Stop safety.
     public var isAuditoriumDimActive: Bool {
         kit.preferences.auditoriumDimModeEnabled
-            && allOrderedSessions.contains { $0.telemetry.recording.isConfirmedRecording }
+            && allOrderedSessions.contains { $0.presentation.rosterStatus.recordingPhase.isConfirmedRecording }
     }
 
     /// Evaluates Start All and Stop All eligible camera counts in a single context pass, reading
-    /// each session's observable `admissionRevision` so SwiftUI refreshes on mode/capability changes.
+    /// each session's isolated `presentation.rosterStatus` so SwiftUI refreshes on mode/capability
+    /// changes without observing 1 Hz elapsed seconds, throughput, battery, or audio.
     public var groupEligibility: (startCount: Int, stopCount: Int) {
-        let sessionsList = allGroupSessions
+        let managedList = allOrderedSessions
+        let sessionsList = managedList.map(\.asGroupSession)
         var unresolvedPokeIDs = Set<UUID>()
-        for session in sessionsList {
-            _ = session.admissionRevision
-            _ = session.isCommandInFlight
-            _ = session.isStopBlockedByCommandInFlight
-            _ = session.isTestingCapabilities
-            _ = session.linkStatus
-            if session.hasUnresolvedFormatPoke || session.isFormatPokeInFlight {
-                unresolvedPokeIDs.insert(session.cameraID)
+        for managed in managedList {
+            let status = managed.presentation.rosterStatus
+            _ = status.admissionRevision
+            _ = status.isCommandInFlight
+            _ = status.isStopBlockedByCommandInFlight
+            _ = status.isTestingCapabilities
+            _ = status.linkStatus
+            if status.hasUnresolvedFormatPoke || status.isFormatPokeInFlight {
+                unresolvedPokeIDs.insert(managed.cameraID)
             }
         }
         let startContext = GroupRecordCoordinator.buildContext(
@@ -1068,8 +1121,9 @@ public final class StageControllerStore {
     /// Number of configured cameras currently offline and idle (eligible for `connectAllOffline`).
     public var disconnectedCount: Int {
         allOrderedSessions.filter {
-            !$0.linkStatus.isConnected
-                && !$0.linkStatus.isAttemptingConnection
+            let status = $0.presentation.rosterStatus.linkStatus
+            return !status.isConnected
+                && !status.isAttemptingConnection
                 && !isRestoringCamera($0.cameraID)
         }.count
     }
@@ -1360,15 +1414,16 @@ public final class StageControllerStore {
     }
 
     public func firmwareStatus(for session: DJIStationSession) -> FirmwareStatus {
-        firmwareCatalog.status(
-            forModel: session.camera.modelName,
-            reportedFirmware: session.telemetry.firmware
+        let status = session.presentation.rosterStatus
+        return firmwareCatalog.status(
+            forModel: status.modelName,
+            reportedFirmware: status.firmware
         )
     }
 
     public func hasFirmwareChangedSinceTest(for session: DJIStationSession) -> Bool {
         FirmwareCatalog.hasDriftedSinceTest(
-            reported: session.telemetry.firmware,
+            reported: session.presentation.rosterStatus.firmware,
             tested: session.camera.firmwareWhenTested
         )
     }
@@ -4512,7 +4567,7 @@ public final class StageControllerStore {
         let hasUnbrokenParticipant = activeTakeParticipantTokens.contains { cameraID, token in
             guard let session = managedSession(for: cameraID) else { return false }
             return session.sessionObjectID == token.sessionID
-                && session.telemetry.recording.isConfirmedRecording
+                && session.presentation.rosterStatus.recordingPhase.isConfirmedRecording
                 && session.recordingEpoch == token.recordingEpoch
                 && session.confirmedStopCount == token.confirmedStopCount
         }
@@ -4536,11 +4591,14 @@ public final class StageControllerStore {
 
     /// Applies an updated thermal tier across all sessions' live preview controllers.
     public func applyThermalLevel(_ level: PreviewThermalLevel) {
-        thermalLevel = level
+        if thermalLevel != level {
+            thermalLevel = level
+        }
         refreshLivePreviewPolicies()
     }
 
     private func refreshLivePreviewPolicies() {
+        thermalPolicyRefreshCount &+= 1
         if isWoodstockPreviewActive {
             let ordered = woodstockAllOrderedSessions
             for (index, managed) in ordered.enumerated() {
@@ -4617,9 +4675,10 @@ public final class StageControllerStore {
         ShowSubnetAudit.evaluate(
             localStationIP: localStationIP,
             cameras: allOrderedSessions.map {
-                SubnetCameraHost(
-                    lastKnownHost: $0.camera.lastKnownHost,
-                    isConnected: $0.linkStatus.isConnected
+                let status = $0.presentation.rosterStatus
+                return SubnetCameraHost(
+                    lastKnownHost: status.lastKnownHost,
+                    isConnected: status.isConnected
                 )
             }
         )
@@ -4629,12 +4688,13 @@ public final class StageControllerStore {
     /// per-camera intentional overrides. Advisory only — never blocks recording.
     public var frameRateAudit: FrameRateAudit {
         let samples = allOrderedSessions.map { session in
-            FrameRateCameraSample(
+            let status = session.presentation.rosterStatus
+            return FrameRateCameraSample(
                 cameraID: session.cameraID,
-                nickname: session.camera.nickname,
-                fps: session.telemetry.frameRate,
-                isConnected: session.linkStatus.isConnected,
-                isOverrideAllowed: session.camera.allowMixedFrameRateOverride
+                nickname: status.nickname,
+                fps: status.frameRate,
+                isConnected: status.isConnected,
+                isOverrideAllowed: status.allowMixedFrameRateOverride
             )
         }
         return FrameRateAudit.evaluate(
@@ -6116,17 +6176,21 @@ public final class StageControllerStore {
     }
 
     /// Current per-camera battery and storage alert snapshots in show-kit display order.
+    /// Reads ONLY `presentation.rosterStatus`, `presentation.battery`, and `presentation.storage`
+    /// so 1 Hz REC elapsed-seconds ticks and link throughput updates never invalidate alert observers.
     public var cameraAlertSnapshots: [CameraAlertSnapshot] {
         let prefs = kit.preferences
         return allOrderedSessions.map { session in
-            CameraAlertSnapshot(
+            let presentation = session.presentation
+            let status = presentation.rosterStatus
+            return CameraAlertSnapshot(
                 cameraID: session.cameraID,
-                nickname: session.camera.nickname,
-                role: session.camera.role,
-                isConnected: session.linkStatus.isConnected,
-                telemetry: session.telemetry,
-                preferences: prefs,
-                storageMedium: session.activeStorageMedium
+                nickname: status.nickname,
+                role: status.role,
+                isConnected: status.isConnected,
+                battery: presentation.battery,
+                storage: presentation.storage,
+                preferences: prefs
             )
         }
     }

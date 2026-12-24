@@ -176,25 +176,78 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         var colorMode: UInt64 = 0
     }
 
-    public private(set) var camera: KitCamera
+    /// Per-session isolated presentation state (`rosterStatus`, `recordingElapsedSeconds`,
+    /// `battery`, `storage`, `link`) so 1 Hz REC timer ticks and throughput updates invalidate
+    /// only their dedicated SwiftUI leaves without re-evaluating parent tiles or root views.
+    public let presentation: CameraPresentationState
+
+    public private(set) var camera: KitCamera {
+        didSet {
+            if camera.modelId != oldValue.modelId
+                || camera.bleAdvertisedName != oldValue.bleAdvertisedName
+                || camera.modelName != oldValue.modelName
+            {
+                refreshCachedModelAndProfiles()
+            }
+            if camera != oldValue {
+                invalidateFeatureProfileCache()
+                syncPresentationRosterStatus()
+            }
+        }
+    }
     public private(set) var linkStatus: CameraLinkStatus = .disconnected {
         didSet {
+            if linkStatus != oldValue {
+                presentation.updateLink(status: linkStatus, metrics: linkMetrics)
+                syncPresentationRosterStatus()
+            }
             if linkStatus.isConnected != oldValue.isConnected {
                 onAlertTelemetryChanged?()
             }
         }
     }
-    public private(set) var telemetry: CameraTelemetry = CameraTelemetry() {
+    /// Structural telemetry with `recording` normalized to `.recording(elapsedSeconds: nil)` so
+    /// 1 Hz elapsed-seconds ticks never trigger SwiftUI observation on `telemetry`.
+    private var structuralTelemetry: CameraTelemetry = CameraTelemetry() {
         didSet {
-            if telemetry.batteryPercent != oldValue.batteryPercent
-                || telemetry.isCharging != oldValue.isCharging
-                || telemetry.storageFreeMB != oldValue.storageFreeMB
-                || telemetry.recordRemainingSeconds != oldValue.recordRemainingSeconds
+            if structuralTelemetry.batteryPercent != oldValue.batteryPercent
+                || structuralTelemetry.isCharging != oldValue.isCharging
+                || structuralTelemetry.storageFreeMB != oldValue.storageFreeMB
+                || structuralTelemetry.recordRemainingSeconds != oldValue.recordRemainingSeconds
             {
                 onAlertTelemetryChanged?()
             }
         }
     }
+    @ObservationIgnored private var _latestElapsedSeconds: Int?
+    /// Camera-reported telemetry snapshot (including live `elapsedSeconds` when recording) while
+    /// observing ONLY structural fields so 1 Hz timer ticks notify only `presentation.recordingElapsedSeconds`.
+    public var telemetry: CameraTelemetry {
+        var value = structuralTelemetry
+        if case .recording = value.recording {
+            value.recording = .recording(elapsedSeconds: _latestElapsedSeconds)
+        }
+        return value
+    }
+
+    private func setTelemetry(_ next: CameraTelemetry) {
+        let nextElapsed: Int? = if case .recording(let sec) = next.recording { sec } else { nil }
+        var normalized = next
+        if case .recording = normalized.recording {
+            normalized.recording = .recording(elapsedSeconds: nil)
+        }
+        _latestElapsedSeconds = nextElapsed
+        presentation.applyTelemetry(
+            normalized,
+            elapsedSeconds: nextElapsed,
+            storageMedium: activeStorageMedium,
+            rosterStatus: makeCurrentRosterStatus(from: normalized)
+        )
+        if normalized != structuralTelemetry {
+            structuralTelemetry = normalized
+        }
+    }
+
     /// Active storage medium backing the camera's latest fresh storage readout, matching
     /// `computeFreshStorageTelemetry()`'s aggregate-first selection rule.
     public var activeStorageMedium: CameraStorageMedium {
@@ -210,25 +263,61 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         return .unknown
     }
     /// Isolated from `telemetry` so frame-rate updates do not re-render recording controls on A12.
-    public private(set) var timecode: String?
+    public private(set) var timecode: String? {
+        didSet {
+            if (oldValue == nil) != (timecode == nil) {
+                syncPresentationRosterStatus()
+            }
+        }
+    }
     /// Isolated from `telemetry` so 10-30 Hz audio pushes do not re-render cards without meters.
-    public private(set) var audioLevels: AudioChannelLevel?
+    public private(set) var audioLevels: AudioChannelLevel? {
+        didSet {
+            if (oldValue == nil) != (audioLevels == nil) {
+                syncPresentationRosterStatus()
+            }
+        }
+    }
     /// Sampled once per second: Wi-Fi link health tier, throughput, and last command ACK RTT.
-    public private(set) var linkMetrics: CameraLinkMetrics = .offline
+    public private(set) var linkMetrics: CameraLinkMetrics = .offline {
+        didSet {
+            if linkMetrics != oldValue {
+                presentation.updateLink(status: linkStatus, metrics: linkMetrics)
+            }
+        }
+    }
     public private(set) var commandStatusMessage: String?
     public private(set) var lastError: String?
     public private(set) var lastStationError: DJIStationError?
     public private(set) var commandLog: [CommandTimingEntry] = []
-    public private(set) var isCommandInFlight = false
+    public private(set) var isCommandInFlight = false {
+        didSet {
+            if isCommandInFlight != oldValue {
+                syncPresentationRosterStatus()
+            }
+        }
+    }
     /// True ONLY while an explicit Start/Stop recording command is actively executing.
     /// Pre-roll setting/audio/preset/FPS writes never set this flag so Stop Recording and
     /// Stop All are never blocked behind a slow pre-roll reply.
-    public private(set) var isRecordingCommandInFlight = false
+    public private(set) var isRecordingCommandInFlight = false {
+        didSet {
+            if isRecordingCommandInFlight != oldValue {
+                syncPresentationRosterStatus()
+            }
+        }
+    }
     public var isStopBlockedByCommandInFlight: Bool { isRecordingCommandInFlight }
     private var preRollWriteInFlightCount = 0
     private var unresolvedFormatPokeRestoreAckedAt: MonotonicInstant?
     public private(set) var isControlCommandInFlight = false
-    public private(set) var isTestingCapabilities = false
+    public private(set) var isTestingCapabilities = false {
+        didSet {
+            if isTestingCapabilities != oldValue {
+                syncPresentationRosterStatus()
+            }
+        }
+    }
     public private(set) var isWoodstockPreviewRequested = false
     public private(set) var isInlinePreviewEnabled = false
     /// True whenever either Woodstock mosaic or the main Controls card's inline/expanded preview is enabled.
@@ -264,11 +353,23 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     public private(set) var requestedControlState = DJIRequestedControlState()
     /// Non-nil from a Pocket 3 first-picture format kick until fresh `cam_video_param_v2` telemetry
     /// confirms restoration back to `originalFormat` (or link teardown). Blocks StageCam Start while set.
-    public private(set) var unresolvedFormatPoke: UnresolvedFormatPokeState?
+    public private(set) var unresolvedFormatPoke: UnresolvedFormatPokeState? {
+        didSet {
+            if (oldValue == nil) != (unresolvedFormatPoke == nil) {
+                syncPresentationRosterStatus()
+            }
+        }
+    }
     public var hasUnresolvedFormatPoke: Bool { unresolvedFormatPoke != nil }
     /// Separate in-flight flag for Pocket 3 preview format recovery so it blocks Start/presets/pre-roll
     /// controls without ever blocking `stopRecording()` or `Stop All`.
-    public private(set) var isFormatPokeInFlight = false
+    public private(set) var isFormatPokeInFlight = false {
+        didSet {
+            if isFormatPokeInFlight != oldValue {
+                syncPresentationRosterStatus()
+            }
+        }
+    }
     /// Isolated ACK-verified stealth state (tally LED & system beep mute) for `CameraInspectorView`.
     public private(set) var stealthState = DJIStealthState()
     /// Isolated readback-verified Action 6 (`0x0018`) Voice Control state (`0x02/0x8E` PID `0x000A`).
@@ -292,9 +393,50 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     /// the corner REC timer to distinguish genuine stops from brief Wi-Fi hiccups.
     public private(set) var confirmedStopCount: UInt64 = 0
     /// Monotonic token bumped whenever admission-relevant state (mode/recording/link/capabilities) changes.
-    public private(set) var admissionRevision: UInt64 = 0
+    public private(set) var admissionRevision: UInt64 = 0 {
+        didSet {
+            if admissionRevision != oldValue {
+                syncPresentationRosterStatus()
+            }
+        }
+    }
     /// Observed revision bumped whenever `supportedZoomStops` changes due to mode/resolution updates.
     private var zoomStopsRevision: UInt64 = 0
+
+    // Cached model, capability profile, optical lens profile, and zoom stops (refreshed on change only).
+    private struct ZoomStopsCacheKey: Equatable {
+        let model: CameraModel
+        let captureContext: OpticalCaptureContext
+        let effectiveFirmware: String?
+        let hasLensOverride: Bool
+    }
+
+    private struct FeatureProfileCacheKey: Equatable {
+        let camera: KitCamera
+        let model: CameraModel
+        let telemetryFirmware: String?
+        let inventoryFirmware: String?
+        let captureContext: OpticalCaptureContext
+        let recordingPhase: CameraRecordingPhase
+        let linkStatus: CameraLinkStatus
+        let isInPlayback: Bool
+        let reportedZoomFactor: Double?
+        let lastAcceptedZoomRequest: AcceptedZoomRequest?
+    }
+
+    @ObservationIgnored private var cachedResolvedModel: CameraModel
+    @ObservationIgnored private var cachedCaptureProfile: CameraCaptureProfile
+    @ObservationIgnored private var cachedOpticalLensProfile: OpticalLensProfile
+    @ObservationIgnored private var cachedZoomStopsKey: ZoomStopsCacheKey?
+    @ObservationIgnored private var cachedZoomStops: [Double] = []
+    @ObservationIgnored private var cachedFeatureProfileKey: FeatureProfileCacheKey?
+    @ObservationIgnored private var cachedFeatureProfile: CameraFeatureProfile?
+
+    // Performance instrumentation counters (used by observation-isolation & fast-path tests).
+    @ObservationIgnored internal private(set) var audioFastPathCount: UInt64 = 0
+    @ObservationIgnored internal private(set) var controlStateSyncCount: UInt64 = 0
+    @ObservationIgnored internal private(set) var zoomStopsComputeCount: UInt64 = 0
+    @ObservationIgnored internal private(set) var fullTelemetrySyncCount: UInt64 = 0
 
     @ObservationIgnored private let transport: any DJIStationTransport
     @ObservationIgnored private let bluetoothGate: BluetoothSerialGate
@@ -1021,23 +1163,41 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     }
     #endif
 
-    /// Capability-derived physical optical lens profile (OpenCine `DJICaptureCapabilityProfile`
-    /// unless overridden in tests or future dynamic capability queries).
+    /// Capability-derived physical optical lens profile (cached per resolved model unless overridden).
     public var opticalLensProfile: OpticalLensProfile {
-        opticalLensProfileOverride ?? OpticalLensProfile.from(djiModel: resolvedModel)
+        cachedOpticalLensProfile
     }
 
     /// Unified, brand-neutral hardware capability profile layering catalog defaults, OpenCine DJI
     /// driver capability profiles, and live runtime capture/firmware probes.
-    /// Does not observe high-frequency `timecode` or `audioLevels` so A12 tile rendering stays isolated.
+    /// Cached by capture/firmware/recording-phase key and never observes 1 Hz `elapsedSeconds`,
+    /// `timecode`, or `audioLevels` so A12 tile rendering stays isolated.
     public var featureProfile: CameraFeatureProfile {
         _ = zoomStopsRevision
-        return CameraFeatureProfile.resolve(
+        let roster = presentation.rosterStatus
+        let invFW = lastSeenInventoryFirmwareProvider?()
+        let playback = isInPlaybackMode || isPlaybackExitUncertain || isMediaBrowseHoldingCamera
+        let key = FeatureProfileCacheKey(
+            camera: camera,
+            model: cachedResolvedModel,
+            telemetryFirmware: roster.firmware,
+            inventoryFirmware: invFW,
+            captureContext: opticalCaptureContext,
+            recordingPhase: roster.recordingPhase,
+            linkStatus: roster.linkStatus,
+            isInPlayback: playback,
+            reportedZoomFactor: reportedZoomFactor,
+            lastAcceptedZoomRequest: lastAcceptedZoomRequest
+        )
+        if key == cachedFeatureProfileKey, let cached = cachedFeatureProfile {
+            return cached
+        }
+        let resolved = CameraFeatureProfile.resolve(
             camera: camera,
             driver: .dji(
-                model: resolvedModel,
+                model: cachedResolvedModel,
                 modelId: camera.modelId,
-                captureProfile: resolvedModel.captureProfile,
+                captureProfile: cachedResolvedModel.captureProfile,
                 controlCapabilities: controlCapabilities,
                 stealthCapability: stealthCapability,
                 voiceControlCapability: voiceControlCapability,
@@ -1045,16 +1205,69 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                 opticalLensProfileOverride: opticalLensProfileOverride
             ),
             probe: CameraFeatureRuntimeProbe(
-                telemetryFirmware: telemetry.firmware,
-                lastSeenInventoryFirmware: lastSeenInventoryFirmwareProvider?(),
+                telemetryFirmware: roster.firmware,
+                lastSeenInventoryFirmware: invFW,
                 captureContext: opticalCaptureContext,
-                recordingState: telemetry.recording,
-                linkStatus: linkStatus,
-                isInPlaybackMode: isInPlaybackMode || isPlaybackExitUncertain || isMediaBrowseHoldingCamera,
+                recordingState: roster.recordingPhase.representativeRecordingState,
+                linkStatus: roster.linkStatus,
+                isInPlaybackMode: playback,
                 reportedZoomFactor: reportedZoomFactor,
                 lastAcceptedZoomRequest: lastAcceptedZoomRequest
             )
         )
+        cachedFeatureProfileKey = key
+        cachedFeatureProfile = resolved
+        return resolved
+    }
+
+    private func refreshCachedModelAndProfiles() {
+        let nextModel = CameraModel.resolve(
+            modelId: camera.modelId,
+            name: camera.bleAdvertisedName ?? camera.modelName
+        )
+        cachedResolvedModel = nextModel
+        cachedCaptureProfile = nextModel.captureProfile ?? DJICaptureCapabilityProfile.make(for: nextModel)
+        cachedOpticalLensProfile = opticalLensProfileOverride ?? OpticalLensProfile.from(djiModel: nextModel)
+        cachedZoomStopsKey = nil
+        cachedFeatureProfileKey = nil
+        cachedFeatureProfile = nil
+    }
+
+    private func invalidateFeatureProfileCache() {
+        cachedFeatureProfileKey = nil
+        cachedFeatureProfile = nil
+    }
+
+    private func makeCurrentRosterStatus(from normalizedTelemetry: CameraTelemetry? = nil) -> CameraRosterStatus {
+        let t = normalizedTelemetry ?? structuralTelemetry
+        return CameraRosterStatus(
+            linkStatus: linkStatus,
+            recordingPhase: CameraRecordingPhase(recordingState: t.recording),
+            frameRate: t.frameRate,
+            videoResolutionLabel: t.videoResolutionLabel,
+            colorModeLabel: t.colorModeLabel,
+            firmware: t.firmware,
+            isDocked: t.isDocked,
+            isCommandInFlight: isCommandInFlight,
+            isStopBlockedByCommandInFlight: isRecordingCommandInFlight,
+            isTestingCapabilities: isTestingCapabilities,
+            hasUnresolvedFormatPoke: unresolvedFormatPoke != nil,
+            isFormatPokeInFlight: isFormatPokeInFlight,
+            admissionRevision: admissionRevision,
+            isHardwareVerified: camera.isHardwareVerified,
+            allowMixedFrameRateOverride: camera.allowMixedFrameRateOverride,
+            nickname: camera.nickname,
+            role: camera.role,
+            modelName: camera.modelName,
+            lastKnownHost: camera.lastKnownHost,
+            lastKnownPort: camera.lastKnownPort,
+            hasTimecode: timecode != nil,
+            hasAudioLevels: audioLevels != nil
+        )
+    }
+
+    private func syncPresentationRosterStatus() {
+        presentation.updateRosterStatus(makeCurrentRosterStatus())
     }
 
     /// Model-aware usable mechanical gimbal pan range (`-62°…+218°` on Pocket 4 Pro;
@@ -1847,34 +2060,48 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     }
 
     private func computeSupportedZoomStops() -> [Double] {
-        if opticalLensProfileOverride == nil {
-            guard resolvedModel.supportsZoom else { return [] }
-        }
-        guard opticalLensProfile.zoomWriteBlockReason(in: opticalCaptureContext) == nil else {
-            return []
-        }
         let resolvedFW = CameraFeatureProfile.resolveEffectiveFirmware(
-            liveTelemetryFirmware: telemetry.firmware,
+            liveTelemetryFirmware: presentation.rosterStatus.firmware,
             lastSeenInventoryFirmware: lastSeenInventoryFirmwareProvider?(),
             recordedFirmwareWhenTested: camera.firmwareWhenTested
         ).version
-        let stopFWReqs: [Double: FeatureFirmwareRequirement] = resolvedModel.isPocket4Pro
-            ? [18.0: CameraFeatureProfile.pocket4Pro18xFirmwareRequirement]
-            : [:]
-        let stops = opticalLensProfile
-            .legalZoomStops(in: opticalCaptureContext)
-            .filter { factor in
-                guard factor >= 1.0 else { return false }
-                for (gatedFactor, req) in stopFWReqs
-                    where abs(gatedFactor - factor) <= OpticalLensProfile.zoomMatchTolerance
-                {
-                    if !req.evaluate(effectiveFirmware: resolvedFW).isAllowed {
-                        return false
+        let key = ZoomStopsCacheKey(
+            model: cachedResolvedModel,
+            captureContext: opticalCaptureContext,
+            effectiveFirmware: resolvedFW,
+            hasLensOverride: opticalLensProfileOverride != nil
+        )
+        if key == cachedZoomStopsKey {
+            return cachedZoomStops
+        }
+        zoomStopsComputeCount &+= 1
+        let computed: [Double]
+        if opticalLensProfileOverride == nil, !cachedResolvedModel.supportsZoom {
+            computed = []
+        } else if cachedOpticalLensProfile.zoomWriteBlockReason(in: opticalCaptureContext) != nil {
+            computed = []
+        } else {
+            let stopFWReqs: [Double: FeatureFirmwareRequirement] = cachedResolvedModel.isPocket4Pro
+                ? [18.0: CameraFeatureProfile.pocket4Pro18xFirmwareRequirement]
+                : [:]
+            let stops = cachedOpticalLensProfile
+                .legalZoomStops(in: opticalCaptureContext)
+                .filter { factor in
+                    guard factor >= 1.0 else { return false }
+                    for (gatedFactor, req) in stopFWReqs
+                        where abs(gatedFactor - factor) <= OpticalLensProfile.zoomMatchTolerance
+                    {
+                        if !req.evaluate(effectiveFirmware: resolvedFW).isAllowed {
+                            return false
+                        }
                     }
+                    return true
                 }
-                return true
-            }
-        return stops.count > 1 ? stops : []
+            computed = stops.count > 1 ? stops : []
+        }
+        cachedZoomStopsKey = key
+        cachedZoomStops = computed
+        return computed
     }
 
     private func refreshZoomStopsObservation() {
@@ -1934,7 +2161,28 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         stealthWireProfileOverride: DJIStealthWireProfile? = nil,
         warmDecoderFactory: (@MainActor () -> any WarmVideoDecoding)? = nil
     ) {
+        let initialModel = CameraModel.resolve(
+            modelId: camera.modelId,
+            name: camera.bleAdvertisedName ?? camera.modelName
+        )
         self.cameraID = camera.id
+        self.presentation = CameraPresentationState(
+            cameraID: camera.id,
+            rosterStatus: CameraRosterStatus(
+                linkStatus: .disconnected,
+                recordingPhase: .unknown,
+                isHardwareVerified: camera.isHardwareVerified,
+                allowMixedFrameRateOverride: camera.allowMixedFrameRateOverride,
+                nickname: camera.nickname,
+                role: camera.role,
+                modelName: camera.modelName,
+                lastKnownHost: camera.lastKnownHost,
+                lastKnownPort: camera.lastKnownPort
+            )
+        )
+        self.cachedResolvedModel = initialModel
+        self.cachedCaptureProfile = initialModel.captureProfile ?? DJICaptureCapabilityProfile.make(for: initialModel)
+        self.cachedOpticalLensProfile = opticalLensProfileOverride ?? OpticalLensProfile.from(djiModel: initialModel)
         self.camera = camera
         self.transport = transport
         self.bluetoothGate = bluetoothGate
@@ -1962,10 +2210,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         self.adapter = sessionAdapter
         self.controlState = DJICameraControlState.from(
             status: bridge.rawStatus,
-            model: CameraModel.resolve(
-                modelId: camera.modelId,
-                name: camera.bleAdvertisedName ?? camera.modelName
-            ),
+            model: initialModel,
             previous: DJICameraControlState()
         )
         self.lastObservedZoomStops = computeSupportedZoomStops()
@@ -2004,12 +2249,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         refreshZoomStopsObservation()
     }
 
-    /// Resolved DJI `CameraModel` for OpenCine wire framing/decoding.
+    /// Resolved DJI `CameraModel` for OpenCine wire framing/decoding (cached per camera model/name).
     public var resolvedModel: CameraModel {
-        CameraModel.resolve(
-            modelId: camera.modelId,
-            name: camera.bleAdvertisedName ?? camera.modelName
-        )
+        cachedResolvedModel
     }
 
     /// Connects to the camera over the configured show Wi-Fi network, trying `explicitHost` /
@@ -3163,7 +3405,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             controlPort.rawStatus.videoResolution = currentResolution
             var cleared = telemetry
             cleared.frameRate = nil
-            telemetry = cleared
+            setTelemetry(cleared)
         }
         appendLog(
             command: "setFrameRate",
@@ -3696,9 +3938,10 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
     }
 
     internal func syncControlStateFromRawStatus() {
+        controlStateSyncCount &+= 1
         let next = DJICameraControlState.from(
             status: controlPort.rawStatus,
-            model: resolvedModel,
+            model: cachedResolvedModel,
             previous: controlState
         )
         if next != controlState {
@@ -4475,7 +4718,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             recordingTransitionState = .unknown
             var updated = telemetry
             updated.recording = .unknown
-            telemetry = updated
+            setTelemetry(updated)
             commandStatusMessage = "Recording status stale — check camera"
             adapter.sessionDidChange()
             refreshAdmissionRevision()
@@ -4937,7 +5180,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                     self.controlPort.rawStatus.recordingReported = false
                     var updated = self.telemetry
                     updated.recording = .unknown
-                    self.telemetry = updated
+                    self.setTelemetry(updated)
                     self.commandStatusMessage = "Recording status stale — check camera"
                     self.adapter.sessionDidChange()
                     self.refreshAdmissionRevision()
@@ -5064,6 +5307,11 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                 handle.keepalive()
             }
         }
+    }
+
+    internal func sampleLinkMetricsNow() {
+        guard let handle = datalink else { return }
+        sampleLinkMetrics(handle: handle)
     }
 
     private func sampleLinkMetrics(handle: any DJIDatalinkHandle) {
@@ -5291,7 +5539,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             // alerts, zoom factors, or firmware strings from a previous link before fresh reports land.
             let cleared = CameraTelemetry(recording: .unknown)
             if cleared != telemetry {
-                telemetry = cleared
+                setTelemetry(cleared)
             }
             if timecode != nil {
                 timecode = nil
@@ -5500,7 +5748,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                 controlPort.rawStatus.recordingReported = false
                 var updated = telemetry
                 updated.recording = .unknown
-                telemetry = updated
+                setTelemetry(updated)
                 commandStatusMessage = "UNKNOWN — Check camera body"
                 adapter.sessionDidChange()
                 onRecordingStateChanged?(.unknown)
@@ -6014,6 +6262,17 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                     }
                     reconcileControlReadback(frame: frame, subscribePush: nil, decodedFov: nil)
                 }
+            } else if isAudioFrame {
+                // 10-30 Hz DJI audio level fast-path: update ONLY isolated `audioLevels` without
+                // running full telemetry sync, formatting timecode, rebuilding control state,
+                // recomputing zoom stops, or bumping admission state.
+                audioFastPathCount &+= 1
+                let hadAudioLevels = (audioLevels != nil)
+                applyAudioLevelUpdate(from: controlPort.rawStatus, at: currentNow)
+                if hadAudioLevels != (audioLevels != nil) {
+                    adapter.sessionDidChange()
+                }
+                return
             } else {
                 syncTelemetry(
                     from: controlPort.rawStatus,
@@ -6601,9 +6860,118 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         updated.storageTotalMB = computed.totalMB
         updated.recordRemainingSeconds = computed.remainingSeconds
         if updated != telemetry {
-            telemetry = updated
+            setTelemetry(updated)
             adapter.sessionDidChange()
             refreshAdmissionRevision()
+        } else if presentation.storage.medium != activeStorageMedium {
+            presentation.updateStorage(
+                CameraStoragePresentation(
+                    freeMB: computed.freeMB,
+                    totalMB: computed.totalMB,
+                    recordRemainingSeconds: computed.remainingSeconds,
+                    medium: activeStorageMedium
+                )
+            )
+            onAlertTelemetryChanged?()
+        }
+    }
+
+    private func applyAudioLevelUpdate(from status: CameraStatus, at currentNow: MonotonicInstant) {
+        if let raw = status.audioStatusRaw {
+            lastFallbackAudioMeters = nil
+            if status.inPlayback {
+                maybeLogAudioStatusDiagnostic(
+                    raw: raw,
+                    decoded: nil,
+                    pocketV2Scale: raw.count >= 14 ? effectiveAudioPocketV2Scale : nil,
+                    at: currentNow
+                )
+                audioMeterBallistics.reset()
+                lastAudioLevelAt = nil
+                if audioLevels != nil {
+                    audioLevels = nil
+                }
+            } else {
+                var didUpgradePocketV2Scale = false
+                if effectiveAudioPocketV2Scale == .segment0To14,
+                   !DJIAudioMeterDecoder.isKnownSegmentPocketV2Model(cachedResolvedModel),
+                   DJIAudioMeterDecoder.pocketV2ExceedsSegmentRange(raw)
+                {
+                    audioPocketV2Scale = .percent0To100
+                    didUpgradePocketV2Scale = true
+                }
+                let activePocketV2Scale = effectiveAudioPocketV2Scale
+                let loggedPocketV2Scale: DJIAudioMeterDecoder.PocketV2Scale? =
+                    raw.count >= 14 ? activePocketV2Scale : nil
+                if let decoded = audioMeterDecoder.decode(
+                    raw: raw,
+                    pocketV2Scale: activePocketV2Scale
+                ) {
+                    maybeLogAudioStatusDiagnostic(
+                        raw: raw,
+                        decoded: decoded,
+                        pocketV2Scale: loggedPocketV2Scale,
+                        at: currentNow
+                    )
+                    if didUpgradePocketV2Scale {
+                        audioMeterBallistics.reset()
+                    } else if let previousAudioAt = lastAudioLevelAt,
+                              (currentNow - previousAudioAt) >= Self.audioMeterStaleTimeout
+                    {
+                        audioMeterBallistics.reset()
+                    }
+                    lastAudioLevelAt = currentNow
+                    let smoothed = audioMeterBallistics.process(decoded, at: currentNow)
+                    if smoothed != audioLevels {
+                        audioLevels = smoothed
+                    }
+                } else {
+                    maybeLogAudioStatusDiagnostic(
+                        raw: raw,
+                        decoded: nil,
+                        pocketV2Scale: loggedPocketV2Scale,
+                        at: currentNow
+                    )
+                    // Clear visible levels and ballistics on malformed/unknown payloads, while
+                    // retaining any connection-scoped learned scales until disconnect/reconnect.
+                    audioMeterBallistics.reset()
+                    lastAudioLevelAt = nil
+                    if audioLevels != nil {
+                        audioLevels = nil
+                    }
+                }
+            }
+        } else if status.inPlayback {
+            audioMeterBallistics.reset()
+            lastAudioLevelAt = nil
+            if audioLevels != nil {
+                audioLevels = nil
+            }
+        } else if let fallback = status.audioMeters {
+            lastFallbackAudioMeters = fallback
+            if let previousAudioAt = lastAudioLevelAt,
+               (currentNow - previousAudioAt) >= Self.audioMeterStaleTimeout
+            {
+                audioMeterBallistics.reset()
+            }
+            lastAudioLevelAt = currentNow
+            let incoming = AudioChannelLevel(
+                leftDBFS: fallback.left.levelDB,
+                rightDBFS: fallback.right.levelDB,
+                leftPeakDBFS: fallback.left.peakDB,
+                rightPeakDBFS: fallback.right.peakDB
+            )
+            let smoothed = audioMeterBallistics.process(incoming, at: currentNow)
+            if smoothed != audioLevels {
+                audioLevels = smoothed
+            }
+        } else {
+            audioMeterBallistics.reset()
+            lastFallbackAudioMeters = nil
+            lastAudioLevelAt = nil
+            if audioLevels != nil {
+                audioLevels = nil
+            }
         }
     }
 
@@ -6617,6 +6985,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         isRecordRemainingTimeUpdate: Bool,
         at currentNow: MonotonicInstant
     ) {
+        fullTelemetrySyncCount &+= 1
         let previousRecording = telemetry.recording
         let recording: RecordingState
         switch recordingTransitionState {
@@ -6686,102 +7055,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         }
 
         if isAudioUpdate {
-            if let raw = status.audioStatusRaw {
-                lastFallbackAudioMeters = nil
-                if status.inPlayback {
-                    maybeLogAudioStatusDiagnostic(
-                        raw: raw,
-                        decoded: nil,
-                        pocketV2Scale: raw.count >= 14 ? effectiveAudioPocketV2Scale : nil,
-                        at: currentNow
-                    )
-                    audioMeterBallistics.reset()
-                    lastAudioLevelAt = nil
-                    if audioLevels != nil {
-                        audioLevels = nil
-                    }
-                } else {
-                    var didUpgradePocketV2Scale = false
-                    if effectiveAudioPocketV2Scale == .segment0To14,
-                       !DJIAudioMeterDecoder.isKnownSegmentPocketV2Model(resolvedModel),
-                       DJIAudioMeterDecoder.pocketV2ExceedsSegmentRange(raw)
-                    {
-                        audioPocketV2Scale = .percent0To100
-                        didUpgradePocketV2Scale = true
-                    }
-                    let activePocketV2Scale = effectiveAudioPocketV2Scale
-                    let loggedPocketV2Scale: DJIAudioMeterDecoder.PocketV2Scale? =
-                        raw.count >= 14 ? activePocketV2Scale : nil
-                    if let decoded = audioMeterDecoder.decode(
-                        raw: raw,
-                        pocketV2Scale: activePocketV2Scale
-                    ) {
-                        maybeLogAudioStatusDiagnostic(
-                            raw: raw,
-                            decoded: decoded,
-                            pocketV2Scale: loggedPocketV2Scale,
-                            at: currentNow
-                        )
-                        if didUpgradePocketV2Scale {
-                            audioMeterBallistics.reset()
-                        } else if let previousAudioAt = lastAudioLevelAt,
-                                  (currentNow - previousAudioAt) >= Self.audioMeterStaleTimeout
-                        {
-                            audioMeterBallistics.reset()
-                        }
-                        lastAudioLevelAt = currentNow
-                        let smoothed = audioMeterBallistics.process(decoded, at: currentNow)
-                        if smoothed != audioLevels {
-                            audioLevels = smoothed
-                        }
-                    } else {
-                        maybeLogAudioStatusDiagnostic(
-                            raw: raw,
-                            decoded: nil,
-                            pocketV2Scale: loggedPocketV2Scale,
-                            at: currentNow
-                        )
-                        // Clear visible levels and ballistics on malformed/unknown payloads, while
-                        // retaining any connection-scoped learned scales until disconnect/reconnect.
-                        audioMeterBallistics.reset()
-                        lastAudioLevelAt = nil
-                        if audioLevels != nil {
-                            audioLevels = nil
-                        }
-                    }
-                }
-            } else if status.inPlayback {
-                audioMeterBallistics.reset()
-                lastAudioLevelAt = nil
-                if audioLevels != nil {
-                    audioLevels = nil
-                }
-            } else if let fallback = status.audioMeters {
-                lastFallbackAudioMeters = fallback
-                if let previousAudioAt = lastAudioLevelAt,
-                   (currentNow - previousAudioAt) >= Self.audioMeterStaleTimeout
-                {
-                    audioMeterBallistics.reset()
-                }
-                lastAudioLevelAt = currentNow
-                let incoming = AudioChannelLevel(
-                    leftDBFS: fallback.left.levelDB,
-                    rightDBFS: fallback.right.levelDB,
-                    leftPeakDBFS: fallback.left.peakDB,
-                    rightPeakDBFS: fallback.right.peakDB
-                )
-                let smoothed = audioMeterBallistics.process(incoming, at: currentNow)
-                if smoothed != audioLevels {
-                    audioLevels = smoothed
-                }
-            } else {
-                audioMeterBallistics.reset()
-                lastFallbackAudioMeters = nil
-                lastAudioLevelAt = nil
-                if audioLevels != nil {
-                    audioLevels = nil
-                }
-            }
+            applyAudioLevelUpdate(from: status, at: currentNow)
         } else if !status.inPlayback,
                   status.audioStatusRaw == nil,
                   let fallback = status.audioMeters,
@@ -7009,7 +7283,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             let label = res.label
             return label.hasPrefix("0x") ? nil : label
         }
-        let profile = resolvedModel.captureProfile ?? DJICaptureCapabilityProfile.make(for: resolvedModel)
+        let profile = cachedCaptureProfile
         let colorModeLabel = status.colorMode?.label(in: profile.labels)
 
         let next = CameraTelemetry(
@@ -7028,7 +7302,16 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             colorModeLabel: colorModeLabel
         )
         if next != telemetry {
-            telemetry = next
+            setTelemetry(next)
+        } else if presentation.storage.medium != activeStorageMedium {
+            presentation.updateStorage(
+                CameraStoragePresentation(
+                    freeMB: storageFree,
+                    totalMB: storageTotal,
+                    recordRemainingSeconds: remainSec,
+                    medium: activeStorageMedium
+                )
+            )
         }
         if let reportedFW = status.firmware, !reportedFW.isEmpty, reportedFW != previousFirmware {
             onFirmwareObserved?(cameraID, reportedFW)
@@ -7329,10 +7612,10 @@ extension DJIStationSession {
         if let colorModeLabel {
             updated.colorModeLabel = colorModeLabel
         } else if let colorMode {
-            let profile = resolvedModel.captureProfile ?? DJICaptureCapabilityProfile.make(for: resolvedModel)
+            let profile = cachedCaptureProfile
             updated.colorModeLabel = colorMode.label(in: profile.labels)
         }
-        telemetry = updated
+        setTelemetry(updated)
         if let zoomFactor {
             currentZoomFactor = zoomFactor
             reportedZoomFactor = zoomFactor

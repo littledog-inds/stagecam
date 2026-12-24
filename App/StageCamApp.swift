@@ -557,13 +557,14 @@ private struct ControllerAccessibilityAnnouncementObserver: ViewModifier {
     /// iPhone/Android Camera Nodes so VoiceOver never falsely announces stopped after a disconnect,
     /// reconnect, or stale `.unknown` telemetry drop.
     private var recordingSnapshot: ControllerRecordingAnnouncementSnapshot {
-        let sessions = store.allOrderedSessions
+        let sessions = store.roster.controlsSessions
         let recordingIDs = Set(
-            sessions.compactMap { $0.telemetry.recording.isConfirmedRecording ? $0.cameraID : nil }
+            sessions.compactMap { $0.presentation.rosterStatus.recordingPhase.isConfirmedRecording ? $0.cameraID : nil }
         )
         let confirmedStoppedIDs = Set(
             sessions.compactMap {
-                ($0.linkStatus.isConnected && $0.telemetry.recording.isConfirmedStopped) ? $0.cameraID : nil
+                let status = $0.presentation.rosterStatus
+                return (status.isConnected && status.recordingPhase.isConfirmedStopped) ? $0.cameraID : nil
             }
         )
         let configuredIDs = Set(sessions.map(\.cameraID))

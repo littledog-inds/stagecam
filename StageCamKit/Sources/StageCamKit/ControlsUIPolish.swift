@@ -16,8 +16,15 @@ public enum ControlsTallyTone: String, Equatable, Hashable, Sendable {
         linkStatus: CameraLinkStatus,
         recording: RecordingState
     ) -> ControlsTallyTone {
+        resolve(linkStatus: linkStatus, recordingPhase: CameraRecordingPhase(recordingState: recording))
+    }
+
+    public static func resolve(
+        linkStatus: CameraLinkStatus,
+        recordingPhase: CameraRecordingPhase
+    ) -> ControlsTallyTone {
         guard linkStatus.isConnected else { return .offline }
-        switch recording {
+        switch recordingPhase {
         case .recording: return .recording
         case .unknown: return .unknown
         case .stopped: return .stopped
@@ -174,6 +181,31 @@ public struct CameraMetadataPillModel: Equatable, Hashable, Sendable {
         )
         let colorLabel = formatColorMode(telemetry.colorModeLabel)
         let normalizedStops = linkStatus.isConnected ? normalizedZoomStops(supportedZoomStops) : []
+        let zoomLabel: String? = if !normalizedStops.isEmpty, let reportedZoomFactor {
+            formatZoomFactor(reportedZoomFactor)
+        } else {
+            nil
+        }
+        return CameraMetadataPillModel(
+            formatLabel: formatLabel,
+            colorLabel: colorLabel,
+            zoomLabel: zoomLabel,
+            zoomStops: normalizedStops
+        )
+    }
+
+    public static func make(
+        rosterStatus: CameraRosterStatus,
+        reportedZoomFactor: Double?,
+        supportedZoomStops: [Double]
+    ) -> CameraMetadataPillModel {
+        let formatLabel = formatResolutionAndFPS(
+            resolutionLabel: rosterStatus.videoResolutionLabel,
+            frameRate: rosterStatus.frameRate,
+            allowMixedFrameRateOverride: rosterStatus.allowMixedFrameRateOverride
+        )
+        let colorLabel = formatColorMode(rosterStatus.colorModeLabel)
+        let normalizedStops = rosterStatus.isConnected ? normalizedZoomStops(supportedZoomStops) : []
         let zoomLabel: String? = if !normalizedStops.isEmpty, let reportedZoomFactor {
             formatZoomFactor(reportedZoomFactor)
         } else {
