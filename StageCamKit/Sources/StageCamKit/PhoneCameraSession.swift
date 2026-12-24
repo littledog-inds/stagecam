@@ -207,9 +207,26 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
         }
     }
 
-    public private(set) var camera: KitCamera
+    /// Per-session isolated presentation state (`rosterStatus`, `recordingElapsedSeconds`,
+    /// `battery`, `storage`, `link`) so 1 Hz REC timer ticks and throughput updates invalidate
+    /// only their dedicated SwiftUI leaves.
+    public let presentation: CameraPresentationState
+    /// Isolated decoded preview picture observed ONLY by `PhonePreviewSurface`.
+    public let previewPicture = PhonePreviewPictureState()
+
+    public private(set) var camera: KitCamera {
+        didSet {
+            if camera != oldValue {
+                syncPresentationRosterStatus()
+            }
+        }
+    }
     public private(set) var linkStatus: CameraLinkStatus = .disconnected {
         didSet {
+            if linkStatus != oldValue {
+                presentation.updateLink(status: linkStatus, metrics: linkMetrics)
+                syncPresentationRosterStatus()
+            }
             // Reset alert latches immediately on disconnect; on connect, wait until `applyStatus`
             // installs fresh telemetry so stale readings from a prior connection never false-alert.
             if oldValue.isConnected && !linkStatus.isConnected {
@@ -217,22 +234,75 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
             }
         }
     }
-    public private(set) var telemetry: CameraTelemetry = CameraTelemetry() {
+    private var structuralTelemetry: CameraTelemetry = CameraTelemetry() {
         didSet {
-            if telemetry.batteryPercent != oldValue.batteryPercent
-                || telemetry.isCharging != oldValue.isCharging
-                || telemetry.storageFreeMB != oldValue.storageFreeMB
-                || telemetry.recordRemainingSeconds != oldValue.recordRemainingSeconds
+            if structuralTelemetry.batteryPercent != oldValue.batteryPercent
+                || structuralTelemetry.isCharging != oldValue.isCharging
+                || structuralTelemetry.storageFreeMB != oldValue.storageFreeMB
+                || structuralTelemetry.recordRemainingSeconds != oldValue.recordRemainingSeconds
             {
                 onAlertTelemetryChanged?()
             }
         }
     }
+    @ObservationIgnored private var _latestElapsedSeconds: Int?
+    public var telemetry: CameraTelemetry {
+        var value = structuralTelemetry
+        if case .recording = value.recording {
+            value.recording = .recording(elapsedSeconds: _latestElapsedSeconds)
+        }
+        return value
+    }
+
+    private func setTelemetry(_ next: CameraTelemetry) {
+        let nextElapsed: Int? = if case .recording(let sec) = next.recording { sec } else { nil }
+        var normalized = next
+        if case .recording = normalized.recording {
+            normalized.recording = .recording(elapsedSeconds: nil)
+        }
+        _latestElapsedSeconds = nextElapsed
+        presentation.applyTelemetry(
+            normalized,
+            elapsedSeconds: nextElapsed,
+            storageMedium: activeStorageMedium,
+            rosterStatus: makeCurrentRosterStatus(from: normalized)
+        )
+        if normalized != structuralTelemetry {
+            structuralTelemetry = normalized
+        }
+    }
+
+    private func setRecordingUnknown() {
+        if structuralTelemetry.recording != .unknown || _latestElapsedSeconds != nil {
+            var updated = telemetry
+            updated.recording = .unknown
+            setTelemetry(updated)
+        }
+    }
+
     /// iPhone and Android Camera Nodes record to on-device internal storage.
     public var activeStorageMedium: CameraStorageMedium { .internalStorage }
-    public private(set) var linkMetrics: CameraLinkMetrics = .offline
-    public private(set) var timecode: String?
-    public private(set) var audioLevels: AudioChannelLevel?
+    public private(set) var linkMetrics: CameraLinkMetrics = .offline {
+        didSet {
+            if linkMetrics != oldValue {
+                presentation.updateLink(status: linkStatus, metrics: linkMetrics)
+            }
+        }
+    }
+    public private(set) var timecode: String? {
+        didSet {
+            if (oldValue == nil) != (timecode == nil) {
+                syncPresentationRosterStatus()
+            }
+        }
+    }
+    public private(set) var audioLevels: AudioChannelLevel? {
+        didSet {
+            if (oldValue == nil) != (audioLevels == nil) {
+                syncPresentationRosterStatus()
+            }
+        }
+    }
     public private(set) var isAudioAvailable: Bool = true
     public private(set) var recordingAlert: String?
     public private(set) var activeLens: PhoneCameraLens?
@@ -246,17 +316,17 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
     public private(set) var containerFormat: String?
     public private(set) var videoCodec: String?
     public private(set) var clockSyncEstimate: PhoneClockSyncEstimate?
-    public private(set) var latestPreviewJPEG: Data?
+    @ObservationIgnored public private(set) var latestPreviewJPEG: Data?
     #if canImport(CoreGraphics)
-    public private(set) var latestDecodedPreviewCGImage: CGImage?
+    public var latestDecodedPreviewCGImage: CGImage? { previewPicture.cgImage }
     #endif
     #if canImport(UIKit)
-    public private(set) var latestDecodedPreviewImage: UIImage?
+    public var latestDecodedPreviewImage: UIImage? { previewPicture.uiImage }
     #endif
     public private(set) var previewState: LivePreviewState = .idle
-    public private(set) var previewFramesReceived: Int = 0
-    public private(set) var previewFramesDecoded: Int = 0
-    public private(set) var previewDecodesDropped: Int = 0
+    @ObservationIgnored public private(set) var previewFramesReceived: Int = 0
+    @ObservationIgnored public private(set) var previewFramesDecoded: Int = 0
+    @ObservationIgnored public private(set) var previewDecodesDropped: Int = 0
     public private(set) var isWoodstockPreviewRequested = false
     public private(set) var isInlinePreviewEnabled = false
     /// True whenever either Woodstock mosaic or the main Controls card's inline preview is enabled.
@@ -266,14 +336,32 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
     public private(set) var commandStatusMessage: String?
     public private(set) var lastError: String?
     public private(set) var commandLog: [CommandTimingEntry] = []
-    public private(set) var isCommandInFlight = false
+    public private(set) var isCommandInFlight = false {
+        didSet {
+            if isCommandInFlight != oldValue {
+                syncPresentationRosterStatus()
+            }
+        }
+    }
     /// True ONLY while an explicit Start/Stop recording command is actively executing.
     /// Pre-roll setting writes (`selectLens`, `setFormat`) never set this flag so Stop Recording
     /// and Stop All are never blocked behind a slow setting reply.
-    public private(set) var isRecordingCommandInFlight = false
+    public private(set) var isRecordingCommandInFlight = false {
+        didSet {
+            if isRecordingCommandInFlight != oldValue {
+                syncPresentationRosterStatus()
+            }
+        }
+    }
     public var isStopBlockedByCommandInFlight: Bool { isRecordingCommandInFlight }
     @ObservationIgnored private var settingWriteInFlightCount = 0
-    public private(set) var isTestingCapabilities = false
+    public private(set) var isTestingCapabilities = false {
+        didSet {
+            if isTestingCapabilities != oldValue {
+                syncPresentationRosterStatus()
+            }
+        }
+    }
     public private(set) var activeShotPresetID: UUID?
     public private(set) var pendingShotPresetID: UUID?
     public private(set) var lastShotRecallResult: ShotRecallResult?
@@ -282,7 +370,13 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
     /// Monotonic counter incremented only on genuine confirmed transitions into `.stopped`, so
     /// temporary `.unknown` gaps never split an active take sidecar or invalidate its REC timer.
     public private(set) var confirmedStopCount: UInt64 = 0
-    public private(set) var admissionRevision: UInt64 = 0
+    public private(set) var admissionRevision: UInt64 = 0 {
+        didSet {
+            if admissionRevision != oldValue {
+                syncPresentationRosterStatus()
+            }
+        }
+    }
 
     @ObservationIgnored public let multicamSessionID: CameraSessionID
     @ObservationIgnored public var onLinkDropped: (@MainActor () -> Void)?
@@ -355,6 +449,21 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
         previewDecoder: PhonePreviewJPEGDecoder? = nil
     ) {
         self.cameraID = camera.id
+        self.presentation = CameraPresentationState(
+            cameraID: camera.id,
+            rosterStatus: CameraRosterStatus(
+                linkStatus: .disconnected,
+                recordingPhase: .unknown,
+                isHardwareVerified: camera.isHardwareVerified,
+                allowMixedFrameRateOverride: camera.allowMixedFrameRateOverride,
+                nickname: camera.nickname,
+                role: camera.role,
+                modelName: camera.modelName,
+                lastKnownHost: camera.lastKnownHost,
+                lastKnownPort: camera.lastKnownPort
+            ),
+            storage: CameraStoragePresentation(medium: .internalStorage)
+        )
         // Unique session ID per instance so replacing a session always invalidates pending Stop plans.
         self.multicamSessionID = CameraSessionID()
         self.camera = camera
@@ -378,27 +487,55 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
                       self.previewPolicy.decodeEnabled,
                       self.linkStatus.isConnected
                 else { return }
-                #if canImport(CoreGraphics)
-                self.latestDecodedPreviewCGImage = decoded.cgImage
-                #endif
-                #if canImport(UIKit)
-                self.latestDecodedPreviewImage = decoded.uiImage
-                #endif
+                self.previewPicture.update(with: decoded)
                 self.previewFramesDecoded = decodedTotal
                 self.previewDecodesDropped = droppedTotal
             }
         }
     }
 
+    private func makeCurrentRosterStatus(from normalizedTelemetry: CameraTelemetry? = nil) -> CameraRosterStatus {
+        let t = normalizedTelemetry ?? structuralTelemetry
+        return CameraRosterStatus(
+            linkStatus: linkStatus,
+            recordingPhase: CameraRecordingPhase(recordingState: t.recording),
+            frameRate: t.frameRate,
+            videoResolutionLabel: t.videoResolutionLabel,
+            colorModeLabel: t.colorModeLabel,
+            firmware: t.firmware,
+            isDocked: t.isDocked,
+            isCommandInFlight: isCommandInFlight,
+            isStopBlockedByCommandInFlight: isRecordingCommandInFlight,
+            isTestingCapabilities: isTestingCapabilities,
+            hasUnresolvedFormatPoke: false,
+            isFormatPokeInFlight: false,
+            admissionRevision: admissionRevision,
+            isHardwareVerified: camera.isHardwareVerified,
+            allowMixedFrameRateOverride: camera.allowMixedFrameRateOverride,
+            nickname: camera.nickname,
+            role: camera.role,
+            modelName: camera.modelName,
+            lastKnownHost: camera.lastKnownHost,
+            lastKnownPort: camera.lastKnownPort,
+            hasTimecode: timecode != nil,
+            hasAudioLevels: audioLevels != nil
+        )
+    }
+
+    private func syncPresentationRosterStatus() {
+        presentation.updateRosterStatus(makeCurrentRosterStatus())
+    }
+
     /// Projects this iPhone Camera Node session onto `OpenCineCore.CameraSnapshot` so
     /// `OpenCineMulticam.RecordPlan.make(.eligibleSubset)` and `isCurrent(in:at:)` evaluate
-    /// DJI, Insta360, and iPhone cameras uniformly.
+    /// DJI, Insta360, and iPhone cameras uniformly without observing high-frequency telemetry.
     public func multicamSnapshot(at now: MonotonicInstant) -> CameraSnapshot {
         multicamSnapshot
     }
 
     public var multicamSnapshot: CameraSnapshot {
-        let connection: ConnectionState = switch linkStatus {
+        let roster = presentation.rosterStatus
+        let connection: ConnectionState = switch roster.linkStatus {
         case .connected: .ready
         case .connecting: .connecting(ConnectionAttemptID(cameraID), .negotiating)
         case .reconnecting: .recovering(ConnectionAttemptID(cameraID))
@@ -412,16 +549,16 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
                 integration: IntegrationID("com.littledoginds.stagecam.iphone")
             ),
             connection: connection,
-            authority: linkStatus.isConnected ? .owner : .unavailable(.link)
+            authority: roster.isConnected ? .owner : .unavailable(.link)
         )
-        let recAvailability: Availability = (isRecordingCommandInFlight || isTestingCapabilities)
+        let recAvailability: Availability = (roster.isStopBlockedByCommandInFlight || roster.isTestingCapabilities)
             ? .unavailable(.busy)
             : .available
         snapshot.capabilities = CapabilitySnapshot(
-            revision: CapabilityRevision(admissionRevision),
+            revision: CapabilityRevision(roster.admissionRevision),
             descriptors: [SettingDescriptor(.recording, availability: recAvailability)],
-            timecode: timecode != nil ? .supported : .unknown,
-            audioLevels: audioLevels != nil ? .supported : .unknown
+            timecode: roster.hasTimecode ? .supported : .unknown,
+            audioLevels: roster.hasAudioLevels ? .supported : .unknown
         )
         let observedAt = lastStatusAt ?? now()
         snapshot.mode = ObservedValue(
@@ -429,7 +566,7 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
             origin: .cameraReported,
             at: observedAt
         )
-        switch telemetry.recording {
+        switch roster.recordingPhase {
         case .unknown:
             snapshot.recording = .unknown
         case .stopped:
@@ -606,7 +743,8 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
     /// Cached telemetry is gated on `linkStatus.isConnected` so disconnected sessions never report
     /// stale observations as live.
     public var featureProfile: CameraFeatureProfile {
-        let isConnected = linkStatus.isConnected
+        let roster = presentation.rosterStatus
+        let isConnected = roster.isConnected
         return CameraFeatureProfile.resolve(
             camera: camera,
             driver: .phoneNode(
@@ -614,10 +752,10 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
                 shotRecallCapability: shotRecallCapability
             ),
             probe: CameraFeatureRuntimeProbe(
-                telemetryFirmware: isConnected ? telemetry.firmware : nil,
+                telemetryFirmware: isConnected ? roster.firmware : nil,
                 lastSeenInventoryFirmware: lastSeenInventoryFirmwareProvider?(),
-                recordingState: isConnected ? telemetry.recording : .unknown,
-                linkStatus: linkStatus,
+                recordingState: isConnected ? roster.recordingPhase.representativeRecordingState : .unknown,
+                linkStatus: roster.linkStatus,
                 reportedZoomFactor: (isConnected && activeLens != nil) ? currentZoomFactor : nil,
                 phoneLenses: (isConnected && !availableLenses.isEmpty) ? availableLenses : nil,
                 phonePlatform: isConnected ? nodePlatform : nil
@@ -1015,33 +1153,29 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
     private func clearPreviewFrameBuffers() {
         previewDecodeGeneration = previewDecoder.reset()
         latestPreviewJPEG = nil
-        #if canImport(CoreGraphics)
-        latestDecodedPreviewCGImage = nil
-        #endif
-        #if canImport(UIKit)
-        latestDecodedPreviewImage = nil
-        #endif
+        previewPicture.clear()
     }
 
     private func syncPreviewStreamingState() {
         let active = isLivePreviewRequested
         guard linkStatus.isConnected, let handle, !handle.isClosed else {
-            previewState = .idle
+            if previewState != .idle { previewState = .idle }
             clearPreviewFrameBuffers()
             lastSentPreviewCommand = nil
             return
         }
         if active {
             if !previewPolicy.decodeEnabled {
-                previewState = .pausedForThermal
+                if previewState != .pausedForThermal { previewState = .pausedForThermal }
                 clearPreviewFrameBuffers()
                 sendPreviewControlIfChanged(start: false)
             } else {
-                previewState = latestPreviewJPEG != nil ? .streaming : .waitingForKeyframe
+                let nextState: LivePreviewState = latestPreviewJPEG != nil ? .streaming : .waitingForKeyframe
+                if previewState != nextState { previewState = nextState }
                 sendPreviewControlIfChanged(start: true)
             }
         } else {
-            previewState = .idle
+            if previewState != .idle { previewState = .idle }
             clearPreviewFrameBuffers()
             sendPreviewControlIfChanged(start: false)
         }
@@ -1053,10 +1187,11 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
         guard isLivePreviewRequested, linkStatus.isConnected else { return }
         if !policy.decodeEnabled {
             clearPreviewFrameBuffers()
-            previewState = .pausedForThermal
+            if previewState != .pausedForThermal { previewState = .pausedForThermal }
             sendPreviewControlIfChanged(start: false)
         } else {
-            previewState = latestPreviewJPEG != nil ? .streaming : .waitingForKeyframe
+            let nextState: LivePreviewState = latestPreviewJPEG != nil ? .streaming : .waitingForKeyframe
+            if previewState != nextState { previewState = nextState }
             sendPreviewControlIfChanged(start: true)
         }
     }
@@ -1455,8 +1590,8 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
                 ? telemetry.recording.isConfirmedRecording
                 : telemetry.recording.isConfirmedStopped
             if !alreadyObservedTarget {
-                telemetry.recording = .unknown
-                activeTakeID = nil
+                setRecordingUnknown()
+                if activeTakeID != nil { activeTakeID = nil }
                 admissionRevision &+= 1
                 onRecordingStateChanged?(.unknown)
             }
@@ -1479,8 +1614,8 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
             return .confirmed
         }
 
-        telemetry.recording = .unknown
-        activeTakeID = nil
+        setRecordingUnknown()
+        if activeTakeID != nil { activeTakeID = nil }
         admissionRevision &+= 1
         onRecordingStateChanged?(.unknown)
         appendLog(command: cmdLabel, stage: "acceptedUnconfirmed", startedAt: startedAt)
@@ -1701,7 +1836,10 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
             if let sentAt = pendingPingSentAt.removeValue(forKey: timestampMs) {
                 let elapsed = instant - sentAt
                 let ms = Int(elapsed.components.seconds * 1000) + Int(elapsed.components.attoseconds / 1_000_000_000_000_000)
-                linkMetrics.lastCommandRTTMs = max(0, ms)
+                let nextRTT = max(0, ms)
+                if linkMetrics.lastCommandRTTMs != nextRTT {
+                    linkMetrics.lastCommandRTTMs = nextRTT
+                }
                 if let t2 = nodeReceiveTimestampMs, let t3 = nodeTransmitTimestampMs {
                     let t4 = Int64(dateNow().timeIntervalSince1970 * 1000)
                     if let estimate = clockSyncEstimator.recordExchange(
@@ -1710,7 +1848,9 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
                         t3NodeTransmitMs: t3,
                         t4ControllerReceiveMs: t4
                     ) {
-                        clockSyncEstimate = estimate
+                        if clockSyncEstimate != estimate {
+                            clockSyncEstimate = estimate
+                        }
                     }
                 }
             }
@@ -1759,7 +1899,10 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
         if !previousRecording.isConfirmedStopped && nextRecording.isConfirmedStopped {
             confirmedStopCount &+= 1
         }
-        activeTakeID = status.isRecording ? status.activeTakeID : nil
+        let nextTakeID = status.isRecording ? status.activeTakeID : nil
+        if activeTakeID != nextTakeID {
+            activeTakeID = nextTakeID
+        }
 
         let estimatedMinutes = batteryDrainEstimator.recordSample(
             percent: status.batteryPercent,
@@ -1768,25 +1911,31 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
         )
 
         let previousRecordingForCallback = previousRecording
-        telemetry = CameraTelemetry(
-            recording: nextRecording,
-            batteryPercent: status.batteryPercent,
-            isCharging: status.isCharging,
-            batteryMilliVolts: nil,
-            batteryEstimatedMinutesRemaining: estimatedMinutes,
-            storageFreeMB: status.storageFreeMB,
-            storageTotalMB: status.storageTotalMB,
-            recordRemainingSeconds: status.recordRemainingSeconds,
-            firmware: status.osVersion,
-            frameRate: status.frameRate
+        setTelemetry(
+            CameraTelemetry(
+                recording: nextRecording,
+                batteryPercent: status.batteryPercent,
+                isCharging: status.isCharging,
+                batteryMilliVolts: nil,
+                batteryEstimatedMinutesRemaining: estimatedMinutes,
+                storageFreeMB: status.storageFreeMB,
+                storageTotalMB: status.storageTotalMB,
+                recordRemainingSeconds: status.recordRemainingSeconds,
+                firmware: status.osVersion,
+                frameRate: status.frameRate
+            )
         )
         if nextRecording != previousRecordingForCallback {
             onRecordingStateChanged?(nextRecording)
         }
-        timecode = status.timecode
+        if timecode != status.timecode {
+            timecode = status.timecode
+        }
         if let audioAvail = status.isAudioAvailable {
-            isAudioAvailable = audioAvail
-            if !audioAvail {
+            if isAudioAvailable != audioAvail {
+                isAudioAvailable = audioAvail
+            }
+            if !audioAvail && audioLevels != nil {
                 audioLevels = nil
             }
         }
@@ -1805,30 +1954,43 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
             }
         }
         if isAudioAvailable, status.audioLeftDBFS != nil || status.audioRightDBFS != nil {
-            audioLevels = AudioChannelLevel(
+            let nextAudio = AudioChannelLevel(
                 leftDBFS: status.audioLeftDBFS,
                 rightDBFS: status.audioRightDBFS
             )
+            if audioLevels != nextAudio {
+                audioLevels = nextAudio
+            }
         }
-        activeLens = status.activeLens
+        if activeLens != status.activeLens {
+            activeLens = status.activeLens
+        }
         if pendingShotPresetID == nil,
            let expectedLens = activeShotPresetLens,
            status.activeLens != expectedLens
         {
-            activeShotPresetID = nil
+            if activeShotPresetID != nil { activeShotPresetID = nil }
             activeShotPresetLens = nil
         }
-        availableLenses = status.availableLenses
-        thermalState = status.thermalState
-        resolution = status.resolution
-        movieFragmentIntervalSeconds = status.movieFragmentIntervalSeconds
-        if let platform = status.platform {
+        if availableLenses != status.availableLenses {
+            availableLenses = status.availableLenses
+        }
+        if thermalState != status.thermalState {
+            thermalState = status.thermalState
+        }
+        if resolution != status.resolution {
+            resolution = status.resolution
+        }
+        if movieFragmentIntervalSeconds != status.movieFragmentIntervalSeconds {
+            movieFragmentIntervalSeconds = status.movieFragmentIntervalSeconds
+        }
+        if let platform = status.platform, nodePlatform != platform {
             nodePlatform = platform
         }
-        if let containerFormat = status.containerFormat {
+        if let containerFormat = status.containerFormat, self.containerFormat != containerFormat {
             self.containerFormat = containerFormat
         }
-        if let videoCodec = status.videoCodec {
+        if let videoCodec = status.videoCodec, self.videoCodec != videoCodec {
             self.videoCodec = videoCodec
         }
         if clockSyncEstimate == nil,
@@ -1851,7 +2013,7 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
             clearPreviewFrameBuffers()
             lastPreviewFrameAt = nil
             if status.thermalState >= .critical || !previewPolicy.decodeEnabled {
-                previewState = .pausedForThermal
+                if previewState != .pausedForThermal { previewState = .pausedForThermal }
                 lastSentPreviewCommand = nil
             } else if previewState == .streaming {
                 previewState = .waitingForKeyframe
@@ -1981,7 +2143,7 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
                    (currentNow - lastStatus) >= self.timing.staleStatusTimeout
                 {
                     if self.telemetry.recording != .unknown {
-                        self.telemetry.recording = .unknown
+                        self.setRecordingUnknown()
                         self.admissionRevision &+= 1
                     }
                     self.scheduleReconnect(reason: "iPhone node stopped responding")
@@ -2005,13 +2167,16 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
                 } else {
                     .good
                 }
-                self.linkMetrics = CameraLinkMetrics(
+                let nextMetrics = CameraLinkMetrics(
                     health: health,
                     datagramsPerSecond: pps,
                     bytesPerSecond: bps,
                     lastCommandRTTMs: self.linkMetrics.lastCommandRTTMs,
                     receiveErrors: 0
                 )
+                if self.linkMetrics != nextMetrics {
+                    self.linkMetrics = nextMetrics
+                }
 
                 let pingMs = Int64(self.dateNow().timeIntervalSince1970 * 1000)
                 self.pendingPingSentAt[pingMs] = currentNow
@@ -2051,24 +2216,27 @@ public final class PhoneCameraSession: GroupRecordableSession, Identifiable {
         handle?.close()
         handle = nil
         decoder.reset()
-        linkMetrics = .offline
+        if linkMetrics != .offline { linkMetrics = .offline }
         clearPreviewFrameBuffers()
         lastPreviewFrameAt = nil
-        previewState = .idle
+        if previewState != .idle { previewState = .idle }
         lastSentPreviewCommand = nil
         shotRecallToken &+= 1
-        activeShotPresetID = nil
+        if activeShotPresetID != nil { activeShotPresetID = nil }
         activeShotPresetLens = nil
-        pendingShotPresetID = nil
-        lastShotRecallResult = nil
+        if pendingShotPresetID != nil { pendingShotPresetID = nil }
+        if lastShotRecallResult != nil { lastShotRecallResult = nil }
         if resetRecordingToUnknown {
-            telemetry.recording = .unknown
-            activeTakeID = nil
+            setRecordingUnknown()
+            if activeTakeID != nil { activeTakeID = nil }
         }
     }
 
     private func syncCommandInFlightFlag() {
-        isCommandInFlight = isRecordingCommandInFlight || settingWriteInFlightCount > 0
+        let next = isRecordingCommandInFlight || settingWriteInFlightCount > 0
+        if isCommandInFlight != next {
+            isCommandInFlight = next
+        }
     }
 
     private func appendLog(command: String, stage: String, startedAt: MonotonicInstant, detail: String? = nil) {

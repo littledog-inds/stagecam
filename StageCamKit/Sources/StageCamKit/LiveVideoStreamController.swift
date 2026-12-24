@@ -992,12 +992,12 @@ internal final class WarmHardwareVideoDecoder: WarmVideoDecoding, @unchecked Sen
 @Observable
 public final class LiveVideoStreamController {
     public private(set) var state: LivePreviewState = .idle
-    public private(set) var enqueuedFrames: Int = 0
-    public private(set) var decodedFrames: Int = 0
+    @ObservationIgnored public private(set) var enqueuedFrames: Int = 0
+    @ObservationIgnored public private(set) var decodedFrames: Int = 0
     public private(set) var hasRenderedPicture: Bool = false
-    public private(set) var droppedFrames: Int = 0
+    @ObservationIgnored public private(set) var droppedFrames: Int = 0
     public private(set) var codecLabel: String?
-    public private(set) var lastFrameAt: MonotonicInstant?
+    @ObservationIgnored public private(set) var lastFrameAt: MonotonicInstant?
     public private(set) var policy = PreviewPanePolicy(decodeEnabled: true, keyframeOnly: false)
     public private(set) var isWarmDecodingActive: Bool = false
     public private(set) var isPresentationActive: Bool = false
@@ -1299,7 +1299,9 @@ public final class LiveVideoStreamController {
                         self.codecLabel = detected
                     }
                     if self.active || self.isPresentationActive {
-                        self.state = .pausedForThermal
+                        if self.state != .pausedForThermal {
+                            self.state = .pausedForThermal
+                        }
                     }
                     self.droppedFrames += 1
                     item.onProcessed?(false)
@@ -1333,10 +1335,14 @@ public final class LiveVideoStreamController {
                     if let prevCodec, let nextCodec, prevCodec != nextCodec {
                         self.resetDecoderForCodecChange(newCodec: nextCodec)
                     }
-                    self.codecLabel = parsed.codec.rawValue
+                    if self.codecLabel != parsed.codec.rawValue {
+                        self.codecLabel = parsed.codec.rawValue
+                    }
                     self.enqueuedFrames += 1
                     self.lastFrameAt = item.timestamp
-                    self.hasWarmDecodedOutput = true
+                    if !self.hasWarmDecodedOutput {
+                        self.hasWarmDecodedOutput = true
+                    }
                     if self.isPresentationActive && !self.policy.presentationPausedForThermal {
                         self.confirmRenderedPicture()
                     }
@@ -1349,9 +1355,13 @@ public final class LiveVideoStreamController {
                     if let prevCodec, let nextCodec, prevCodec != nextCodec {
                         self.resetDecoderForCodecChange(newCodec: nextCodec)
                     }
-                    self.codecLabel = parsed.codec.rawValue
+                    if self.codecLabel != parsed.codec.rawValue {
+                        self.codecLabel = parsed.codec.rawValue
+                    }
                     if self.active || self.isPresentationActive {
-                        self.state = .pausedForThermal
+                        if self.state != .pausedForThermal {
+                            self.state = .pausedForThermal
+                        }
                     }
                     self.droppedFrames += 1
                     item.onProcessed?(false)
@@ -1362,7 +1372,9 @@ public final class LiveVideoStreamController {
                     if let prevCodec, let nextCodec, prevCodec != nextCodec {
                         self.resetDecoderForCodecChange(newCodec: nextCodec)
                     }
-                    self.codecLabel = parsed.codec.rawValue
+                    if self.codecLabel != parsed.codec.rawValue {
+                        self.codecLabel = parsed.codec.rawValue
+                    }
                     guard self.active, !self.policy.presentationPausedForThermal else {
                         item.onProcessed?(false)
                         return
@@ -1436,9 +1448,11 @@ public final class LiveVideoStreamController {
         newCodec: LiveVideoFrameParser.Codec,
         resetWarmDecoder: Bool = true
     ) {
-        codecLabel = newCodec.rawValue
-        hasWarmDecodedOutput = false
-        hasRenderedPicture = false
+        if codecLabel != newCodec.rawValue {
+            codecLabel = newCodec.rawValue
+        }
+        if hasWarmDecodedOutput { hasWarmDecodedOutput = false }
+        if hasRenderedPicture { hasRenderedPicture = false }
         didNotifyFirstPicture = false
         if resetWarmDecoder {
             warmDecoder?.reset()
@@ -1490,13 +1504,13 @@ public final class LiveVideoStreamController {
             if let decoder {
                 decoder.onFirstOutput = { [weak self] usingHardware in
                     guard let self, self.isWarmDecodingActive, self.policy.decodeEnabled else { return }
-                    self.hasWarmDecodedOutput = true
+                    if !self.hasWarmDecodedOutput { self.hasWarmDecodedOutput = true }
                     self.lastFrameAt = self.now()
                     self.onWarmDecoderFirstOutput?(usingHardware)
                 }
                 decoder.onDeliverOutput = { [weak self] presented in
                     guard let self, self.isWarmDecodingActive, self.policy.decodeEnabled else { return }
-                    self.hasWarmDecodedOutput = true
+                    if !self.hasWarmDecodedOutput { self.hasWarmDecodedOutput = true }
                     self.lastFrameAt = self.now()
                     if presented && self.isPresentationActive && !self.policy.presentationPausedForThermal {
                         self.confirmRenderedPicture()
@@ -1780,7 +1794,9 @@ public final class LiveVideoStreamController {
             droppedFrames += 1
             return false
         }
-        codecLabel = parsed.codec.rawValue
+        if codecLabel != parsed.codec.rawValue {
+            codecLabel = parsed.codec.rawValue
+        }
 
         if isWarmDecodingActive {
             if let warmDecoder {
@@ -1792,7 +1808,7 @@ public final class LiveVideoStreamController {
             }
             enqueuedFrames += 1
             lastFrameAt = now
-            hasWarmDecodedOutput = true
+            if !hasWarmDecodedOutput { hasWarmDecodedOutput = true }
             if isPresentationActive && !policy.presentationPausedForThermal {
                 confirmRenderedPicture()
             }
@@ -1802,7 +1818,9 @@ public final class LiveVideoStreamController {
 
         guard !policy.presentationPausedForThermal else {
             if active || isPresentationActive {
-                state = .pausedForThermal
+                if state != .pausedForThermal {
+                    state = .pausedForThermal
+                }
             }
             droppedFrames += 1
             return false
@@ -1874,7 +1892,7 @@ public final class LiveVideoStreamController {
         }
 
         renderer.enqueue(sampleBuffer)
-        hasWarmDecodedOutput = true
+        if !hasWarmDecodedOutput { hasWarmDecodedOutput = true }
         lastFrameAt = now()
         if #available(macOS 14.4, iOS 17.4, *) {
             if displayLayer.isReadyForDisplay && renderer.status != .failed {
@@ -1903,7 +1921,9 @@ public final class LiveVideoStreamController {
 
     private func confirmRenderedPicture() {
         let wasStalled = (state == .stalled)
-        hasRenderedPicture = true
+        if !hasRenderedPicture {
+            hasRenderedPicture = true
+        }
         decodedFrames += 1
         if state != .streaming {
             state = .streaming
