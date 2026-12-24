@@ -340,10 +340,23 @@ private enum StampingFixtureFactory {
         }
         writer.startSession(atSourceTime: .zero)
 
+        // Prepare every track's sample buffers up front and pump all tracks concurrently via
+        // `requestMediaDataWhenReady(on:)` off Swift's cooperative pool so multi-track
+        // AVAssetWriter interleaving can never deadlock or spin if `writer.status != .writing`.
+        final class Box<T>: @unchecked Sendable {
+            let value: T
+            init(_ value: T) { self.value = value }
+        }
+        final class LockedErr: @unchecked Sendable {
+            private let lock = NSLock()
+            private var err: Error?
+            var error: Error? { lock.withLock { err } }
+            func set(_ e: Error) { lock.withLock { if err == nil { err = e } } }
+        }
+
+        var videoSamples: [CMSampleBuffer] = []
+        videoSamples.reserveCapacity(frameCount)
         for i in 0..<frameCount {
-            while !vIn.isReadyForMoreMediaData {
-                try await Task.sleep(for: .milliseconds(1))
-            }
             let pts = CMTimeMultiply(frameDuration, multiplier: Int32(i))
             let payload: [UInt8]
             switch profile {
@@ -354,12 +367,11 @@ private enum StampingFixtureFactory {
             case .bgraMOV:
                 payload = [UInt8](repeating: UInt8(30 + (i * 5) % 180), count: 64 * 64 * 4)
             }
-            let sb = try makeSampleBuffer(bytes: payload, formatDescription: videoDesc, pts: pts, duration: frameDuration)
-            vIn.append(sb)
+            videoSamples.append(try makeSampleBuffer(bytes: payload, formatDescription: videoDesc, pts: pts, duration: frameDuration))
         }
-        vIn.markAsFinished()
 
-        if let aIn {
+        var audioSample: CMSampleBuffer?
+        if aIn != nil {
             let totalDurationSec = CMTimeMultiply(frameDuration, multiplier: Int32(frameCount)).seconds
             let totalAudioSamples = max(1024, Int((totalDurationSec * 48_000.0).rounded()))
             var asbd = AudioStreamBasicDescription(
@@ -415,37 +427,194 @@ private enum StampingFixtureFactory {
                         sampleSizeArray: nil,
                         sampleBufferOut: &sb
                     )
-                    if let sb {
-                        while !aIn.isReadyForMoreMediaData { try await Task.sleep(for: .milliseconds(1)) }
-                        aIn.append(sb)
-                    }
+                    audioSample = sb
                 }
             }
-            aIn.markAsFinished()
         }
 
-        if let metaAdaptor, let metaIn {
+        var metaGroup: AVTimedMetadataGroup?
+        if metaAdaptor != nil, metaIn != nil {
             let item = AVMutableMetadataItem()
             item.identifier = AVMetadataIdentifier("mdta/com.dji.gyroflow.imu")
             item.dataType = kCMMetadataBaseDataType_RawData as String
             item.value = Data([0xDE, 0xAD, 0xBE, 0xEF]) as NSData
             let dur = CMTimeMultiply(frameDuration, multiplier: Int32(frameCount))
-            let group = AVTimedMetadataGroup(items: [item], timeRange: CMTimeRange(start: .zero, duration: dur))
-            while !metaIn.isReadyForMoreMediaData { try await Task.sleep(for: .milliseconds(1)) }
-            metaAdaptor.append(group)
-            metaIn.markAsFinished()
+            metaGroup = AVTimedMetadataGroup(items: [item], timeRange: CMTimeRange(start: .zero, duration: dur))
         }
 
-        if let tcIn, let tcDesc, let frameNum = nativeTimecodeFrame {
+        var tcSample: CMSampleBuffer?
+        if tcIn != nil, let tcDesc, let frameNum = nativeTimecodeFrame {
             var be = frameNum.bigEndian
             let bytes = withUnsafeBytes(of: &be) { Array($0) }
             let dur = CMTimeMultiply(frameDuration, multiplier: Int32(frameCount))
-            let sb = try makeSampleBuffer(bytes: bytes, formatDescription: tcDesc, pts: .zero, duration: dur)
-            while !tcIn.isReadyForMoreMediaData { try await Task.sleep(for: .milliseconds(1)) }
-            tcIn.append(sb)
-            tcIn.markAsFinished()
+            tcSample = try makeSampleBuffer(bytes: bytes, formatDescription: tcDesc, pts: .zero, duration: dur)
         }
 
+        final class LockedFinishers: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [@Sendable () -> Void] = []
+            private var hasTriggered = false
+            func add(_ fn: @escaping @Sendable () -> Void) {
+                let runNow = lock.withLock { () -> Bool in
+                    if hasTriggered { return true }
+                    items.append(fn)
+                    return false
+                }
+                if runNow { fn() }
+            }
+            func runAll() {
+                let copy = lock.withLock { () -> [@Sendable () -> Void] in
+                    hasTriggered = true
+                    let snapshot = items
+                    items.removeAll()
+                    return snapshot
+                }
+                for fn in copy { fn() }
+            }
+        }
+
+        let group = DispatchGroup()
+        let writerBox = Box(writer)
+        let pumpErr = LockedErr()
+        let finishers = LockedFinishers()
+        let abortAll: @Sendable (Error) -> Void = { err in
+            pumpErr.set(err)
+            finishers.runAll()
+        }
+
+        func pumpSamples(_ input: AVAssetWriterInput, samples: [CMSampleBuffer], label: String) {
+            let inBox = Box(input)
+            let sBox = Box(samples)
+            let queue = DispatchQueue(label: "stagecam.test.fixture.\(label)", qos: .utility)
+            final class State: @unchecked Sendable {
+                var idx = 0
+                var done = false
+            }
+            let st = State()
+            group.enter()
+            finishers.add {
+                queue.async {
+                    guard !st.done else { return }
+                    st.done = true
+                    inBox.value.markAsFinished()
+                    group.leave()
+                }
+            }
+            input.requestMediaDataWhenReady(on: queue) {
+                guard !st.done else { return }
+                let w = writerBox.value
+                let inp = inBox.value
+                let arr = sBox.value
+                while inp.isReadyForMoreMediaData {
+                    if w.status != .writing || pumpErr.error != nil {
+                        if w.status != .writing {
+                            abortAll(w.error ?? NSError(domain: "StampingFixtureFactory.Pump", code: -1))
+                        }
+                        st.done = true
+                        inp.markAsFinished()
+                        group.leave()
+                        return
+                    }
+                    if st.idx < arr.count {
+                        let ok = inp.append(arr[st.idx])
+                        st.idx += 1
+                        if !ok {
+                            abortAll(w.error ?? NSError(domain: "StampingFixtureFactory.Append", code: -2))
+                            st.done = true
+                            inp.markAsFinished()
+                            group.leave()
+                            return
+                        }
+                    } else {
+                        st.done = true
+                        inp.markAsFinished()
+                        group.leave()
+                        return
+                    }
+                }
+                if w.status != .writing && !st.done {
+                    abortAll(w.error ?? NSError(domain: "StampingFixtureFactory.Pump", code: -1))
+                    st.done = true
+                    inp.markAsFinished()
+                    group.leave()
+                }
+            }
+        }
+
+        pumpSamples(vIn, samples: videoSamples, label: "video")
+        if let aIn {
+            pumpSamples(aIn, samples: audioSample.map { [$0] } ?? [], label: "audio")
+        }
+        if let tcIn {
+            pumpSamples(tcIn, samples: tcSample.map { [$0] } ?? [], label: "tmcd")
+        }
+        if let metaAdaptor, let metaIn {
+            let inBox = Box(metaIn)
+            let adBox = Box(metaAdaptor)
+            let grpBox = Box(metaGroup)
+            let queue = DispatchQueue(label: "stagecam.test.fixture.meta", qos: .utility)
+            final class State: @unchecked Sendable {
+                var done = false
+            }
+            let st = State()
+            group.enter()
+            finishers.add {
+                queue.async {
+                    guard !st.done else { return }
+                    st.done = true
+                    inBox.value.markAsFinished()
+                    group.leave()
+                }
+            }
+            metaIn.requestMediaDataWhenReady(on: queue) {
+                guard !st.done else { return }
+                let w = writerBox.value
+                let inp = inBox.value
+                if w.status != .writing || pumpErr.error != nil {
+                    if w.status != .writing {
+                        abortAll(w.error ?? NSError(domain: "StampingFixtureFactory.Meta", code: -3))
+                    }
+                    st.done = true
+                    inp.markAsFinished()
+                    group.leave()
+                    return
+                }
+                if inp.isReadyForMoreMediaData {
+                    if let g = grpBox.value {
+                        _ = adBox.value.append(g)
+                    }
+                    st.done = true
+                    inp.markAsFinished()
+                    group.leave()
+                }
+            }
+        }
+
+        let deadlineItem = DispatchWorkItem {
+            abortAll(
+                writerBox.value.error
+                    ?? NSError(domain: "StampingFixtureFactory.Timeout", code: -4, userInfo: [
+                        NSLocalizedDescriptionKey: "Fixture AVAssetWriter stalled waiting for readiness.",
+                    ])
+            )
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .seconds(15), execute: deadlineItem)
+        defer { deadlineItem.cancel() }
+
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                group.notify(queue: DispatchQueue.global(qos: .userInitiated)) {
+                    continuation.resume()
+                }
+            }
+        } onCancel: {
+            abortAll(CancellationError())
+        }
+
+        if let err = pumpErr.error {
+            writer.cancelWriting()
+            throw err
+        }
         await writer.finishWriting()
         if let err = writer.error { throw err }
     }

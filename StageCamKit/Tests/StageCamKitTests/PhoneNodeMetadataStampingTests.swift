@@ -24,9 +24,25 @@ private enum PhoneNodeTestMovieFactory {
         return dir
     }
 
+    private final class SendableBox<Value>: @unchecked Sendable {
+        let value: Value
+        init(_ value: Value) { self.value = value }
+    }
+
+    private final class LockedError: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: Error?
+        var error: Error? { lock.withLock { stored } }
+        func set(_ err: Error) {
+            lock.withLock {
+                if stored == nil { stored = err }
+            }
+        }
+    }
+
     static func writeUncompressedBGRAMovie(
         to url: URL,
-        frameCount: Int = 90,
+        frameCount: Int = 60,
         fps: Int32 = 30
     ) async throws {
         if FileManager.default.fileExists(atPath: url.path) {
@@ -69,10 +85,9 @@ private enum PhoneNodeTestMovieFactory {
         let frameByteCount = bytesPerRow * Int(height)
         let frameDuration = CMTime(value: 1, timescale: fps)
 
+        var samples: [CMSampleBuffer] = []
+        samples.reserveCapacity(frameCount)
         for index in 0..<frameCount {
-            while !input.isReadyForMoreMediaData {
-                try await Task.sleep(for: .milliseconds(2))
-            }
             var raw = Data(count: frameByteCount)
             raw[0] = UInt8(index & 0xFF)
             raw[1] = 0x80
@@ -126,10 +141,123 @@ private enum PhoneNodeTestMovieFactory {
             guard sbStatus == noErr, let sampleBuffer else {
                 throw NSError(domain: "PhoneNodeTestMovieFactory", code: Int(sbStatus))
             }
-            input.append(sampleBuffer)
+            samples.append(sampleBuffer)
         }
 
-        input.markAsFinished()
+        // Pump via `requestMediaDataWhenReady(on:)` off Swift's cooperative thread pool with
+        // explicit `writer.status == .writing`, cancellation, and bounded-deadline guards so
+        // stalled writers or cancelled tests always resume the continuation exactly once.
+        let writerBox = SendableBox(writer)
+        let inputBox = SendableBox(input)
+        let samplesBox = SendableBox(samples)
+        let pumpError = LockedError()
+        let pumpQueue = DispatchQueue(label: "stagecam.test.phone-node-bgra-writer", qos: .utility)
+
+        final class PumpState: @unchecked Sendable {
+            var index = 0
+            var finished = false
+            var continuation: CheckedContinuation<Void, Never>?
+        }
+        let state = PumpState()
+        let finishOnPumpQueue: @Sendable (Error?) -> Void = { err in
+            pumpQueue.async {
+                if let err { pumpError.set(err) }
+                guard !state.finished else { return }
+                state.finished = true
+                inputBox.value.markAsFinished()
+                let cont = state.continuation
+                state.continuation = nil
+                cont?.resume()
+            }
+        }
+        let deadlineItem = DispatchWorkItem {
+            if !state.finished {
+                pumpError.set(
+                    writerBox.value.error
+                        ?? NSError(domain: "PhoneNodeTestMovieFactory", code: -6, userInfo: [
+                            NSLocalizedDescriptionKey: "AVAssetWriter stalled waiting for readiness.",
+                        ])
+                )
+                state.finished = true
+                inputBox.value.markAsFinished()
+                let cont = state.continuation
+                state.continuation = nil
+                cont?.resume()
+            }
+        }
+        pumpQueue.asyncAfter(deadline: .now() + .seconds(15), execute: deadlineItem)
+        defer { deadlineItem.cancel() }
+
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                pumpQueue.async {
+                    if state.finished {
+                        continuation.resume()
+                        return
+                    }
+                    if Task.isCancelled {
+                        pumpError.set(CancellationError())
+                        state.finished = true
+                        inputBox.value.markAsFinished()
+                        continuation.resume()
+                        return
+                    }
+                    state.continuation = continuation
+                    inputBox.value.requestMediaDataWhenReady(on: pumpQueue) {
+                        guard !state.finished else { return }
+                        let writer = writerBox.value
+                        let input = inputBox.value
+                        let samples = samplesBox.value
+                        while input.isReadyForMoreMediaData {
+                            if writer.status != .writing {
+                                pumpError.set(writer.error ?? NSError(domain: "PhoneNodeTestMovieFactory", code: -4))
+                                state.finished = true
+                                input.markAsFinished()
+                                let cont = state.continuation
+                                state.continuation = nil
+                                cont?.resume()
+                                return
+                            }
+                            if state.index < samples.count {
+                                let ok = input.append(samples[state.index])
+                                state.index += 1
+                                if !ok {
+                                    pumpError.set(writer.error ?? NSError(domain: "PhoneNodeTestMovieFactory", code: -5))
+                                    state.finished = true
+                                    input.markAsFinished()
+                                    let cont = state.continuation
+                                    state.continuation = nil
+                                    cont?.resume()
+                                    return
+                                }
+                            } else {
+                                state.finished = true
+                                input.markAsFinished()
+                                let cont = state.continuation
+                                state.continuation = nil
+                                cont?.resume()
+                                return
+                            }
+                        }
+                        if writer.status != .writing && !state.finished {
+                            pumpError.set(writer.error ?? NSError(domain: "PhoneNodeTestMovieFactory", code: -4))
+                            state.finished = true
+                            input.markAsFinished()
+                            let cont = state.continuation
+                            state.continuation = nil
+                            cont?.resume()
+                        }
+                    }
+                }
+            }
+        } onCancel: {
+            finishOnPumpQueue(CancellationError())
+        }
+
+        if let err = pumpError.error {
+            writer.cancelWriting()
+            throw err
+        }
         await writer.finishWriting()
         if writer.status != .completed {
             throw writer.error ?? NSError(domain: "PhoneNodeTestMovieFactory", code: -3)
@@ -320,6 +448,7 @@ private final class MetaLoopbackFabric: PhoneCameraServerTransport, PhoneCameraT
         @escaping @MainActor (@escaping @MainActor (Data) -> Void, @escaping @MainActor () -> Void) -> Void
     ) -> Void)?
     private(set) var lastControllerHandle: MetaLoopbackControllerHandle?
+    private(set) var serverClosedCount: Int = 0
 
     func startListening(
         preferredPort: UInt16?,
@@ -367,13 +496,17 @@ private final class MetaLoopbackFabric: PhoneCameraServerTransport, PhoneCameraT
         var serverOnClose: (@MainActor () -> Void)?
 
         serverHandle.onDeliverToController = { [weak clientHandle] data in
-            guard let clientHandle, !clientHandle.isClosed else { return }
-            onData(data)
+            Task { @MainActor in
+                guard let clientHandle, !clientHandle.isClosed else { return }
+                onData(data)
+            }
         }
         serverHandle.onControllerSideClosed = { [weak clientHandle] in
-            guard let clientHandle, !clientHandle.isClosed else { return }
-            clientHandle.isClosed = true
-            onDisconnect("Closed by server")
+            Task { @MainActor in
+                guard let clientHandle, !clientHandle.isClosed else { return }
+                clientHandle.isClosed = true
+                onDisconnect("Closed by server")
+            }
         }
 
         accept(serverHandle) { onChunk, onClosed in
@@ -382,13 +515,18 @@ private final class MetaLoopbackFabric: PhoneCameraServerTransport, PhoneCameraT
         }
 
         clientHandle.onDeliverToServer = { [weak serverHandle] data in
-            guard let serverHandle, !serverHandle.isClosed else { return }
-            serverOnData?(data)
+            Task { @MainActor in
+                guard let serverHandle, !serverHandle.isClosed else { return }
+                serverOnData?(data)
+            }
         }
-        clientHandle.onServerSideClosed = { [weak serverHandle] in
-            guard let serverHandle, !serverHandle.isClosed else { return }
-            serverHandle.isClosed = true
-            serverOnClose?()
+        clientHandle.onServerSideClosed = { [weak self, weak serverHandle] in
+            Task { @MainActor in
+                guard let serverHandle, !serverHandle.isClosed else { return }
+                serverHandle.isClosed = true
+                serverOnClose?()
+                self?.serverClosedCount += 1
+            }
         }
 
         return clientHandle
@@ -442,7 +580,7 @@ private func waitFor(_ condition: @MainActor () -> Bool, timeoutMs: Int = 1500) 
 
 // MARK: - Issue #168 Test Suite
 
-@Suite("iPhone Camera Node Native Metadata, startPTS, Optics & Post-Stop Stamping (#168)")
+@Suite("iPhone Camera Node Native Metadata, startPTS, Optics & Post-Stop Stamping (#168)", .serialized)
 struct PhoneNodeMetadataStampingTests {
 
     // MARK: 1. Versioned Optional LAN Protocol Backwards Compatibility
@@ -521,6 +659,7 @@ struct PhoneNodeMetadataStampingTests {
             transport: fabric,
             timing: PhoneCameraSession.TimingPolicy(keepaliveInterval: .zero)
         )
+        defer { session.disconnect() }
         session.takeContextProvider = {
             PhoneNodeTakeContext(showTitle: "Legacy Show", takeNumber: 3, cameraAlias: "CAM-B")
         }
@@ -581,6 +720,7 @@ struct PhoneNodeMetadataStampingTests {
                 reconnectDelays: [.milliseconds(20)]
             )
         )
+        defer { session.disconnect() }
         let takeContext = PhoneNodeTakeContext(
             showID: showID,
             showTitle: "Winter Recital",
@@ -627,8 +767,12 @@ struct PhoneNodeMetadataStampingTests {
         // Simulate Wi-Fi drop mid-take while operator taps cue 2 offline!
         let cue2 = PhoneNodeCuePayload(id: cue2ID, cueType: .highlight, label: "Drum Solo", timestampUTC: t0.addingTimeInterval(25))
         reconnectBox.cues.append(cue2)
+        let closedBefore = fabric.serverClosedCount
         fabric.lastControllerHandle?.simulateDrop()
 
+        // Wait for the server to actually process the disconnect before asserting recording safety!
+        let serverObservedDrop = await waitFor { fabric.serverClosedCount > closedBefore }
+        #expect(serverObservedDrop)
         // Recording on node MUST remain untouched across the Wi-Fi drop!
         #expect(backend.isRecording == true)
 
@@ -1064,7 +1208,7 @@ struct PhoneNodeMetadataStampingTests {
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let rawURL = dir.appendingPathComponent("StageCam_20261224_200000Z_AABBCCDD.mov")
-        try await PhoneNodeTestMovieFactory.writeUncompressedBGRAMovie(to: rawURL, frameCount: 90, fps: 30)
+        try await PhoneNodeTestMovieFactory.writeUncompressedBGRAMovie(to: rawURL, frameCount: 60, fps: 30)
         let rawBytesBefore = try Data(contentsOf: rawURL)
 
         let firstFrameUTC = Date(timeIntervalSince1970: 1_770_072_000.0) // 20:00:00Z exact
@@ -1084,7 +1228,7 @@ struct PhoneNodeMetadataStampingTests {
             callbackWallUTC: firstFrameUTC.addingTimeInterval(0.004),
             startClockObservation: startObs
         )
-        timing.recordStop(atNodeUTC: firstFrameUTC.addingTimeInterval(3.0))
+        timing.recordStop(atNodeUTC: firstFrameUTC.addingTimeInterval(2.0))
 
         var prefs = ControllerPreferences(showTitle: "Spring Gala")
         prefs.videoMetadata = .broadcast
@@ -1105,8 +1249,8 @@ struct PhoneNodeMetadataStampingTests {
         )
 
         let cue1 = PhoneNodeCuePayload(cueType: .segment, label: "Overture", timestampUTC: firstFrameUTC.addingTimeInterval(0.2))
-        let cue2 = PhoneNodeCuePayload(cueType: .highlight, label: "Finale", timestampUTC: firstFrameUTC.addingTimeInterval(1.5))
-        let badCue = PhoneNodeCuePayload(cueType: .badTake, label: "Skip Me", timestampUTC: firstFrameUTC.addingTimeInterval(2.0))
+        let cue2 = PhoneNodeCuePayload(cueType: .highlight, label: "Finale", timestampUTC: firstFrameUTC.addingTimeInterval(1.2))
+        let badCue = PhoneNodeCuePayload(cueType: .badTake, label: "Skip Me", timestampUTC: firstFrameUTC.addingTimeInterval(1.6))
 
         let studio = PhoneNodeQuickTimeMetadataBuilder.buildStudioMetadata(
             takeContext: context,
@@ -1139,7 +1283,7 @@ struct PhoneNodeMetadataStampingTests {
             isRecordingActive: { true },
             thermalStateProvider: { .nominal }
         )
-        let enqueued = try #require(await pausedStamper.enqueuePostStopStamp(rawMovieURL: rawURL, sidecar: sidecar, clipDurationSeconds: 3.0))
+        let enqueued = try #require(await pausedStamper.enqueuePostStopStamp(rawMovieURL: rawURL, sidecar: sidecar, clipDurationSeconds: 2.0))
         #expect(enqueued.chapters.map(\.title) == ["Overture", "Highlight: Finale"])
         let pausedOutcome = await pausedStamper.drainIfSafe()
         #expect(pausedOutcome == .pausedForRecording(remainingCount: 1))
@@ -1229,7 +1373,7 @@ struct PhoneNodeMetadataStampingTests {
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let rawURL = dir.appendingPathComponent("StageCam_20261224_210000Z_11223344.mov")
-        try await PhoneNodeTestMovieFactory.writeUncompressedBGRAMovie(to: rawURL, frameCount: 60, fps: 30)
+        try await PhoneNodeTestMovieFactory.writeUncompressedBGRAMovie(to: rawURL, frameCount: 30, fps: 30)
 
         let firstFrameUTC = Date(timeIntervalSince1970: 1_770_075_600.250)
         var timing = PhoneNodeTimingRecord.alignFirstFrame(
@@ -1240,7 +1384,7 @@ struct PhoneNodeMetadataStampingTests {
             callbackWallUTC: firstFrameUTC.addingTimeInterval(0.005),
             startClockObservation: nil
         )
-        timing.recordStop(atNodeUTC: firstFrameUTC.addingTimeInterval(2.0))
+        timing.recordStop(atNodeUTC: firstFrameUTC.addingTimeInterval(1.0))
 
         var noIdentityConsent = PhoneNodeLocalMetadataConsent.default
         noIdentityConsent.allowControllerIdentityMetadata = false
@@ -1372,6 +1516,7 @@ struct PhoneNodeMetadataStampingTests {
         )
 
         let phoneSession = try #require(store.phoneSessions[cam.id])
+        defer { phoneSession.disconnect() }
         await phoneSession.connect()
         #expect(phoneSession.linkStatus.isConnected)
 
