@@ -10,8 +10,11 @@ import android.media.MediaMuxer
 import android.media.MediaRecorder
 import android.os.SystemClock
 import android.view.Surface
+import com.littledoginds.stagecam.android.protocol.ClockSyncEstimator
+import com.littledoginds.stagecam.android.protocol.ClockSyncObservation
 import com.littledoginds.stagecam.android.protocol.PresetResolution
 import com.littledoginds.stagecam.android.protocol.StageCamJson
+import com.littledoginds.stagecam.android.protocol.TakeCuePayload
 import kotlinx.serialization.Serializable
 import java.io.File
 import java.io.FileOutputStream
@@ -40,7 +43,29 @@ data class TakeSegmentManifest(
     val clockOffsetMs: Double? = null,
     val clockUncertaintyMs: Double? = null,
     val segments: List<String>,
-)
+    val schemaVersion: Int = CURRENT_SCHEMA_VERSION,
+    val stoppedAtUtc: String? = null,
+    val containerFormat: String = TakeConsolidationCoordinator.CONTAINER_SEGMENTED,
+    val primaryFile: String? = null,
+    val consolidatedFile: String? = null,
+    val consolidationStatus: String? = null,
+    val originalSegmentCount: Int? = null,
+    val firstVideoPtsUs: Long? = null,
+    val firstFrameUtcMs: Long? = null,
+    val firstFrameUtc: String? = null,
+    val firstFrameNodeUtcMs: Long? = null,
+    val clockSyncStart: ClockSyncObservation? = null,
+    val clockSyncStop: ClockSyncObservation? = null,
+    val estimatedClockDriftPpm: Double? = null,
+    val cameraOptics: CameraOpticsMetadata? = null,
+    val audioRoute: AudioRouteMetadata? = null,
+    val takeIdentity: TakeIdentityMetadata? = null,
+    val cues: List<TakeCueEntry> = emptyList(),
+) {
+    companion object {
+        const val CURRENT_SCHEMA_VERSION: Int = 2
+    }
+}
 
 internal fun writeManifestFileAtomic(dir: File, manifest: TakeSegmentManifest) {
     val tmp = File(dir, "manifest.json.tmp")
@@ -223,6 +248,9 @@ class FragmentedMp4Recorder internal constructor(
     fragmentIntervalSeconds: Double = 2.0,
     private val onAudioLevelDb: (Double?) -> Unit = {},
     private val manifestWriter: AsyncManifestWriter = AsyncManifestWriter(),
+    private val consolidator: TakeConsolidationCoordinator = TakeConsolidationCoordinator(),
+    private val wallClockMs: () -> Long = { System.currentTimeMillis() },
+    private val inlineConsolidationTimeoutMs: Long = 1_500L,
 ) {
     constructor(
         outputRootDir: File,
@@ -233,12 +261,20 @@ class FragmentedMp4Recorder internal constructor(
         fragmentIntervalSeconds = fragmentIntervalSeconds,
         onAudioLevelDb = onAudioLevelDb,
         manifestWriter = AsyncManifestWriter(),
+        consolidator = TakeConsolidationCoordinator(),
+        wallClockMs = { System.currentTimeMillis() },
+        inlineConsolidationTimeoutMs = 1_500L,
     )
 
     private val rollPolicy = SegmentRollPolicy(fragmentIntervalSeconds)
     private val isRecording = AtomicBoolean(false)
     internal val muxerLock = Any()
     private var nextManifestSequence: Long = 0L
+    private val consolidationExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "stagecam-mp4-consolidate").apply { isDaemon = true }
+    }
+    @Volatile
+    private var lastConsolidationFuture: Future<ConsolidationOutcome>? = null
 
     private data class ManifestSnapshot(
         val dir: File,
@@ -267,6 +303,19 @@ class FragmentedMp4Recorder internal constructor(
     private var activeFrameRate: Int = 30
     private var activeClockOffsetMs: Double? = null
     private var activeClockUncertaintyMs: Double? = null
+    private var activeClockSyncStart: ClockSyncObservation? = null
+    private var activeClockSyncStop: ClockSyncObservation? = null
+    private var firstVideoPtsUs: Long? = null
+    private var firstFrameUtcMs: Long? = null
+    private var firstFrameUtc: String? = null
+    private var firstFrameNodeUtcMs: Long? = null
+    private var activeOptics: CameraOpticsMetadata? = null
+    private var activeAudioRoute: AudioRouteMetadata? = null
+    private var activeTakeIdentity: TakeIdentityMetadata? = null
+    private var activeLtcChannelDesignation: String? = null
+    private var activeCues: List<TakeCueEntry> = emptyList()
+    private var recordingStartedWallMs: Long = 0L
+    private var stoppedAtUtc: String? = null
     private var useRealtimeBootClock: Boolean = true
     private var createdAtUtc: String = ""
 
@@ -297,6 +346,10 @@ class FragmentedMp4Recorder internal constructor(
         useRealtimeBootClock: Boolean = true,
         clockOffsetMs: Double? = null,
         clockUncertaintyMs: Double? = null,
+        clockSyncStart: ClockSyncObservation? = null,
+        cameraOptics: CameraOpticsMetadata? = null,
+        takeIdentity: TakeIdentityMetadata? = null,
+        ltcChannelDesignation: String? = null,
     ): Result<Surface> = runCatching {
         check(!isRecording.get()) { "Recorder is already active." }
 
@@ -309,18 +362,45 @@ class FragmentedMp4Recorder internal constructor(
             else -> 14_000_000
         }
 
+        val nowMs = wallClockMs()
         rollPolicy.reset()
-        currentTakeID = takeID
-        activeResolution = resolution
-        activeFrameRate = frameRate
-        activeClockOffsetMs = clockOffsetMs
-        activeClockUncertaintyMs = clockUncertaintyMs
-        this.useRealtimeBootClock = useRealtimeBootClock
-        createdAtUtc = utcTimestamp()
+        synchronized(muxerLock) {
+            currentTakeID = takeID
+            activeResolution = resolution
+            activeFrameRate = frameRate
+            activeClockSyncStart = clockSyncStart ?: if (clockOffsetMs != null && clockUncertaintyMs != null) {
+                ClockSyncObservation(
+                    source = "lan_ntp",
+                    offsetMs = clockOffsetMs,
+                    uncertaintyMs = clockUncertaintyMs,
+                    observedAtUtcMs = nowMs,
+                )
+            } else {
+                null
+            }
+            activeClockSyncStop = null
+            activeClockOffsetMs = activeClockSyncStart?.offsetMs ?: clockOffsetMs
+            activeClockUncertaintyMs = activeClockSyncStart?.uncertaintyMs ?: clockUncertaintyMs
+            firstVideoPtsUs = null
+            firstFrameUtcMs = null
+            firstFrameUtc = null
+            firstFrameNodeUtcMs = null
+            activeOptics = cameraOptics
+            activeAudioRoute = null
+            activeTakeIdentity = takeIdentity
+            activeLtcChannelDesignation = ltcChannelDesignation
+            activeCues = emptyList()
+            recordingStartedWallMs = nowMs
+            stoppedAtUtc = null
+            this.useRealtimeBootClock = useRealtimeBootClock
+            createdAtUtc = utcTimestamp(nowMs)
+        }
 
-        val dir = File(outputRootDir, "take_${utcFileSlug()}_${takeID.take(8)}")
+        val dir = File(outputRootDir, "take_${utcFileSlug(nowMs)}_${takeID.take(8)}")
         if (!dir.exists()) dir.mkdirs()
-        takeDir = dir
+        synchronized(muxerLock) {
+            takeDir = dir
+        }
 
         val codec = configureVideoEncoder(
             width = width,
@@ -357,19 +437,77 @@ class FragmentedMp4Recorder internal constructor(
         }
         surface
     }.onFailure {
-        stopInternal()
+        stopInternal(clockSyncStop = null)
     }
 
-    fun stop(): Result<TakeSegmentManifest?> = runCatching {
-        stopInternal()
+    /**
+     * Records an idempotent UUID cue into the active take without ever blocking or stopping recording.
+     */
+    fun recordCue(payload: TakeCuePayload): Boolean {
+        val pending: ManifestSnapshot? = synchronized(muxerLock) {
+            if (!isRecording.get()) return false
+            val nowMs = wallClockMs()
+            val fallbackElapsed = max(0.0, (nowMs - recordingStartedWallMs) / 1000.0)
+            val updated = TakeMetadataSanitizer.mergeCueIdempotent(
+                existing = activeCues,
+                payload = payload,
+                fallbackTimestampUtcMs = nowMs,
+                fallbackElapsedSeconds = fallbackElapsed,
+            )
+            if (updated == activeCues) return@synchronized null
+            activeCues = updated
+            snapshotManifestLocked()
+        }
+        if (pending != null) {
+            runCatching { manifestWriter.enqueue(pending.dir, pending.manifest, pending.sequence) }
+        }
+        return true
+    }
+
+    /**
+     * Updates take editorial identity while recording without ever delaying or disrupting capture.
+     */
+    fun updateTakeIdentity(identity: TakeIdentityMetadata?) {
+        if (identity == null) return
+        val pending: ManifestSnapshot? = synchronized(muxerLock) {
+            activeTakeIdentity = TakeMetadataSanitizer.mergeIdentity(activeTakeIdentity, identity)
+            if (isRecording.get()) snapshotManifestLocked() else null
+        }
+        if (pending != null) {
+            runCatching { manifestWriter.enqueue(pending.dir, pending.manifest, pending.sequence) }
+        }
+    }
+
+    /**
+     * Merges live Camera2 exposure/optics telemetry into the active take's manifest metadata
+     * without triggering disk I/O on every frame (persisted on segment rolls and Stop).
+     */
+    fun updateOpticsTelemetry(transform: (CameraOpticsMetadata?) -> CameraOpticsMetadata?) {
+        synchronized(muxerLock) {
+            activeOptics = runCatching { transform(activeOptics) }.getOrDefault(activeOptics)
+        }
+    }
+
+    fun recoverIncompleteTakes(): List<ConsolidationOutcome> =
+        runCatching { consolidator.recoverAllIncompleteTakes(outputRootDir) }.getOrDefault(emptyList())
+
+    fun awaitConsolidation(timeoutMs: Long = 10_000L): ConsolidationOutcome? {
+        val future = lastConsolidationFuture ?: return null
+        return runCatching { future.get(timeoutMs, TimeUnit.MILLISECONDS) }.getOrNull()
+    }
+
+    fun stop(clockSyncStop: ClockSyncObservation? = null): Result<TakeSegmentManifest?> = runCatching {
+        stopInternal(clockSyncStop = clockSyncStop)
     }
 
     fun release() {
-        runCatching { stopInternal() }
+        runCatching { stopInternal(clockSyncStop = null) }
+        runCatching { awaitConsolidation(timeoutMs = 2_000L) }
+        runCatching { consolidationExecutor.shutdown() }
         manifestWriter.shutdown()
     }
 
-    private fun stopInternal(): TakeSegmentManifest? {
+    private fun stopInternal(clockSyncStop: ClockSyncObservation?): TakeSegmentManifest? {
         val wasRecording = isRecording.getAndSet(false)
         runCatching { videoCodec?.signalEndOfInputStream() }
 
@@ -395,9 +533,16 @@ class FragmentedMp4Recorder internal constructor(
         runCatching { inputSurface?.release() }
         inputSurface = null
 
+        val stopWallMs = wallClockMs()
         val finalSnapshot: ManifestSnapshot? = synchronized(muxerLock) {
             finalizeCurrentMuxerLocked()?.let { rollPolicy.markFinalSegmentClosed(it) }
-            val snap = if (wasRecording) snapshotManifestLocked() else null
+            if (wasRecording) {
+                stoppedAtUtc = utcTimestamp(stopWallMs)
+                if (clockSyncStop != null) {
+                    activeClockSyncStop = clockSyncStop
+                }
+            }
+            val snap = if (wasRecording) snapshotManifestLocked(isFinal = true) else null
             currentVideoFormat = null
             currentAudioFormat = null
             expectAudioTrack = false
@@ -406,15 +551,37 @@ class FragmentedMp4Recorder internal constructor(
 
         onAudioLevelDb(null)
         if (finalSnapshot == null) return null
-        // Bound the synchronous wait so Stop confirmation stays comfortably inside the controller's
-        // 5 s command timeout even on slow storage; the background writer still finishes durability.
+        // 1. Persist durable segmented manifest BEFORE consolidation so hard termination during
+        // consolidation never loses finalized rolling segments.
         manifestWriter.writeAndAwait(
             takeDir = finalSnapshot.dir,
             manifest = finalSnapshot.manifest,
             sequence = finalSnapshot.sequence,
             timeoutMs = 1_500L,
         )
-        return finalSnapshot.manifest
+
+        // 2. Consolidate finalized segments into one playable `.mp4` on the background consolidator,
+        // bounding the inline wait so Stop confirmation stays comfortably within the 5 s controller
+        // timeout even on multi-hour 4K concerts.
+        if (finalSnapshot.manifest.segments.isEmpty()) {
+            return finalSnapshot.manifest
+        }
+        val future = runCatching {
+            consolidationExecutor.submit<ConsolidationOutcome> {
+                consolidator.consolidate(finalSnapshot.dir, finalSnapshot.manifest)
+            }
+        }.getOrNull()
+        lastConsolidationFuture = future
+        val inlineOutcome = if (future != null && inlineConsolidationTimeoutMs > 0L) {
+            runCatching { future.get(inlineConsolidationTimeoutMs, TimeUnit.MILLISECONDS) }.getOrNull()
+        } else {
+            null
+        }
+        return when (inlineOutcome) {
+            is ConsolidationOutcome.Completed -> inlineOutcome.updatedManifest
+            is ConsolidationOutcome.KeptSegments -> inlineOutcome.updatedManifest
+            null -> finalSnapshot.manifest
+        }
     }
 
     private fun currentCaptureClockUs(): Long =
@@ -516,6 +683,23 @@ class FragmentedMp4Recorder internal constructor(
         audioRecord = record
         audioCodec = codec
 
+        // Best-effort audio input route detection (USB-C interface, wired mic, built-in mic).
+        // Metadata inspection must NEVER throw or delay audio capture.
+        runCatching {
+            val routed = record.routedDevice
+            val routeMeta = AudioRouteClassifier.classify(
+                deviceType = routed?.type,
+                productName = routed?.productName?.toString(),
+                sampleRateHz = sampleRate,
+                channelCount = channelCount,
+                encoding = "aac-lc",
+                ltcChannelDesignation = activeLtcChannelDesignation,
+            )
+            synchronized(muxerLock) {
+                activeAudioRoute = routeMeta
+            }
+        }
+
         audioPumpThread = Thread({ pumpAudioLoop(record, codec, minBuf) }, "stagecam-audio-pump").apply {
             start()
         }
@@ -571,7 +755,9 @@ class FragmentedMp4Recorder internal constructor(
                     outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                         postStopIdleTries = 0
                         synchronized(muxerLock) {
-                            currentVideoFormat = codec.outputFormat
+                            val fmt = codec.outputFormat
+                            currentVideoFormat = fmt
+                            extractColorMetadataFromFormatLocked(fmt)
                             ensureMuxerOpenLocked()
                         }
                     }
@@ -584,6 +770,18 @@ class FragmentedMp4Recorder internal constructor(
                             var pendingManifest: ManifestSnapshot? = null
                             try {
                                 synchronized(muxerLock) {
+                                    if (firstVideoPtsUs == null) {
+                                        val timing = TakeMetadataSanitizer.estimateFirstFrameTiming(
+                                            firstVideoPtsUs = info.presentationTimeUs,
+                                            currentCaptureClockUs = currentCaptureClockUs(),
+                                            currentWallUtcMs = wallClockMs(),
+                                            startClockSync = activeClockSyncStart,
+                                        )
+                                        firstVideoPtsUs = timing.firstVideoPtsUs
+                                        firstFrameNodeUtcMs = timing.firstFrameNodeUtcMs
+                                        firstFrameUtcMs = timing.firstFrameUtcMs
+                                        firstFrameUtc = timing.firstFrameUtc
+                                    }
                                     if (muxerStarted && rollPolicy.shouldRollBeforeSample(isKeyFrame, info.presentationTimeUs)) {
                                         pendingManifest = finalizeAndSnapshotRollLocked(info.presentationTimeUs)
                                     }
@@ -714,9 +912,39 @@ class FragmentedMp4Recorder internal constructor(
         }
     }
 
-    private fun snapshotManifestLocked(): ManifestSnapshot? {
+    private fun extractColorMetadataFromFormatLocked(format: MediaFormat) {
+        runCatching {
+            val std = if (format.containsKey(MediaFormat.KEY_COLOR_STANDARD)) {
+                TakeMetadataSanitizer.mapColorStandard(format.getInteger(MediaFormat.KEY_COLOR_STANDARD))
+            } else {
+                null
+            }
+            val transfer = if (format.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
+                TakeMetadataSanitizer.mapColorTransfer(format.getInteger(MediaFormat.KEY_COLOR_TRANSFER))
+            } else {
+                null
+            }
+            val range = if (format.containsKey(MediaFormat.KEY_COLOR_RANGE)) {
+                TakeMetadataSanitizer.mapColorRange(format.getInteger(MediaFormat.KEY_COLOR_RANGE))
+            } else {
+                null
+            }
+            if (std != null || transfer != null || range != null) {
+                val base = activeOptics ?: CameraOpticsMetadata()
+                activeOptics = base.copy(
+                    colorStandard = std ?: base.colorStandard,
+                    colorTransfer = transfer ?: base.colorTransfer,
+                    colorRange = range ?: base.colorRange,
+                )
+            }
+        }
+    }
+
+    private fun snapshotManifestLocked(isFinal: Boolean = false): ManifestSnapshot? {
         val dir = takeDir ?: return null
         val seq = ++nextManifestSequence
+        val finalized = rollPolicy.finalizedSegments
+        val driftPpm = ClockSyncEstimator.computeDriftPpm(activeClockSyncStart, activeClockSyncStop)
         val manifest = TakeSegmentManifest(
             takeID = currentTakeID,
             createdAtUtc = createdAtUtc,
@@ -724,9 +952,27 @@ class FragmentedMp4Recorder internal constructor(
             resolution = if (activeResolution == PresetResolution.P4K) "4K" else "1080p",
             frameRate = activeFrameRate,
             fragmentIntervalSeconds = rollPolicy.fragmentIntervalSeconds,
-            clockOffsetMs = activeClockOffsetMs,
-            clockUncertaintyMs = activeClockUncertaintyMs,
-            segments = rollPolicy.finalizedSegments,
+            clockOffsetMs = activeClockSyncStart?.offsetMs ?: activeClockOffsetMs,
+            clockUncertaintyMs = activeClockSyncStart?.uncertaintyMs ?: activeClockUncertaintyMs,
+            segments = finalized,
+            schemaVersion = TakeSegmentManifest.CURRENT_SCHEMA_VERSION,
+            stoppedAtUtc = stoppedAtUtc,
+            containerFormat = TakeConsolidationCoordinator.CONTAINER_SEGMENTED,
+            primaryFile = null,
+            consolidatedFile = null,
+            consolidationStatus = if (isFinal) TakeConsolidationCoordinator.STATUS_PENDING else null,
+            originalSegmentCount = finalized.size.takeIf { it > 0 },
+            firstVideoPtsUs = firstVideoPtsUs,
+            firstFrameUtcMs = firstFrameUtcMs,
+            firstFrameUtc = firstFrameUtc,
+            firstFrameNodeUtcMs = firstFrameNodeUtcMs,
+            clockSyncStart = activeClockSyncStart,
+            clockSyncStop = activeClockSyncStop,
+            estimatedClockDriftPpm = driftPpm,
+            cameraOptics = activeOptics,
+            audioRoute = activeAudioRoute,
+            takeIdentity = activeTakeIdentity,
+            cues = activeCues,
         )
         return ManifestSnapshot(dir = dir, manifest = manifest, sequence = seq)
     }
@@ -775,13 +1021,13 @@ class FragmentedMp4Recorder internal constructor(
         return if (rms <= 1e-6) -60.0 else (20.0 * log10(rms)).coerceIn(-60.0, 0.0)
     }
 
-    private fun utcTimestamp(): String =
+    private fun utcTimestamp(epochMs: Long = wallClockMs()): String =
         SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
             timeZone = TimeZone.getTimeZone("UTC")
-        }.format(Date())
+        }.format(Date(epochMs))
 
-    private fun utcFileSlug(): String =
+    private fun utcFileSlug(epochMs: Long = wallClockMs()): String =
         SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).apply {
             timeZone = TimeZone.getTimeZone("UTC")
-        }.format(Date())
+        }.format(Date(epochMs))
 }

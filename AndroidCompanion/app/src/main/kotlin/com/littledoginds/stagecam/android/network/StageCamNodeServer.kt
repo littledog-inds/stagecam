@@ -3,8 +3,10 @@ package com.littledoginds.stagecam.android.network
 import com.littledoginds.stagecam.android.camera.PreviewApplyResult
 import com.littledoginds.stagecam.android.camera.PreviewDemand
 import com.littledoginds.stagecam.android.camera.RecordingSafetyStateMachine
+import com.littledoginds.stagecam.android.camera.TakeIdentityMetadata
 import com.littledoginds.stagecam.android.camera.TelemetrySnapshot
-import com.littledoginds.stagecam.android.protocol.ClockSyncEstimator
+import com.littledoginds.stagecam.android.protocol.ClockSyncEstimate
+import com.littledoginds.stagecam.android.protocol.ClockSyncObservation
 import com.littledoginds.stagecam.android.protocol.ConstantTimeAuth
 import com.littledoginds.stagecam.android.protocol.FrameError
 import com.littledoginds.stagecam.android.protocol.IncrementalFrameDecoder
@@ -16,6 +18,7 @@ import com.littledoginds.stagecam.android.protocol.StageCamCommand
 import com.littledoginds.stagecam.android.protocol.StageCamEvent
 import com.littledoginds.stagecam.android.protocol.StageCamFrameCodec
 import com.littledoginds.stagecam.android.protocol.StageCamProtocol
+import com.littledoginds.stagecam.android.protocol.TakeCuePayload
 import com.littledoginds.stagecam.android.protocol.WireFrame
 import java.io.IOException
 import java.net.InetSocketAddress
@@ -38,7 +41,18 @@ import java.util.concurrent.atomic.AtomicLong
  */
 interface NodeHardwareHooks {
     fun onStartRecording(takeID: String): Result<Unit> = Result.success(Unit)
+    fun onStartRecording(
+        takeID: String,
+        clockSyncStart: ClockSyncObservation?,
+        takeIdentity: TakeIdentityMetadata?,
+    ): Result<Unit> = onStartRecording(takeID)
+
     fun onStopRecording(): Result<Unit> = Result.success(Unit)
+    fun onStopRecording(clockSyncStop: ClockSyncObservation?): Result<Unit> = onStopRecording()
+
+    fun onCueAdded(cue: TakeCuePayload) {}
+    fun onTakeIdentityUpdated(identity: TakeIdentityMetadata?) {}
+
     fun onSelectLens(descriptor: PhoneLensDescriptor): Result<Unit> = Result.success(Unit)
     fun onSetFormat(resolution: PresetResolution, frameRate: Int): Result<Unit> = Result.success(Unit)
     fun onPreviewDemandChanged(demand: PreviewDemand): PreviewApplyResult =
@@ -741,13 +755,115 @@ class StageCamNodeServer(
                     return true
                 }
                 val transmitMs = wallClockMs()
+                // Production LAN clock-sync wiring: adopt verified controller-pushed RTT/offset
+                // if attached to ping, or record a conservative unverified one-way estimate ONLY
+                // when no verified estimate exists yet.
+                if (command.lastOffsetMs != null && command.lastUncertaintyMs != null) {
+                    ClockSyncEstimate.validated(
+                        source = command.clockSyncSource ?: ClockSyncEstimate.SOURCE_LAN_NTP,
+                        offsetMs = command.lastOffsetMs,
+                        uncertaintyMs = command.lastUncertaintyMs,
+                        observedAtUtcMs = receiveMs,
+                        roundTripMs = command.lastRoundTripMs,
+                    )?.let { stateMachine.updateClockSyncEstimate(it) }
+                } else if (command.timestampMs > 0L) {
+                    val oneWayOffsetMs = (receiveMs - command.timestampMs).toDouble()
+                    ClockSyncEstimate.validated(
+                        source = ClockSyncEstimate.SOURCE_ONE_WAY_ESTIMATE,
+                        offsetMs = oneWayOffsetMs,
+                        uncertaintyMs = 150.0,
+                        observedAtUtcMs = receiveMs,
+                        roundTripMs = 300L,
+                    )?.let { stateMachine.updateClockSyncEstimateIfUnverified(it) }
+                }
                 sendEventOrdered(
                     client,
-                    ClockSyncEstimator.buildPong(
+                    com.littledoginds.stagecam.android.protocol.ClockSyncEstimator.buildPong(
                         clientTimestampMs = command.timestampMs,
                         nodeReceiveTimestampMs = receiveMs,
                         nodeTransmitTimestampMs = transmitMs,
                     ),
+                )
+                return true
+            }
+
+            is StageCamCommand.SyncClock -> {
+                if (!requireAuthenticated(client, command.requestID, command.commandName)) return true
+                val validated = ClockSyncEstimate.validated(
+                    source = command.source,
+                    offsetMs = command.offsetMs,
+                    uncertaintyMs = command.uncertaintyMs,
+                    observedAtUtcMs = command.observedAtUtcMs ?: receiveMs,
+                    roundTripMs = command.roundTripMs,
+                    sampleCount = command.sampleCount,
+                )
+                if (validated == null) {
+                    val snap = stateMachine.currentVersionedStatus()
+                    sendEventOrdered(
+                        client,
+                        StageCamEvent.CommandReply(
+                            requestID = command.requestID,
+                            command = command.commandName,
+                            accepted = false,
+                            errorCode = "invalid_clock_sync",
+                            message = "Clock offset and uncertainty must be finite non-negative numbers.",
+                            status = snap.status,
+                        ),
+                        statusRevision = snap.revision,
+                    )
+                    return true
+                }
+                stateMachine.updateClockSyncEstimate(validated)
+                val snap = stateMachine.currentVersionedStatus()
+                sendEventOrdered(
+                    client,
+                    StageCamEvent.CommandReply(
+                        requestID = command.requestID,
+                        command = command.commandName,
+                        accepted = true,
+                        status = snap.status,
+                    ),
+                    statusRevision = snap.revision,
+                )
+                hooks.onStatusChanged(snap.status)
+                return true
+            }
+
+            is StageCamCommand.AddCue -> {
+                if (!requireAuthenticated(client, command.requestID, command.commandName)) return true
+                val outcome = stateMachine.recordCue(command.cue)
+                if (outcome.accepted) {
+                    runCatching { hooks.onCueAdded(command.cue) }
+                }
+                sendEventOrdered(
+                    client,
+                    StageCamEvent.CommandReply(
+                        requestID = command.requestID,
+                        command = command.commandName,
+                        accepted = outcome.accepted,
+                        errorCode = outcome.errorCode,
+                        message = outcome.message,
+                        status = outcome.status,
+                    ),
+                    statusRevision = outcome.statusRevision,
+                )
+                return true
+            }
+
+            is StageCamCommand.UpdateTakeMetadata -> {
+                if (!requireAuthenticated(client, command.requestID, command.commandName)) return true
+                val updatedIdentity = stateMachine.updateTakeIdentity(command.takeIdentity)
+                runCatching { hooks.onTakeIdentityUpdated(updatedIdentity) }
+                val snap = stateMachine.currentVersionedStatus()
+                sendEventOrdered(
+                    client,
+                    StageCamEvent.CommandReply(
+                        requestID = command.requestID,
+                        command = command.commandName,
+                        accepted = true,
+                        status = snap.status,
+                    ),
+                    statusRevision = snap.revision,
                 )
                 return true
             }
@@ -770,9 +886,24 @@ class StageCamNodeServer(
 
             is StageCamCommand.StartRecording -> {
                 if (!requireAuthenticated(client, command.requestID, command.commandName)) return true
+                applyInboundClockSync(
+                    clockOffsetMs = command.clockOffsetMs,
+                    clockUncertaintyMs = command.clockUncertaintyMs,
+                    clockSyncSource = command.clockSyncSource,
+                    controllerTimestampMs = command.controllerTimestampMs,
+                    receiveMs = receiveMs,
+                )
+                val startClockObs = stateMachine.currentClockSyncObservation(nowUtcMs = receiveMs)
+                val takeIdentity = if (command.takeIdentity != null) {
+                    stateMachine.updateTakeIdentity(command.takeIdentity)
+                } else {
+                    stateMachine.currentTakeIdentity()
+                }
                 val outcome = stateMachine.startRecording(
                     requireStopped = command.requireStopped,
-                    startHardware = hooks::onStartRecording,
+                    startHardware = { takeID ->
+                        hooks.onStartRecording(takeID, startClockObs, takeIdentity)
+                    },
                 )
                 sendEventOrdered(
                     client,
@@ -795,9 +926,17 @@ class StageCamNodeServer(
 
             is StageCamCommand.StopRecording -> {
                 if (!requireAuthenticated(client, command.requestID, command.commandName)) return true
+                applyInboundClockSync(
+                    clockOffsetMs = command.clockOffsetMs,
+                    clockUncertaintyMs = command.clockUncertaintyMs,
+                    clockSyncSource = command.clockSyncSource,
+                    controllerTimestampMs = command.controllerTimestampMs,
+                    receiveMs = receiveMs,
+                )
+                val stopClockObs = stateMachine.currentClockSyncObservation(nowUtcMs = receiveMs)
                 val outcome = stateMachine.stopRecording(
                     expectedTakeID = command.expectedTakeID,
-                    stopHardware = hooks::onStopRecording,
+                    stopHardware = { hooks.onStopRecording(stopClockObs) },
                 )
                 // Always transmit the Stop reply immediately BEFORE attempting any deferred preview
                 // Camera2 session rebuild so a slow preview configuration can never cause Stop to time out.
@@ -955,6 +1094,31 @@ class StageCamNodeServer(
                 )
                 return true
             }
+        }
+    }
+
+    private fun applyInboundClockSync(
+        clockOffsetMs: Double?,
+        clockUncertaintyMs: Double?,
+        clockSyncSource: String?,
+        controllerTimestampMs: Long?,
+        receiveMs: Long,
+    ) {
+        if (clockOffsetMs != null && clockUncertaintyMs != null) {
+            ClockSyncEstimate.validated(
+                source = clockSyncSource ?: ClockSyncEstimate.SOURCE_LAN_NTP,
+                offsetMs = clockOffsetMs,
+                uncertaintyMs = clockUncertaintyMs,
+                observedAtUtcMs = receiveMs,
+            )?.let { stateMachine.updateClockSyncEstimate(it) }
+        } else if (controllerTimestampMs != null && controllerTimestampMs > 0L) {
+            ClockSyncEstimate.validated(
+                source = ClockSyncEstimate.SOURCE_ONE_WAY_ESTIMATE,
+                offsetMs = (receiveMs - controllerTimestampMs).toDouble(),
+                uncertaintyMs = 150.0,
+                observedAtUtcMs = receiveMs,
+                roundTripMs = 300L,
+            )?.let { stateMachine.updateClockSyncEstimateIfUnverified(it) }
         }
     }
 
