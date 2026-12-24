@@ -62,11 +62,6 @@ struct MediaOffloadView: View {
         return listed + completedOffline
     }
 
-    private var hasCompletedForSelectedCamera: Bool {
-        guard let id = selectedSession?.cameraID else { return false }
-        return offload.transfers.values.contains { $0.clip.cameraID == id && $0.status.completedFileURL != nil }
-    }
-
     private var orphanedCompletedTransfers: [MediaOffloadTransferRecord] {
         let activeIDs = Set(availableSessions.map(\.cameraID))
         return offload.completedTransfersNotIn(cameraIDs: activeIDs)

@@ -166,12 +166,6 @@ struct PreferencesView: View {
         return "\(enabledCount) of \(flags.count)"
     }
 
-    private func updateTelemetryVisibility(_ mutate: (inout CameraCardTelemetryVisibility) -> Void) {
-        _ = store.updatePreferences { prefs in
-            mutate(&prefs.cardTelemetryVisibility)
-        }
-    }
-
     private var metadataProfileSummary: String {
         let prefs = store.kit.preferences.videoMetadata
         let mode = prefs.output.offloadMode.shortLabel
@@ -988,10 +982,6 @@ private struct PresetEditorSheet: View {
 /// cards and the slide-out camera info overlay, plus whether the overlay starts expanded.
 private struct CameraCardInfoPreferencesView: View {
     let store: StageControllerStore
-
-    private var visibility: CameraCardTelemetryVisibility {
-        store.kit.preferences.cardTelemetryVisibility
-    }
 
     private func binding(for keyPath: WritableKeyPath<CameraCardTelemetryVisibility, Bool>) -> Binding<Bool> {
         Binding(

@@ -1927,8 +1927,8 @@ private struct WoodstockStatusOverlay: View {
 
         if let presetSummary = store.lastPresetSummary, !store.lastPresetOutcomeSucceeded {
             HStack(spacing: 8) {
-                Image(systemName: store.lastPresetOutcomeSucceeded ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                    .foregroundStyle(store.lastPresetOutcomeSucceeded ? .green : .orange)
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
                 Text(presetSummary)
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.white)

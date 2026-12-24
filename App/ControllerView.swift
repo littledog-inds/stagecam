@@ -51,7 +51,6 @@ struct ControllerView: View {
     @State private var showingLiveDirectorSheet = false
     @State private var showingPreShowChecklistSheet = false
     @State private var showingVenueSoundCheckSheet = false
-    @State private var showingAboutSheet = false
     @State private var showingActivityLogPage = false
     @State private var confirmResetShowKit = false
     @State private var confirmResetMixedFPSOverride = false
@@ -144,7 +143,6 @@ struct ControllerView: View {
             || showingLiveDirectorSheet
             || showingPreShowChecklistSheet
             || showingVenueSoundCheckSheet
-            || showingAboutSheet
             || editingCamera != nil
             || inspectorSession != nil
             || wireLogTarget != nil
@@ -376,13 +374,6 @@ struct ControllerView: View {
             }
             .sheet(isPresented: $showingAddCameraSheet, onDismiss: { store.refreshLocalStationIP() }) {
                 AddCameraSheet(store: store)
-            }
-            .sheet(isPresented: $showingAboutSheet) {
-                AboutSheetView(
-                    info: StageCamAboutInfo.current(
-                        firmwareCatalogDate: store.firmwareCatalog.catalogDate
-                    )
-                )
             }
             .navigationDestination(isPresented: $showingActivityLogPage) {
                 ActivityLogView(store: store)
@@ -1751,7 +1742,6 @@ private struct ControllerPriorityNonCriticalBanner: View {
         } else if let groupSummary = store.lastGroupSummary, !store.lastGroupOutcomeSucceeded {
             groupSummaryBanner(
                 groupSummary,
-                succeeded: false,
                 exclusions: store.lastGroupExclusions
             )
         } else if let error = store.lastError,
@@ -1777,11 +1767,11 @@ private struct ControllerPriorityNonCriticalBanner: View {
         }
     }
 
-    private func groupSummaryBanner(_ text: String, succeeded: Bool, exclusions: [GroupExclusion]) -> some View {
+    private func groupSummaryBanner(_ text: String, exclusions: [GroupExclusion]) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 8) {
-                Image(systemName: succeeded ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                    .foregroundStyle(succeeded ? .green : .orange)
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
                 Text(text)
                     .font(.caption.weight(.semibold))
                 Spacer()
@@ -1811,8 +1801,8 @@ private struct ControllerPriorityNonCriticalBanner: View {
     private func stealthSummaryBanner(_ summary: AuditoriumStealthSummary) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 8) {
-                Image(systemName: summary.isFullSuccess ? "moon.stars.fill" : "moon.fill")
-                    .foregroundStyle(summary.isFullSuccess ? .green : .orange)
+                Image(systemName: "moon.fill")
+                    .foregroundStyle(.orange)
                 Text(summary.summaryText)
                     .font(.caption.weight(.semibold))
                 Spacer()
@@ -3098,9 +3088,7 @@ private struct WoodstockCameraTile: View {
                     isBusy: isRecording
                         ? session.isStopBlockedByCommandInFlight
                         : session.isCommandInFlight,
-                    isDisabled: isRecording
-                        ? (session.isTestingCapabilities || isRestoring)
-                        : (session.isTestingCapabilities || isRestoring),
+                    isDisabled: session.isTestingCapabilities || isRestoring,
                     isDimmed: isDimmed,
                     size: .compact,
                     accessibilityTitle: isRecording
