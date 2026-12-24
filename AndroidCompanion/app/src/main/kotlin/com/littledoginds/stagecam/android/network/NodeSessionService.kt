@@ -19,11 +19,15 @@ import com.littledoginds.stagecam.android.camera.Camera2CaptureEngine
 import com.littledoginds.stagecam.android.camera.PreviewApplyResult
 import com.littledoginds.stagecam.android.camera.PreviewDemand
 import com.littledoginds.stagecam.android.camera.RecordingSafetyStateMachine
+import com.littledoginds.stagecam.android.camera.TakeConsolidationCoordinator
+import com.littledoginds.stagecam.android.camera.TakeIdentityMetadata
+import com.littledoginds.stagecam.android.protocol.ClockSyncObservation
 import com.littledoginds.stagecam.android.protocol.PhoneCameraLens
 import com.littledoginds.stagecam.android.protocol.PhoneCameraStatus
 import com.littledoginds.stagecam.android.protocol.PhoneLensDescriptor
 import com.littledoginds.stagecam.android.protocol.PresetResolution
 import com.littledoginds.stagecam.android.protocol.StageCamProtocol
+import com.littledoginds.stagecam.android.protocol.TakeCuePayload
 import com.littledoginds.stagecam.android.telemetry.DeviceTelemetryProvider
 import com.littledoginds.stagecam.android.ui.NodeUiState
 import kotlinx.coroutines.CoroutineScope
@@ -89,6 +93,7 @@ class StageCamNodeRuntime(private val appContext: Context) {
         osVersion = osVersionLabel,
         availableLenses = captureEngine.lensDescriptors,
         initialLens = PhoneCameraLens.WIDE,
+        containerFormat = TakeConsolidationCoordinator.CONTAINER_CONSOLIDATED,
         initialVideoCodec = captureEngine.activeCodecLabel,
     )
 
@@ -99,13 +104,19 @@ class StageCamNodeRuntime(private val appContext: Context) {
     private val server: StageCamNodeServer = StageCamNodeServer(
         stateMachine = stateMachine,
         hooks = object : NodeHardwareHooks {
-            override fun onStartRecording(takeID: String): Result<Unit> {
+            override fun onStartRecording(
+                takeID: String,
+                clockSyncStart: ClockSyncObservation?,
+                takeIdentity: TakeIdentityMetadata?,
+            ): Result<Unit> {
                 val status = stateMachine.currentStatus()
                 val result = captureEngine.startRecording(
                     takeID = takeID,
                     includeAudio = hasRecordAudioPermission(),
-                    clockOffsetMs = status.clockOffsetMs,
-                    clockUncertaintyMs = status.clockUncertaintyMs,
+                    clockOffsetMs = clockSyncStart?.offsetMs ?: status.clockOffsetMs,
+                    clockUncertaintyMs = clockSyncStart?.uncertaintyMs ?: status.clockUncertaintyMs,
+                    clockSyncStart = clockSyncStart,
+                    takeIdentity = takeIdentity ?: TakeIdentityMetadata(deviceLabel = deviceDisplayName),
                 )
                 if (result.isSuccess) {
                     stateMachine.updateVideoCodec(captureEngine.activeCodecLabel)
@@ -113,7 +124,16 @@ class StageCamNodeRuntime(private val appContext: Context) {
                 return result
             }
 
-            override fun onStopRecording(): Result<Unit> = captureEngine.stopRecording()
+            override fun onStopRecording(clockSyncStop: ClockSyncObservation?): Result<Unit> =
+                captureEngine.stopRecording(clockSyncStop = clockSyncStop)
+
+            override fun onCueAdded(cue: TakeCuePayload) {
+                captureEngine.recordCue(cue)
+            }
+
+            override fun onTakeIdentityUpdated(identity: TakeIdentityMetadata?) {
+                captureEngine.updateTakeIdentity(identity)
+            }
 
             override fun onSelectLens(descriptor: PhoneLensDescriptor): Result<Unit> =
                 captureEngine.selectLens(descriptor)
@@ -153,6 +173,11 @@ class StageCamNodeRuntime(private val appContext: Context) {
         if (!started.compareAndSet(false, true)) return
 
         scope.launch {
+            // Recover any takes interrupted by a prior hard kill asynchronously so camera open
+            // and LAN control startup are never delayed.
+            scope.launch {
+                runCatching { captureEngine.recoverIncompleteTakes() }
+            }
             captureEngine.openCamera().onSuccess {
                 server.resyncPreviewDemand()
             }.onFailure { err ->
@@ -205,12 +230,17 @@ class StageCamNodeRuntime(private val appContext: Context) {
     fun startLocalRecording() {
         scope.launch {
             val status = stateMachine.currentStatus()
+            val clockSyncStart = stateMachine.currentClockSyncObservation()
+            val identity = stateMachine.currentTakeIdentity()
+                ?: TakeIdentityMetadata(deviceLabel = deviceDisplayName)
             val outcome = stateMachine.startRecording(requireStopped = false) { takeID ->
                 val result = captureEngine.startRecording(
                     takeID = takeID,
                     includeAudio = hasRecordAudioPermission(),
-                    clockOffsetMs = status.clockOffsetMs,
-                    clockUncertaintyMs = status.clockUncertaintyMs,
+                    clockOffsetMs = clockSyncStart?.offsetMs ?: status.clockOffsetMs,
+                    clockUncertaintyMs = clockSyncStart?.uncertaintyMs ?: status.clockUncertaintyMs,
+                    clockSyncStart = clockSyncStart,
+                    takeIdentity = identity,
                 )
                 if (result.isSuccess) {
                     stateMachine.updateVideoCodec(captureEngine.activeCodecLabel)
@@ -237,8 +267,9 @@ class StageCamNodeRuntime(private val appContext: Context) {
 
     fun stopLocalRecording(expectedTakeID: String?) {
         scope.launch {
+            val clockSyncStop = stateMachine.currentClockSyncObservation()
             val outcome = stateMachine.stopRecording(expectedTakeID = expectedTakeID) {
-                captureEngine.stopRecording()
+                captureEngine.stopRecording(clockSyncStop = clockSyncStop)
             }
             if (outcome.accepted) {
                 server.resyncPreviewDemand()

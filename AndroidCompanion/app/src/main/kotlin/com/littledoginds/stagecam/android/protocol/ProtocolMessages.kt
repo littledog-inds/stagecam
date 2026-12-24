@@ -143,6 +143,37 @@ data class PhoneCameraStatus(
     val videoCodec: String? = "hevc",
 )
 
+@Serializable
+data class ClockSyncObservation(
+    val source: String,
+    val offsetMs: Double,
+    val uncertaintyMs: Double,
+    val observedAtUtcMs: Long,
+    val roundTripMs: Long? = null,
+    val sampleCount: Int? = null,
+)
+
+@Serializable
+data class TakeIdentityPayload(
+    val showID: String? = null,
+    val showTitle: String? = null,
+    val takeNumber: Int? = null,
+    val scene: String? = null,
+    val cameraAlias: String? = null,
+    val cameraRole: String? = null,
+    val deviceLabel: String? = null,
+)
+
+@Serializable
+data class TakeCuePayload(
+    val id: String,
+    val label: String,
+    val note: String? = null,
+    val cueType: String = "mark",
+    val timestampUtcMs: Long? = null,
+    val elapsedSeconds: Double? = null,
+)
+
 /**
  * Controller -> Camera Node commands (`FrameKind.CONTROL_JSON`).
  * `startRecording` and `stopRecording` are strictly separate commands — NEVER a toggle.
@@ -185,6 +216,11 @@ sealed interface StageCamCommand {
     data class StartRecording(
         val requestID: String,
         val requireStopped: Boolean = false,
+        val clockOffsetMs: Double? = null,
+        val clockUncertaintyMs: Double? = null,
+        val clockSyncSource: String? = null,
+        val controllerTimestampMs: Long? = null,
+        val takeIdentity: TakeIdentityPayload? = null,
     ) : StageCamCommand {
         override val commandName: String get() = "startRecording"
     }
@@ -194,6 +230,10 @@ sealed interface StageCamCommand {
     data class StopRecording(
         val requestID: String,
         val expectedTakeID: String? = null,
+        val clockOffsetMs: Double? = null,
+        val clockUncertaintyMs: Double? = null,
+        val clockSyncSource: String? = null,
+        val controllerTimestampMs: Long? = null,
     ) : StageCamCommand {
         override val commandName: String get() = "stopRecording"
     }
@@ -240,8 +280,44 @@ sealed interface StageCamCommand {
     @SerialName("ping")
     data class Ping(
         val timestampMs: Long,
+        val lastOffsetMs: Double? = null,
+        val lastUncertaintyMs: Double? = null,
+        val lastRoundTripMs: Long? = null,
+        val clockSyncSource: String? = null,
     ) : StageCamCommand {
         override val commandName: String get() = "ping"
+    }
+
+    @Serializable
+    @SerialName("syncClock")
+    data class SyncClock(
+        val requestID: String,
+        val source: String = "lan_ntp",
+        val offsetMs: Double,
+        val uncertaintyMs: Double,
+        val roundTripMs: Long? = null,
+        val observedAtUtcMs: Long? = null,
+        val sampleCount: Int? = null,
+    ) : StageCamCommand {
+        override val commandName: String get() = "syncClock"
+    }
+
+    @Serializable
+    @SerialName("addCue")
+    data class AddCue(
+        val requestID: String,
+        val cue: TakeCuePayload,
+    ) : StageCamCommand {
+        override val commandName: String get() = "addCue"
+    }
+
+    @Serializable
+    @SerialName("updateTakeMetadata")
+    data class UpdateTakeMetadata(
+        val requestID: String,
+        val takeIdentity: TakeIdentityPayload,
+    ) : StageCamCommand {
+        override val commandName: String get() = "updateTakeMetadata"
     }
 }
 

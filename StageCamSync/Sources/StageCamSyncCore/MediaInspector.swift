@@ -7,6 +7,7 @@ public enum MediaVendor: String, Codable, Equatable, Hashable, Sendable {
     case dji
     case insta360
     case apple
+    case android
     case zoom
     case unknown
 
@@ -15,6 +16,7 @@ public enum MediaVendor: String, Codable, Equatable, Hashable, Sendable {
         case .dji: "DJI"
         case .insta360: "Insta360"
         case .apple: "Apple iPhone"
+        case .android: "Android"
         case .zoom: "Zoom"
         case .unknown: "Camera"
         }
@@ -263,6 +265,20 @@ public enum MediaInspector {
                 throw MediaInspectorError.fileNotFound(url.path)
             }
             if isDir.boolValue {
+                // If this directory is an Android Camera Node take folder (`manifest.json`),
+                // prefer its resolved consolidated primary file or manifest-ordered legacy segments.
+                if let androidManifest = AndroidTakeImporter.loadManifestIfPresent(in: url),
+                   let resolved = try? AndroidTakeImporter.resolveMedia(for: androidManifest, in: url)
+                {
+                    for entry in resolved.allSourceURLs {
+                        let canonical = entry.standardizedFileURL.resolvingSymlinksInPath().path
+                        if seen.insert(canonical).inserted {
+                            discovered.append(entry.standardizedFileURL)
+                        }
+                    }
+                    continue
+                }
+
                 let entries = try fm.contentsOfDirectory(
                     at: url,
                     includingPropertiesForKeys: [.isRegularFileKey],
@@ -366,6 +382,11 @@ public enum MediaInspector {
             || lowerName.hasPrefix("img_") || lowerName.contains("iphone")
         {
             return .apple
+        }
+        if combined.contains("android") || combined.contains("samsung") || combined.contains("galaxy")
+            || combined.contains("pixel") || combined.contains("stagecam android")
+        {
+            return .android
         }
         if isAudioOnly && (lowerName.hasSuffix(".wav") || lowerName.hasSuffix(".wave")) {
             return .zoom

@@ -1,6 +1,7 @@
 package com.littledoginds.stagecam.android.camera
 
 import com.littledoginds.stagecam.android.protocol.ClockSyncEstimate
+import com.littledoginds.stagecam.android.protocol.ClockSyncObservation
 import com.littledoginds.stagecam.android.protocol.PhoneCameraLens
 import com.littledoginds.stagecam.android.protocol.PhoneCameraStatus
 import com.littledoginds.stagecam.android.protocol.PhoneLensDescriptor
@@ -8,6 +9,8 @@ import com.littledoginds.stagecam.android.protocol.PhoneNodePlatform
 import com.littledoginds.stagecam.android.protocol.PhoneThermalState
 import com.littledoginds.stagecam.android.protocol.PresetResolution
 import com.littledoginds.stagecam.android.protocol.StageCamProtocol
+import com.littledoginds.stagecam.android.protocol.TakeCuePayload
+import com.littledoginds.stagecam.android.protocol.TakeIdentityPayload
 import java.util.UUID
 import kotlin.math.max
 
@@ -159,6 +162,8 @@ class RecordingSafetyStateMachine(
     private var serverPort: Int = StageCamProtocol.DEFAULT_PORT
     private var telemetry: TelemetrySnapshot = TelemetrySnapshot()
     private var clockSyncEstimate: ClockSyncEstimate? = null
+    private var activeTakeIdentity: TakeIdentityMetadata? = null
+    private var activeTakeCues: List<TakeCueEntry> = emptyList()
     private var isPreviewStreaming: Boolean = false
     private var previewHardwareBlocked: Boolean = false
     private var requireHardwarePreviewConfirmation: Boolean = false
@@ -229,6 +234,83 @@ class RecordingSafetyStateMachine(
     fun updateClockSyncEstimate(estimate: ClockSyncEstimate?) = synchronized(lock) {
         clockSyncEstimate = estimate
         statusRevision += 1L
+    }
+
+    /**
+     * Records a passive low-confidence clock estimate ONLY when no verified estimate is present,
+     * ensuring one-way ping timestamps never overwrite a verified 4-timestamp NTP/PTP sync.
+     */
+    fun updateClockSyncEstimateIfUnverified(estimate: ClockSyncEstimate) = synchronized(lock) {
+        val existing = clockSyncEstimate
+        if (existing == null || existing.source == ClockSyncEstimate.SOURCE_ONE_WAY_ESTIMATE ||
+            existing.source == ClockSyncEstimate.SOURCE_LOCAL_CLOCK
+        ) {
+            clockSyncEstimate = estimate
+            statusRevision += 1L
+        }
+    }
+
+    fun currentClockSyncEstimate(): ClockSyncEstimate? = synchronized(lock) {
+        clockSyncEstimate
+    }
+
+    fun currentClockSyncObservation(nowUtcMs: Long = clockNowMs()): ClockSyncObservation? = synchronized(lock) {
+        clockSyncEstimate?.toObservation(fallbackObservedAtUtcMs = nowUtcMs)
+    }
+
+    fun updateTakeIdentity(payload: TakeIdentityPayload?): TakeIdentityMetadata? = synchronized(lock) {
+        val sanitized = TakeMetadataSanitizer.sanitizeIdentity(payload, fallbackDeviceLabel = deviceName)
+        activeTakeIdentity = TakeMetadataSanitizer.mergeIdentity(activeTakeIdentity, sanitized)
+        activeTakeIdentity
+    }
+
+    fun currentTakeIdentity(): TakeIdentityMetadata? = synchronized(lock) {
+        activeTakeIdentity
+    }
+
+    fun activeCues(): List<TakeCueEntry> = synchronized(lock) {
+        activeTakeCues
+    }
+
+    /**
+     * Idempotently records a live cue by UUID while recording is active.
+     * Rejects when stopped (never starts recording) and deduplicates retried UUID packets.
+     */
+    fun recordCue(payload: TakeCuePayload): CommandOutcome = synchronized(lock) {
+        if (!isRecording) {
+            return CommandOutcome(
+                accepted = false,
+                errorCode = "not_recording",
+                message = "Cannot add cue when camera is not recording.",
+                status = currentStatusLocked(),
+                statusRevision = statusRevision,
+            )
+        }
+        val nowMs = clockNowMs()
+        val started = recordingStartedAtMs ?: nowMs
+        val fallbackElapsed = max(0.0, (nowMs - started) / 1000.0)
+        val before = activeTakeCues
+        val merged = TakeMetadataSanitizer.mergeCueIdempotent(
+            existing = before,
+            payload = payload,
+            fallbackTimestampUtcMs = nowMs,
+            fallbackElapsedSeconds = fallbackElapsed,
+        )
+        if (merged == before && before.none { it.id.equals(payload.id.trim(), ignoreCase = true) }) {
+            return CommandOutcome(
+                accepted = false,
+                errorCode = "invalid_cue",
+                message = "Cue must carry a valid UUID and non-empty label.",
+                status = currentStatusLocked(),
+                statusRevision = statusRevision,
+            )
+        }
+        activeTakeCues = merged
+        CommandOutcome(
+            accepted = true,
+            status = currentStatusLocked(),
+            statusRevision = statusRevision,
+        )
     }
 
     fun currentStatus(): PhoneCameraStatus = synchronized(lock) {
@@ -327,6 +409,7 @@ class RecordingSafetyStateMachine(
                     isRecording = true
                     activeTakeID = newTakeID
                     recordingStartedAtMs = clockNowMs()
+                    activeTakeCues = emptyList()
                     statusRevision += 1L
                     CommandOutcome(accepted = true, status = currentStatusLocked(), statusRevision = statusRevision)
                 },
@@ -391,6 +474,7 @@ class RecordingSafetyStateMachine(
                     isRecording = false
                     activeTakeID = null
                     recordingStartedAtMs = null
+                    activeTakeCues = emptyList()
                     statusRevision += 1L
                     CommandOutcome(accepted = true, status = currentStatusLocked(), statusRevision = statusRevision)
                 },

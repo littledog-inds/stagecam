@@ -10,6 +10,8 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
 import android.media.Image
@@ -20,11 +22,13 @@ import android.os.HandlerThread
 import android.util.Range
 import android.util.Size
 import android.view.Surface
+import com.littledoginds.stagecam.android.protocol.ClockSyncObservation
 import com.littledoginds.stagecam.android.protocol.PhoneCameraLens
 import com.littledoginds.stagecam.android.protocol.PhoneLensDescriptor
 import com.littledoginds.stagecam.android.protocol.PresetResolution
 import com.littledoginds.stagecam.android.protocol.PreviewFrame
 import com.littledoginds.stagecam.android.protocol.StageCamProtocol
+import com.littledoginds.stagecam.android.protocol.TakeCuePayload
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.concurrent.CountDownLatch
@@ -78,6 +82,7 @@ class Camera2CaptureEngine(
     @Volatile private var previewSessionActive: Boolean = false
     private var lastPreviewEmitMs: Long = 0L
     private val previewSeq = AtomicLong(0L)
+    private val lastOpticsSampleMs = AtomicLong(0L)
 
     val lensDescriptors: List<PhoneLensDescriptor>
         get() = discoveredLenses.map { it.descriptor }
@@ -234,6 +239,9 @@ class Camera2CaptureEngine(
         includeAudio: Boolean = true,
         clockOffsetMs: Double? = null,
         clockUncertaintyMs: Double? = null,
+        clockSyncStart: ClockSyncObservation? = null,
+        takeIdentity: TakeIdentityMetadata? = null,
+        ltcChannelDesignation: String? = null,
     ): Result<Unit> = synchronized(sessionLock) {
         runCatching {
             if (cameraDeviceRef.get() == null) {
@@ -241,6 +249,10 @@ class Camera2CaptureEngine(
             }
             val cameraId = activeLens.physicalCameraId ?: activeLens.logicalCameraId
             val useRealtimeBootClock = isRealtimeTimestampSource(cameraId)
+            val initialOptics = runCatching {
+                buildStaticCameraOpticsLocked(cameraId, useRealtimeBootClock)
+            }.getOrNull()
+            lastOpticsSampleMs.set(0L)
             recorder.start(
                 takeID = takeID,
                 resolution = activeResolution,
@@ -250,6 +262,10 @@ class Camera2CaptureEngine(
                 useRealtimeBootClock = useRealtimeBootClock,
                 clockOffsetMs = clockOffsetMs,
                 clockUncertaintyMs = clockUncertaintyMs,
+                clockSyncStart = clockSyncStart,
+                cameraOptics = initialOptics,
+                takeIdentity = takeIdentity,
+                ltcChannelDesignation = ltcChannelDesignation,
             ).getOrThrow()
 
             // Await actual CameraCaptureSession confirmation; roll back recorder if HAL rejects config.
@@ -266,7 +282,7 @@ class Camera2CaptureEngine(
         }
     }
 
-    fun stopRecording(): Result<Unit> = synchronized(sessionLock) {
+    fun stopRecording(clockSyncStop: ClockSyncObservation? = null): Result<Unit> = synchronized(sessionLock) {
         runCatching {
             // Detach recorder input Surface from Camera2 BEFORE releasing MediaCodec / Surface
             // so the HAL never queues frames into an abandoned BufferQueue.
@@ -276,7 +292,7 @@ class Camera2CaptureEngine(
             captureSession = null
             previewSessionActive = false
 
-            val stopResult = recorder.stop()
+            val stopResult = recorder.stop(clockSyncStop = clockSyncStop)
             if (cameraDeviceRef.get() != null) {
                 recreateCaptureSessionLocked()
             }
@@ -284,6 +300,16 @@ class Camera2CaptureEngine(
             Unit
         }
     }
+
+    fun recordCue(payload: TakeCuePayload): Boolean =
+        runCatching { recorder.recordCue(payload) }.getOrDefault(false)
+
+    fun updateTakeIdentity(identity: TakeIdentityMetadata?) {
+        runCatching { recorder.updateTakeIdentity(identity) }
+    }
+
+    fun recoverIncompleteTakes(): List<ConsolidationOutcome> =
+        recorder.recoverIncompleteTakes()
 
     fun release() {
         synchronized(sessionLock) {
@@ -373,7 +399,20 @@ class Camera2CaptureEngine(
                                 CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO,
                             )
                         }
-                        session.setRepeatingRequest(builder.build(), null, cameraHandler)
+                        val captureCallback = if (recorder.inputSurface != null) {
+                            object : CameraCaptureSession.CaptureCallback() {
+                                override fun onCaptureCompleted(
+                                    session: CameraCaptureSession,
+                                    request: CaptureRequest,
+                                    result: TotalCaptureResult,
+                                ) {
+                                    sampleLiveOpticsFromResult(result)
+                                }
+                            }
+                        } else {
+                            null
+                        }
+                        session.setRepeatingRequest(builder.build(), captureCallback, cameraHandler)
                     }.onFailure { err ->
                         configError = err
                     }
@@ -422,6 +461,83 @@ class Camera2CaptureEngine(
                 .get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE)
         }.getOrNull()
         return source == CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
+    }
+
+    private fun buildStaticCameraOpticsLocked(
+        cameraId: String,
+        useRealtimeBootClock: Boolean,
+    ): CameraOpticsMetadata {
+        val chars = runCatching { cameraManager.getCameraCharacteristics(cameraId) }.getOrNull()
+        val focalMm = activeLens.focalLengthMm
+            ?: chars?.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                ?.firstOrNull { it.isFinite() && it > 0f }
+                ?.toDouble()
+        val sensorSize = chars?.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+        val sensorW = activeLens.sensorWidthMm ?: sensorSize?.width?.toDouble()
+        val sensorH = activeLens.sensorHeightMm ?: sensorSize?.height?.toDouble()
+        val eq35mm = activeLens.descriptor.focalLengthEquivalentMm
+            ?: if (focalMm != null && sensorW != null && sensorH != null) {
+                PhysicalLensClassifier.equivalentFocalLengthMm(
+                    focalLengthMm = focalMm.toFloat(),
+                    sensorWidthMm = sensorW.toFloat(),
+                    sensorHeightMm = sensorH.toFloat(),
+                )?.toInt()
+            } else {
+                null
+            }
+        val aperture = chars?.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)
+            ?.firstOrNull { it.isFinite() && it > 0f }
+            ?.toDouble()
+        val lensBucketName = when (activeLens.descriptor.lens) {
+            PhoneCameraLens.ULTRA_WIDE -> "ultraWide"
+            PhoneCameraLens.WIDE -> "wide"
+            PhoneCameraLens.TELEPHOTO -> "telephoto"
+            PhoneCameraLens.SUPER_TELEPHOTO -> "superTelephoto"
+        }
+        return CameraOpticsMetadata(
+            lensBucket = lensBucketName,
+            lensDisplayLabel = activeLens.descriptor.displayLabel,
+            focalLengthMm = focalMm,
+            focalLengthEquivalent35mm = eq35mm,
+            sensorPhysicalWidthMm = sensorW,
+            sensorPhysicalHeightMm = sensorH,
+            apertureFNumber = aperture,
+            timestampSource = if (useRealtimeBootClock) "REALTIME" else "UNKNOWN",
+        )
+    }
+
+    private fun sampleLiveOpticsFromResult(result: TotalCaptureResult) {
+        val nowMs = System.currentTimeMillis()
+        val prev = lastOpticsSampleMs.get()
+        if (prev != 0L && (nowMs - prev) < 5_000L) return
+        if (!lastOpticsSampleMs.compareAndSet(prev, nowMs)) return
+
+        runCatching {
+            val focal = result.get(CaptureResult.LENS_FOCAL_LENGTH)?.takeIf { it.isFinite() && it > 0f }?.toDouble()
+            val aperture = result.get(CaptureResult.LENS_APERTURE)?.takeIf { it.isFinite() && it > 0f }?.toDouble()
+            val iso = result.get(CaptureResult.SENSOR_SENSITIVITY)?.takeIf { it > 0 }
+            val exposureNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.takeIf { it > 0L }
+            val awb = TakeMetadataSanitizer.mapWhiteBalanceMode(result.get(CaptureResult.CONTROL_AWB_MODE))
+            val oisMode = result.get(CaptureResult.LENS_OPTICAL_STABILIZATION_MODE)
+            val videoStabMode = result.get(CaptureResult.CONTROL_VIDEO_STABILIZATION_MODE)
+            val stabLabel = when {
+                oisMode != null && oisMode != CaptureResult.LENS_OPTICAL_STABILIZATION_MODE_OFF -> "OPTICAL"
+                videoStabMode != null && videoStabMode != CaptureResult.CONTROL_VIDEO_STABILIZATION_MODE_OFF -> "VIDEO"
+                oisMode != null || videoStabMode != null -> "OFF"
+                else -> null
+            }
+            recorder.updateOpticsTelemetry { existing ->
+                val base = existing ?: CameraOpticsMetadata()
+                base.copy(
+                    focalLengthMm = focal ?: base.focalLengthMm,
+                    apertureFNumber = aperture ?: base.apertureFNumber,
+                    isoSensitivity = iso ?: base.isoSensitivity,
+                    exposureTimeNs = exposureNs ?: base.exposureTimeNs,
+                    whiteBalanceMode = awb ?: base.whiteBalanceMode,
+                    stabilizationMode = stabLabel ?: base.stabilizationMode,
+                )
+            }
+        }
     }
 
     private fun selectBestFpsRange(cameraId: String, targetFps: Int): Range<Int> {
