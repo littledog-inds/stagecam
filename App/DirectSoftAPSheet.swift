@@ -91,6 +91,7 @@ struct DirectSoftAPSheet: View {
                     } label: {
                         Text("Dismiss")
                             .font(.caption.weight(.semibold))
+                            .consoleSingleLinePill()
                             .frame(minWidth: 44, minHeight: 44)
                             .padding(.horizontal, 6)
                     }
@@ -115,6 +116,7 @@ struct DirectSoftAPSheet: View {
                     } label: {
                         Text("Dismiss")
                             .font(.caption.weight(.semibold))
+                            .consoleSingleLinePill()
                             .frame(minWidth: 44, minHeight: 44)
                             .padding(.horizontal, 6)
                     }
@@ -156,6 +158,7 @@ struct DirectSoftAPSheet: View {
                     Spacer(minLength: 4)
                     Text("DIRECT")
                         .font(.caption2.weight(.bold))
+                        .consoleSingleLinePill()
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
                         .background(Color.green.opacity(0.22), in: Capsule())
@@ -183,6 +186,7 @@ struct DirectSoftAPSheet: View {
                             RoundedRectangle(cornerRadius: 10)
                                 .strokeBorder(ConsolePalette.amberWarning.opacity(0.65), lineWidth: 1)
                         )
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .disabled(coordinator.state.isBusy)
@@ -282,7 +286,8 @@ struct DirectSoftAPSheet: View {
                         systemImage: store.isScanningBLE ? "stop.circle" : "dot.radiowaves.left.and.right"
                     )
                     .font(.caption.weight(.semibold))
-                    .frame(minHeight: 44)
+                    .consoleSingleLinePill()
+                    .frame(minWidth: 44, minHeight: 44)
                 }
                 .buttonStyle(.bordered)
                 .disabled(isBlocked || coordinator.state.isBusy)
@@ -326,10 +331,11 @@ struct DirectSoftAPSheet: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(camera.name)
                     .font(.subheadline.weight(.semibold))
-                    .lineLimit(1)
+                    .consoleTailTruncatingLabel()
                 Text(camera.modelName)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+                    .consoleTailTruncatingLabel()
             }
             Spacer(minLength: 6)
             Button {
@@ -337,6 +343,7 @@ struct DirectSoftAPSheet: View {
             } label: {
                 Text("Auto-Join")
                     .font(.caption.weight(.bold))
+                    .consoleSingleLinePill()
                     .frame(minWidth: 44, minHeight: 44)
                     .padding(.horizontal, 6)
             }
@@ -374,26 +381,13 @@ struct DirectSoftAPSheet: View {
             .disabled(isBlocked || coordinator.state.isBusy)
             .accessibilityLabel("Detect and connect manual DJI camera SoftAP at 192.168.2.1")
 
-            HStack(spacing: 8) {
-                Button {
-                    Task { _ = await coordinator.connectManualSoftAP(preferredVendor: nil) }
-                } label: {
-                    Label("Auto-Detect SoftAP", systemImage: "magnifyingglass")
-                        .font(.caption.weight(.semibold))
-                        .frame(maxWidth: .infinity, minHeight: 44)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    manualSecondarySoftAPButtons
                 }
-                .buttonStyle(.bordered)
-                .disabled(isBlocked || coordinator.state.isBusy)
-
-                Button {
-                    Task { _ = await coordinator.connectManualSoftAP(preferredVendor: .insta360Luna) }
-                } label: {
-                    Label("Luna (192.168.42.1)", systemImage: "camera")
-                        .font(.caption.weight(.semibold))
-                        .frame(maxWidth: .infinity, minHeight: 44)
+                VStack(spacing: 8) {
+                    manualSecondarySoftAPButtons
                 }
-                .buttonStyle(.bordered)
-                .disabled(isBlocked || coordinator.state.isBusy)
             }
         }
         .padding(14)
@@ -402,6 +396,31 @@ struct DirectSoftAPSheet: View {
             RoundedRectangle(cornerRadius: 14)
                 .strokeBorder(Color.white.opacity(0.10), lineWidth: 1)
         )
+    }
+
+    @ViewBuilder
+    private var manualSecondarySoftAPButtons: some View {
+        Button {
+            Task { _ = await coordinator.connectManualSoftAP(preferredVendor: nil) }
+        } label: {
+            Label("Auto-Detect SoftAP", systemImage: "magnifyingglass")
+                .font(.caption.weight(.semibold))
+                .consoleSingleLinePill()
+                .frame(maxWidth: .infinity, minHeight: 44)
+        }
+        .buttonStyle(.bordered)
+        .disabled(isBlocked || coordinator.state.isBusy)
+
+        Button {
+            Task { _ = await coordinator.connectManualSoftAP(preferredVendor: .insta360Luna) }
+        } label: {
+            Label("Luna (192.168.42.1)", systemImage: "camera")
+                .font(.caption.weight(.semibold))
+                .consoleSingleLinePill()
+                .frame(maxWidth: .infinity, minHeight: 44)
+        }
+        .buttonStyle(.bordered)
+        .disabled(isBlocked || coordinator.state.isBusy)
     }
 
     // MARK: - Shared Helpers

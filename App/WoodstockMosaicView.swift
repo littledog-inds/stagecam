@@ -481,6 +481,7 @@ struct WoodstockMosaicView: View {
                     if isProgram {
                         Text("PGM")
                             .font(.caption2.weight(.heavy).monospaced())
+                            .consoleSingleLinePill()
                             .foregroundStyle(.white)
                             .padding(.horizontal, 7)
                             .padding(.vertical, 3)
@@ -488,6 +489,7 @@ struct WoodstockMosaicView: View {
                     } else if isPreview {
                         Text("PVW")
                             .font(.caption2.weight(.heavy).monospaced())
+                            .consoleSingleLinePill()
                             .foregroundStyle(.white)
                             .padding(.horizontal, 7)
                             .padding(.vertical, 3)
@@ -496,6 +498,7 @@ struct WoodstockMosaicView: View {
                     if isSafety {
                         Text(switcher.isSafetyLockEngaged ? "SAFE LOCK" : "SAFE")
                             .font(.caption2.weight(.bold).monospaced())
+                            .consoleSingleLinePill()
                             .foregroundStyle(.white.opacity(0.92))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 3)
@@ -859,7 +862,7 @@ struct WoodstockMosaicView: View {
             Text(session.camera.nickname)
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(.white.opacity(0.75))
-                .lineLimit(1)
+                .consoleTailTruncatingLabel()
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 5) {
@@ -871,6 +874,7 @@ struct WoodstockMosaicView: View {
                         } label: {
                             Text(WoodstockZoomGestureMath.formatZoom(stop))
                                 .font(.caption.monospacedDigit().weight(.semibold))
+                                .consoleSingleLinePill()
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 10)
                                 .frame(minWidth: 44, minHeight: 36)
@@ -878,8 +882,7 @@ struct WoodstockMosaicView: View {
                                     isSelected ? ConsolePalette.steelInteractive : Color.white.opacity(0.16),
                                     in: Capsule()
                                 )
-                                .frame(minWidth: 44, minHeight: 44)
-                                .contentShape(Rectangle())
+                                .consoleAccessibleHitTarget()
                         }
                         .buttonStyle(.plain)
                         .disabled(!canSend)
@@ -943,6 +946,7 @@ struct WoodstockMosaicView: View {
                         }
                         Text(elapsed.map { differentiateWithoutColor ? "REC \(WoodstockRecTimerFormatting.formatElapsed($0))" : WoodstockRecTimerFormatting.formatElapsed($0) } ?? "REC")
                             .font(.caption2.monospacedDigit().weight(.medium))
+                            .consoleSingleLinePill()
                             .contentTransition(.numericText())
                             .foregroundStyle(.white.opacity(reduceTransparency || colorSchemeContrast == .increased ? 0.92 : 0.62))
                     }
@@ -1037,11 +1041,16 @@ struct WoodstockMosaicView: View {
                         }
                     }
                     Spacer()
-                    Button("Controls") { dismiss() }
-                        .font(.caption.weight(.semibold))
-                        .frame(minHeight: 44)
-                        .buttonStyle(.bordered)
-                        .tint(ConsolePalette.amberWarning)
+                    Button {
+                        dismiss()
+                    } label: {
+                        Text("Controls")
+                            .font(.caption.weight(.semibold))
+                            .consoleSingleLinePill()
+                            .frame(minWidth: 44, minHeight: 44)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(ConsolePalette.amberWarning)
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
@@ -1132,9 +1141,10 @@ struct WoodstockMosaicView: View {
                 Button {
                     dismiss()
                 } label: {
-                    Label("Controls", systemImage: "chevron.left")
+                    Label("Controls", systemImage: "chevron.backward")
                         .font(.subheadline.weight(.semibold))
-                        .frame(minHeight: 44)
+                        .consoleSingleLinePill()
+                        .frame(minWidth: 44, minHeight: 44)
                 }
                 .buttonStyle(.bordered)
                 .tint(.white)
@@ -1151,7 +1161,8 @@ struct WoodstockMosaicView: View {
                     } label: {
                         Label("Mosaic", systemImage: "square.grid.2x2")
                             .font(.subheadline.weight(.semibold))
-                            .frame(minHeight: 44)
+                            .consoleSingleLinePill()
+                            .frame(minWidth: 44, minHeight: 44)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(ConsolePalette.steelInteractive)
@@ -1161,6 +1172,7 @@ struct WoodstockMosaicView: View {
                     WoodstockWordmarkView(fontSize: 13, isActive: true, isDimmed: false)
                     Text("\(streamingCount)/\(sessions.count) live")
                         .font(.caption.monospacedDigit().weight(.medium))
+                        .consoleSingleLinePill()
                         .foregroundStyle(.white.opacity(0.85))
                     if recordingCount > 0 {
                         HStack(spacing: 4) {
@@ -1173,6 +1185,7 @@ struct WoodstockMosaicView: View {
                             }
                             Text("\(recordingCount) REC")
                                 .font(.caption.weight(.bold).monospacedDigit())
+                                .consoleSingleLinePill()
                                 .contentTransition(.numericText(value: Double(recordingCount)))
                                 .foregroundStyle(ConsolePalette.crimsonBadge)
                         }
@@ -1183,6 +1196,7 @@ struct WoodstockMosaicView: View {
                             systemImage: "thermometer.high"
                         )
                         .font(.caption2.weight(.semibold))
+                        .consoleSingleLinePill()
                         .foregroundStyle(ConsolePalette.amberText)
                     }
                 }
@@ -1227,7 +1241,8 @@ struct WoodstockMosaicView: View {
                     )
                     .contentTransition(.symbolEffect(.replace))
                     .font(.caption.weight(.semibold))
-                    .frame(minHeight: 44)
+                    .consoleSingleLinePill()
+                    .frame(minWidth: 44, minHeight: 44)
                 }
                 .buttonStyle(.bordered)
                 .tint(store.virtualSwitcher.isDirectorModeActive ? ConsolePalette.crimsonBadge : .white)
@@ -1315,11 +1330,16 @@ struct WoodstockMosaicView: View {
                     }
                 }
                 Spacer()
-                Button("Controls") { dismiss() }
-                    .font(.caption.weight(.semibold))
-                    .frame(minHeight: 44)
-                    .buttonStyle(.bordered)
-                    .tint(.orange)
+                Button {
+                    dismiss()
+                } label: {
+                    Text("Controls")
+                        .font(.caption.weight(.semibold))
+                        .consoleSingleLinePill()
+                        .frame(minWidth: 44, minHeight: 44)
+                }
+                .buttonStyle(.bordered)
+                .tint(.orange)
                 Button {
                     store.dismissGroupSummary()
                 } label: {
@@ -1432,43 +1452,18 @@ struct WoodstockMosaicView: View {
         if fpsAudit.isWarning {
             let tint: Color = .orange
             let suggestedFPS = fpsAudit.suggestedAlignmentFPS ?? .fps30
-            HStack(spacing: 10) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(tint)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("FPS mismatch")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(.white)
-                    Text(fpsAudit.breakdownSummary)
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.white.opacity(0.8))
-                        .lineLimit(1)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    hudFPSMismatchInfo(fpsAudit, tint: tint)
+                    Spacer(minLength: 4)
+                    hudFPSMismatchButtons(suggestedFPS: suggestedFPS, tint: tint)
                 }
-                Spacer(minLength: 4)
-                Button {
-                    Task { _ = await store.alignIdleCamerasToFrameRate(suggestedFPS) }
-                    scheduleHUDAutoHide()
-                } label: {
-                    Text("Align \(suggestedFPS.label)")
-                        .font(.caption.weight(.semibold))
-                        .frame(minHeight: 44)
-                        .padding(.horizontal, 4)
+                VStack(alignment: .leading, spacing: 6) {
+                    hudFPSMismatchInfo(fpsAudit, tint: tint)
+                    HStack(spacing: 8) {
+                        hudFPSMismatchButtons(suggestedFPS: suggestedFPS, tint: tint)
+                    }
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(tint.opacity(0.85))
-                .disabled(store.isGroupCommandInFlight)
-
-                Button {
-                    _ = store.setGlobalMixedFrameRateOverride(true)
-                    scheduleHUDAutoHide()
-                } label: {
-                    Text("Override")
-                        .font(.caption.weight(.semibold))
-                        .frame(minHeight: 44)
-                        .padding(.horizontal, 4)
-                }
-                .buttonStyle(.bordered)
-                .tint(.white)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
@@ -1487,12 +1482,60 @@ struct WoodstockMosaicView: View {
                     .foregroundStyle(.white.opacity(0.7))
                 Text("Mixed FPS (Override)")
                     .font(.caption2.weight(.semibold))
+                    .consoleSingleLinePill()
                     .foregroundStyle(.white.opacity(0.8))
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 4)
             .background(ConsolePalette.pillSurface(reduceTransparency: reduceTransparency, opacity: 0.72), in: Capsule())
         }
+    }
+
+    private func hudFPSMismatchInfo(_ fpsAudit: FrameRateAudit, tint: Color) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(tint)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("FPS mismatch")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.white)
+                    .consoleSingleLinePill()
+                Text(fpsAudit.breakdownSummary)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.8))
+                    .consoleTailTruncatingLabel()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func hudFPSMismatchButtons(suggestedFPS: PresetFrameRate, tint: Color) -> some View {
+        Button {
+            Task { _ = await store.alignIdleCamerasToFrameRate(suggestedFPS) }
+            scheduleHUDAutoHide()
+        } label: {
+            Text("Align \(suggestedFPS.label)")
+                .font(.caption.weight(.semibold).monospacedDigit())
+                .consoleSingleLinePill()
+                .frame(minWidth: 44, minHeight: 44)
+                .padding(.horizontal, 4)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(tint.opacity(0.85))
+        .disabled(store.isGroupCommandInFlight)
+
+        Button {
+            _ = store.setGlobalMixedFrameRateOverride(true)
+            scheduleHUDAutoHide()
+        } label: {
+            Text("Override")
+                .font(.caption.weight(.semibold))
+                .consoleSingleLinePill()
+                .frame(minWidth: 44, minHeight: 44)
+                .padding(.horizontal, 4)
+        }
+        .buttonStyle(.bordered)
+        .tint(.white)
     }
 
     @ViewBuilder
@@ -1597,8 +1640,9 @@ struct WoodstockMosaicView: View {
                             store.isConnectingAll ? "Connecting…" : "Connect All (\(store.disconnectedCount))",
                             systemImage: "bolt.horizontal.fill"
                         )
-                        .font(.subheadline.weight(.semibold))
-                        .frame(minHeight: 44)
+                        .font(.subheadline.weight(.semibold).monospacedDigit())
+                        .consoleSingleLinePill()
+                        .frame(minWidth: 44, minHeight: 44)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(ConsolePalette.steelInteractive)
@@ -1610,8 +1654,9 @@ struct WoodstockMosaicView: View {
                     scheduleHUDAutoHide()
                 } label: {
                     Label("Start All (\(eligibility.startCount))", systemImage: "record.circle.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(minHeight: 44)
+                        .font(.subheadline.weight(.semibold).monospacedDigit())
+                        .consoleSingleLinePill()
+                        .frame(minWidth: 44, minHeight: 44)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(ConsolePalette.crimsonTally)
@@ -1622,8 +1667,9 @@ struct WoodstockMosaicView: View {
                     store.prepareStopAll(presenter: .woodstock)
                 } label: {
                     Label("Stop All (\(eligibility.stopCount))", systemImage: "stop.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(minHeight: 44)
+                        .font(.subheadline.weight(.semibold).monospacedDigit())
+                        .consoleSingleLinePill()
+                        .frame(minWidth: 44, minHeight: 44)
                 }
                 .buttonStyle(.bordered)
                 .tint(.white)
@@ -1641,7 +1687,8 @@ struct WoodstockMosaicView: View {
                 } label: {
                     Label("Presets", systemImage: "slider.horizontal.3")
                         .font(.subheadline.weight(.medium))
-                        .frame(minHeight: 44)
+                        .consoleSingleLinePill()
+                        .frame(minWidth: 44, minHeight: 44)
                 }
                 .buttonStyle(.bordered)
                 .tint(.white)
@@ -1653,7 +1700,8 @@ struct WoodstockMosaicView: View {
                     } label: {
                         Label("Zoom", systemImage: "plus.magnifyingglass")
                             .font(.subheadline.weight(.medium))
-                            .frame(minHeight: 44)
+                            .consoleSingleLinePill()
+                            .frame(minWidth: 44, minHeight: 44)
                     }
                     .buttonStyle(.bordered)
                     .tint(.white)
@@ -1669,7 +1717,8 @@ struct WoodstockMosaicView: View {
                     } label: {
                         Label("Zoom", systemImage: "plus.magnifyingglass")
                             .font(.subheadline.weight(.medium))
-                            .frame(minHeight: 44)
+                            .consoleSingleLinePill()
+                            .frame(minWidth: 44, minHeight: 44)
                     }
                     .buttonStyle(.bordered)
                     .tint(.white)
@@ -2127,6 +2176,7 @@ private struct WoodstockPhoneVideoPane: View {
                         Text("REC")
                             .font(.caption2.weight(.heavy))
                             .foregroundStyle(.red)
+                            .consoleSingleLinePill()
                     } else {
                         Circle()
                             .fill(Color.red)
@@ -2140,6 +2190,7 @@ private struct WoodstockPhoneVideoPane: View {
                         Text("UNKNOWN")
                             .font(.caption2.weight(.bold))
                             .foregroundStyle(.orange)
+                            .consoleSingleLinePill()
                     }
                 } else if isOffline {
                     if differentiateWithoutColor {
@@ -2149,6 +2200,7 @@ private struct WoodstockPhoneVideoPane: View {
                         Text("OFFLINE")
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(.secondary)
+                            .consoleSingleLinePill()
                     } else {
                         Circle()
                             .fill(Color.secondary.opacity(0.65))
@@ -2160,16 +2212,19 @@ private struct WoodstockPhoneVideoPane: View {
                         Text(trimmedRole)
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(.white.opacity(0.95))
+                            .consoleTailTruncatingLabel()
                         Text("·")
                             .font(.caption2)
                             .foregroundStyle(.white.opacity(0.45))
                         Text("\(session.camera.nickname)\(lensSuffix)")
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(.white.opacity(0.75))
+                            .consoleTailTruncatingLabel()
                     } else {
                         Text("\(session.camera.nickname)\(lensSuffix)")
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(.white.opacity(0.92))
+                            .consoleTailTruncatingLabel()
                     }
                 }
             }
@@ -2208,6 +2263,7 @@ private struct WoodstockPhoneVideoPane: View {
                         HStack(spacing: 3) {
                             Image(systemName: "battery.25")
                             Text("\(max(0, pct))%")
+                                .consoleSingleLinePill()
                         }
                         .font(.caption2.monospacedDigit().weight(.bold))
                         .foregroundStyle(battTint)
@@ -2234,6 +2290,7 @@ private struct WoodstockPhoneVideoPane: View {
                         HStack(spacing: 4) {
                             Image(systemName: storageAlert == .full ? "internaldrive.fill" : "internaldrive")
                             Text(storageAlert == .full ? "FULL" : summary)
+                                .consoleSingleLinePill()
                         }
                         .font(.caption2.monospacedDigit().weight(storageAlert >= .warning ? .bold : .medium))
                         .foregroundStyle(tint)
@@ -2338,6 +2395,7 @@ private struct WoodstockVideoPane: View {
                         Text("REC")
                             .font(.caption2.weight(.heavy))
                             .foregroundStyle(.red)
+                            .consoleSingleLinePill()
                     } else {
                         Circle()
                             .fill(Color.red)
@@ -2351,6 +2409,7 @@ private struct WoodstockVideoPane: View {
                         Text("UNKNOWN")
                             .font(.caption2.weight(.bold))
                             .foregroundStyle(.orange)
+                            .consoleSingleLinePill()
                     }
                 } else if isOffline {
                     if differentiateWithoutColor {
@@ -2360,6 +2419,7 @@ private struct WoodstockVideoPane: View {
                         Text("OFFLINE")
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(.secondary)
+                            .consoleSingleLinePill()
                     } else {
                         Circle()
                             .fill(Color.secondary.opacity(0.65))
@@ -2371,16 +2431,19 @@ private struct WoodstockVideoPane: View {
                         Text(trimmedRole)
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(.white.opacity(0.95))
+                            .consoleTailTruncatingLabel()
                         Text("·")
                             .font(.caption2)
                             .foregroundStyle(.white.opacity(0.45))
                         Text(session.camera.nickname)
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(.white.opacity(0.75))
+                            .consoleTailTruncatingLabel()
                     } else {
                         Text(session.camera.nickname)
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(.white.opacity(0.92))
+                            .consoleTailTruncatingLabel()
                     }
                 }
             }
@@ -2419,6 +2482,7 @@ private struct WoodstockVideoPane: View {
                         HStack(spacing: 3) {
                             Image(systemName: "battery.25")
                             Text("\(max(0, pct))%")
+                                .consoleSingleLinePill()
                         }
                         .font(.caption2.monospacedDigit().weight(.bold))
                         .foregroundStyle(battTint)
@@ -2445,6 +2509,7 @@ private struct WoodstockVideoPane: View {
                         HStack(spacing: 4) {
                             Image(systemName: storageAlert == .full ? "internaldrive.fill" : "internaldrive")
                             Text(storageAlert == .full ? "FULL" : summary)
+                                .consoleSingleLinePill()
                         }
                         .font(.caption2.monospacedDigit().weight(storageAlert >= .warning ? .bold : .medium))
                         .foregroundStyle(tint)
@@ -2492,10 +2557,11 @@ private struct WoodstockVideoPane: View {
                         _ = session.refreshLivePreviewIfSafe()
                     } label: {
                         Label("Refresh Preview", systemImage: "arrow.clockwise")
-                            .font(.caption2.weight(.semibold))
+                            .font(.caption.weight(.semibold))
+                            .consoleSingleLinePill()
+                            .frame(minWidth: 44, minHeight: 44)
                     }
                     .buttonStyle(.bordered)
-                    .controlSize(.mini)
                     .tint(.orange)
                     .padding(.top, 2)
                     .accessibilityLabel("Refresh live preview for \(session.camera.nickname)")

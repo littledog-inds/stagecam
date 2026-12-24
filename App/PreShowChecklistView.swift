@@ -91,6 +91,7 @@ struct PreShowChecklistView: View {
                         Spacer()
                         Text(selectedFrameRate.displayLabel)
                             .font(.caption.monospaced().weight(.semibold))
+                            .consoleSingleLinePill()
                             .padding(.horizontal, 8)
                             .padding(.vertical, 4)
                             .background(Color.white.opacity(0.08), in: Capsule())
@@ -191,11 +192,11 @@ struct PreShowChecklistView: View {
                             .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Image(systemName: "chevron.right")
+                        Image(systemName: "chevron.forward")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                     }
-                    .frame(minHeight: 44)
+                    .consoleAccessibleRowHitTarget()
                 }
                 .buttonStyle(.plain)
             } header: {
@@ -226,7 +227,7 @@ struct PreShowChecklistView: View {
             }
 
             if !report.cameraStatuses.isEmpty {
-                Section("Camera Readiness (\(report.cameraStatuses.count))") {
+                Section {
                     ForEach(report.cameraStatuses) { cam in
                         HStack(alignment: .top, spacing: 10) {
                             statusIcon(for: cam.status)
@@ -235,9 +236,11 @@ struct PreShowChecklistView: View {
                                 HStack(spacing: 6) {
                                     Text(cam.nickname)
                                         .font(.subheadline.weight(.semibold))
+                                        .consoleTailTruncatingLabel()
                                     Text(cam.modelName)
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
+                                        .consoleTailTruncatingLabel()
                                 }
                                 Text(cam.issues.isEmpty ? "Connected, verified, battery & storage healthy." : cam.issues.joined(separator: " · "))
                                     .font(.caption)
@@ -248,6 +251,9 @@ struct PreShowChecklistView: View {
                         }
                         .padding(.vertical, 2)
                     }
+                } header: {
+                    Text("Camera Readiness (\(report.cameraStatuses.count))")
+                        .monospacedDigit()
                 }
             }
 
@@ -354,6 +360,7 @@ struct PreShowChecklistView: View {
     private func statusPill(for status: PreShowCheckStatus) -> some View {
         Text(status.badgeLabel)
             .font(.caption2.weight(.semibold))
+            .consoleSingleLinePill()
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
             .background(statusColor(for: status).opacity(0.18), in: Capsule())
@@ -389,35 +396,35 @@ struct PreShowChecklistView: View {
             && !store.isApplyingVoiceControlKillSwitch
         let errorMessage = voiceControlOutcomeMessages[session.cameraID] ?? session.controlError
 
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(session.camera.nickname)
-                        .font(.subheadline.weight(.semibold))
+        VStack(alignment: .leading, spacing: 6) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(session.camera.nickname)
+                            .font(.subheadline.weight(.semibold))
+                            .consoleTailTruncatingLabel()
+                        Text("Prevents 'Stop Recording'/'Shut Down' voice triggers")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 8)
+                    voiceControlStatusPill(for: session)
+                    action6DisableButton(for: session, canDisable: canDisable)
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Text(session.camera.nickname)
+                            .font(.subheadline.weight(.semibold))
+                            .consoleTailTruncatingLabel()
+                        Spacer(minLength: 6)
+                        voiceControlStatusPill(for: session)
+                    }
                     Text("Prevents 'Stop Recording'/'Shut Down' voice triggers")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    action6DisableButton(for: session, canDisable: canDisable)
                 }
-                Spacer(minLength: 8)
-                voiceControlStatusPill(for: session)
-                Button {
-                    Task {
-                        let outcome = await session.disableVoiceControl()
-                        if outcome == .confirmedOff {
-                            voiceControlOutcomeMessages.removeValue(forKey: session.cameraID)
-                        } else if let msg = outcome.userMessage {
-                            voiceControlOutcomeMessages[session.cameraID] = msg
-                        }
-                    }
-                } label: {
-                    Text("Disable")
-                        .font(.caption.weight(.semibold))
-                        .frame(minWidth: 44, minHeight: 44)
-                        .padding(.horizontal, 6)
-                }
-                .buttonStyle(.bordered)
-                .disabled(!canDisable)
-                .accessibilityLabel("Disable Voice Control on \(session.camera.nickname)")
             }
 
             if let errorMessage, !errorMessage.isEmpty {
@@ -427,6 +434,28 @@ struct PreShowChecklistView: View {
             }
         }
         .padding(.vertical, 2)
+    }
+
+    private func action6DisableButton(for session: DJIStationSession, canDisable: Bool) -> some View {
+        Button {
+            Task {
+                let outcome = await session.disableVoiceControl()
+                if outcome == .confirmedOff {
+                    voiceControlOutcomeMessages.removeValue(forKey: session.cameraID)
+                } else if let msg = outcome.userMessage {
+                    voiceControlOutcomeMessages[session.cameraID] = msg
+                }
+            }
+        } label: {
+            Text("Disable")
+                .font(.caption.weight(.semibold))
+                .consoleSingleLinePill()
+                .frame(minWidth: 44, minHeight: 44)
+                .padding(.horizontal, 6)
+        }
+        .buttonStyle(.bordered)
+        .disabled(!canDisable)
+        .accessibilityLabel("Disable Voice Control on \(session.camera.nickname)")
     }
 
     @ViewBuilder
@@ -453,6 +482,7 @@ struct PreShowChecklistView: View {
 
         Text(label)
             .font(.caption2.weight(.semibold))
+            .consoleSingleLinePill()
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
             .background(color.opacity(0.18), in: Capsule())
@@ -492,6 +522,7 @@ struct PreShowChecklistView: View {
             } label: {
                 Label("Check", systemImage: "arrow.clockwise")
                     .font(.subheadline.weight(.semibold))
+                    .consoleSingleLinePill()
                     .frame(maxWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : nil, minHeight: 44)
             }
             .buttonStyle(.bordered)
@@ -512,8 +543,8 @@ struct PreShowChecklistView: View {
                 } label: {
                     Text("Dismiss")
                         .font(.caption.weight(.semibold))
-                        .frame(minWidth: 44, minHeight: 44)
-                        .contentShape(Rectangle())
+                        .consoleSingleLinePill()
+                        .consoleAccessibleHitTarget()
                 }
             }
             if let detail = summary.detailText {

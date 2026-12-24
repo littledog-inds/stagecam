@@ -274,9 +274,14 @@ struct AddCameraSheet: View {
                     Text("Scanning nearby DJI cameras…")
                         .font(.caption)
                     Spacer()
-                    Button("Stop") { store.stopBLEScan() }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                    Button {
+                        store.stopBLEScan()
+                    } label: {
+                        Text("Stop")
+                            .consoleSingleLinePill()
+                            .frame(minWidth: 44, minHeight: 44)
+                    }
+                    .buttonStyle(.bordered)
                 }
             } else {
                 Button("Scan Nearby DJI Cameras") {
@@ -300,9 +305,11 @@ struct AddCameraSheet: View {
                 } label: {
                     VStack(alignment: .leading) {
                         Text(camera.name)
+                            .consoleTailTruncatingLabel()
                         Text(camera.modelName)
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                            .consoleTailTruncatingLabel()
                     }
                 }
                 .hoverEffect(.highlight)
@@ -359,9 +366,14 @@ struct AddCameraSheet: View {
                     Text("Discovering StageCam iPhones (\(PhoneCameraProtocol.serviceType))…")
                         .font(.caption)
                     Spacer()
-                    Button("Stop") { store.stopPhoneBonjourBrowse() }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                    Button {
+                        store.stopPhoneBonjourBrowse()
+                    } label: {
+                        Text("Stop")
+                            .consoleSingleLinePill()
+                            .frame(minWidth: 44, minHeight: 44)
+                    }
+                    .buttonStyle(.bordered)
                 }
             } else {
                 Button("Discover iPhone Camera Nodes") {
@@ -387,9 +399,11 @@ struct AddCameraSheet: View {
                 } label: {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(node.displayName)
+                            .consoleTailTruncatingLabel()
                         Text([node.modelName, node.port.map { "port \($0)" }].compactMap { $0 }.joined(separator: " · "))
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                            .consoleTailTruncatingLabel()
                     }
                 }
                 .hoverEffect(.highlight)

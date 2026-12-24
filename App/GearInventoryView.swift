@@ -28,12 +28,20 @@ struct GearInventoryView: View {
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                         HStack(spacing: 12) {
-                            Button("Retry Load") {
+                            Button {
                                 _ = store.retryLoadGearInventory()
+                            } label: {
+                                Text("Retry Load")
+                                    .consoleSingleLinePill()
+                                    .frame(minWidth: 44, minHeight: 44)
                             }
                             .buttonStyle(.bordered)
-                            Button("Reset from Active Kit", role: .destructive) {
+                            Button(role: .destructive) {
                                 confirmResetInventory = true
+                            } label: {
+                                Text("Reset from Active Kit")
+                                    .consoleSingleLinePill()
+                                    .frame(minWidth: 44, minHeight: 44)
                             }
                             .buttonStyle(.bordered)
                         }
@@ -78,12 +86,15 @@ struct GearInventoryView: View {
             } header: {
                 HStack {
                     Text("Owned Units (\(units.count))")
+                        .monospacedDigit()
                     Spacer()
                     Button {
                         _ = store.reconcileGearInventory()
                     } label: {
                         Label("Sync Live", systemImage: "arrow.triangle.2.circlepath")
                             .font(.caption.weight(.semibold))
+                            .consoleSingleLinePill()
+                            .consoleAccessibleHitTarget()
                     }
                     .textCase(nil)
                 }
@@ -99,8 +110,9 @@ struct GearInventoryView: View {
                         Label("Supported Camera Catalog", systemImage: "books.vertical")
                         Spacer()
                         Text("\(store.cameraCatalog.models.count) models")
-                            .font(.caption.monospaced())
+                            .font(.caption.monospaced().monospacedDigit())
                             .foregroundStyle(.secondary)
+                            .consoleSingleLinePill()
                     }
                 }
                 LabeledContent("Catalog Date", value: store.cameraCatalog.catalogDate)
@@ -182,6 +194,7 @@ private struct OwnedUnitRow: View {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(unit.nickname)
                     .font(.subheadline.weight(.semibold))
+                    .consoleTailTruncatingLabel()
                 Spacer()
                 VerificationBadge(
                     isVerified: unit.isHardwareVerified,
@@ -193,9 +206,11 @@ private struct OwnedUnitRow: View {
                 Text(unit.resolvedModelName(in: catalog))
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .consoleTailTruncatingLabel()
                 if !isInActiveKit {
                     Text("Not in active kit")
                         .font(.caption2.weight(.medium))
+                        .consoleSingleLinePill()
                         .padding(.horizontal, 6)
                         .padding(.vertical, 1)
                         .background(Color.white.opacity(0.08), in: Capsule())
@@ -203,14 +218,25 @@ private struct OwnedUnitRow: View {
                 }
             }
 
-            HStack(spacing: 10) {
-                if let serial = unit.serialNumber {
-                    Label(serial, systemImage: "barcode")
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    if let serial = unit.serialNumber {
+                        Label(serial, systemImage: "barcode")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .consoleTailTruncatingLabel()
+                    }
+                    FirmwareStatusChip(status: fwStatus)
                 }
-                FirmwareStatusChip(status: fwStatus)
+                VStack(alignment: .leading, spacing: 3) {
+                    if let serial = unit.serialNumber {
+                        Label(serial, systemImage: "barcode")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .consoleTailTruncatingLabel()
+                    }
+                    FirmwareStatusChip(status: fwStatus)
+                }
             }
 
             if let entry, !entry.capabilities.summaryBadges.isEmpty {
@@ -219,6 +245,7 @@ private struct OwnedUnitRow: View {
                         ForEach(entry.capabilities.summaryBadges, id: \.self) { badge in
                             Text(badge)
                                 .font(.caption2)
+                                .consoleSingleLinePill()
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
                                 .background(Color.white.opacity(0.07), in: Capsule())
@@ -605,14 +632,17 @@ private struct VerificationBadge: View {
             Label("Retest FW", systemImage: "exclamationmark.triangle.fill")
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(.orange)
+                .consoleSingleLinePill()
         } else if isVerified {
             Label("Verified", systemImage: "checkmark.seal.fill")
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(.green)
+                .consoleSingleLinePill()
         } else {
             Label("Unverified", systemImage: "questionmark.circle")
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(.secondary)
+                .consoleSingleLinePill()
         }
     }
 }
@@ -626,18 +656,25 @@ private struct FirmwareStatusChip: View {
             Text("FW \(reported) · Current")
                 .font(.caption2.monospaced())
                 .foregroundStyle(.green)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
         case .downlevel(let reported, let latest):
             Text("FW \(reported) → \(latest)")
                 .font(.caption2.monospaced())
                 .foregroundStyle(.orange)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
         case .unlisted(let reported):
             Text("FW \(reported)")
                 .font(.caption2.monospaced())
                 .foregroundStyle(.secondary)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
         case .unknown:
             Text("FW unknown")
                 .font(.caption2.monospaced())
                 .foregroundStyle(.secondary)
+                .consoleSingleLinePill()
         }
     }
 }

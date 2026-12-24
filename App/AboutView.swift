@@ -97,7 +97,8 @@ struct AboutView: View {
     @ViewBuilder
     private var headerVersionBadges: some View {
         Text(info.versionDisplay)
-            .font(.caption.monospaced().weight(.semibold))
+            .font(.caption.monospaced().weight(.semibold).monospacedDigit())
+            .consoleSingleLinePill()
             .padding(.horizontal, 10)
             .padding(.vertical, 4)
             .background(Color.white.opacity(0.08), in: Capsule())
@@ -106,6 +107,7 @@ struct AboutView: View {
         if let metadata = info.buildMetadata, metadata.validatedShortCommitSHA != nil {
             Text(metadata.shortCommitDisplay)
                 .font(.caption.monospaced().weight(.semibold))
+                .consoleSingleLinePill()
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)
                 .background(
@@ -140,6 +142,7 @@ struct AboutView: View {
                         Text(badge)
                             .font(.caption2.monospaced().weight(.semibold))
                             .monospacedDigit()
+                            .consoleSingleLinePill()
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)
                             .background(ConsolePalette.steelInteractive.opacity(0.20), in: Capsule())
