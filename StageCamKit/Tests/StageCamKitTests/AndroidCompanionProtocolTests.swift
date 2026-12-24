@@ -208,7 +208,7 @@ private final class SimulatedAndroidNodeTransport: PhoneCameraTransport {
             """
             try? peer.deliverRawJSON(reply)
 
-        case let .startRecording(requestID, requireStopped):
+        case let .startRecording(requestID, requireStopped, _):
             if isRecording && requireStopped {
                 let reply = """
                 {"type":"commandReply","requestID":"\(requestID.uuidString)","command":"startRecording","accepted":false,"errorCode":"already_recording","message":"Already recording.","status":\(statusJSON())}
@@ -225,7 +225,7 @@ private final class SimulatedAndroidNodeTransport: PhoneCameraTransport {
             """
             try? peer.deliverRawJSON(reply)
 
-        case let .stopRecording(requestID, expectedTakeID):
+        case let .stopRecording(requestID, expectedTakeID, _):
             stopCommandsReceived += 1
             if isRecording, let expectedTakeID, expectedTakeID != activeTakeID {
                 let reply = """
@@ -268,6 +268,24 @@ private final class SimulatedAndroidNodeTransport: PhoneCameraTransport {
         case let .setFormat(requestID, _, _):
             let reply = """
             {"type":"commandReply","requestID":"\(requestID.uuidString)","command":"setFormat","accepted":true,"status":\(statusJSON())}
+            """
+            try? peer.deliverRawJSON(reply)
+
+        case let .syncTakeContext(requestID, _, _, _):
+            let reply = """
+            {"type":"commandReply","requestID":"\(requestID.uuidString)","command":"syncTakeContext","accepted":true,"status":\(statusJSON())}
+            """
+            try? peer.deliverRawJSON(reply)
+
+        case let .recordCue(requestID, _, _):
+            let reply = """
+            {"type":"commandReply","requestID":"\(requestID.uuidString)","command":"recordCue","accepted":true,"status":\(statusJSON())}
+            """
+            try? peer.deliverRawJSON(reply)
+
+        case let .clockSync(requestID, _, _):
+            let reply = """
+            {"type":"commandReply","requestID":"\(requestID.uuidString)","command":"clockSync","accepted":true,"status":\(statusJSON())}
             """
             try? peer.deliverRawJSON(reply)
         }

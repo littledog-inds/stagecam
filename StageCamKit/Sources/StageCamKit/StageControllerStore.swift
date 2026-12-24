@@ -1961,6 +1961,18 @@ public final class StageControllerStore {
         )
         take.markers.append(marker)
         activeTake = take
+        let cuePayload = PhoneNodeCuePayload(from: marker)
+        for phone in phoneSessions.values
+            where phone.linkStatus.isConnected
+                && phone.telemetry.recording.isConfirmedRecording
+                && phone.remoteMetadataExtensionVersion != nil
+                && isPhoneBoundParticipantInActiveTake(phone)
+        {
+            let expectedTakeID = activeTakeParticipantTokens[phone.cameraID]?.phoneTakeID ?? phone.activeTakeID
+            Task { @MainActor [weak phone] in
+                await phone?.sendLiveCue(cuePayload, expectedTakeID: expectedTakeID)
+            }
+        }
         let persisted = persistActiveTake()
         let saveError = persisted ? nil : lastError
         if !persisted {
@@ -2927,6 +2939,7 @@ public final class StageControllerStore {
                     existing.mixedFrameRateOverrideActive = takeAudit.isOverrideActive
                     activeTake = existing
                     _ = persistActiveTake()
+                    relayTakeContextToPhoneNodes(for: existing, cameraIDs: confirmedStartIDs)
                     return
                 } else {
                     if !finalizeActiveTake() {
@@ -3035,6 +3048,62 @@ public final class StageControllerStore {
         )
         activeTake = take
         _ = persistActiveTake()
+        relayTakeContextToPhoneNodes(for: take)
+    }
+
+    private func makePhoneTakeContext(for camera: KitCamera, activeTake take: ShowTakeSidecar?) -> PhoneNodeTakeContext {
+        let openTake = (take?.stoppedAtUTC == nil) ? take : nil
+        let showID = openTake?.showID ?? kit.showID
+        let showTitle = openTake?.showTitle ?? kit.preferences.showTitle
+        // Only supply an authoritative assigned `takeNumber` from an open take so individual
+        // starts never reuse an unreserved `nextTakeNumber` (synced via `syncTakeContext` once assigned).
+        let takeNumber = openTake?.takeNumber
+        let scene = openTake?.scene ?? kit.preferences.videoMetadata.trimmedScene
+        let alias = openTake?.cameras.first(where: { $0.cameraID == camera.id })?.cameraAlias
+            ?? kit.cameraAliases[camera.id]
+        let policy = openTake?.metadataPolicy
+            ?? TakeMetadataPolicySnapshot.capture(from: kit.preferences, at: dateNow())
+        return PhoneNodeTakeContext(
+            showID: showID,
+            showTitle: showTitle,
+            takeNumber: takeNumber,
+            scene: scene,
+            cameraAlias: alias,
+            cameraNickname: camera.nickname,
+            cameraRole: camera.role,
+            takeStartedAtUTC: openTake?.startedAtUTC,
+            metadataPolicy: policy
+        )
+    }
+
+    /// Requires a stored participant token for `phone` AND continuity in the active take so an
+    /// independently rolling phone connecting mid-show never receives another take's identity or cues.
+    private func isPhoneBoundParticipantInActiveTake(_ phone: PhoneCameraSession) -> Bool {
+        guard let token = activeTakeParticipantTokens[phone.cameraID] else { return false }
+        if let expected = token.phoneTakeID, let live = phone.activeTakeID, expected != live {
+            return false
+        }
+        return isParticipantContinuousInActiveTake(session: .phone(phone))
+    }
+
+    private func relayTakeContextToPhoneNodes(
+        for take: ShowTakeSidecar,
+        cameraIDs: Set<UUID>? = nil
+    ) {
+        guard take.stoppedAtUTC == nil else { return }
+        let cues = take.markers.map(PhoneNodeCuePayload.init(from:))
+        for phone in phoneSessions.values {
+            if let cameraIDs, !cameraIDs.contains(phone.cameraID) { continue }
+            guard phone.linkStatus.isConnected,
+                  phone.remoteMetadataExtensionVersion != nil,
+                  isPhoneBoundParticipantInActiveTake(phone)
+            else { continue }
+            let expectedTakeID = activeTakeParticipantTokens[phone.cameraID]?.phoneTakeID ?? phone.activeTakeID
+            let context = makePhoneTakeContext(for: phone.camera, activeTake: take)
+            Task { @MainActor [weak phone] in
+                await phone?.syncTakeContextAndCues(context, cues: cues, expectedTakeID: expectedTakeID)
+            }
+        }
     }
 
     private func recordLocationSample(_ sample: LocationSample) {
@@ -6022,6 +6091,24 @@ public final class StageControllerStore {
             return self.gearInventory.units.first(where: { unit in
                 unit.id == saved.id || (saved.bleIdentifier != nil && unit.bleIdentifier == saved.bleIdentifier)
             })?.lastSeenFirmware
+        }
+        session.takeContextProvider = { [weak self, weak session] in
+            guard let self, let session, self.phoneSessions[saved.id] === session else { return nil }
+            return self.makePhoneTakeContext(for: session.camera, activeTake: self.activeTake)
+        }
+        session.reconnectTakeReconciliationProvider = { [weak self, weak session] liveTakeID in
+            guard let self, let session, self.phoneSessions[saved.id] === session else { return nil }
+            guard let take = self.activeTake, take.stoppedAtUTC == nil else { return nil }
+            guard let token = self.activeTakeParticipantTokens[saved.id] else { return nil }
+            if let expected = token.phoneTakeID, let liveTakeID, expected != liveTakeID {
+                return nil
+            }
+            guard self.isParticipantContinuousInActiveTake(session: .phone(session)) else {
+                return nil
+            }
+            let context = self.makePhoneTakeContext(for: session.camera, activeTake: take)
+            let cues = take.markers.map(PhoneNodeCuePayload.init(from:))
+            return (context, cues)
         }
         session.onRecordingWillStart = { [weak self] in
             guard let self else { return }

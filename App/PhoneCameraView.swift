@@ -741,6 +741,7 @@ private struct PhoneCameraNodeSettingsSheet: View {
     @State private var selectedFPS: Int = 30
     @State private var selectedFragmentSeconds: Double = 2.0
     @State private var shareStorageWithController = false
+    @State private var localMetadataConsent: PhoneNodeLocalMetadataConsent = .default
     @State private var showAllClips = false
     @State private var confirmEraseNodeData = false
     @State private var eraseFeedbackMessage: String?
@@ -799,6 +800,11 @@ private struct PhoneCameraNodeSettingsSheet: View {
 
                 Section {
                     Toggle("Share Storage Space with Controller", isOn: $shareStorageWithController)
+                    Toggle("Embed Take Identity Metadata", isOn: $localMetadataConsent.allowControllerIdentityMetadata)
+                    Toggle("Stamp Cue Chapters (.mov)", isOn: $localMetadataConsent.allowCueChapters)
+                    Toggle("Stamp Clock-Synced Timecode", isOn: $localMetadataConsent.allowClockSyncedTimecode)
+                    Toggle("Record Optics & Audio Route", isOn: $localMetadataConsent.allowOpticsAndColorMetadata)
+                    Toggle("Allow Controller Venue Label", isOn: $localMetadataConsent.allowManualVenueLabel)
                     Link(destination: StageCamAboutInfo.defaultPrivacyPolicyURL) {
                         HStack {
                             Label("Privacy Policy", systemImage: "hand.raised")
@@ -923,6 +929,7 @@ private struct PhoneCameraNodeSettingsSheet: View {
                 selectedFPS = recorder.frameRate
                 selectedFragmentSeconds = recorder.movieFragmentIntervalSeconds
                 shareStorageWithController = recorder.shareStorageWithController
+                localMetadataConsent = recorder.localMetadataConsent
             }
             .confirmationDialog(
                 "Delete recorded clip?",
@@ -961,6 +968,7 @@ private struct PhoneCameraNodeSettingsSheet: View {
                         selectedFPS = recorder.frameRate
                         selectedFragmentSeconds = recorder.movieFragmentIntervalSeconds
                         shareStorageWithController = false
+                        localMetadataConsent = recorder.localMetadataConsent
                         server.revokeAuthenticatedClients(reason: "Local Camera Node credentials were erased.")
                         _ = server.start(
                             preferredPort: PhoneCameraProtocol.defaultPort,
@@ -1005,6 +1013,7 @@ private struct PhoneCameraNodeSettingsSheet: View {
         }
 
         recorder.shareStorageWithController = shareStorageWithController
+        recorder.localMetadataConsent = localMetadataConsent
         if !recorder.isRecordingOrTransitioning {
             recorder.setMovieFragmentInterval(seconds: selectedFragmentSeconds)
             if selectedResolution != recorder.resolution || selectedFPS != recorder.frameRate {

@@ -713,6 +713,7 @@ public struct QuickTimeStampRequest: Equatable, Sendable {
     public var timecode: QuickTimeTimecodeStampRequest?
     public var chapters: [QuickTimeChapterMarker]
     public var studioMetadata: QuickTimeStudioMetadata?
+    public var opticsSummary: String?
     public var preferredStrategy: QuickTimeStampingStrategy?
     /// When `true`, mandatory readback compares every compressed video/audio sample byte-for-byte
     /// (ideal for unit tests and short clips; default `false` verifies first/last samples + counts).
@@ -727,6 +728,7 @@ public struct QuickTimeStampRequest: Equatable, Sendable {
         timecode: QuickTimeTimecodeStampRequest? = nil,
         chapters: [QuickTimeChapterMarker] = [],
         studioMetadata: QuickTimeStudioMetadata? = nil,
+        opticsSummary: String? = nil,
         preferredStrategy: QuickTimeStampingStrategy? = nil,
         verifyAllCompressedSamples: Bool = false
     ) {
@@ -738,6 +740,7 @@ public struct QuickTimeStampRequest: Equatable, Sendable {
         self.timecode = timecode
         self.chapters = chapters
         self.studioMetadata = studioMetadata
+        self.opticsSummary = opticsSummary
         self.preferredStrategy = preferredStrategy
         self.verifyAllCompressedSamples = verifyAllCompressedSamples
     }
@@ -1435,6 +1438,33 @@ public enum QuickTimeMovieStampingEngine {
         }
         if let studio {
             newItems.append(contentsOf: makeStudioQuickTimeMetadataItems(studio))
+        }
+
+        if let optics = request.opticsSummary?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !optics.isEmpty
+        {
+            let opticsTag = "Optics: \(optics)"
+            if let descIdx = newItems.firstIndex(where: {
+                $0.identifier == .commonIdentifierDescription || $0.identifier == .quickTimeMetadataDescription
+            }),
+               let mutableDesc = newItems[descIdx] as? AVMutableMetadataItem,
+               let existingDesc = mutableDesc.value as? String,
+               !existingDesc.contains("Optics:")
+            {
+                let updated = AVMutableMetadataItem()
+                updated.identifier = .quickTimeMetadataDescription
+                updated.dataType = kCMMetadataBaseDataType_UTF8 as String
+                updated.value = "\(existingDesc) | \(opticsTag)" as NSString
+                newItems[descIdx] = updated
+            } else if !newItems.contains(where: {
+                $0.identifier == .commonIdentifierDescription || $0.identifier == .quickTimeMetadataDescription
+            }) {
+                let desc = AVMutableMetadataItem()
+                desc.identifier = .quickTimeMetadataDescription
+                desc.dataType = kCMMetadataBaseDataType_UTF8 as String
+                desc.value = opticsTag as NSString
+                newItems.append(desc)
+            }
         }
 
         // Preserve existing source camera software tag (e.g. "OsmoFW 01.07.02"); only write
@@ -2412,6 +2442,7 @@ public struct PendingStampEntry: Codable, Equatable, Hashable, Identifiable, Sen
     public var timecodeRequest: QuickTimeTimecodeStampRequest?
     public var chapters: [QuickTimeChapterMarker]
     public var studioMetadata: QuickTimeStudioMetadata?
+    public var opticsSummary: String?
     public var status: PendingStampStatus
     public var attemptCount: Int
     public var enqueuedAtUTC: Date
@@ -2428,6 +2459,7 @@ public struct PendingStampEntry: Codable, Equatable, Hashable, Identifiable, Sen
         timecodeRequest: QuickTimeTimecodeStampRequest? = nil,
         chapters: [QuickTimeChapterMarker] = [],
         studioMetadata: QuickTimeStudioMetadata? = nil,
+        opticsSummary: String? = nil,
         status: PendingStampStatus = .pending,
         attemptCount: Int = 0,
         enqueuedAtUTC: Date = Date(),
@@ -2443,6 +2475,7 @@ public struct PendingStampEntry: Codable, Equatable, Hashable, Identifiable, Sen
         self.timecodeRequest = timecodeRequest
         self.chapters = chapters
         self.studioMetadata = studioMetadata
+        self.opticsSummary = opticsSummary
         self.status = status
         self.attemptCount = attemptCount
         self.enqueuedAtUTC = enqueuedAtUTC
@@ -2643,6 +2676,34 @@ public actor QuickTimeStampingQueue {
         try store.save(index)
     }
 
+    /// Cancels any active stamp immediately because device thermal state reached `.serious` or
+    /// `.critical`, keeping the entry durably queued as `.pausedThermal` and leaving raw clips untouched.
+    public func pauseForThermal() throws {
+        activeJobTask?.cancel()
+        if let activeJobID, let idx = index.entries.firstIndex(where: { $0.id == activeJobID }) {
+            index.entries[idx].status = .pausedThermal
+        }
+        index.updatedAtUTC = Date()
+        try store.save(index)
+    }
+
+    /// Cancels and removes any queued or active stamp entry for `sourceRelativePath` (e.g. when the
+    /// operator explicitly deletes a clip in Camera Node Settings).
+    public func cancelAndRemove(sourceRelativePath: String) throws {
+        if let activeJobID,
+           let active = index.entries.first(where: { $0.id == activeJobID }),
+           active.sourceRelativePath == sourceRelativePath
+        {
+            activeJobTask?.cancel()
+        }
+        let originalCount = index.entries.count
+        index.entries.removeAll { $0.sourceRelativePath == sourceRelativePath }
+        if index.entries.count != originalCount {
+            index.updatedAtUTC = Date()
+            try store.save(index)
+        }
+    }
+
     /// Drains all queued entries serially while neither recording nor thermally throttled.
     /// Returns immediately with `.pausedForRecording` or `.pausedForThermal` if guardrails engage.
     public func processPending(
@@ -2696,7 +2757,8 @@ public actor QuickTimeStampingQueue {
                 allowGPSInVideo: entry.allowGPSInVideo,
                 timecode: entry.timecodeRequest,
                 chapters: entry.chapters,
-                studioMetadata: entry.studioMetadata
+                studioMetadata: entry.studioMetadata,
+                opticsSummary: entry.opticsSummary
             )
 
             currentConcurrency += 1
@@ -2723,13 +2785,25 @@ public actor QuickTimeStampingQueue {
                 currentConcurrency -= 1
                 activeJobTask = nil
                 activeJobID = nil
+                let recordingNow = await isRecordingActive()
+                let thermalNow = thermalStateProvider()
+                let thermalBlocked = (thermalNow == .serious || thermalNow == .critical)
                 if let idx = index.entries.firstIndex(where: { $0.id == entry.id }) {
-                    index.entries[idx].status = (await isRecordingActive()) ? .pausedRecording : .pending
+                    if recordingNow {
+                        index.entries[idx].status = .pausedRecording
+                    } else if thermalBlocked {
+                        index.entries[idx].status = .pausedThermal
+                    } else {
+                        index.entries[idx].status = .pending
+                    }
                     index.updatedAtUTC = Date()
                     try store.save(index)
                 }
-                if await isRecordingActive() {
+                if recordingNow {
                     return .pausedForRecording(remainingCount: remainingPendingCount())
+                }
+                if thermalBlocked {
+                    return .pausedForThermal(thermalState: thermalNow, remainingCount: remainingPendingCount())
                 }
                 throw CancellationError()
             } catch {
