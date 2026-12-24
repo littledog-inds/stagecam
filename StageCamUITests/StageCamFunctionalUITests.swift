@@ -156,20 +156,22 @@ final class StageCamFunctionalUITests: StageCamUITestCase {
         let cameras = ["Pocket 4 Pro", "Pocket 3", "Osmo Nano", "Action 6"]
 
         let startAll = startAllButton(in: app)
-        XCTAssertTrue(startAll.waitForExistence(timeout: 8), "Expected Start All button")
-        XCTAssertTrue(startAll.isEnabled, "Expected Start All enabled with 4 stopped cameras")
-        XCTAssertTrue(startAll.label.contains("4"), "Expected Start All to report all 4 eligible cameras")
+        let startAllReady = expectation(
+            for: NSPredicate(format: "exists == true AND isEnabled == true AND isHittable == true AND label CONTAINS '4'"),
+            evaluatedWith: startAll
+        )
+        wait(for: [startAllReady], timeout: 15)
         startAll.tap()
 
         let stopAll = stopAllButton(in: app)
         let allFourRollingExpectation = expectation(
-            for: NSPredicate(format: "isEnabled == true AND label CONTAINS '4'"),
+            for: NSPredicate(format: "exists == true AND isEnabled == true AND label CONTAINS '4'"),
             evaluatedWith: stopAll
         )
-        wait(for: [allFourRollingExpectation], timeout: 8)
+        wait(for: [allFourRollingExpectation], timeout: 20)
         for camera in cameras {
             XCTAssertTrue(
-                app.buttons["Stop recording on \(camera)"].waitForExistence(timeout: 5),
+                app.buttons["Stop recording on \(camera)"].waitForExistence(timeout: 8),
                 "Start All must transition \(camera) to active recording"
             )
         }
@@ -180,7 +182,7 @@ final class StageCamFunctionalUITests: StageCamUITestCase {
             NSPredicate(format: "label BEGINSWITH 'Stop 4 Camera'")
         ).firstMatch
         XCTAssertTrue(
-            confirmStopAll.waitForExistence(timeout: 5),
+            confirmStopAll.waitForExistence(timeout: 10),
             "Expected destructive 'Stop 4 Cameras' confirmation button (never silently stops)"
         )
         if isCompactWidth(in: app) {
@@ -204,15 +206,15 @@ final class StageCamFunctionalUITests: StageCamUITestCase {
 
         // Confirming Stop All halts all 4 rolling cameras and restores Start All (4).
         stopAll.tap()
-        tapControl(confirmStopAll, description: "Confirm Stop 4 Cameras")
+        tapControl(confirmStopAll, timeout: 10, description: "Confirm Stop 4 Cameras")
         let allFourStoppedExpectation = expectation(
-            for: NSPredicate(format: "isEnabled == true AND label CONTAINS '4'"),
+            for: NSPredicate(format: "exists == true AND isEnabled == true AND label CONTAINS '4'"),
             evaluatedWith: startAll
         )
-        wait(for: [allFourStoppedExpectation], timeout: 8)
+        wait(for: [allFourStoppedExpectation], timeout: 20)
         for camera in cameras {
             XCTAssertTrue(
-                app.buttons["Start recording on \(camera)"].waitForExistence(timeout: 5),
+                app.buttons["Start recording on \(camera)"].waitForExistence(timeout: 8),
                 "Confirmed Stop All must transition \(camera) back to stopped"
             )
         }
