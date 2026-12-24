@@ -293,6 +293,7 @@ public final class StageControllerStore {
                 return true
             }
         )
+        let kitPersistence = self.persistence
         self.takeCoordinator = TakeCoordinator(
             initialKit: loadedKit,
             takeSidecars: self.takeSidecars,
@@ -314,18 +315,22 @@ public final class StageControllerStore {
                 self?.kit ?? ShowKit()
             },
             showKitLoadErrorProvider: { [weak self] in
-                self?.showKitLoadError
+                guard let self else {
+                    return "Show controller released; take exports are blocked."
+                }
+                return self.showKitLoadError
             },
             gearInventoryLoadErrorProvider: { [weak self] in
-                self?.gearInventoryLoadError
+                guard let self else {
+                    return "Show controller released."
+                }
+                return self.gearInventoryLoadError
             },
-            loadGPSCleanupBlockedTakeIDs: { [weak self] in
-                guard let self else { return [] }
-                return try self.persistence.loadGPSCleanupBlockedTakeIDs()
+            loadGPSCleanupBlockedTakeIDs: {
+                try kitPersistence.loadGPSCleanupBlockedTakeIDs()
             },
-            saveGPSCleanupBlockedTakeIDs: { [weak self] blockedIDs in
-                guard let self else { return }
-                try self.persistence.saveGPSCleanupBlockedTakeIDs(blockedIDs)
+            saveGPSCleanupBlockedTakeIDs: { blockedIDs in
+                try kitPersistence.saveGPSCleanupBlockedTakeIDs(blockedIDs)
             },
             persistKitGPSCleanupBlockedTakeIDs: { [weak self] sortedIDs in
                 guard let self else { return }

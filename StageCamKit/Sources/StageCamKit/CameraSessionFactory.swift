@@ -113,58 +113,71 @@ public final class CameraSessionFactory {
 
     public func makeDJISession(for saved: KitCamera) -> DJIStationSession {
         let ownerRef = WeakSessionRef<DJIStationSession>()
+        let isCurrentDJISession = self.isCurrentDJISession
+        let claimedHostsProvider = self.claimedHostsProvider
+        let showNetworkCredentialsProvider = self.showNetworkCredentialsProvider
+        let onDJICameraUpdated = self.onDJICameraUpdated
+        let onFirmwareObserved = self.onFirmwareObserved
+        let lastSeenInventoryFirmwareProvider = self.lastSeenInventoryFirmwareProvider
+        let onRecordingWillStart = self.onRecordingWillStart
+        let onDJIRecordingElapsedObserved = self.onDJIRecordingElapsedObserved
+        let onDJIRecordingStateChanged = self.onDJIRecordingStateChanged
+        let onLinkDropped = self.onLinkDropped
+        let onLinkConnected = self.onLinkConnected
+        let onAlertTelemetryChanged = self.onAlertTelemetryChanged
+
         let session = DJIStationSession(
             camera: saved,
             transport: djiTransport,
             bluetoothGate: bluetoothGate,
-            claimedHosts: { [weak self] in
-                self?.claimedHostsProvider(saved.id) ?? []
+            claimedHosts: {
+                claimedHostsProvider(saved.id)
             },
-            showNetworkCredentials: { [weak self] in
-                try self?.showNetworkCredentialsProvider()
+            showNetworkCredentials: {
+                try showNetworkCredentialsProvider()
             },
-            onCameraUpdated: { [weak self] updated in
-                guard let self, let owner = ownerRef.value, self.isCurrentDJISession(updated.id, owner) else {
+            onCameraUpdated: { updated in
+                guard let owner = ownerRef.value, isCurrentDJISession(updated.id, owner) else {
                     return
                 }
-                self.onDJICameraUpdated(updated)
+                onDJICameraUpdated(updated)
             },
-            onFirmwareObserved: { [weak self] cameraID, _ in
-                guard let self, let owner = ownerRef.value, self.isCurrentDJISession(cameraID, owner) else {
+            onFirmwareObserved: { cameraID, _ in
+                guard let owner = ownerRef.value, isCurrentDJISession(cameraID, owner) else {
                     return
                 }
-                self.onFirmwareObserved(cameraID)
+                onFirmwareObserved(cameraID)
             },
             timing: djiTiming,
             logStore: activityLog,
             stealthWireProfileOverride: stealthWireProfileProvider?(saved)
         )
         ownerRef.value = session
-        session.lastSeenInventoryFirmwareProvider = { [weak self] in
-            self?.lastSeenInventoryFirmwareProvider(saved)
+        session.lastSeenInventoryFirmwareProvider = {
+            lastSeenInventoryFirmwareProvider(saved)
         }
-        session.onRecordingWillStart = { [weak self] in
-            await self?.onRecordingWillStart()
+        session.onRecordingWillStart = {
+            await onRecordingWillStart()
         }
-        session.onRecordingElapsedObserved = { [weak self, weak session] elapsedSec in
-            guard let self, let session, self.isCurrentDJISession(saved.id, session) else { return }
-            self.onDJIRecordingElapsedObserved(saved.id, elapsedSec)
+        session.onRecordingElapsedObserved = { [weak session] elapsedSec in
+            guard let session, isCurrentDJISession(saved.id, session) else { return }
+            onDJIRecordingElapsedObserved(saved.id, elapsedSec)
         }
-        session.onRecordingStateChanged = { [weak self, weak session] nextState in
-            guard let self, let session, self.isCurrentDJISession(saved.id, session) else { return }
-            self.onDJIRecordingStateChanged(session, nextState)
+        session.onRecordingStateChanged = { [weak session] nextState in
+            guard let session, isCurrentDJISession(saved.id, session) else { return }
+            onDJIRecordingStateChanged(session, nextState)
         }
-        session.onLinkDropped = { [weak self, weak session] in
-            guard let self, let session, self.isCurrentDJISession(saved.id, session) else { return }
-            self.onLinkDropped(saved.id)
+        session.onLinkDropped = { [weak session] in
+            guard let session, isCurrentDJISession(saved.id, session) else { return }
+            onLinkDropped(saved.id)
         }
-        session.onLinkConnected = { [weak self, weak session] in
-            guard let self, let session, self.isCurrentDJISession(saved.id, session) else { return }
-            self.onLinkConnected(saved.id)
+        session.onLinkConnected = { [weak session] in
+            guard let session, isCurrentDJISession(saved.id, session) else { return }
+            onLinkConnected(saved.id)
         }
-        session.onAlertTelemetryChanged = { [weak self, weak session] in
-            guard let self, let session, self.isCurrentDJISession(saved.id, session) else { return }
-            self.onAlertTelemetryChanged()
+        session.onAlertTelemetryChanged = { [weak session] in
+            guard let session, isCurrentDJISession(saved.id, session) else { return }
+            onAlertTelemetryChanged()
         }
         let paneIndex = initialDJIPaneIndexProvider(saved.id)
         session.applyPreviewPolicy(
@@ -182,56 +195,68 @@ public final class CameraSessionFactory {
     public func makePhoneSession(for saved: KitCamera) -> PhoneCameraSession? {
         guard let phoneTransport else { return nil }
         let ownerRef = WeakSessionRef<PhoneCameraSession>()
+        let isCurrentPhoneSession = self.isCurrentPhoneSession
+        let loadPhoneAuthToken = self.loadPhoneAuthToken
+        let onPhoneCameraUpdated = self.onPhoneCameraUpdated
+        let lastSeenInventoryFirmwareProvider = self.lastSeenInventoryFirmwareProvider
+        let phoneTakeContextProvider = self.phoneTakeContextProvider
+        let phoneReconnectTakeReconciliationProvider = self.phoneReconnectTakeReconciliationProvider
+        let onRecordingWillStart = self.onRecordingWillStart
+        let onPhoneRecordingStateChanged = self.onPhoneRecordingStateChanged
+        let onLinkDropped = self.onLinkDropped
+        let onLinkConnected = self.onLinkConnected
+        let onAlertTelemetryChanged = self.onAlertTelemetryChanged
+
         let session = PhoneCameraSession(
             camera: saved,
             transport: phoneTransport,
             controllerID: controllerID,
             controllerName: "StageCam Controller",
-            authTokenProvider: { [weak self] in
-                guard let self, let owner = ownerRef.value, self.isCurrentPhoneSession(saved.id, owner) else {
+            authTokenProvider: {
+                guard let owner = ownerRef.value, isCurrentPhoneSession(saved.id, owner) else {
                     return nil
                 }
-                return self.loadPhoneAuthToken(saved.id)
+                return loadPhoneAuthToken(saved.id)
             },
-            onCameraUpdated: { [weak self] updated in
-                guard let self, let owner = ownerRef.value, self.isCurrentPhoneSession(updated.id, owner) else {
+            onCameraUpdated: { updated in
+                guard let owner = ownerRef.value, isCurrentPhoneSession(updated.id, owner) else {
                     return
                 }
-                self.onPhoneCameraUpdated(updated)
+                onPhoneCameraUpdated(updated)
             },
             timing: phoneTiming,
             logStore: activityLog
         )
         ownerRef.value = session
-        session.lastSeenInventoryFirmwareProvider = { [weak self] in
-            self?.lastSeenInventoryFirmwareProvider(saved)
+        session.lastSeenInventoryFirmwareProvider = {
+            lastSeenInventoryFirmwareProvider(saved)
         }
-        session.takeContextProvider = { [weak self, weak session] in
-            guard let self, let session, self.isCurrentPhoneSession(saved.id, session) else { return nil }
-            return self.phoneTakeContextProvider(session.camera)
+        session.takeContextProvider = { [weak session] in
+            guard let session, isCurrentPhoneSession(saved.id, session) else { return nil }
+            return phoneTakeContextProvider(session.camera)
         }
-        session.reconnectTakeReconciliationProvider = { [weak self, weak session] liveTakeID in
-            guard let self, let session, self.isCurrentPhoneSession(saved.id, session) else { return nil }
-            return self.phoneReconnectTakeReconciliationProvider(session, liveTakeID)
+        session.reconnectTakeReconciliationProvider = { [weak session] liveTakeID in
+            guard let session, isCurrentPhoneSession(saved.id, session) else { return nil }
+            return phoneReconnectTakeReconciliationProvider(session, liveTakeID)
         }
-        session.onRecordingWillStart = { [weak self] in
-            await self?.onRecordingWillStart()
+        session.onRecordingWillStart = {
+            await onRecordingWillStart()
         }
-        session.onRecordingStateChanged = { [weak self, weak session] nextState in
-            guard let self, let session, self.isCurrentPhoneSession(saved.id, session) else { return }
-            self.onPhoneRecordingStateChanged(session, nextState)
+        session.onRecordingStateChanged = { [weak session] nextState in
+            guard let session, isCurrentPhoneSession(saved.id, session) else { return }
+            onPhoneRecordingStateChanged(session, nextState)
         }
-        session.onLinkDropped = { [weak self, weak session] in
-            guard let self, let session, self.isCurrentPhoneSession(saved.id, session) else { return }
-            self.onLinkDropped(saved.id)
+        session.onLinkDropped = { [weak session] in
+            guard let session, isCurrentPhoneSession(saved.id, session) else { return }
+            onLinkDropped(saved.id)
         }
-        session.onLinkConnected = { [weak self, weak session] in
-            guard let self, let session, self.isCurrentPhoneSession(saved.id, session) else { return }
-            self.onLinkConnected(saved.id)
+        session.onLinkConnected = { [weak session] in
+            guard let session, isCurrentPhoneSession(saved.id, session) else { return }
+            onLinkConnected(saved.id)
         }
-        session.onAlertTelemetryChanged = { [weak self, weak session] in
-            guard let self, let session, self.isCurrentPhoneSession(saved.id, session) else { return }
-            self.onAlertTelemetryChanged()
+        session.onAlertTelemetryChanged = { [weak session] in
+            guard let session, isCurrentPhoneSession(saved.id, session) else { return }
+            onAlertTelemetryChanged()
         }
         let paneIndex = initialPhonePaneIndexProvider(saved.id)
         session.applyPreviewPolicy(

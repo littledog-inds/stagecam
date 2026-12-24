@@ -1545,7 +1545,11 @@ public final class TakeCoordinator {
         for take: ShowTakeSidecar,
         cameraIDs: Set<UUID>? = nil
     ) {
-        guard take.stoppedAtUTC == nil else { return }
+        guard take.stoppedAtUTC == nil,
+              let currentActive = activeTake,
+              currentActive.stoppedAtUTC == nil,
+              currentActive.id == take.id
+        else { return }
         let cues = take.markers.map(PhoneNodeCuePayload.init(from:))
         for phone in phoneSessionsProvider() {
             if let cameraIDs, !cameraIDs.contains(phone.cameraID) { continue }

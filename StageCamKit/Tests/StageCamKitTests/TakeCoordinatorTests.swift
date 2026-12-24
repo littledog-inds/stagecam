@@ -521,6 +521,17 @@ struct TakeCoordinatorTests {
         coord.beginOrExtendTakeSidecar(confirmedStartIDs: [camA.id], anchoredStartUTC: baseTime)
         let takeID = try #require(coord.activeTake?.id)
 
+        // Record an actual Live Director cue while active so we can verify finalized snapshot immutability.
+        let existingCue = LiveDirectorCue(
+            timestampUTC: baseTime.addingTimeInterval(15),
+            elapsedSeconds: 15,
+            targetCameraID: camA.id,
+            targetAngleName: "Cam A",
+            reason: "Manual cut"
+        )
+        #expect(coord.recordLiveDirectorCue(existingCue))
+        #expect(coord.activeTake?.directorCues?.count == 1)
+
         // Stop camera and simulate disk full on finalize.
         clock.now = baseTime.addingTimeInterval(45)
         transport.onFrameByHost[camA.lastKnownHost!]?(makeTakeCoordDJIStatusFrame(recording: false))
@@ -536,15 +547,10 @@ struct TakeCoordinatorTests {
         #expect(coord.pendingFailedTakeSaves.count == 1)
         #expect(coord.takeSidecarSaveError != nil)
 
-        // Live Director cue removal must refuse to mutate a finalized snapshot retained for retry.
-        let dummyCue = LiveDirectorCue(
-            timestampUTC: clock.now,
-            elapsedSeconds: 45,
-            targetCameraID: camA.id,
-            targetAngleName: "Cam A",
-            reason: "Manual cut"
-        )
-        #expect(!coord.removeLiveDirectorCue(id: dummyCue.id))
+        // Live Director cue removal must refuse to mutate an existing cue on a finalized snapshot retained for retry.
+        #expect(!coord.removeLiveDirectorCue(id: existingCue.id))
+        let stillHasExistingCue = coord.activeTake?.directorCues?.contains(where: { $0.id == existingCue.id }) ?? false
+        #expect(stillHasExistingCue)
 
         // Retry later when disk recovers: stop timestamp stays frozen and jam is NOT invalidated again.
         let originalStopUTC = coord.activeTake?.stoppedAtUTC
