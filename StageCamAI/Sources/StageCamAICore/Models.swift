@@ -458,6 +458,7 @@ public struct TakeCameraMetadata: Codable, Equatable, Hashable, Identifiable, Se
     public var frameRate: Double?
     public var timecodeAtStart: String?
     public var timecodeAtStop: String?
+    public var cameraAlias: String?
 
     public init(
         cameraID: UUID = UUID(),
@@ -467,7 +468,8 @@ public struct TakeCameraMetadata: Codable, Equatable, Hashable, Identifiable, Se
         firmwareVersion: String? = nil,
         frameRate: Double? = nil,
         timecodeAtStart: String? = nil,
-        timecodeAtStop: String? = nil
+        timecodeAtStop: String? = nil,
+        cameraAlias: String? = nil
     ) {
         self.cameraID = cameraID
         self.nickname = nickname
@@ -477,6 +479,8 @@ public struct TakeCameraMetadata: Codable, Equatable, Hashable, Identifiable, Se
         self.frameRate = frameRate
         self.timecodeAtStart = timecodeAtStart
         self.timecodeAtStop = timecodeAtStop
+        let trimmedAlias = cameraAlias?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.cameraAlias = (trimmedAlias?.isEmpty == false) ? trimmedAlias : nil
     }
 
     public var angleDisplayName: String {
@@ -496,6 +500,9 @@ public struct TakeSidecarManifest: Codable, Equatable, Sendable {
     public var cameras: [TakeCameraMetadata]
     public var markers: [TakeCueMarker]
     public var frameRateAuditStatus: String?
+    public var showID: UUID?
+    public var takeNumber: Int?
+    public var scene: String?
 
     public init(
         schemaVersion: Int = 1,
@@ -505,7 +512,10 @@ public struct TakeSidecarManifest: Codable, Equatable, Sendable {
         stoppedAtUTC: Date? = nil,
         cameras: [TakeCameraMetadata] = [],
         markers: [TakeCueMarker] = [],
-        frameRateAuditStatus: String? = nil
+        frameRateAuditStatus: String? = nil,
+        showID: UUID? = nil,
+        takeNumber: Int? = nil,
+        scene: String? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.id = id
@@ -515,6 +525,10 @@ public struct TakeSidecarManifest: Codable, Equatable, Sendable {
         self.cameras = cameras
         self.markers = markers
         self.frameRateAuditStatus = frameRateAuditStatus
+        self.showID = showID
+        self.takeNumber = takeNumber
+        let trimmedScene = scene?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.scene = (trimmedScene?.isEmpty == false) ? trimmedScene : nil
     }
 
     public var displayTitle: String {

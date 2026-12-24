@@ -1,0 +1,225 @@
+{
+  "cameras" : [
+    {
+      "cameraAlias" : "CAM-A",
+      "cameraID" : "AAAA1111-2222-4333-8444-555555555501",
+      "clipFileURL" : "file:\/\/\/tmp\/stagecam-schema-fixture\/CAM-A_Wide_Pocket3.mov",
+      "confirmedStart" : true,
+      "confirmedStop" : true,
+      "exportedFileName" : "CAM-A_Wide_Pocket3.mov",
+      "firmwareVersion" : "01.04.08.02",
+      "frameRate" : 29.97,
+      "mixedFrameRateOverride" : false,
+      "modelName" : "DJI Osmo Pocket 3",
+      "nickname" : "Pocket 3",
+      "originalFileName" : "DJI_20260514193000_0001_D.MP4",
+      "role" : "Wide",
+      "startedAtUTC" : "2026-05-14T19:30:00.000Z",
+      "stoppedAtUTC" : "2026-05-14T19:30:40.000Z",
+      "timecodeAtStart" : "19:30:00;00",
+      "timecodeAtStartCapturedAtUTC" : "2026-05-14T19:30:00.000Z",
+      "timecodeAtStop" : "19:30:40;00",
+      "timecodeAtStopCapturedAtUTC" : "2026-05-14T19:30:40.000Z",
+      "timecodeSource" : "hardware_verified",
+      "timecodeUncertaintyMs" : 1.5
+    },
+    {
+      "cameraAlias" : "CAM-B",
+      "cameraID" : "AAAA1111-2222-4333-8444-555555555502",
+      "clipFileURL" : "file:\/\/\/tmp\/stagecam-schema-fixture\/CAM-B_Closeup_Pocket4P.mov",
+      "confirmedStart" : true,
+      "confirmedStop" : true,
+      "exportedFileName" : "CAM-B_Closeup_Pocket4P.mov",
+      "firmwareVersion" : "01.02.01.00",
+      "frameRate" : 29.97,
+      "mixedFrameRateOverride" : false,
+      "modelName" : "DJI Osmo Pocket 4 Pro",
+      "nickname" : "Pocket 4 Pro",
+      "originalFileName" : "DJI_20260514193000_0002_D.MP4",
+      "role" : "Close-up",
+      "startedAtUTC" : "2026-05-14T19:30:00.000Z",
+      "stoppedAtUTC" : "2026-05-14T19:30:40.000Z",
+      "timecodeAtStart" : "19:30:00;00",
+      "timecodeAtStartCapturedAtUTC" : "2026-05-14T19:30:00.000Z",
+      "timecodeAtStop" : "19:30:40;00",
+      "timecodeAtStopCapturedAtUTC" : "2026-05-14T19:30:40.000Z",
+      "timecodeSource" : "hardware_verified",
+      "timecodeUncertaintyMs" : 1.2
+    },
+    {
+      "cameraAlias" : "AUD-1",
+      "cameraID" : "AAAA1111-2222-4333-8444-555555555503",
+      "clipFileURL" : "file:\/\/\/tmp\/stagecam-schema-fixture\/AUD-1_Master_ZoomH4.wav",
+      "confirmedStart" : true,
+      "confirmedStop" : true,
+      "exportedFileName" : "AUD-1_Master_ZoomH4.wav",
+      "firmwareVersion" : "1.20",
+      "frameRate" : 29.97,
+      "mixedFrameRateOverride" : false,
+      "modelName" : "Zoom H4essential",
+      "nickname" : "Zoom H4",
+      "originalFileName" : "ZOOM0004.WAV",
+      "role" : "Master Audio",
+      "startedAtUTC" : "2026-05-14T19:30:00.000Z",
+      "stoppedAtUTC" : "2026-05-14T19:30:40.000Z",
+      "timecodeAtStart" : "19:30:00;00",
+      "timecodeAtStop" : "19:30:40;00",
+      "timecodeSource" : "hardware_verified",
+      "timecodeUncertaintyMs" : 0.4
+    }
+  ],
+  "directorCues" : [
+    {
+      "elapsedSeconds" : 8,
+      "id" : "CCCC1111-2222-4333-8444-555555555501",
+      "isWideSafetyFallback" : false,
+      "previousProgramCameraID" : "AAAA1111-2222-4333-8444-555555555501",
+      "reason" : "Soloist spotlight",
+      "requestedLensLabel" : "2x 50mm",
+      "targetAngleName" : "Close-up — Pocket 4 Pro",
+      "targetCameraID" : "AAAA1111-2222-4333-8444-555555555502",
+      "timestampUTC" : "2026-05-14T19:30:08.000Z",
+      "transitionStyle" : "cut"
+    },
+    {
+      "elapsedSeconds" : 20,
+      "id" : "CCCC1111-2222-4333-8444-555555555502",
+      "isWideSafetyFallback" : false,
+      "latencyOffsetSeconds" : 0.25,
+      "previousProgramCameraID" : "AAAA1111-2222-4333-8444-555555555502",
+      "rawElapsedSeconds" : 20.25,
+      "reason" : "Full ensemble swell",
+      "targetAngleName" : "Wide — Pocket 3",
+      "targetCameraID" : "AAAA1111-2222-4333-8444-555555555501",
+      "timestampUTC" : "2026-05-14T19:30:20.000Z",
+      "transitionDurationSeconds" : 0.5,
+      "transitionStyle" : "dissolve"
+    },
+    {
+      "elapsedSeconds" : 32,
+      "id" : "CCCC1111-2222-4333-8444-555555555503",
+      "isWideSafetyFallback" : true,
+      "previousProgramCameraID" : "AAAA1111-2222-4333-8444-555555555501",
+      "reason" : "Safety wide fallback",
+      "targetAngleName" : "Wide — Pocket 3",
+      "targetCameraID" : "AAAA1111-2222-4333-8444-555555555501",
+      "timestampUTC" : "2026-05-14T19:30:32.000Z",
+      "transitionStyle" : "cut"
+    }
+  ],
+  "frameRateAuditStatus" : "aligned",
+  "id" : "11111111-2222-4333-8444-555555555551",
+  "locationTaggingEnabled" : true,
+  "locationTrack" : [
+    {
+      "altitudeMeters" : 24.5,
+      "horizontalAccuracyMeters" : 5,
+      "latitude" : 40.7651284,
+      "longitude" : -73.9799235,
+      "timestampUTC" : "2026-05-14T19:30:00.000Z"
+    }
+  ],
+  "markers" : [
+    {
+      "cueType" : "segment",
+      "elapsedSeconds" : 2,
+      "id" : "BBBB1111-2222-4333-8444-555555555504",
+      "label" : "Movement II",
+      "note" : "Tempo change",
+      "timestampUTC" : "2026-05-14T19:30:02.000Z"
+    },
+    {
+      "cueType" : "mark",
+      "elapsedSeconds" : 6,
+      "id" : "BBBB1111-2222-4333-8444-555555555501",
+      "label" : "Cue 1",
+      "note" : "Soloist enters",
+      "timestampUTC" : "2026-05-14T19:30:06.000Z"
+    },
+    {
+      "cueType" : "highlight",
+      "elapsedSeconds" : 15,
+      "id" : "BBBB1111-2222-4333-8444-555555555502",
+      "label" : "Piano Cadenza",
+      "note" : "Best phrasing",
+      "rangeEndOffsetSeconds" : 18,
+      "rangeStartOffsetSeconds" : 10,
+      "timestampUTC" : "2026-05-14T19:30:15.000Z"
+    },
+    {
+      "cueType" : "sloMo",
+      "elapsedSeconds" : 26,
+      "id" : "BBBB1111-2222-4333-8444-555555555503",
+      "label" : "Bow Flourish",
+      "note" : "Candidate retime",
+      "rangeEndOffsetSeconds" : 30,
+      "rangeStartOffsetSeconds" : 24,
+      "timestampUTC" : "2026-05-14T19:30:26.000Z"
+    },
+    {
+      "cueType" : "badTake",
+      "elapsedSeconds" : 34,
+      "id" : "BBBB1111-2222-4333-8444-555555555505",
+      "label" : "Mic Stand Bump",
+      "note" : "Check audio edit",
+      "timestampUTC" : "2026-05-14T19:30:34.000Z"
+    }
+  ],
+  "metadataPolicy" : {
+    "cameraAudio" : {
+      "audioContext" : "source",
+      "optics" : "lensAndColor"
+    },
+    "capturedAtUTC" : "2026-05-14T19:30:00.000Z",
+    "compassHeading" : false,
+    "cues" : {
+      "directorCuts" : true,
+      "highlights" : true,
+      "liveTimedMetadata" : false,
+      "quickTimeChapters" : true,
+      "songs" : true
+    },
+    "embedGPSInVideo" : false,
+    "identity" : {
+      "cameraName" : true,
+      "editorTags" : true,
+      "firmware" : true,
+      "model" : true,
+      "role" : true,
+      "showTitle" : true,
+      "takeNumber" : true
+    },
+    "locationTaggingEnabled" : true,
+    "manualVenueLabel" : "Carnegie Recital Hall",
+    "motionLog" : false,
+    "output" : {
+      "exportFCPXML" : true,
+      "exportGPX" : true,
+      "exportJSON" : true,
+      "offloadMode" : "taggedQuickTime"
+    },
+    "profile" : "nleMulticam",
+    "sync" : {
+      "clockEstimate" : true,
+      "creationUTC" : true,
+      "driftSummary" : true,
+      "timecodePolicy" : "preserveExisting"
+    },
+    "venueName" : true
+  },
+  "mixedFrameRateOverrideActive" : false,
+  "scene" : "Act II",
+  "schemaVersion" : 1,
+  "showID" : "11111111-2222-4333-8444-555555555550",
+  "showTitle" : "Spring Recital",
+  "startLocation" : {
+    "altitudeMeters" : 24.5,
+    "horizontalAccuracyMeters" : 5,
+    "latitude" : 40.7651284,
+    "longitude" : -73.9799235,
+    "timestampUTC" : "2026-05-14T19:30:00.000Z"
+  },
+  "startedAtUTC" : "2026-05-14T19:30:00.000Z",
+  "stoppedAtUTC" : "2026-05-14T19:30:40.000Z",
+  "takeNumber" : 4
+}
