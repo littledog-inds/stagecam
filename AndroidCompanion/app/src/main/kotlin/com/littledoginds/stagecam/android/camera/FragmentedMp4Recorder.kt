@@ -14,10 +14,16 @@ import com.littledoginds.stagecam.android.protocol.PresetResolution
 import com.littledoginds.stagecam.android.protocol.StageCamJson
 import kotlinx.serialization.Serializable
 import java.io.File
+import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.log10
 import kotlin.math.max
@@ -36,6 +42,170 @@ data class TakeSegmentManifest(
     val segments: List<String>,
 )
 
+internal fun writeManifestFileAtomic(dir: File, manifest: TakeSegmentManifest) {
+    val tmp = File(dir, "manifest.json.tmp")
+    val target = File(dir, "manifest.json")
+    val bytes = StageCamJson.encodeToString(TakeSegmentManifest.serializer(), manifest)
+        .toByteArray(Charsets.UTF_8)
+    try {
+        FileOutputStream(tmp).use { fos ->
+            fos.write(bytes)
+            fos.flush()
+            fos.fd.sync()
+        }
+    } catch (e: Exception) {
+        runCatching { tmp.delete() }
+        throw e
+    }
+    if (!tmp.renameTo(target)) {
+        tmp.copyTo(target, overwrite = true)
+        tmp.delete()
+    }
+}
+
+/**
+ * Serialized background I/O writer for `manifest.json` snapshots.
+ *
+ * Callers snapshot immutable [TakeSegmentManifest] instances with a strictly monotonic sequence
+ * while holding `muxerLock` and enqueue them here OUTSIDE `muxerLock` so flash writes never stall
+ * audio/video muxing. Pending snapshots are coalesced per take directory BEFORE executor submission
+ * so memory stays O(1) during prolonged disk stalls, late lower-sequence rolls never overwrite a
+ * take's final manifest, and a newer take never skips a previous take's pending final manifest.
+ */
+internal class AsyncManifestWriter(
+    private val executor: ExecutorService = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "stagecam-manifest-io").apply { isDaemon = true }
+    },
+    private val ownsExecutor: Boolean = true,
+    private val writeBlock: (File, TakeSegmentManifest) -> Unit = ::writeManifestFileAtomic,
+) {
+    private class PendingEntry(
+        val dir: File,
+        val manifest: TakeSegmentManifest,
+        val sequence: Long,
+        val waiters: MutableList<CompletableFuture<Result<Unit>>> = mutableListOf(),
+    )
+
+    private val stateLock = Any()
+    private val pendingByTake = LinkedHashMap<String, PendingEntry>()
+    private val highestSeqByTake = HashMap<String, Long>()
+    private var drainScheduled = false
+    private var isShutdown = false
+
+    @Volatile
+    var lastError: Throwable? = null
+        private set
+
+    val pendingTakeCount: Int
+        get() = synchronized(stateLock) { pendingByTake.size }
+
+    fun enqueue(
+        takeDir: File,
+        manifest: TakeSegmentManifest,
+        sequence: Long? = null,
+    ): Future<Result<Unit>>? {
+        val takeKey = takeDir.absolutePath
+        val waiter = CompletableFuture<Result<Unit>>()
+        var shouldSchedule = false
+        synchronized(stateLock) {
+            if (isShutdown) return null
+            val currentHighest = highestSeqByTake[takeKey] ?: -1L
+            val resolvedSeq = sequence ?: (currentHighest + 1L)
+            if (resolvedSeq <= currentHighest) {
+                return null
+            }
+            highestSeqByTake[takeKey] = resolvedSeq
+            val prior = pendingByTake[takeKey]
+            val mergedWaiters = prior?.waiters ?: mutableListOf()
+            mergedWaiters += waiter
+            // Coalesce in-place per take directory before executor submission so stalled I/O
+            // retains at most one snapshot per take and never skips another take's final write.
+            pendingByTake[takeKey] = PendingEntry(
+                dir = takeDir,
+                manifest = manifest,
+                sequence = resolvedSeq,
+                waiters = mergedWaiters,
+            )
+            if (!drainScheduled) {
+                drainScheduled = true
+                shouldSchedule = true
+            }
+        }
+        if (shouldSchedule) {
+            scheduleDrain()
+        }
+        return waiter
+    }
+
+    fun writeAndAwait(
+        takeDir: File,
+        manifest: TakeSegmentManifest,
+        sequence: Long? = null,
+        timeoutMs: Long = 1_500L,
+    ): Result<Unit> {
+        val future = enqueue(takeDir, manifest, sequence)
+            ?: return Result.failure(lastError ?: IllegalStateException("Manifest I/O executor unavailable or snapshot superseded."))
+        return runCatching {
+            future.get(timeoutMs, TimeUnit.MILLISECONDS)
+        }.fold(
+            onSuccess = { inner ->
+                inner.exceptionOrNull()?.let { lastError = it }
+                inner
+            },
+            onFailure = { err ->
+                lastError = err
+                Result.failure(err)
+            },
+        )
+    }
+
+    private fun scheduleDrain() {
+        runCatching {
+            executor.execute { drainLoop() }
+        }.onFailure { err ->
+            lastError = err
+            val abandoned = mutableListOf<CompletableFuture<Result<Unit>>>()
+            synchronized(stateLock) {
+                drainScheduled = false
+                for (entry in pendingByTake.values) {
+                    abandoned += entry.waiters
+                }
+                pendingByTake.clear()
+            }
+            val failure = Result.failure<Unit>(err)
+            abandoned.forEach { it.complete(failure) }
+        }
+    }
+
+    private fun drainLoop() {
+        while (true) {
+            val next: PendingEntry? = synchronized(stateLock) {
+                val iter = pendingByTake.entries.iterator()
+                if (!iter.hasNext()) {
+                    drainScheduled = false
+                    return@synchronized null
+                }
+                val entry = iter.next().value
+                iter.remove()
+                entry
+            }
+            if (next == null) return
+            val outcome = runCatching { writeBlock(next.dir, next.manifest) }
+            lastError = outcome.exceptionOrNull()
+            next.waiters.forEach { it.complete(outcome) }
+        }
+    }
+
+    fun shutdown() {
+        synchronized(stateLock) {
+            isShutdown = true
+        }
+        if (ownsExecutor) {
+            runCatching { executor.shutdown() }
+        }
+    }
+}
+
 /**
  * Hardware H.264/HEVC `MediaCodec` + crash-safe rolling segmented `MediaMuxer` writer.
  *
@@ -48,14 +218,33 @@ data class TakeSegmentManifest(
  * every IDR keyframe boundary >= `fragmentIntervalSeconds` (default 2 s) guarantees every
  * finalized segment has a complete `moov` box on disk and survives battery loss or process death.
  */
-class FragmentedMp4Recorder(
+class FragmentedMp4Recorder internal constructor(
     private val outputRootDir: File,
     fragmentIntervalSeconds: Double = 2.0,
     private val onAudioLevelDb: (Double?) -> Unit = {},
+    private val manifestWriter: AsyncManifestWriter = AsyncManifestWriter(),
 ) {
+    constructor(
+        outputRootDir: File,
+        fragmentIntervalSeconds: Double = 2.0,
+        onAudioLevelDb: (Double?) -> Unit = {},
+    ) : this(
+        outputRootDir = outputRootDir,
+        fragmentIntervalSeconds = fragmentIntervalSeconds,
+        onAudioLevelDb = onAudioLevelDb,
+        manifestWriter = AsyncManifestWriter(),
+    )
+
     private val rollPolicy = SegmentRollPolicy(fragmentIntervalSeconds)
     private val isRecording = AtomicBoolean(false)
-    private val muxerLock = Any()
+    internal val muxerLock = Any()
+    private var nextManifestSequence: Long = 0L
+
+    private data class ManifestSnapshot(
+        val dir: File,
+        val manifest: TakeSegmentManifest,
+        val sequence: Long,
+    )
 
     private var videoCodec: MediaCodec? = null
     private var audioCodec: MediaCodec? = null
@@ -91,6 +280,13 @@ class FragmentedMp4Recorder(
 
     val activeCodecLabel: String
         get() = if (activeVideoMime == MediaFormat.MIMETYPE_VIDEO_HEVC) "hevc" else "h264"
+
+    /**
+     * Most recent manifest persistence failure (if any), surfaced separately from recording state
+     * so callers can report disk/timeout durability warnings without leaving recording stuck active.
+     */
+    val lastManifestWriteError: Throwable?
+        get() = manifestWriter.lastError
 
     fun start(
         takeID: String,
@@ -168,6 +364,11 @@ class FragmentedMp4Recorder(
         stopInternal()
     }
 
+    fun release() {
+        runCatching { stopInternal() }
+        manifestWriter.shutdown()
+    }
+
     private fun stopInternal(): TakeSegmentManifest? {
         val wasRecording = isRecording.getAndSet(false)
         runCatching { videoCodec?.signalEndOfInputStream() }
@@ -194,16 +395,26 @@ class FragmentedMp4Recorder(
         runCatching { inputSurface?.release() }
         inputSurface = null
 
-        synchronized(muxerLock) {
+        val finalSnapshot: ManifestSnapshot? = synchronized(muxerLock) {
             finalizeCurrentMuxerLocked()?.let { rollPolicy.markFinalSegmentClosed(it) }
+            val snap = if (wasRecording) snapshotManifestLocked() else null
             currentVideoFormat = null
             currentAudioFormat = null
             expectAudioTrack = false
+            snap
         }
 
         onAudioLevelDb(null)
-        if (!wasRecording) return null
-        return writeManifestAtomic()
+        if (finalSnapshot == null) return null
+        // Bound the synchronous wait so Stop confirmation stays comfortably inside the controller's
+        // 5 s command timeout even on slow storage; the background writer still finishes durability.
+        manifestWriter.writeAndAwait(
+            takeDir = finalSnapshot.dir,
+            manifest = finalSnapshot.manifest,
+            sequence = finalSnapshot.sequence,
+            timeoutMs = 1_500L,
+        )
+        return finalSnapshot.manifest
     }
 
     private fun currentCaptureClockUs(): Long =
@@ -370,16 +581,25 @@ class FragmentedMp4Recorder(
                         val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
                         val isKeyFrame = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
                         if (data != null && !isConfig && info.size > 0) {
-                            synchronized(muxerLock) {
-                                if (muxerStarted && rollPolicy.shouldRollBeforeSample(isKeyFrame, info.presentationTimeUs)) {
-                                    rollSegmentLocked(info.presentationTimeUs)
+                            var pendingManifest: ManifestSnapshot? = null
+                            try {
+                                synchronized(muxerLock) {
+                                    if (muxerStarted && rollPolicy.shouldRollBeforeSample(isKeyFrame, info.presentationTimeUs)) {
+                                        pendingManifest = finalizeAndSnapshotRollLocked(info.presentationTimeUs)
+                                    }
+                                    ensureMuxerOpenLocked()
+                                    if (muxerStarted && videoTrackIndex >= 0 && info.presentationTimeUs >= lastVideoPtsUs) {
+                                        lastVideoPtsUs = info.presentationTimeUs
+                                        data.position(info.offset)
+                                        data.limit(info.offset + info.size)
+                                        muxer?.writeSampleData(videoTrackIndex, data, info)
+                                    }
                                 }
-                                ensureMuxerOpenLocked()
-                                if (muxerStarted && videoTrackIndex >= 0 && info.presentationTimeUs >= lastVideoPtsUs) {
-                                    lastVideoPtsUs = info.presentationTimeUs
-                                    data.position(info.offset)
-                                    data.limit(info.offset + info.size)
-                                    muxer?.writeSampleData(videoTrackIndex, data, info)
+                            } finally {
+                                // Always enqueue finalized-segment manifest outside muxerLock even if
+                                // opening the next segment or writing the next sample throws.
+                                pendingManifest?.let { snap ->
+                                    manifestWriter.enqueue(snap.dir, snap.manifest, snap.sequence)
                                 }
                             }
                         }
@@ -450,17 +670,17 @@ class FragmentedMp4Recorder(
         muxerStarted = true
     }
 
-    private fun rollSegmentLocked(nextStartPtsUs: Long) {
+    private fun finalizeAndSnapshotRollLocked(nextStartPtsUs: Long): ManifestSnapshot? {
         val finishedName = finalizeCurrentMuxerLocked()
-        if (finishedName != null) {
+        return if (finishedName != null) {
             rollPolicy.markSegmentFinalized(finishedName, nextStartPtsUs)
-            writeManifestAtomic()
+            snapshotManifestLocked()
         } else {
             // Advance anchor and index even on a failed segment close so subsequent keyframes
             // never spin-loop trying to roll on the same timestamp/filename.
             rollPolicy.advanceAfterFailedRoll(nextStartPtsUs)
+            null
         }
-        ensureMuxerOpenLocked()
     }
 
     /**
@@ -494,8 +714,9 @@ class FragmentedMp4Recorder(
         }
     }
 
-    private fun writeManifestAtomic(): TakeSegmentManifest? {
+    private fun snapshotManifestLocked(): ManifestSnapshot? {
         val dir = takeDir ?: return null
+        val seq = ++nextManifestSequence
         val manifest = TakeSegmentManifest(
             takeID = currentTakeID,
             createdAtUtc = createdAtUtc,
@@ -507,16 +728,35 @@ class FragmentedMp4Recorder(
             clockUncertaintyMs = activeClockUncertaintyMs,
             segments = rollPolicy.finalizedSegments,
         )
-        runCatching {
-            val tmp = File(dir, "manifest.json.tmp")
-            val target = File(dir, "manifest.json")
-            tmp.writeText(StageCamJson.encodeToString(TakeSegmentManifest.serializer(), manifest))
-            if (!tmp.renameTo(target)) {
-                tmp.copyTo(target, overwrite = true)
-                tmp.delete()
+        return ManifestSnapshot(dir = dir, manifest = manifest, sequence = seq)
+    }
+
+    /**
+     * Test seam exercising the recorder's real [muxerLock] snapshot-and-enqueue path off-lock.
+     */
+    internal fun snapshotAndEnqueueUnderMuxerLockForTest(
+        dir: File,
+        takeID: String,
+        segmentFileName: String,
+        nextStartPtsUs: Long,
+    ): Future<Result<Unit>>? {
+        var pending: ManifestSnapshot? = null
+        try {
+            synchronized(muxerLock) {
+                takeDir = dir
+                currentTakeID = takeID
+                if (createdAtUtc.isEmpty()) {
+                    createdAtUtc = utcTimestamp()
+                }
+                rollPolicy.markSegmentFinalized(segmentFileName, nextStartPtsUs)
+                pending = snapshotManifestLocked()
             }
+        } finally {
+            // Mirror drainVideoLoop: submit strictly outside muxerLock.
         }
-        return manifest
+        return pending?.let { snap ->
+            manifestWriter.enqueue(snap.dir, snap.manifest, snap.sequence)
+        }
     }
 
     private fun computeRmsDbfs(pcmBytes: ByteArray, length: Int): Double {

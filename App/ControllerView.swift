@@ -2267,7 +2267,10 @@ private struct WoodstockPhoneCameraTile: View {
             if isRecording || isStopped {
                 RecordShutterButton(
                     isRecording: isRecording,
-                    isBusy: isBusy,
+                    isBusy: isRecording
+                        ? session.isStopBlockedByCommandInFlight
+                        : session.isCommandInFlight,
+                    isDisabled: session.isTestingCapabilities,
                     isDimmed: isDimmed,
                     size: .compact,
                     accessibilityTitle: isRecording

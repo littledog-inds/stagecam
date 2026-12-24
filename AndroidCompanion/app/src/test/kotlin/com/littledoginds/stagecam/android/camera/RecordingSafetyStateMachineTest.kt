@@ -176,4 +176,51 @@ class RecordingSafetyStateMachineTest {
         sm.updateVideoCodec("h264")
         assertEquals("h264", sm.currentStatus().videoCodec)
     }
+
+    @Test
+    fun criticalThermalHaltsPreviewDemandAndCoolDownRestoresWithoutStoppingRecording() {
+        val sm = makeStateMachine()
+        assertTrue(sm.startRecording().accepted)
+        val initialDemand = sm.setClientPreview("controller-1", enabled = true, maxFPS = 5, maxWidth = 640, jpegQuality = 0.45)
+        assertTrue(initialDemand.enabled)
+        assertEquals(5, initialDemand.maxFPS)
+        assertTrue(sm.currentStatus().isPreviewStreaming)
+
+        // Critical thermal pressure MUST emit disabled PreviewDemand while keeping recording active.
+        val criticalDemand = sm.updateTelemetry(TelemetrySnapshot(thermalState = PhoneThermalState.CRITICAL))
+        assertFalse(criticalDemand.enabled)
+        assertFalse(sm.currentStatus().isPreviewStreaming)
+        assertTrue(sm.currentStatus().isRecording)
+
+        // Cool-down to SERIOUS restores preview throttled to 2 FPS.
+        val seriousDemand = sm.updateTelemetry(TelemetrySnapshot(thermalState = PhoneThermalState.SERIOUS))
+        assertTrue(seriousDemand.enabled)
+        assertEquals(2, seriousDemand.maxFPS)
+        assertTrue(sm.currentStatus().isPreviewStreaming)
+        assertTrue(sm.currentStatus().isRecording)
+
+        // Cool-down to NOMINAL restores full requested 5 FPS.
+        val nominalDemand = sm.updateTelemetry(TelemetrySnapshot(thermalState = PhoneThermalState.NOMINAL))
+        assertTrue(nominalDemand.enabled)
+        assertEquals(5, nominalDemand.maxFPS)
+        assertTrue(sm.currentStatus().isPreviewStreaming)
+        assertTrue(sm.currentStatus().isRecording)
+
+        // Hardware deferral while recording keeps status honest (isPreviewStreaming = false) until active again.
+        sm.applyPreviewHardwareResult(PreviewApplyResult.DEFERRED_WHILE_RECORDING)
+        assertFalse(sm.currentStatus().isPreviewStreaming)
+        sm.applyPreviewHardwareResult(PreviewApplyResult.ACTIVE)
+        assertTrue(sm.currentStatus().isPreviewStreaming)
+
+        // When hardware confirmation is required (StageCamNodeServer mode), cool-down does NOT
+        // optimistically report isPreviewStreaming=true until hardware confirms ACTIVE.
+        sm.setRequireHardwarePreviewConfirmation(true)
+        sm.updateTelemetry(TelemetrySnapshot(thermalState = PhoneThermalState.CRITICAL))
+        assertFalse(sm.currentStatus().isPreviewStreaming)
+        val cooledDemand = sm.updateTelemetry(TelemetrySnapshot(thermalState = PhoneThermalState.NOMINAL))
+        assertTrue(cooledDemand.enabled)
+        assertFalse(sm.currentStatus().isPreviewStreaming)
+        sm.applyPreviewHardwareResult(PreviewApplyResult.ACTIVE)
+        assertTrue(sm.currentStatus().isPreviewStreaming)
+    }
 }
