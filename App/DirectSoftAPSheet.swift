@@ -15,6 +15,7 @@ struct DirectSoftAPSheet: View {
     @State private var showingMediaOffload = false
     @State private var showingInspector = false
     @State private var showingLivePreview = false
+    @State private var wireLogTarget: WireLogTarget?
 
     private var coordinator: DirectSoftAPCoordinator { store.directSoftAP }
     private var blockReason: DirectSoftAPBlockReason? { coordinator.entryBlockReason() }
@@ -56,6 +57,9 @@ struct DirectSoftAPSheet: View {
                 if let directSession = store.activeDirectDJISession {
                     CameraInspectorView(store: store, session: directSession)
                 }
+            }
+            .sheet(item: $wireLogTarget) { target in
+                WireLogSheet(store: store, target: target)
             }
             .fullScreenCover(isPresented: $showingLivePreview) {
                 if let directSession = store.activeDirectDJISession {
@@ -246,6 +250,26 @@ struct DirectSoftAPSheet: View {
                         Label("Camera Inspector", systemImage: "slider.horizontal.3")
                             .font(.subheadline.weight(.semibold))
                             .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .buttonStyle(.bordered)
+                }
+
+                if let directSession = store.activeDirectDJISession {
+                    Button {
+                        wireLogTarget = WireLogTarget(
+                            id: directSession.cameraID,
+                            nickname: directSession.camera.nickname,
+                            entries: directSession.commandLog
+                        )
+                    } label: {
+                        Label(
+                            store.kit.preferences.protocolInspectorEnabled
+                                ? "Wire Log & Live Wire"
+                                : "Wire Log",
+                            systemImage: "waveform.path.ecg.rectangle"
+                        )
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: 44)
                     }
                     .buttonStyle(.bordered)
                 }

@@ -405,7 +405,7 @@ struct ControllerView: View {
         case .cameraInspector(let session):
             CameraInspectorView(store: store, session: session)
         case .wireLog(let target):
-            WireLogSheet(target: target)
+            WireLogSheet(store: store, target: target)
         }
     }
 

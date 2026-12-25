@@ -44,6 +44,9 @@ public final class CameraSessionFactory {
     private let initialDJIPaneIndexProvider: @MainActor (UUID) -> Int
     private let initialPhonePaneIndexProvider: @MainActor (UUID) -> Int
     private let thermalLevelProvider: @MainActor () -> PreviewThermalLevel
+    private let wireTapProvider: @MainActor () -> ProtocolWireTap?
+    private var trackedInsta360CE80Sessions: [WeakSessionRef<Insta360GPSRemoteSession>] = []
+    private var trackedInsta360LunaSessions: [WeakSessionRef<Insta360LunaSession>] = []
 
     public init(
         djiTransport: any DJIStationTransport,
@@ -75,7 +78,8 @@ public final class CameraSessionFactory {
         onAlertTelemetryChanged: @escaping @MainActor () -> Void,
         initialDJIPaneIndexProvider: @escaping @MainActor (UUID) -> Int,
         initialPhonePaneIndexProvider: @escaping @MainActor (UUID) -> Int,
-        thermalLevelProvider: @escaping @MainActor () -> PreviewThermalLevel
+        thermalLevelProvider: @escaping @MainActor () -> PreviewThermalLevel,
+        wireTapProvider: @escaping @MainActor () -> ProtocolWireTap? = { nil }
     ) {
         self.djiTransport = djiTransport
         self.phoneTransport = phoneTransport
@@ -107,6 +111,7 @@ public final class CameraSessionFactory {
         self.initialDJIPaneIndexProvider = initialDJIPaneIndexProvider
         self.initialPhonePaneIndexProvider = initialPhonePaneIndexProvider
         self.thermalLevelProvider = thermalLevelProvider
+        self.wireTapProvider = wireTapProvider
     }
 
     // MARK: - DJI Station Session
@@ -179,6 +184,7 @@ public final class CameraSessionFactory {
             guard let session, isCurrentDJISession(saved.id, session) else { return }
             onAlertTelemetryChanged()
         }
+        session.wireTap = wireTapProvider()
         let paneIndex = initialDJIPaneIndexProvider(saved.id)
         session.applyPreviewPolicy(
             PreviewThermalPolicy.policy(
@@ -292,6 +298,9 @@ public final class CameraSessionFactory {
             logStore: activityLog
         )
         ownerRef.value = session
+        session.wireTap = wireTapProvider()
+        trackedInsta360CE80Sessions.removeAll { $0.value == nil }
+        trackedInsta360CE80Sessions.append(ownerRef)
         return session
     }
 
@@ -319,7 +328,23 @@ public final class CameraSessionFactory {
             logStore: activityLog
         )
         ownerRef.value = session
+        session.wireTap = wireTapProvider()
+        trackedInsta360LunaSessions.removeAll { $0.value == nil }
+        trackedInsta360LunaSessions.append(ownerRef)
         return session
+    }
+
+    /// Propagates updated read-only protocol inspector tap state to all live factory-created
+    /// Insta360 CE80 and Luna sessions (and prunes released weak references).
+    public func syncInsta360WireTaps(_ tap: ProtocolWireTap?) {
+        trackedInsta360CE80Sessions.removeAll { $0.value == nil }
+        for ref in trackedInsta360CE80Sessions {
+            ref.value?.wireTap = tap
+        }
+        trackedInsta360LunaSessions.removeAll { $0.value == nil }
+        for ref in trackedInsta360LunaSessions {
+            ref.value?.wireTap = tap
+        }
     }
 
     // MARK: - Zoom BTA-1 Audio Recorder Session

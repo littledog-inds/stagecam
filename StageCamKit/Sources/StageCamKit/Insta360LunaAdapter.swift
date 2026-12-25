@@ -192,6 +192,8 @@ public enum Insta360LunaTransportEvent: Equatable, Sendable {
     case captureState(Insta360LunaCaptureState)
     case zoomReported(Double)
     case videoFrameReceived(timestampMilliseconds: UInt64, byteCount: Int)
+    /// Real raw UCD2 wire frame observed by the transport (never fabricated from decoded telemetry).
+    case wireFrame(direction: ProtocolWireDirection, commandCode: Int, optionIDs: [Int], payload: [UInt8])
     case disconnected(reason: String)
 }
 
@@ -207,6 +209,9 @@ public protocol Insta360LunaTransport: AnyObject {
     /// When `false`, `Insta360LunaSession` drives the 30 s keepalive schedule via
     /// `sendStationKeepAlive(_:)`.
     var managesStationKeepAliveInternally: Bool { get }
+    /// `true` when this transport emits real `.wireFrame` UCD2 events; `false` when the underlying
+    /// backend (such as pinned OpenCine `LunaCameraBackend`) does not expose raw UCD2 frame hooks.
+    var supportsRawWireCapture: Bool { get }
     var isControlReady: Bool { get }
     var connectedModel: LunaModel? { get }
     var connectedSerial: String? { get }
@@ -233,6 +238,10 @@ public protocol Insta360LunaTransport: AnyObject {
     func disconnect()
 }
 
+public extension Insta360LunaTransport {
+    var supportsRawWireCapture: Bool { false }
+}
+
 /// Production `Insta360LunaTransport` wired directly to pinned OpenCine `Insta360Apple`
 /// (`LunaCameraBackend` + `LunaCameraSession`).
 ///
@@ -242,6 +251,9 @@ public protocol Insta360LunaTransport: AnyObject {
 public final class OpenCineLunaTransport: Insta360LunaTransport {
     public let backend: LunaCameraBackend
     public let managesStationKeepAliveInternally = true
+    /// Pinned OpenCine `LunaCameraBackend` (`eb302d29`) does not expose raw UCD2 frame callbacks;
+    /// StageCam never fabricates synthetic wire bytes from decoded telemetry.
+    public let supportsRawWireCapture = false
     public var onEvent: (@MainActor (Insta360LunaTransportEvent) -> Void)?
 
     public var isControlReady: Bool { backend.isControlReady }
@@ -509,6 +521,10 @@ public final class Insta360LunaSession: GroupRecordableSession, Identifiable {
     public private(set) var commandLog: [CommandTimingEntry] = []
     public private(set) var isCommandInFlight = false
     public private(set) var isTestingCapabilities = false
+    /// Optional read-only protocol inspector tap (`nil` by default for zero overhead).
+    @ObservationIgnored public var wireTap: ProtocolWireTap?
+    /// `true` when the active Luna transport exposes real raw UCD2 wire frames for `ProtocolInspector`.
+    public var supportsRawWireCapture: Bool { transport.supportsRawWireCapture }
 
     // Station 30 s keepalive telemetry (for diagnostics and deterministic unit testing).
     public private(set) var stationKeepAliveSentCount = 0
@@ -1478,6 +1494,14 @@ public final class Insta360LunaSession: GroupRecordableSession, Identifiable {
             observedLiveVideoFrames += 1
             bytesSinceLastSample += max(0, byteCount)
 
+        case .wireFrame(let direction, let commandCode, let optionIDs, let payload):
+            emitLunaWireTap(
+                direction: direction,
+                commandCode: commandCode,
+                optionIDs: optionIDs,
+                payload: payload
+            )
+
         case .disconnected(let reason):
             // HARD SAFETY RULE: unexpected link loss NEVER sends stop-recording and transitions
             // recording state immediately to `.unknown`.
@@ -1631,6 +1655,12 @@ public final class Insta360LunaSession: GroupRecordableSession, Identifiable {
                 do {
                     try await self.transport.sendStationKeepAlive(request)
                     guard !Task.isCancelled, self.generation == myGen, self.isSessionActive else { return }
+                    self.emitLunaWireTap(
+                        direction: .tx,
+                        commandCode: Int(request.wireCode),
+                        optionIDs: [36, 37],
+                        payload: Array(request.body)
+                    )
                     self.stationKeepAliveSentCount += 1
                     self.lastStationKeepAliveAt = self.now()
                 } catch is CancellationError {
@@ -1794,5 +1824,25 @@ public final class Insta360LunaSession: GroupRecordableSession, Identifiable {
 
     private func log(_ message: String) {
         logStore?.append("insta360-luna:\(camera.nickname)", message)
+    }
+
+    private func emitLunaWireTap(
+        direction: ProtocolWireDirection,
+        commandCode: Int,
+        optionIDs: [Int],
+        payload: @autoclosure () -> [UInt8]
+    ) {
+        guard let tap = wireTap else { return }
+        tap(
+            ProtocolWireRawEvent.insta360Luna(
+                timestamp: dateNow(),
+                cameraID: cameraID,
+                cameraName: camera.nickname,
+                direction: direction,
+                commandCode: commandCode,
+                optionIDs: optionIDs,
+                payload: payload()
+            )
+        )
     }
 }

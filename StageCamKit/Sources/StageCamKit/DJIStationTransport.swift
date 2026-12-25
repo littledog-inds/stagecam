@@ -82,6 +82,10 @@ public protocol DJIDatalinkHandle: AnyObject {
     /// Propagates exclusive media browse ownership to the underlying datalink so background
     /// UDP polling (such as OpenCine's 1 Hz `0x02/0x8E` selfie-flip GET) pauses during playback.
     func setMediaBrowsing(_ browsing: Bool)
+    /// Optional read-only tap for transport-initiated outbound preview frames (`0x01/0x01`,
+    /// `0x09/0xA8`, Nano live-view gate) so `ProtocolInspector` observes them without duplicating
+    /// session-level `send(_:)` calls (`nil` by default for zero overhead).
+    func setOutboundPreviewFrameTap(_ tap: (@MainActor (Duml.Frame, UInt16?) -> Void)?)
     /// Returns any complete initial Annex-B access units (parameter sets + IDR + immediate
     /// reference frames) captured during datalink handshake / identity verification before
     /// `adoptDatalink` attached live video callbacks.
@@ -101,6 +105,7 @@ public extension DJIDatalinkHandle {
         onDiscontinuity: (@MainActor () -> Void)?
     ) {}
     func setMediaBrowsing(_ browsing: Bool) {}
+    func setOutboundPreviewFrameTap(_ tap: (@MainActor (Duml.Frame, UInt16?) -> Void)?) {}
     func consumeInitialAccessUnits() -> [[UInt8]] { [] }
     #if os(iOS)
     var mediaIngressSlot: DjiAppleMediaIngressSlot? { nil }

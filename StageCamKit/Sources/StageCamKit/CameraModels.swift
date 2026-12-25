@@ -332,6 +332,10 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
     /// Strictly opt-in (default `false`). When `false`, Tap-to-Aim, Vision Auto-Aim, and Stage Plot
     /// aiming refuse to move any camera whose recording state is not confirmed `.stopped`.
     public var allowAutoAimWhileRecording: Bool
+    /// Strictly opt-in developer diagnostic toggle (default `false`). When `false`, protocol wire
+    /// taps stay `nil` with zero per-frame overhead during live shows; when `true`, reveals the
+    /// read-only `Live Wire` tab inside `WireLogSheet`.
+    public var protocolInspectorEnabled: Bool
 
     /// Typed Controls screen layout style backed by `woodstockAsymmetricLayout` for backward compatibility.
     public var controlsLayout: ControlsLayoutStyle {
@@ -356,7 +360,8 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
         notificationLifespan: NotificationLifespan = .off,
         cardTelemetryVisibility: CameraCardTelemetryVisibility = .default,
         videoMetadata: VideoMetadataPreferences = VideoMetadataPreferences(),
-        allowAutoAimWhileRecording: Bool = false
+        allowAutoAimWhileRecording: Bool = false,
+        protocolInspectorEnabled: Bool = false
     ) {
         self.lowBatteryWarningPercent = lowBatteryWarningPercent
         self.lowBatteryCriticalPercent = lowBatteryCriticalPercent
@@ -375,6 +380,7 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
         self.cardTelemetryVisibility = cardTelemetryVisibility
         self.videoMetadata = videoMetadata
         self.allowAutoAimWhileRecording = allowAutoAimWhileRecording
+        self.protocolInspectorEnabled = protocolInspectorEnabled
         self.normalize()
     }
 
@@ -410,6 +416,7 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
         case cardTelemetryVisibility
         case videoMetadata
         case allowAutoAimWhileRecording
+        case protocolInspectorEnabled
     }
 
     public init(from decoder: any Decoder) throws {
@@ -431,6 +438,7 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
         let cardTelemetryVisibility = try c.decodeIfPresent(CameraCardTelemetryVisibility.self, forKey: .cardTelemetryVisibility) ?? .default
         let videoMetadata = try c.decodeIfPresent(VideoMetadataPreferences.self, forKey: .videoMetadata) ?? VideoMetadataPreferences()
         let allowAutoAimWhileRecording = try c.decodeIfPresent(Bool.self, forKey: .allowAutoAimWhileRecording) ?? false
+        let protocolInspectorEnabled = try c.decodeIfPresent(Bool.self, forKey: .protocolInspectorEnabled) ?? false
         self.init(
             lowBatteryWarningPercent: warn,
             lowBatteryCriticalPercent: crit,
@@ -448,7 +456,8 @@ public struct ControllerPreferences: Codable, Equatable, Hashable, Sendable {
             notificationLifespan: notificationLifespan,
             cardTelemetryVisibility: cardTelemetryVisibility,
             videoMetadata: videoMetadata,
-            allowAutoAimWhileRecording: allowAutoAimWhileRecording
+            allowAutoAimWhileRecording: allowAutoAimWhileRecording,
+            protocolInspectorEnabled: protocolInspectorEnabled
         )
     }
 }
