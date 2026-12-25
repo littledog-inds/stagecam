@@ -66,6 +66,8 @@ public final class Insta360GPSRemoteSession: GroupRecordableSession, Identifiabl
     public private(set) var isTestingCapabilities = false
     /// Strictly opt-in (default `false`). Zero GPS packets are built or sent while `false`.
     public var isGPSInjectionEnabled = false
+    /// Optional read-only protocol inspector tap (`nil` by default for zero overhead).
+    @ObservationIgnored public var wireTap: ProtocolWireTap?
 
     /// Monotonic token bumped on every connection lifecycle change; binds Stop All and 3 s test.
     public private(set) var connectionGeneration: UInt64 = 0
@@ -323,6 +325,7 @@ public final class Insta360GPSRemoteSession: GroupRecordableSession, Identifiabl
             appendLog(command: "cycleMode", stage: "notSent", startedAt: startedAt, detail: "BLE transmit busy")
             return .notSent("Bluetooth peripheral transmit queue busy.")
         }
+        emitCE80WireTap(characteristic: .ce82, direction: .tx, data: packet)
         buttonSequence.didSend()
         // Invalidate the previous cameraMode and recording state after cycling mode so no
         // shutter command can fire before the camera reports its new mode display.
@@ -359,6 +362,7 @@ public final class Insta360GPSRemoteSession: GroupRecordableSession, Identifiabl
             appendLog(command: "toggleScreen", stage: "notSent", startedAt: startedAt, detail: "BLE transmit busy")
             return .notSent("Bluetooth peripheral transmit queue busy.")
         }
+        emitCE80WireTap(characteristic: .ce82, direction: .tx, data: packet)
         buttonSequence.didSend()
         appendLog(command: "toggleScreen", stage: "sent", startedAt: startedAt, detail: String(format: "seq=0x%02X", sentSeq))
         return .acceptedUnconfirmed
@@ -377,6 +381,7 @@ public final class Insta360GPSRemoteSession: GroupRecordableSession, Identifiabl
         ) else { return false }
 
         guard transport.sendNotification(packet, to: centralID) else { return false }
+        emitCE80WireTap(characteristic: .ce82, direction: .tx, data: packet)
         gpsSequence.didSend()
         return true
     }
@@ -708,6 +713,7 @@ public final class Insta360GPSRemoteSession: GroupRecordableSession, Identifiabl
             commandStatusMessage = "\(targetRecording ? "Start" : "Stop") not sent (Bluetooth busy)"
             return .notSent("Bluetooth peripheral transmit queue busy.")
         }
+        emitCE80WireTap(characteristic: .ce82, direction: .tx, data: packet)
         // Only advance sequence AFTER CoreBluetooth accepted the notification.
         if generation == startGen {
             buttonSequence.didSend()
@@ -857,6 +863,24 @@ public final class Insta360GPSRemoteSession: GroupRecordableSession, Identifiabl
         }
     }
 
+    private func emitCE80WireTap(
+        characteristic: Insta360CE80Characteristic,
+        direction: ProtocolWireDirection,
+        data: Data
+    ) {
+        guard let tap = wireTap else { return }
+        tap(
+            ProtocolWireRawEvent.insta360CE80(
+                timestamp: dateNow(),
+                cameraID: cameraID,
+                cameraName: camera.nickname,
+                characteristic: characteristic,
+                direction: direction,
+                payload: Array(data)
+            )
+        )
+    }
+
     private func bindSubscribedCentral(_ centralID: UUID, verifiedIdentifier: String?) {
         pendingSubscribedCentrals.remove(centralID)
         generation += 1
@@ -897,6 +921,26 @@ public final class Insta360GPSRemoteSession: GroupRecordableSession, Identifiabl
         }
         guard let packet = Insta360CE80Protocol.parseCameraPacket(data) else {
             return
+        }
+
+        // Enforce strict peer identity BEFORE tapping so neither mismatched handshakes,
+        // unpinned/wrong BLE peripherals, nor pre-binding packets from unrelated BLE cameras
+        // are ever attributed to this session.
+        switch packet {
+        case .cameraIdentifier(let identifier):
+            if let pinnedBLEID = camera.bleIdentifier, pinnedBLEID != centralID {
+                break
+            }
+            if let expected = expectedCameraIdentifier,
+               identifier.caseInsensitiveCompare(expected) != .orderedSame
+            {
+                break
+            }
+            emitCE80WireTap(characteristic: .ce81, direction: .rx, data: data)
+        case .statusUpdate, .heartbeat, .unknown:
+            if connectedCentralID == centralID {
+                emitCE80WireTap(characteristic: .ce81, direction: .rx, data: data)
+            }
         }
 
         let currentNow = now()

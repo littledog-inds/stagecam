@@ -482,6 +482,7 @@ struct PreferencesView: View {
         let report = StageCamDataEraser.eraseAllLocalData()
         store.mediaOffload.resetAfterDataErasure()
         store.resetStagePlotAndAutoAimAfterDataErasure()
+        store.protocolInspector.clear()
         store.activityLog.clearInMemoryEntries()
         hasSessionLogFileOnDisk = false
         if report.succeeded {
@@ -518,6 +519,15 @@ struct PreferencesView: View {
                 Label("No session log yet", systemImage: "doc.text")
                     .foregroundStyle(.secondary)
             }
+            Toggle(isOn: preferenceBinding(\.protocolInspectorEnabled)) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Protocol Inspector (Live Wire)")
+                    Text("Developer diagnostic (read-only). Off by default for zero show overhead; reveals a Live Wire tab inside each camera's Wire Log with pre-buffer secret & GPS redaction.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .accessibilityHint("Opt-in read-only protocol visualizer for live DJI DUML and Insta360 frames.")
         }
     }
 

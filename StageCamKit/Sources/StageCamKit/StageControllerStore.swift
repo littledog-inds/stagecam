@@ -133,6 +133,8 @@ public final class StageControllerStore {
     }
 
     public let activityLog: SessionLogStore
+    /// Strictly read-only opt-in live protocol inspector (off by default, nil wireTap during shows).
+    public let protocolInspector = ProtocolInspectorStore()
     public let notifications: ActivityNotificationController
     public internal(set) var latestCameraAlertHapticEvent: CameraAlertHapticEvent?
 
@@ -445,6 +447,7 @@ public final class StageControllerStore {
             onSessionCreated: { [weak self] directSession in
                 guard let self else { return }
                 let directID = directSession.cameraID
+                directSession.wireTap = self.protocolInspector.makeWireTap()
                 directSession.onRecordingWillStart = { [weak self] in
                     guard let self else { return }
                     self.activeRecordingPreparationCount += 1
@@ -756,8 +759,12 @@ public final class StageControllerStore {
             },
             thermalLevelProvider: { [weak self] in
                 self?.thermalLevel ?? .current
+            },
+            wireTapProvider: { [weak self] in
+                self?.protocolInspector.makeWireTap()
             }
         )
+        self.protocolInspector.setEnabled(self.kit.preferences.protocolInspectorEnabled)
 
         for saved in kit.cameras {
             switch saved.family {
@@ -1167,6 +1174,9 @@ public final class StageControllerStore {
         if previous.notificationLifespan != next.notificationLifespan {
             notifications.updateLifespan(next.notificationLifespan)
         }
+        if previous.protocolInspectorEnabled != next.protocolInspectorEnabled {
+            syncProtocolInspectorEnabled(next.protocolInspectorEnabled)
+        }
         if previous.videoMetadata.output.offloadMode != next.videoMetadata.output.offloadMode {
             mediaOffload.syncFromPreferences(next.videoMetadata)
         }
@@ -1186,6 +1196,19 @@ public final class StageControllerStore {
         }
         lastError = nil
         return true
+    }
+
+    /// Synchronizes the opt-in read-only Protocol Inspector enable state and attaches/detaches
+    /// zero-overhead optional wire taps across all active camera sessions (DJI, Direct SoftAP,
+    /// and factory-created Insta360 CE80 / Luna sessions).
+    public func syncProtocolInspectorEnabled(_ enabled: Bool) {
+        protocolInspector.setEnabled(enabled)
+        let tap = protocolInspector.makeWireTap()
+        for session in sessions.values {
+            session.wireTap = tap
+        }
+        activeDirectDJISession?.wireTap = tap
+        sessionFactory.syncInsta360WireTaps(tap)
     }
 
     /// Updates and persists `showTitle` off `@MainActor` via `StageCamPersistenceActor` (used by
@@ -1346,6 +1369,7 @@ public final class StageControllerStore {
         notifications.updateLifespan(nextKit.preferences.notificationLifespan)
         mediaOffload.syncFromPreferences(nextKit.preferences.videoMetadata)
         takeCoordinator.syncLocationTaggingAfterKitReplace(enabled: nextKit.preferences.locationTaggingEnabled)
+        protocolInspector.setEnabled(nextKit.preferences.protocolInspectorEnabled)
 
         for saved in nextKit.cameras {
             switch saved.family {

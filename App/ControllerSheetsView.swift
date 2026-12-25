@@ -550,30 +550,50 @@ struct EditCameraSheet: View {
 }
 
 struct WireLogSheet: View {
+    private enum WireLogTab: String, CaseIterable, Identifiable {
+        case commands = "Commands"
+        case liveWire = "Live Wire"
+        var id: String { rawValue }
+    }
+
+    let store: StageControllerStore
     let target: WireLogTarget
     @Environment(\.dismiss) private var dismiss
+    @State private var selectedTab: WireLogTab = .commands
+
+    private var inspectorEnabled: Bool {
+        store.kit.preferences.protocolInspectorEnabled
+    }
 
     var body: some View {
         NavigationStack {
-            List {
-                if target.entries.isEmpty {
-                    Text("No commands sent yet.")
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(target.entries) { entry in
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("[\(entry.elapsedMilliseconds) ms] \(entry.command) → \(entry.stage)")
-                                .font(.caption.monospaced().weight(.semibold))
-                            if let detail = entry.detail, !detail.isEmpty {
-                                Text(detail)
-                                    .font(.caption2.monospaced())
-                                    .foregroundStyle(.secondary)
+            Group {
+                if inspectorEnabled {
+                    VStack(spacing: 0) {
+                        Picker("Wire Log View", selection: $selectedTab) {
+                            ForEach(WireLogTab.allCases) { tab in
+                                Text(tab.rawValue).tag(tab)
                             }
                         }
+                        .pickerStyle(.segmented)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+
+                        if selectedTab == .commands {
+                            commandEntriesList
+                        } else {
+                            ProtocolInspectorView(
+                                inspector: store.protocolInspector,
+                                cameraID: target.id,
+                                cameraName: target.nickname,
+                                isDimmed: store.isAuditoriumDimActive
+                            )
+                        }
                     }
+                } else {
+                    commandEntriesList
                 }
             }
-            .consoleFormStyle()
             .navigationTitle("\(target.nickname) Wire Log")
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -582,5 +602,28 @@ struct WireLogSheet: View {
             }
         }
         .preferredColorScheme(.dark)
+    }
+
+    @ViewBuilder
+    private var commandEntriesList: some View {
+        List {
+            if target.entries.isEmpty {
+                Text("No commands sent yet.")
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(target.entries) { entry in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("[\(entry.elapsedMilliseconds) ms] \(entry.command) → \(entry.stage)")
+                            .font(.caption.monospaced().weight(.semibold))
+                        if let detail = entry.detail, !detail.isEmpty {
+                            Text(detail)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+        }
+        .consoleFormStyle()
     }
 }

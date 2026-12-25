@@ -451,6 +451,12 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
 
     @ObservationIgnored private var datalink: (any DJIDatalinkHandle)?
     @ObservationIgnored private var controlPort: PortBridge!
+    /// Optional read-only protocol inspector tap (`nil` by default for zero show-time overhead).
+    @ObservationIgnored public var wireTap: ProtocolWireTap? {
+        didSet {
+            syncDatalinkPreviewWireTap()
+        }
+    }
     @ObservationIgnored public private(set) var adapter: DJICameraSessionAdapter!
     @ObservationIgnored private var activeConnectTask: Task<Void, Never>?
     @ObservationIgnored private var keepaliveTask: Task<Void, Never>?
@@ -746,7 +752,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         let baselineAtSend = mediaPlaybackGate.status0280ObservationCount
         let sentAt = now()
         let frame = Commands.exitPlayback(seq: 0)
-        guard let seq = datalink?.send(frame) else {
+        guard let seq = sendDatalinkFrame(frame) else {
             return MediaExitPlaybackResult(
                 transmitted: false,
                 replyAccepted: false,
@@ -872,7 +878,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
               !hasActiveGimbalNudge,
               !isTestingCapabilities
         else { return nil }
-        return datalink?.send(frame)
+        return sendDatalinkFrame(frame)
     }
 
     /// Sends a playback mode frame (`0x02/0x0C`) and awaits its DUML command reply.
@@ -888,7 +894,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
               !isControlCommandInFlight,
               !hasActiveGimbalNudge,
               !isTestingCapabilities,
-              let seq = datalink?.send(frame)
+              let seq = sendDatalinkFrame(frame)
         else {
             throw MediaServiceError.unavailable
         }
@@ -1869,6 +1875,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         log("connected host=\(host)")
 
         // Query DJI DUML GetVersion (0x00/0x00) so `CameraStatusDecoder` populates `telemetry.firmware`.
+        syncDatalinkPreviewWireTap()
         let getVersionFrame = Duml.Frame(
             sender: Duml.senderApp,
             receiver: Duml.rxCamera,
@@ -1878,7 +1885,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
             cmdId: 0x00,
             payload: []
         )
-        _ = handle.send(getVersionFrame)
+        _ = sendDatalinkFrame(getVersionFrame, on: handle)
 
         if camera.lastKnownHost != host || camera.capabilities[.joinShowNetwork] != .confirmed {
             camera.lastKnownHost = host
@@ -2418,7 +2425,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         guard generation == expectedGeneration,
               allowDuringMediaBrowse || !isMediaBrowseHoldingCamera
         else { return nil }
-        return datalink?.send(frame)
+        return sendDatalinkFrame(frame)
     }
 
     internal func sendControlFrameAndAwaitReply(
@@ -2597,7 +2604,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         timeout: Duration
     ) async -> RawSettingFrameWaitResult {
         guard generation == startGen,
-              let seq = datalink?.send(frame)
+              let seq = sendDatalinkFrame(frame)
         else {
             return .notSent
         }
@@ -2645,7 +2652,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         let resolvedTimeout = timeout ?? timing.controlReplyTimeout
         guard generation == expectedGeneration,
               !isMediaBrowseHoldingCamera,
-              let seq = datalink?.send(frame)
+              let seq = sendDatalinkFrame(frame)
         else { return (.notSent, false) }
 
         let isTrackingPoll = (frame.cmdSet == 0x02 && frame.cmdId == 0xA5)
@@ -3131,7 +3138,7 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
                    self.hasHealthyDatalink,
                    !self.isMediaBrowseHoldingCamera
                 {
-                    if let seq = handle.send(Commands.pollTracking()) {
+                    if let seq = self.sendDatalinkFrame(Commands.pollTracking(), on: handle) {
                         let pollTTL = min(self.timing.controlReplyTimeout, .seconds(2))
                         self.activeTrackingPollDeadlines[seq] = currentNow + pollTTL
                     }
@@ -3392,10 +3399,11 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         liveVideo.stopWarmDecoding()
         if let handle = datalink {
             if hasActiveGimbalNudge, !handle.isClosed {
-                _ = handle.send(Commands.gimbalStick(axis0: GimbalStick.center, axis1: GimbalStick.center))
+                _ = sendDatalinkFrame(Commands.gimbalStick(axis0: GimbalStick.center, axis1: GimbalStick.center), on: handle)
             }
             hasActiveGimbalNudge = false
             datalink = nil
+            handle.setOutboundPreviewFrameTap(nil)
             handle.setMediaBrowsing(false)
             handle.setVideoCallbacks(onAccessUnit: nil, onDiscontinuity: nil)
             #if os(iOS)
@@ -3697,9 +3705,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
 
         let seq: UInt16?
         if let admission {
-            seq = handle.send(frame, admission: admission)
+            seq = sendDatalinkFrame(frame, admission: admission, on: handle)
         } else {
-            seq = handle.send(frame)
+            seq = sendDatalinkFrame(frame, on: handle)
         }
 
         guard let seq else {
@@ -3765,9 +3773,9 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
 
             let seq: UInt16?
             if let admission = attempt.admission {
-                seq = handle.send(attempt.frame, admission: admission)
+                seq = self.sendDatalinkFrame(attempt.frame, admission: admission, on: handle)
             } else {
-                seq = handle.send(attempt.frame)
+                seq = self.sendDatalinkFrame(attempt.frame, on: handle)
             }
             if let seq {
                 attempt.activeSequences.insert(seq)
@@ -3783,11 +3791,87 @@ public final class DJIStationSession: CameraSessionController, Identifiable {
         }
     }
 
+    private func syncDatalinkPreviewWireTap() {
+        guard let handle = datalink else { return }
+        guard wireTap != nil else {
+            handle.setOutboundPreviewFrameTap(nil)
+            return
+        }
+        handle.setOutboundPreviewFrameTap { [weak self] frame, seq in
+            guard let self, let tap = self.wireTap else { return }
+            tap(
+                ProtocolWireRawEvent.dji(
+                    timestamp: self.dateNow(),
+                    cameraID: self.cameraID,
+                    cameraName: self.camera.nickname,
+                    direction: .tx,
+                    cmdSet: frame.cmdSet,
+                    cmdId: frame.cmdId,
+                    seq: seq,
+                    flags: frame.flags,
+                    sender: frame.sender,
+                    receiver: frame.receiver,
+                    payload: frame.payload
+                )
+            )
+        }
+    }
+
+    private func sendDatalinkFrame(
+        _ frame: Duml.Frame,
+        admission: DJICommandAdmission? = nil,
+        on explicitHandle: (any DJIDatalinkHandle)? = nil
+    ) -> UInt16? {
+        guard let handle = explicitHandle ?? datalink else { return nil }
+        let seq: UInt16?
+        if let admission {
+            seq = handle.send(frame, admission: admission)
+        } else {
+            seq = handle.send(frame)
+        }
+        if let seq, let tap = wireTap {
+            tap(
+                ProtocolWireRawEvent.dji(
+                    timestamp: dateNow(),
+                    cameraID: cameraID,
+                    cameraName: camera.nickname,
+                    direction: .tx,
+                    cmdSet: frame.cmdSet,
+                    cmdId: frame.cmdId,
+                    seq: seq,
+                    flags: frame.flags,
+                    sender: frame.sender,
+                    receiver: frame.receiver,
+                    payload: frame.payload
+                )
+            )
+        }
+        return seq
+    }
+
     private func handleInboundFrame(_ frame: Duml.Frame, generation myGen: Int) {
         guard generation == myGen, datalink != nil else { return }
         let currentNow = now()
         lastFrameReceivedAt = currentNow
         linkMetricsState.receivedBytesSinceLastTick += frame.payload.count + 13
+
+        if let tap = wireTap {
+            tap(
+                ProtocolWireRawEvent.dji(
+                    timestamp: dateNow(),
+                    cameraID: cameraID,
+                    cameraName: camera.nickname,
+                    direction: .rx,
+                    cmdSet: frame.cmdSet,
+                    cmdId: frame.cmdId,
+                    seq: frame.seq,
+                    flags: frame.flags,
+                    sender: frame.sender,
+                    receiver: frame.receiver,
+                    payload: frame.payload
+                )
+            )
+        }
 
         // Diagnostic logging for live-view enable (0x09/0xA8) replies so field logs prove camera
         // acceptance vs E0/unsupported per receiver byte.

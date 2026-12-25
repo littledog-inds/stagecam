@@ -66,6 +66,7 @@ final class DJIAppleDatalinkHandle: DJIDatalinkHandle {
     let host: String
     private let datalink: DjiAppleDatalink
     private var initialAccessUnits: [[UInt8]]
+    private var outboundPreviewFrameTap: (@MainActor (Duml.Frame, UInt16?) -> Void)?
 
     init(host: String, datalink: DjiAppleDatalink, initialAccessUnits: [[UInt8]] = []) {
         self.host = host
@@ -111,6 +112,7 @@ final class DJIAppleDatalinkHandle: DJIDatalinkHandle {
 
     func close() {
         // Hard rule: never send stop-record on disconnect/close.
+        outboundPreviewFrameTap = nil
         datalink.setMediaBrowsing(false)
         datalink.onAccessUnit = nil
         datalink.onVideoDiscontinuity = nil
@@ -118,10 +120,21 @@ final class DJIAppleDatalinkHandle: DJIDatalinkHandle {
         datalink.close()
     }
 
+    func setOutboundPreviewFrameTap(_ tap: (@MainActor (Duml.Frame, UInt16?) -> Void)?) {
+        outboundPreviewFrameTap = tap
+    }
+
+    private func sendPreviewFrame(_ frame: Duml.Frame) {
+        let seq = datalink.send(frame)
+        if datalink.lastWriteLanded != false, let tap = outboundPreviewFrameTap {
+            tap(frame, seq)
+        }
+    }
+
     func startLiveView(model: CameraModel) {
         guard !datalink.isClosed else { return }
         if model.usesNanoLiveViewGate {
-            _ = datalink.send(Commands.nanoLiveViewGate(start: true))
+            sendPreviewFrame(Commands.nanoLiveViewGate(start: true))
         }
         if model.isPocket3 {
             // Hardware-verified against Kaze `POCKET3_DUML_PROTOCOL.md` §12:
@@ -146,16 +159,24 @@ final class DJIAppleDatalinkHandle: DJIDatalinkHandle {
                 cmdId: 0x01,
                 payload: [0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x01]
             )
-            _ = datalink.send(Commands.liveViewPrepare())
-            _ = datalink.send(start0101)
+            sendPreviewFrame(Commands.liveViewPrepare())
+            sendPreviewFrame(start0101)
             datalink.startLiveView(receiver: Commands.liveViewEnableReceiverNano)
-            _ = datalink.send(idle0101)
+            if let tap = outboundPreviewFrameTap {
+                // `DjiAppleDatalink.startLiveView` allocates its own internal sequence number;
+                // report `nil` instead of fabricating `0`.
+                tap(Commands.liveViewEnable(seq: 0, receiver: Commands.liveViewEnableReceiverNano), nil)
+            }
+            sendPreviewFrame(idle0101)
             return
         }
         if model.sendsLiveViewPrepare {
-            _ = datalink.send(Commands.liveViewPrepare())
+            sendPreviewFrame(Commands.liveViewPrepare())
         }
         datalink.startLiveView(receiver: model.liveViewEnableReceiver)
+        if let tap = outboundPreviewFrameTap {
+            tap(Commands.liveViewEnable(seq: 0, receiver: model.liveViewEnableReceiver), nil)
+        }
     }
 
     func recoverStalledLiveView(model: CameraModel) {
@@ -172,7 +193,7 @@ final class DJIAppleDatalinkHandle: DJIDatalinkHandle {
     func stopLiveView(model: CameraModel) {
         guard !datalink.isClosed else { return }
         if model.usesNanoLiveViewGate {
-            _ = datalink.send(Commands.nanoLiveViewGate(start: false))
+            sendPreviewFrame(Commands.nanoLiveViewGate(start: false))
         }
     }
 
