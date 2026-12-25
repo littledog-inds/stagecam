@@ -6,15 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-StageCam's upcoming `v0.6.0` release hardens DJI protocol safety and preview resilience, adds Stage Plot with multi-gimbal Auto-Aim, Venue Sound Check, selectable editorial video metadata with verified QuickTime `.mov` stamping, Android single-file fMP4 consolidation, iPadOS 26 accessibility and HIG polish, A12 performance isolation, and automated XCUITest UI QA.
+## [0.6.0] - 2026-12-24
+
+StageCam `v0.6.0` hardens DJI protocol safety, preview stability, and iPad screen-wake protection, and adds Stage Plot with multi-gimbal Auto-Aim, Venue Sound Check, selectable editorial video metadata with verified QuickTime `.mov` stamping, Android single-file fMP4 consolidation, iPadOS 26 accessibility and HIG polish, A12 performance isolation, and automated XCUITest UI QA.
 
 ### Highlights
 
-- **Stage Plot & Multi-Gimbal Auto-Aim:** Top-down Stage Plot with live zoom- and yaw-responsive FOV cones plus Tap-to-Aim and on-device Apple Vision Auto-Aim with 1-tap `Undo Aim` (#192).
-- **Editorial Metadata & Verified QuickTime `.mov` Stamping:** Selectable `VideoMetadataPreferences` with immutable take-policy snapshots (#182), shared APFS CoW `QuickTimeMovieStampingEngine` (`tmcd`, `chap`, ProApps Studio keys, raw `free`-atom GPS byte scrubbing) (#188), iPhone native metadata/`startPTS`/optics/post-stop stamping (#191), and Android single-file fMP4 consolidation with editorial `.mov` handoff (#190).
-- **Venue Audio & Sound Check:** Named Venue Audio Presets, camera-meter Sound Check normalizer, and opt-in in-memory iPad Ambient Decibel Reader (#157).
-- **Preview-First Dark-Auditorium UX & iPadOS 26 Polish:** Preview-first camera cards with circular `RecordShutterButton`, slide-out smoked-glass Camera Info overlay, retro `WOODSTOCK` wordmark (#146), Display P3 `ConsolePalette` (#128, #129), unified `CameraFeatureProfile` optical vs. digital zoom stops (#180), Dynamic Type/VoiceOver/Reduce Motion (#158), iPadOS keyboard commands & String Catalog (#178), and app-wide HIG layout sweep (#183).
-- **DJI Protocol Safety, Preview Drift Fix & A12 Performance:** OpenCine `eb302d29` station reuse (#100), H.264 `frame_num` reference-loss detection with safe idle IDR refresh (#202), Pocket 3 mid-session stall recovery (#165), off-main decode/I/O (#156), isolated live telemetry/REC/audio views (#187), linear-time FCPXML/offload hot paths (#186), fail-closed Camera Node auth & storage hardening (#140, #142, #143, #144), and automated dual-Simulator XCUITest UI QA (#185).
+- Stage Plot with live zoom- and yaw-responsive FOV cones, Tap-to-Aim, and on-device Apple Vision Auto-Aim with 1-tap `Undo Aim` (#192).
+- Selectable `VideoMetadataPreferences` with immutable take-policy snapshots (#182), shared APFS CoW `QuickTimeMovieStampingEngine` (`tmcd`, `chap`, ProApps Studio keys, raw `free`-atom GPS byte scrubbing) (#188), iPhone native metadata/`startPTS`/optics/post-stop stamping (#191), and Android single-file fMP4 consolidation with editorial `.mov` handoff (#190).
+- Named Venue Audio Presets, camera-meter Sound Check, and opt-in in-memory iPad Ambient Decibel Reader (#157).
+- Preview-first camera cards with circular `RecordShutterButton`, slide-out smoked-glass Camera Info overlay, retro `WOODSTOCK` wordmark (#146), Display P3 `ConsolePalette` (#128, #129), unified `CameraFeatureProfile` optical vs. digital zoom stops (#180), Dynamic Type/VoiceOver/Reduce Motion (#158), iPadOS keyboard commands & String Catalog (#178), and an app-wide HIG layout sweep (#183).
+- DJI protocol safety and live reliability: OpenCine `eb302d29` station reuse (#100), H.264 `frame_num` reference-loss detection with safe idle IDR refresh (#202), Pocket 3 mid-session stall recovery (#165), bounded 15 fps iPhone preview framing (#205), full-workflow iPad keep-awake and background preview decoder suspension (#207), A12 telemetry/REC/audio isolation (#187), fail-closed Camera Node auth and storage hardening (#140, #142, #143, #144), and automated dual-Simulator XCUITest UI QA (#185).
 
 ### Added
 
@@ -46,9 +48,12 @@ StageCam's upcoming `v0.6.0` release hardens DJI protocol safety and preview res
 - Isolated live telemetry, REC timers, audio meter fast-path, and preview observation (`CameraPresentationState`, `CameraRoster`, `IsolatedTelemetryViews`) for smooth 4-camera rendering on A12 iPads (#187).
 - Optimized core hot paths with linear-time FCPXML indexing (~10x faster), `O(N)` offload manifest lookup, throttled transfer progress, and incremental `SessionLogStore` ring buffering (#186).
 - Updated `docs/protocols/dji-stealth-duml.md` and `docs/reference-repos.md` with physical Action 6 `rvictl` capture findings, per-model onboard fallbacks, `0x53` UI service status, and audited Osmo protocol references (#93).
+- Bumped app marketing version to `0.6.0` (build `6`), aligned `stagecam-sync`, `stagecam-edit`, and `AndroidCompanion` version metadata to `0.6.0`, and refreshed documentation and iPad Simulator screenshots (#203, #208).
 
 ### Fixed
 
+- Prevented iPad auto-lock across every active StageCam workflow (connecting, BLE commissioning, Bring All to Current Wi-Fi, Media Offload, scanning, Direct SoftAP, Sound Check, and unresolved takes) via `ScreenWakeController` with SpringBoard refresh, 30-second foreground watchdog recovery, and `session.log` logging, and suspended local preview decoders in the background so locking the screen never triggers an iOS background-GPU kill while cameras keep recording (#207).
+- Bounded iPhone Camera Node preview framing to fit card viewports cleanly and raised the nominal preview stream cadence from 5 fps to 15 fps (#205).
 - Fixed Osmo Action 6 / AVC live preview P-frame drift via ITU-T H.264 SPS and slice `frame_num` continuity validation, `requiresFlushToResumeDecoding` flushing, rate-limited idle `0x09/0xA8` IDR refresh, recording-safe hold release + post-stop refresh, and manual `Refresh Preview` access while streaming (#202).
 - Hardened recording-epoch safety across capability tests (requiring ACK + continuous fresh `0x02/0x80` evidence), modeled explicit 2-bit `0x02/0x80` transitions (`0x41` starting, `0xC1` stopping), bound record retries to take epochs, guarded cancelled LAN retries before BLE fallback, enforced AP-restore safety guards, and prevented redundant non-Pocket-3 `0x09/0xA8` GOP resets (#112).
 - Hardened individual camera stop epochs, added ShowKit corrupt-load lock, and hardened take/GPS persistence (#143).
@@ -77,7 +82,7 @@ StageCam's upcoming `v0.6.0` release hardens DJI protocol safety and preview res
 - Added automated XCUITest geometry, clipping, accessibility, and functional UI QA (`StageCamUITests`, `16` tests across `2` classes, `scripts/ui-qa.sh`, dual-Simulator CI job) (#185).
 - Extracted shared camera card, banner, and Stop-dialog primitives (`ConsoleUIPrimitives`) and split `ControllerView` and `WoodstockMosaicView` into focused files under 800 LOC (#189).
 - Bounded `StageCamAI` streaming PCM (64 KiB) and `StageCamSync` audio cache (64 MiB LRU), added shared cross-package `show-take.json`/`take.fcpxml` schema fixtures, and modularized `ShowTakeMetadata`, `MediaOffloadService`, `DJIStationSession` (`DJITelemetryReducer`, `DJIMediaPlaybackGate`, `DJIFormatPokeRecovery`, `DJIStealthAndVoice`, `DJIReplyWaiter`), and `StageControllerStore` (`TakeCoordinator`, `PreviewCoordinator`, `CameraSessionFactory`) (#193, #194, #199).
-- Expanded monorepo verification to `639` `StageCamKit` tests (`68` suites), `7` `StageCamAppTests` (`1` suite), `16` `StageCamUITests` (`2` classes), `35` `StageCamSync` tests (`8` suites), `20` `StageCamAI` tests (`4` suites), and `34` `AndroidCompanion` Kotlin tests (`8` test files) (#97–#202).
+- Expanded monorepo verification to `643` `StageCamKit` tests (`69` suites), `7` `StageCamAppTests` (`1` suite), `16` `StageCamUITests` (`2` classes), `35` `StageCamSync` tests (`8` suites), `20` `StageCamAI` tests (`4` suites), and `34` `AndroidCompanion` Kotlin tests (`8` test files) (#97–#207).
 
 ## [0.5.0] - 2026-12-22
 
@@ -215,7 +220,8 @@ First public milestone of StageCam, delivering 4-camera DJI station-mode control
 - 37 Swift Testing unit tests across 3 suites running on macOS host and iPad Simulator in `.github/workflows/ci.yml` (`macos-26`) (#4, #6).
 - Completed independent adversarial code reviews (including Codex `gpt-6.3-astra` High) across Chunks 1, 2, 4, and the StageCam rename (#4, #6).
 
-[Unreleased]: https://github.com/littledog-inds/stagecam/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/littledog-inds/stagecam/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/littledog-inds/stagecam/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/littledog-inds/stagecam/compare/v0.2.0...v0.5.0
 [0.2.0]: https://github.com/littledog-inds/stagecam/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/littledog-inds/stagecam/releases/tag/v0.1.0

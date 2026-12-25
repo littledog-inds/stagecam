@@ -73,7 +73,7 @@ public struct CLIJSONSummary: Codable, Equatable, Sendable {
 
 /// Parser and helper utilities for the `stagecam-edit` macOS CLI.
 public enum StageCamEditCLI {
-    public static let versionString = "stagecam-edit 0.5.0 (Apple Silicon local AI editor, 100% offline)"
+    public static let versionString = "stagecam-edit 0.6.0 (Apple Silicon local AI editor, 100% offline)"
 
     public static let helpText = """
     stagecam-edit — Local on-device macOS AI multicam editor for StageCam (100% offline)
