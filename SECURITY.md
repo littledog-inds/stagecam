@@ -2,12 +2,12 @@
 
 ## Supported versions
 
-Security fixes apply to the latest release on `main` (currently `0.5.x`, targeting iOS and iPadOS 26.0 or later, macOS 14+ for `StageCamSync` and `StageCamAI`, and Android 9+ for `AndroidCompanion`).
+Security fixes apply to the latest release on `main` (currently `0.6.x`, targeting iOS and iPadOS 26.0 or later, macOS 14+ for `StageCamSync` and `StageCamAI`, and Android 9+ for `AndroidCompanion`).
 
 | Version | Supported |
 |---|---|
-| `0.5.x` (latest) | Yes |
-| `< 0.5.0` | No |
+| `0.6.x` (latest) | Yes |
+| `< 0.6.0` | No |
 
 ## Reporting a vulnerability
 

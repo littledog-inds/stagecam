@@ -29,7 +29,7 @@ StageCam requires macOS with Xcode 26 or later (verified on Xcode 27.3 locally a
 ```sh
 scripts/check-pin.sh --strict            # Exact OpenCine pin and zero Team ID leaks
 scripts/build.sh                         # iOS Simulator Debug + unsigned arm64 Device Release + BuildMetadata.json check
-scripts/test.sh                          # macOS host swift test + iPad Simulator xcodebuild test (639 StageCamKit + 7 StageCamAppTests)
+scripts/test.sh                          # macOS host swift test + iPad Simulator xcodebuild test (643 StageCamKit + 7 StageCamAppTests)
 scripts/ui-qa.sh                         # Automated XCUITest layout, clipping, accessibility & functional QA (16 tests, iPad mini + iPhone)
 swift test --package-path StageCamSync   # macOS post-production sync & FCPXML v1.11 tests (35 tests, 8 suites)
 swift test --package-path StageCamAI     # macOS offline AI editor tests (20 tests, 4 suites)
@@ -48,7 +48,7 @@ Reference hardware: iPad mini 5th gen (A12, iPadOS 26) as the performance baseli
 - `StageCam.xcodeproj`: thin app target. `App/` is a synchronized folder, so new files appear automatically without `.pbxproj` edits.
 - `StageCamAppTests/`: app-target unit tests (`7` tests in `1` suite).
 - `StageCamUITests/`: dual-Simulator XCUITest geometry, clipping, accessibility, and functional UI QA (`16` tests across `2` classes, driven by `scripts/ui-qa.sh`).
-- `StageCamKit/`: local Swift 6 package holding all iOS app logic, transport adapters, video parsing, metadata stamping, switcher/cue/shot-recall state, Stage Plot/Auto-Aim, Venue Sound Check, presets, and tests (`639` tests across `68` suites). Keep new iOS logic here so `swift test` covers it on macOS.
+- `StageCamKit/`: local Swift 6 package holding all iOS app logic, transport adapters, video parsing, metadata stamping, switcher/cue/shot-recall state, Stage Plot/Auto-Aim, Venue Sound Check, presets, and tests (`643` tests across `69` suites). Keep new iOS logic here so `swift test` covers it on macOS.
 - `StageCamSync/`: macOS Swift 6 CLI and library (`stagecam-sync`) for deterministic timecode, LTC, and waveform multicam sync + FCPXML v1.11 export.
 - `StageCamAI/`: macOS Swift 6 CLI and library (`stagecam-edit`) for 100% offline Apple Silicon Vision and SoundAnalysis rough cuts.
 - `AndroidCompanion/`: Kotlin + Android Camera2 Camera Node companion app.
@@ -66,7 +66,7 @@ Reference hardware: iPad mini 5th gen (A12, iPadOS 26) as the performance baseli
 
 [OpenCine](https://github.com/erik-sutton95/OpenCine) (Apache 2.0) provides the DJI driver, Insta360 Luna protocol, media HTTP helpers, and multicam engine. It is pinned to an exact 40-character commit SHA in `openCineRevision` inside `StageCamKit/Package.swift`. `OpenCinePin.revision` and both `Package.resolved` files must match; `scripts/check-pin.sh --strict` enforces this.
 
-- Current pin `eb302d290a2f49c6a878e988350ad5c50cf1c9a8` adopts verified DJI station reuse (OpenCine #575, `58bbc1f1`, PR `#100`); physical `SHOW` LAN verification across the four-camera kit is tracked in `#107` (previous pin `936570cc3841` was hardware-verified across four DJI cameras).
+- Current pin `eb302d290a2f49c6a878e988350ad5c50cf1c9a8` adopts verified DJI station reuse (OpenCine #575, `58bbc1f1`, PR `#100`); warm-LAN station reuse (`<1s` reconnect across all four DJI cameras) was verified on physical `SHOW` hardware on 2026-12-24, while remaining post-`v0.5.0` physical bench checks stay tracked in `#107`.
 - Upgrade OpenCine only between shows using `scripts/bump-opencine.sh`, in its own reviewed PR verified on physical hardware.
 - Never point OpenCine at a branch or version range, and obey the module import rules in OpenCine's `Package.swift`.
 
