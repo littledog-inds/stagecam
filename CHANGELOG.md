@@ -6,6 +6,33 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-25
+
+StageCam `v0.6.1` adds an opt-in, strictly read-only Protocol Inspector (`Live Wire`) inside `WireLogSheet` and Direct Camera Wi-Fi (SoftAP) for live on-device DJI DUML and Insta360 frame inspection with pre-buffer credential and GPS redaction.
+
+### Highlights
+
+- Opt-in Developer toggle in `Preferences > Diagnostics` reveals a read-only `Live Wire` tab inside `WireLogSheet` and Direct SoftAP `Wire Log`, backed by a bounded `400`-frame ring buffer (`250...500`), `<= 4 Hz` throttled UI updates, Pause/Resume, and zero capture overhead (`nil` tap) when disabled (#151, #210).
+- Curated DJI DUML (`cmdSet`/`cmdId`, `0x00/0x99` `SubscribePush` topics, `0x02/0x8E` PIDs, `0x04/0x4C` gimbal actions) and Insta360 (`CE81`/`CE82`, Luna UCD2) decoders with direction/opcode/shorthand filters, a `Hide Heartbeats` toggle, and per-opcode amber byte-diff highlighting (#151, #210).
+- Pre-buffer redaction (`<REDACTED len=N>`) for DJI pairing/Wi-Fi/GPS payloads, Insta360 `CE82 0x83` GPS NMEA, and Luna credential commands/options (fail-closed on empty `optionIDs`), plus strict JSONL and plain-text `ShareLink` exports sanitized through `SessionLogStore.redactSensitiveContent(_:)` (#151, #210).
+
+### Added
+
+- Strictly read-only `ProtocolInspectorStore`, `ProtocolLookupTable`, `ProtocolWireRedactor`, and `ProtocolInspectorView` (`Live Wire` tab in `WireLogSheet` and `Wire Log` sheet button in `DirectSoftAPSheet`) with opt-in `ControllerPreferences.protocolInspectorEnabled` (`false` by default) and `Erase All StageCam Data` cleanup (#151, #210).
+- Read-only session wire taps across `DJIStationSession` (including `activeDirectDJISession` and transport-level preview frames via `setOutboundPreviewFrameTap`), `Insta360GPSRemoteSession` (gated strictly on pinned `bleIdentifier`, `expectedCameraIdentifier`, and bound central ID), and `Insta360LunaAdapter` (reporting `supportsRawWireCapture = false` on `OpenCineLunaTransport` without fabricating synthetic bytes) (#151, #210).
+
+### Changed
+
+- Bumped app marketing version to `0.6.1` (build `7`), aligned `stagecam-sync`, `stagecam-edit`, and `AndroidCompanion` version metadata to `0.6.1`, and updated documentation for `v0.6.1` (#211).
+
+### Security
+
+- Redacted DJI `0x07/{07,0E,45,46,47}`, sensitive `0x00/0x99` credential and GPS topics/values, Insta360 `CE82 0x83` GPS NMEA, Luna `cmd 112`/`215`/`notif 8232`, and Luna options `36`/`37`/`43` (plus fail-closed empty-ID `getOptions`/`setOptions`) before ring-buffer storage and sanitized exported JSONL/text fields individually before encoding (#151, #210).
+
+### Internal
+
+- Added `13` Swift Testing unit and integration tests in `ProtocolInspectorTests` covering disabled `nil` tap zero-overhead behavior, ring-buffer clamping, injected-clock throttling and Pause/Resume, per-opcode byte diffs, pre-buffer redaction, and strict JSONL export parsing, bringing total monorepo verification to `768` tests (`656` `StageCamKit` across `70` suites, `7` `StageCamAppTests`, `16` `StageCamUITests`, `35` `StageCamSync`, `20` `StageCamAI`, and `34` `AndroidCompanion`) (#151, #210).
+
 ## [0.6.0] - 2026-12-24
 
 StageCam `v0.6.0` hardens DJI protocol safety, preview stability, and iPad screen-wake protection, and adds Stage Plot with multi-gimbal Auto-Aim, Venue Sound Check, selectable editorial video metadata with verified QuickTime `.mov` stamping, Android single-file fMP4 consolidation, iPadOS 26 accessibility and HIG polish, A12 performance isolation, and automated XCUITest UI QA.
@@ -220,7 +247,8 @@ First public milestone of StageCam, delivering 4-camera DJI station-mode control
 - 37 Swift Testing unit tests across 3 suites running on macOS host and iPad Simulator in `.github/workflows/ci.yml` (`macos-26`) (#4, #6).
 - Completed independent adversarial code reviews (including Codex `gpt-6.3-astra` High) across Chunks 1, 2, 4, and the StageCam rename (#4, #6).
 
-[Unreleased]: https://github.com/littledog-inds/stagecam/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/littledog-inds/stagecam/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/littledog-inds/stagecam/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/littledog-inds/stagecam/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/littledog-inds/stagecam/compare/v0.2.0...v0.5.0
 [0.2.0]: https://github.com/littledog-inds/stagecam/compare/v0.1.0...v0.2.0

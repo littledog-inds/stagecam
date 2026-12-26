@@ -14,9 +14,9 @@ Captured on the iPad mini Simulator with `scripts/screenshots.sh`, which drives 
 
 ## Current status
 
-StageCam `v0.6.0` runs on iPad mini 5 (`iPadOS 26`) and iPad mini (A20 Pro) controlling four DJI cameras simultaneously with live multi-angle video previews. It ships on pinned OpenCine commit `eb302d290a2f` with hardened DJI protocol safety, H.264 preview drift recovery, full-workflow iPad keep-awake protection, Stage Plot with multi-gimbal Auto-Aim, Venue Sound Check, verified editorial QuickTime `.mov` stamping, Android single-file fMP4 consolidation, iPadOS 26 accessibility and HIG polish, and local macOS post-production CLIs:
+StageCam `v0.6.1` runs on iPad mini 5 (`iPadOS 26`) and iPad mini (A20 Pro) controlling four DJI cameras simultaneously with live multi-angle video previews. It ships on pinned OpenCine commit `eb302d290a2f` with hardened DJI protocol safety, H.264 preview drift recovery, full-workflow iPad keep-awake protection, Stage Plot with multi-gimbal Auto-Aim, Venue Sound Check, an opt-in read-only Protocol Inspector (`Live Wire`), verified editorial QuickTime `.mov` stamping, Android single-file fMP4 consolidation, iPadOS 26 accessibility and HIG polish, and local macOS post-production CLIs:
 
-- **Core app, tests, and CI**: Universal iOS/iPadOS 26 Swift 6 app (`StageCam`) and `StageCamKit` pinned to exact OpenCine commit `eb302d290a2f`, verified by four GitHub Actions jobs (`macos-26` + `ubuntu-latest`): `643` `StageCamKit` tests across `69` suites, `7` `StageCamAppTests`, `16` automated `StageCamUITests` across iPad mini and iPhone Simulators (`scripts/ui-qa.sh`), `35` `StageCamSync` tests across `8` suites, `20` `StageCamAI` tests across `4` suites, and `34` `AndroidCompanion` Kotlin tests across `8` test files (`755` total tests).
+- **Core app, tests, and CI**: Universal iOS/iPadOS 26 Swift 6 app (`StageCam`) and `StageCamKit` pinned to exact OpenCine commit `eb302d290a2f`, verified by four GitHub Actions jobs (`macos-26` + `ubuntu-latest`): `656` `StageCamKit` tests across `70` suites, `7` `StageCamAppTests`, `16` automated `StageCamUITests` across iPad mini and iPhone Simulators (`scripts/ui-qa.sh`), `35` `StageCamSync` tests across `8` suites, `20` `StageCamAI` tests across `4` suites, and `34` `AndroidCompanion` Kotlin tests across `8` test files (`768` total tests).
 - **DJI connectivity and Wi-Fi workflows (Osmo Pocket 4 Pro, Pocket 3, Osmo Nano, Action 6)**: Globally serialized BLE commissioning (`BluetoothSerialGate`), automatic BLE-to-Wi-Fi re-join, `0x07/0x48 00` AP-reset recovery, two-phase `Connect All`, Wi-Fi subnet checks (`ShowSubnetAudit`), structured LAN discovery diagnostics with shared sweeps and USB-C Ethernet iPad routes (`DJILANDiscovery`), Direct Camera Wi-Fi SoftAP mode (`DirectSoftAPSheet`), and Bring All Cameras to Current Wi-Fi with a per-SSID Keychain vault (`BringToCurrentWiFiSheet`).
 - **DJI protocol safety, preview resilience, and controls**: Pocket 4 Pro sleeping BLE `0x00/0x2B` wake, Action 6 Voice Control pre-show kill-switch (`0x02/0x8E` PID `0x000A`), dual-protocol pre-roll wall-clock sync (`0x00/0x6A` and Pocket 3 `0x00/0x4A`), recording-only R SDK highlight mirror (`0xAA 00/11`), H.264 `frame_num` reference-loss detection with safe idle `0x09/0xA8` IDR refresh (`LiveVideoFrameParser`), Pocket 3 mid-session stall recovery while confirmed stopped, unified `CameraFeatureProfile` separating optical vs. digital zoom stops, capability-gated DJI Camera Inspector (27-byte `AudioDspBlob` preservation, Pocket 4 Pro `-62` to `+218` degree pan clamp, readback-before-confirm state, tap-to-focus, virtual stick, ActiveTrack), robotic Shot Recall Presets, smooth PPM audio meters (`0...100` scale on Pocket 3, `0...14` segments on Action 6/Nano/Pocket 4 Pro), and capability-gated Auditorium Stealth UI (`Unverified DUML`, transmitting zero bytes until physical captures complete).
 - **Stage Plot, Multi-Gimbal Auto-Aim, and Venue Sound Check**: Interactive top-down Stage Plot (`StagePlotView`) with live zoom- and yaw-responsive FOV cones, Tap-to-Aim and on-device Apple Vision Auto-Aim (`GimbalAutoAim`) with 1-tap `Undo Aim`, plus named Venue Audio Presets, camera-meter Sound Check, and an opt-in in-memory iPad Ambient Decibel Reader (`VenueSoundCheckView`, `AmbientDecibelMonitor`).
@@ -108,7 +108,7 @@ Every take writes an atomic local sidecar folder under `Library/Application Supp
 
 Between takes, open **Offload** to browse connected DJI cameras over local Wi-Fi (or Direct SoftAP) and pull full-resolution clips or lightweight `.LRF` proxies directly to Apple Photos (syncing to iCloud Photos once back online), Files / iCloud Drive, or a USB-C SSD. Offload enforces exclusive camera playback ownership, verifies fresh post-exit `0x02/0x80` state before re-enabling recording, validates HTTP `Content-Range` responses and exact file sizes, runs under iOS `beginBackgroundTask` protection with durable staging, reserves aggregate iPad disk headroom, matches take sidecars when available, and refuses to browse or download whenever any connected camera is recording or unknown.
 
-StageCam writes redacted connection, discovery, group-control, storage, and recovery events to a rolling 256 KB UTF-8 `session.log` file, viewable in-app through the scrollable **Activity Log** page and exportable from Preferences through the system share sheet. Informational toasts on Controls and Woodstock auto-dismiss on your chosen Preferences lifespan (`Off`, `3s`, `5s`, `10s`, or `Stay`), while warnings and critical alerts stay pinned until resolved.
+StageCam writes redacted connection, discovery, group-control, storage, and recovery events to a rolling 256 KB UTF-8 `session.log` file, viewable in-app through the scrollable **Activity Log** page and exportable from Preferences through the system share sheet. Informational toasts on Controls and Woodstock auto-dismiss on your chosen Preferences lifespan (`Off`, `3s`, `5s`, `10s`, or `Stay`), while warnings and critical alerts stay pinned until resolved. For field protocol debugging, enabling **Protocol Inspector (Live Wire)** under `Preferences > Diagnostics` reveals a strictly read-only `Live Wire` tab inside `WireLogSheet` and Direct SoftAP (`400`-frame bounded ring buffer, `<= 4 Hz` updates, DJI DUML and Insta360 decoders, per-opcode byte-diff highlighting, pre-buffer credential and GPS redaction, sanitized JSONL/text export, and zero capture overhead when disabled).
 
 ## Mac post-production tools (`StageCamSync` and `StageCamAI`)
 
@@ -172,7 +172,7 @@ swift test --package-path StageCamSync
 swift test --package-path StageCamAI
 ```
 
-`scripts/build.sh` resolves Swift packages, verifies the pinned OpenCine commit (`eb302d290a2f49c6a878e988350ad5c50cf1c9a8`), builds Debug for the iOS Simulator, builds an unsigned Release binary for `arm64` iOS devices, and checks that `BuildMetadata.json` is embedded in both bundles. `scripts/test.sh` runs the `StageCamKit` Swift Testing suite (`643` tests across `69` suites) on macOS and on the newest available iPad simulator running iOS 26 or later, plus `StageCamAppTests` (`7` tests). `scripts/ui-qa.sh` runs the `StageCamUITests` layout, clipping, accessibility, and functional suite (`16` tests) across iPad mini and iPhone Simulators.
+`scripts/build.sh` resolves Swift packages, verifies the pinned OpenCine commit (`eb302d290a2f49c6a878e988350ad5c50cf1c9a8`), builds Debug for the iOS Simulator, builds an unsigned Release binary for `arm64` iOS devices, and checks that `BuildMetadata.json` is embedded in both bundles. `scripts/test.sh` runs the `StageCamKit` Swift Testing suite (`656` tests across `70` suites) on macOS and on the newest available iPad simulator running iOS 26 or later, plus `StageCamAppTests` (`7` tests). `scripts/ui-qa.sh` runs the `StageCamUITests` layout, clipping, accessibility, and functional suite (`16` tests) across iPad mini and iPhone Simulators.
 
 ### Running on a physical iPad or iPhone
 
@@ -217,9 +217,9 @@ App/                     Thin SwiftUI shell (ControllerView + split cards/chrome
                          StagePlotView, VenueSoundCheckView, VideoMetadataPreferencesView, VirtualLiveSwitcherView,
                          TypedCuePadView, InlineCameraPreviewView, CameraInspectorView, ShotRecallPresetView,
                          LiveDirectorSheet, MediaOffloadView, DirectSoftAPSheet, BringToCurrentWiFiSheet,
-                         ActivityLogView, PhoneCameraView, PhoneCameraRecorder, PreShowChecklistView,
-                         GearInventoryView, PreferencesView, ChangeHistoryView, AboutView, StageCamCommands,
-                         ConsoleHIGModifiers, ConsoleUIPrimitives, IsolatedTelemetryViews, StageCamApp)
+                         ActivityLogView, ProtocolInspectorView, PhoneCameraView, PhoneCameraRecorder,
+                         PreShowChecklistView, GearInventoryView, PreferencesView, ChangeHistoryView, AboutView,
+                         StageCamCommands, ConsoleHIGModifiers, ConsoleUIPrimitives, IsolatedTelemetryViews, StageCamApp)
 StageCamKit/             Local Swift 6 package holding all camera, video, metadata, switcher, cue, sync, offload, and store logic
   Sources/StageCamKit/   CameraSessionController seam, DJI station transport + DJITelemetryReducer/DJIReplyWaiter/
                          DJIFormatPokeRecovery/DJIMediaPlaybackGate, CameraFeatureProfile, LAN discovery, Direct SoftAP,
@@ -230,9 +230,9 @@ StageCamKit/             Local Swift 6 package holding all camera, video, metada
                          AndroidTakeEditorialHandoff, Insta360 CE80 & OpenCine Luna, iPhone/Android Camera Node protocol,
                          Zoom BTA-1 BLE, LiveVideoStreamController (H.264 frame_num validation + warm VT),
                          StageControllerStore + TakeCoordinator/PreviewCoordinator/CameraSessionFactory,
-                         ScreenWakeController, MediaOffloadService, ShowTakeMetadata, SessionLogStore,
-                         AccessibilityPolicy, BuildMetadata
-  Tests/StageCamKitTests/ Swift Testing suites (643 tests across 69 suites; macOS host + iPad Simulator)
+                         ProtocolInspector, ScreenWakeController, MediaOffloadService, ShowTakeMetadata,
+                         SessionLogStore, AccessibilityPolicy, BuildMetadata
+  Tests/StageCamKitTests/ Swift Testing suites (656 tests across 70 suites; macOS host + iPad Simulator)
 StageCamAppTests/        App-target unit tests (7 tests in 1 suite)
 StageCamUITests/         Automated XCUITest geometry, clipping, accessibility, and functional UI QA (16 tests across 2 classes)
 StageCamSync/            macOS Swift 6 CLI & library for deterministic LTC/timecode/waveform sync + FCPXML v1.11 (35 tests, 8 suites)
@@ -254,7 +254,7 @@ docs/                    Design doc, development guide, NLE metadata matrix, chu
 | `scripts/bump-opencine.sh` | Updates the OpenCine commit SHA across `Package.swift` and `OpenCinePin.swift`, re-resolves packages, and runs build and test checks. |
 | `scripts/generate-build-metadata.sh` | Emits non-secret Git, GitHub Actions, and `CHANGELOG.md` provenance into `BuildMetadata.json` during Xcode builds. |
 | `scripts/build.sh` | Runs package resolution, strict pin check, Simulator Debug build, unsigned Device Release build, and embedded `BuildMetadata.json` verification. |
-| `scripts/test.sh` | Runs `check-pin.sh`, macOS host `swift test`, and iPad Simulator `xcodebuild test` (`643` `StageCamKit` tests + `7` `StageCamAppTests`). |
+| `scripts/test.sh` | Runs `check-pin.sh`, macOS host `swift test`, and iPad Simulator `xcodebuild test` (`656` `StageCamKit` tests + `7` `StageCamAppTests`). |
 | `scripts/ui-qa.sh` | Builds once and runs `StageCamUITests` (`16` layout, clipping, accessibility, and functional tests) on iPad mini and iPhone Simulators, exporting screenshots to `/tmp/stagecam-ui-qa-screenshots/`. |
 | `scripts/configure-mudi7.sh` | Audits or applies a 5 GHz show Wi-Fi profile on a GL.iNet Mudi 7 over SSH. |
 | `scripts/screenshots.sh` | Builds StageCam (Debug), stages AI-disclosed demo stills into the Simulator sandbox, and captures updated iPad Simulator PNGs into `docs/screenshots/`. |
@@ -267,7 +267,7 @@ GitHub Actions (`.github/workflows/ci.yml`) runs four jobs on every code pull re
 
 ## Documentation
 
-- [Roadmap](ROADMAP.md): release milestones from `v0.1.0` through `v0.6.0` and open hardware gates.
+- [Roadmap](ROADMAP.md): release milestones from `v0.1.0` through `v0.6.1` and open hardware gates.
 - [Changelog](CHANGELOG.md): versioned release notes and `[Unreleased]` changes.
 - [Contributing](CONTRIBUTING.md): local setup, safety rules, and pull request checklist.
 - [Security policy](SECURITY.md): private vulnerability reporting and credential boundaries.
@@ -289,4 +289,4 @@ StageCam is released under the [MIT License](LICENSE). It links [OpenCine](https
 
 StageCam is an independent open-source project and is not affiliated with, endorsed by, or sponsored by DJI, Insta360, Zoom, GL.iNet, Samsung, Google, Blackmagic Design, or Apple. All product names and trademarks belong to their respective owners.
 
-Last reviewed: 2026-12-24
+Last reviewed: 2026-12-25
