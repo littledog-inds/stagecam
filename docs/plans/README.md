@@ -50,6 +50,12 @@ Phase 1a hardware gate: one app drives four cameras through two consecutive full
 | Stage Plot, Auto-Aim, Venue Sound Check & `CameraFeatureProfile` | Named Venue Audio Presets & opt-in iPad Ambient Decibel Reader (`#157`), unified optical vs. digital `CameraFeatureProfile` (`#180`), Stage Plot FOV cones & Tap/Vision Gimbal Auto-Aim (`#192`) | **Done (software)** (`2026-12-24`; DJI gain dB capture tracked in `#150`) |
 | Performance & architecture modularization (Epic `#177`) | Phone/Android node reliability (`#184`), linear FCPXML/offload/log hot paths (`#186`), A12 isolated telemetry/REC/audio views (`#187`), shared UI primitives & view splits (`#189`), bounded `StageCamAI`/`StageCamSync` memory & `ShowTakeMetadata`/`MediaOffloadService`/`DJIStationSession`/`StageControllerStore` modularization (`#193`, `#194`, `#199`) | **Done** (`2026-12-24`, Epic `#177` closed `5/5`; physical A12 Instruments trace in `#14`/`#29`) |
 
-Total automated verification in `v0.6.0`: `643` `StageCamKit` tests across `69` suites (macOS host + iPad Simulator), `7` `StageCamAppTests` in `1` suite, `16` `StageCamUITests` across `2` classes (iPad mini + iPhone), `35` `StageCamSync` tests across `8` suites, `20` `StageCamAI` tests across `4` suites, and `34` `AndroidCompanion` Kotlin unit tests across `8` test files (`755` total tests).
+## `v0.6.1` field protocol diagnostics (shipped in `v0.6.1`)
+
+| Area | Scope | Status |
+|---|---|---|
+| Opt-in read-only Protocol Inspector (`#151`, PR `#210`) | Developer toggle in `Preferences > Diagnostics`, read-only `Live Wire` tab in `WireLogSheet` and Direct SoftAP, `400`-frame bounded ring buffer, `<= 4 Hz` throttled updates, Pause/Resume, DJI DUML + Insta360 (`CE81`/`CE82`, Luna UCD2) lookup decoders, byte-diff highlighting, pre-buffer credential/GPS redaction, and sanitized JSONL/text `ShareLink` export (`13` tests in `ProtocolInspectorTests`) | **Done** (`2026-12-25`, Epic `#154` child `1/4` complete) |
+
+Total automated verification in `v0.6.1`: `656` `StageCamKit` tests across `70` suites (macOS host + iPad Simulator), `7` `StageCamAppTests` in `1` suite, `16` `StageCamUITests` across `2` classes (iPad mini + iPhone), `35` `StageCamSync` tests across `8` suites, `20` `StageCamAI` tests across `4` suites, and `34` `AndroidCompanion` Kotlin unit tests across `8` test files (`768` total tests).
 
 See [design.md](../design.md) and [ROADMAP.md](../../ROADMAP.md).

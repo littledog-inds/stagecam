@@ -107,7 +107,7 @@ public struct CLIRunResult: Equatable, Sendable {
 
 /// Pure, testable CLI dispatcher for `stagecam-sync` following `clig.dev` conventions.
 public enum StageCamSyncCLI {
-    public static let version = "0.6.0"
+    public static let version = "0.6.1"
 
     public static let conciseUsage = """
     stagecam-sync — deterministic macOS multicam sync & Final Cut Pro FCPXML v1.11 exporter

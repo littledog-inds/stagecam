@@ -15,6 +15,7 @@ StageCam stores five items locally inside its iOS app sandbox:
 ## Local-only processing and diagnostics
 
 - **Vision Auto-Aim (`GimbalAutoAim`)**: Runs on-device using Apple Vision on a single ephemeral preview frame when you tap Auto-Aim. Preview frames are never saved to disk or transmitted outside the device.
+- **Opt-in read-only Protocol Inspector (`Live Wire`, off by default)**: Enabled only when you turn on `Protocol Inspector (Live Wire)` under `Preferences > Diagnostics`. Captured frames stay in memory inside a bounded `400`-frame ring buffer (cleared on toggle-off, Clear, or `Erase All StageCam Data`), never transmit bytes, and redact DJI pairing/Wi-Fi/GPS frames, Insta360 GPS NMEA, and Luna credential payloads before buffering and before user-initiated `ShareLink` JSONL/text export.
 - **Local `MetricKit` diagnostics (`StageCamMetricKitSubscriber`)**: Receives iOS-delivered crash and hang payloads locally to aid troubleshooting; payloads stay on-device and are never uploaded to third-party servers.
 
 ## Permissions and entitlements StageCam requests

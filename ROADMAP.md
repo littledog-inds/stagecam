@@ -39,6 +39,10 @@ Software features from `v0.3.0`, `v0.4.0`, `Phase 2`, and `v0.5.0` shipped toget
 - Stage Plot, Multi-Gimbal Auto-Aim, Venue Sound Check, and `CameraFeatureProfile` (PRs `#157`, `#180`, `#192`): interactive Stage Plot with live FOV cones, Tap-to-Aim and on-device Vision Auto-Aim with `Undo Aim`, named Venue Audio Presets, opt-in in-memory iPad Ambient Decibel Reader, and unified optical vs. digital zoom capability profiles.
 - Performance & architecture modularization (Epic `#177`, PRs `#184`, `#186`, `#187`, `#189`, `#193`, `#194`, `#199`): Phone/Android node reliability, linear-time FCPXML/offload/log hot paths, A12 isolated telemetry/REC/audio views, shared UI primitives, bounded `StageCamAI`/`StageCamSync` memory caches, and modularized `DJIStationSession` and `StageControllerStore`.
 
+## `v0.6.1`: Opt-in read-only Protocol Inspector (Shipped)
+
+- Opt-in Developer toggle (`Preferences > Diagnostics`) revealing a strictly read-only `Live Wire` tab inside `WireLogSheet` and Direct Camera Wi-Fi (SoftAP) (`#151`, PR `#210`): bounded `400`-frame ring buffer (`250...500`), `<= 4 Hz` throttled UI updates, Pause/Resume, zero capture overhead when disabled (`nil` tap), curated DJI DUML (`cmdSet`/`cmdId`, `0x00/0x99`, `0x02/0x8E`, `0x04/0x4C`) and Insta360 (`CE81`/`CE82`, Luna UCD2) decoders, direction/opcode/heartbeat filters, per-opcode byte-diff highlighting, pre-buffer redaction of credentials and GPS payloads, and sanitized JSONL/text `ShareLink` exports.
+
 ## Open physical hardware verification gates
 
 These hardware bench tasks stay open until verified on physical gear:
