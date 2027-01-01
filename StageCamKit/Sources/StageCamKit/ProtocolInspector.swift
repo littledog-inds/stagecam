@@ -301,8 +301,14 @@ public enum ProtocolLookupTable {
             return ProtocolWireDescriptor(opcodeCode: code, label: "Color Mode / Pre-Roll Preset")
         case (0x02, 0x80):
             return ProtocolWireDescriptor(opcodeCode: code, label: "Camera Recording & Storage Status")
-        case (0x02, 0xA0):
-            return ProtocolWireDescriptor(opcodeCode: code, label: "Audio DSP Blob (26/27 B)")
+        case (0x02, 0x9F), (0x02, 0xA0):
+            let operation = cmdId == 0x9F ? "SET" : "GET"
+            let label = switch flags {
+            case Duml.flagRequest: "Audio DSP \(operation)"
+            case Duml.flagResponse, Duml.flagAck80: "Audio DSP \(operation) reply"
+            default: "Audio DSP"
+            }
+            return ProtocolWireDescriptor(opcodeCode: code, label: label)
         case (0x02, 0xA5):
             return ProtocolWireDescriptor(opcodeCode: code, label: "ActiveTrack Subject Poll / Control")
         case (0x02, 0xB8):

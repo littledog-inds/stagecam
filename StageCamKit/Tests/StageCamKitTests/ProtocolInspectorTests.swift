@@ -441,10 +441,22 @@ struct ProtocolInspectorTests {
         )
         #expect(apReply.subKey == "0x004D")
         #expect(apReply.label.localizedCaseInsensitiveContains("Aperture"))
+    }
 
-        // 0x02/0xA0 Audio DSP Blob
-        let dsp = ProtocolLookupTable.describeDJI(cmdSet: 0x02, cmdId: 0xA0, flags: 0x40, payload: Array(repeating: 0x00, count: 27))
-        #expect(dsp.label.localizedCaseInsensitiveContains("Audio DSP"))
+    @Test("Audio DSP labels distinguish GET, SET and replies without claiming gain or success")
+    func audioDSPLabels() {
+        func label(_ id: UInt8, _ flags: UInt8, _ payload: [UInt8]) -> String {
+            ProtocolLookupTable.describeDJI(cmdSet: 0x02, cmdId: id, flags: flags, payload: payload).label
+        }
+        #expect(label(0xA0, 0x40, []) == "Audio DSP GET")
+        for size in [26, 27] {
+            let blob = [UInt8](repeating: 0, count: size)
+            #expect(label(0xA0, 0xC0, [0] + blob) == "Audio DSP GET reply")
+            #expect(label(0x9F, 0x40, blob) == "Audio DSP SET")
+        }
+        #expect(label(0x9F, 0x80, [0xE0]) == "Audio DSP SET reply")
+        #expect(label(0x9F, 0xC0, [0]) == "Audio DSP SET reply")
+        #expect(label(0x9F, 0x00, []) == "Audio DSP")
     }
 
     @Test("Curated lookup table matches OpenCine LunaCommand, Luna options, and Insta360 CE81/CE82 frames")

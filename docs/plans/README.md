@@ -58,4 +58,6 @@ Phase 1a hardware gate: one app drives four cameras through two consecutive full
 
 Total automated verification in `v0.6.1`: `656` `StageCamKit` tests across `70` suites (macOS host + iPad Simulator), `7` `StageCamAppTests` in `1` suite, `16` `StageCamUITests` across `2` classes (iPad mini + iPhone), `35` `StageCamSync` tests across `8` suites, `20` `StageCamAI` tests across `4` suites, and `34` `AndroidCompanion` Kotlin unit tests across `8` test files (`768` total tests).
 
+Unreleased [DJI diagnostics follow-up](v0.6.1-dji-diagnostics-follow-up.md) (#218) covers manual stealth instructions, audio DSP labels and the [mic gain capture guide](../protocols/dji-mic-gain-duml.md).
+
 See [design.md](../design.md) and [ROADMAP.md](../../ROADMAP.md).

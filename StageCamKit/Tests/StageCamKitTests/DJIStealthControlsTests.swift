@@ -373,6 +373,35 @@ struct DJIStealthControlsTests {
 
     // MARK: - Capability Gating Per Model
 
+    @Test("Manual instructions list only documented controls for each Osmo body")
+    func manualInstructionsByModel() {
+        func guidance(_ modelID: Int, brand: CameraBrand = .unknown) -> String {
+            let model = CameraModel.resolve(modelId: modelID, name: nil, brand: brand)
+            return DJIStealthCapability.make(for: model).onboardGuidance
+        }
+        let action = guidance(0x0018)
+        #expect(action.contains("Cover the LEDs"))
+        #expect(action.contains("Sounds"))
+        #expect(action.contains("Single Screen Preview on the rear screen"))
+        #expect(action.contains("Scrn Off When Rec to 3 s for video"))
+        #expect(action.contains("front screen stays dark"))
+
+        let nano = guidance(0x0019)
+        #expect(nano.contains("Vision Dock → System Settings → LED"))
+        #expect(nano.contains("no Sounds setting"))
+        #expect(!nano.contains("→ Sounds"))
+        let pocket = guidance(0x0022)
+        #expect(pocket.contains("Control Center → Sounds"))
+        #expect(pocket.contains("no LED setting"))
+        #expect(!pocket.contains("→ LED"))
+        #expect(guidance(0x0020).contains("Settings → LEDs"))
+        #expect(guidance(0x0020).contains("Sounds"))
+        let fallback = guidance(0x0021)
+        #expect(fallback.contains("camera manual"))
+        #expect(guidance(0x0020, brand: .xtra) == fallback)
+        #expect(guidance(0x0019, brand: .xtra) == fallback)
+    }
+
     @Test("Production defaults gate Pocket 4 Pro, Pocket 3, Osmo Nano, and Action 6 as Unverified DUML and send zero packets")
     @MainActor
     func productionCapabilityGatingAcrossModels() async {
