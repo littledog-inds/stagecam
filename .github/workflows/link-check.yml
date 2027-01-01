@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   link-check:
-    uses: littledog-inds/.github/.github/workflows/link-check-reusable.yml@8cbbcd07a3f152f79276163c9344ae971b97c75b # main
+    uses: littledog-inds/.github/.github/workflows/link-check-reusable.yml@c48b7b5c3eb1c355d8cbec75ffbc03d03e6cccbb # main
     with:
       args: --config .lychee.toml --no-progress README.md CHANGELOG.md CONTRIBUTING.md PRIVACY.md ROADMAP.md SECURITY.md THIRD_PARTY_NOTICES.md 'docs/**/*.md'
       fail: true
