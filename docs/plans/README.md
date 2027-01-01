@@ -30,6 +30,8 @@ Phase 1a hardware gate: one app drives four cameras through two consecutive full
 | Expanded camera & audio ecosystem (Epic `#41`) | Android Camera2 companion node (`AndroidCompanion/`, `#73`), clean-room Zoom BTA-1 BLE driver & capture guide ([phase1b-zoom-bta1-ble.md](phase1b-zoom-bta1-ble.md), `#68`, `#77`), Insta360 X3/X4/X5/X6 + OpenCine Luna adapter (`#70`), data-driven camera catalog, owned-unit gear inventory, AppIcon, bundled licenses, and `scripts/bump-opencine.sh` (`#53`) | **Done (software)** (shipped in `v0.5.0`; physical Android/Insta360/Zoom bench sign-off pending) |
 | Broadcast Control Room (Epic `#66`) | Virtual Live Switcher (Director Mode) with live FCPXML v1.11 multicam cut logger (`#80`), EVS-style Highlight & Typed Cue Pad (`#74`), robotic gimbal and lens Shot Recall Presets (`#78`) | **Done (software)** (shipped in `v0.5.0`) |
 
+**Direct Camera Wi-Fi (#219)** — [Configuration ownership](v0.6.2-direct-wifi-ownership.md) and [bench guide](../protocols/dji-bench.md). Physical checks remain open in #107.
+
 ## Phase 2 and Phase 3 (Epic `#42`, shipped in `v0.5.0`)
 
 | Phase | Scope | Plan | Status |
