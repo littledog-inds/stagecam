@@ -112,7 +112,9 @@ public final class PreviewCoordinator {
                 }
             }
         }
-        applyThermalLevel(thermalLevelProvider())
+        thermalLevel = thermalLevelProvider()
+        activityLog.append("thermal", "controller initial=\(thermalLevel)", severity: .info)
+        refreshLivePreviewPolicies()
     }
 
     private func handleThermalStateNotification() {
@@ -122,7 +124,9 @@ public final class PreviewCoordinator {
     /// Applies an updated thermal tier across all sessions' live preview controllers.
     public func applyThermalLevel(_ level: PreviewThermalLevel) {
         if thermalLevel != level {
+            let previous = thermalLevel
             thermalLevel = level
+            activityLog.append("thermal", "controller previous=\(previous) current=\(level)", severity: .info)
         }
         refreshLivePreviewPolicies()
     }
@@ -134,9 +138,8 @@ public final class PreviewCoordinator {
     public func setWoodstockPreviewActive(_ active: Bool) {
         isWoodstockPreviewActive = active
         if active {
-            thermalLevel = .current
             // Apply Woodstock thermal policies BEFORE activating streams.
-            refreshLivePreviewPolicies()
+            applyThermalLevel(thermalLevelProvider())
             for managed in woodstockAllOrderedSessionsProvider() {
                 switch managed {
                 case .dji(let session):
