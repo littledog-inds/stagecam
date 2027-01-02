@@ -356,27 +356,25 @@ struct DJIPocket4ProWakeTests {
 
         // Simulate Pocket4ProWakeStationCommission.connect(): subscribe stream & start router
         // before GATT handshake completes.
-        var continuation: AsyncStream<Duml.Frame>.Continuation?
-        let stream = AsyncStream<Duml.Frame> { continuation = $0 }
-        let cont = try #require(continuation)
-
+        let (stream, cont) = AsyncStream<Duml.Frame>.makeStream()
+        let (handled, acknowledgments) = AsyncStream<UInt16>.makeStream()
         var outbound: [Duml.Frame] = []
-        var router: Task<Void, Never>?
-        await withCheckedContinuation { (started: CheckedContinuation<Void, Never>) in
-            router = Task { @MainActor in
-                started.resume()
-                for await frame in stream {
-                    responder.handleIncomingFrame(frame) { outbound.append($0) }
-                }
+        let router = Task { @MainActor in
+            for await frame in stream {
+                responder.handleIncomingFrame(frame) { outbound.append($0) }
+                acknowledgments.yield(frame.seq)
             }
+            acknowledgments.finish()
         }
 
-        // Early GATT notifications arrive before arm-pairing finishes: buffered, zero writes yet.
+        // Wait for the consumer itself. A main queue turn can precede stream delivery.
         cont.yield(makeCameraWakeRequest(seq: 0x00A1))
         cont.yield(makeCameraWakeRequest(seq: 0x00A2, payload: [0x01, 0x01]))
-        await withCheckedContinuation { (flushed: CheckedContinuation<Void, Never>) in
-            DispatchQueue.main.async { flushed.resume() }
-        }
+        var processed = handled.makeAsyncIterator()
+        let first = await processed.next()
+        let second = await processed.next()
+        #expect(first == 0x00A1)
+        #expect(second == 0x00A2)
         #expect(outbound.isEmpty)
         #expect(responder.pendingPreHandshakeCount == 1)
 
@@ -394,7 +392,7 @@ struct DJIPocket4ProWakeTests {
         // A later wake request arriving after pairing started is answered immediately.
         cont.yield(makeCameraWakeRequest(seq: 0x00A3))
         cont.finish()
-        await router?.value
+        await router.value
 
         #expect(outbound == [
             DJIPocket4ProWake.makeWakeReply(seq: 0x00A1),

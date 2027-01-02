@@ -2,6 +2,8 @@
 
 Phases and gates live in [design.md](../design.md) ("Build plan"). Each chunk follows plan, build, adversarial review, fix, and out-of-scope tracking. A chunk is Done only after its acceptance criteria pass on Mac and, where specified, on physical hardware.
 
+[Simulator checks for camera controls](issue-227-simulator-checks.md) (#227) cover wake ordering and alert access.
+
 ## Phase 0: Show kit baseline (no code)
 
 Pre-app show kit validation and rehearsal checklist in [design.md](../design.md) ("Proof-test checklist"). Complete.
