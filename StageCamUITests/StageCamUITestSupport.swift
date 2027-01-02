@@ -217,16 +217,18 @@ class StageCamUITestCase: XCTestCase {
         in app: XCUIApplication,
         maxSwipes: Int = 8
     ) {
-        if element.exists && element.isHittable {
-            return
-        }
-        let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.72))
-        let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.36))
+        // With critical banners and the fixed transport visible, less than half
+        // the phone screen is scrollable. Avoid flinging the next header past it.
+        let upper = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.50))
+        let lower = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.75))
+        let centerY = (upper.screenPoint.y + lower.screenPoint.y) / 2
         for _ in 0 ..< maxSwipes {
-            if element.exists && element.isHittable {
-                return
-            }
-            start.press(forDuration: 0.05, thenDragTo: end)
+            let frame = element.exists ? element.frame : .zero
+            if !frame.isEmpty && element.isHittable { return }
+            // A lazy list may not expose the next card until we move forward.
+            let above = !frame.isEmpty && frame.midY < centerY
+            let (start, end) = above ? (upper, lower) : (lower, upper)
+            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.2)
         }
     }
 
