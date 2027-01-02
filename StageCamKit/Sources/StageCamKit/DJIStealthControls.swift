@@ -367,10 +367,18 @@ public struct DJIStealthCapability: Equatable, Hashable, Sendable {
     }
 
     private static func onboardGuidance(for model: CameraModel) -> String {
-        if model.family == .nano {
-            return "Set on camera: Swipe down on Vision Dock → Settings → LED / Sounds."
+        switch model.name {
+        case "Osmo Pocket 3":
+            "Swipe down. Open Settings → LEDs and Settings → Sounds."
+        case "Osmo Pocket 4 Pro":
+            "Open Control Center → Sounds. The manual lists no LED setting. Check the light before the show."
+        case "Osmo Nano":
+            "Open Vision Dock → System Settings → LED. The manual lists no Sounds setting. Check for beeps before the show."
+        case "Osmo Action 6":
+            "Cover the LEDs with tape. Mute Sounds. Use Single Screen Preview on the rear screen. Set Scrn Off When Rec to 3 s for video. Check that the front screen stays dark before the show."
+        default:
+            "Check the camera manual for light and sound settings."
         }
-        return "Set on camera: Swipe down on touchscreen → Settings → LED / Sounds."
     }
 }
 
