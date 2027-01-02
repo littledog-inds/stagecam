@@ -27,7 +27,7 @@ public enum ActivityLogSeverity: String, Codable, CaseIterable, Comparable, Hash
         }
     }
 
-    /// Warnings and critical errors stay pinned on screen and increment the unread alert badge.
+    /// Warnings and critical errors increment the unread badge. Only critical alerts pin.
     public var isHighPriority: Bool {
         self >= .warning
     }

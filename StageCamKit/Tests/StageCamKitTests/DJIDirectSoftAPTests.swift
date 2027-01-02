@@ -308,6 +308,295 @@ private func makeDirectStatusFrame(recording: Bool) -> Duml.Frame {
 
 // MARK: - Test Suite
 
+@MainActor
+private final class HotspotFixture {
+    var current: String?
+    var configured: [String] = []
+    var lookupFails = false
+    var clearOnNextLookup = false
+    var refusal: CameraHotspotJoinRefusal.Reason?
+    var invalidateOnCompletion = false
+    var valid = true
+    var applies = 0
+    var removed: [String] = []
+
+    func makeOwner() -> DirectHotspotOwner {
+        DirectHotspotOwner(
+            native: CameraHotspotOperations(
+                apply: { value in
+                    self.applies += 1
+                    if self.invalidateOnCompletion { self.valid = false }
+                    if let refusal = self.refusal {
+                        let response = CameraHotspotJoinRefusal(reason: refusal, network: "Camera")
+                        throw NSError(domain: CameraHotspotJoinRefusal.platformErrorDomain, code: response.rawCode)
+                    }
+                },
+                remove: { self.removed.append($0) }
+            ),
+            currentSSID: { self.current },
+            configuredSSIDs: {
+                if self.lookupFails { throw CameraHotspotError.timedOut }
+                let result = self.configured
+                if self.clearOnNextLookup {
+                    self.current = nil
+                    self.configured = []
+                    self.clearOnNextLookup = false
+                }
+                return result
+            }
+        )
+    }
+}
+
+@Suite("Direct Wi-Fi native configuration ownership")
+@MainActor
+struct DirectHotspotOwnerTests {
+    private static let temporary = CameraHotspotConfiguration(
+        selection: .ssid("Camera"), security: .personal(passphrase: "fixture-only"), joinOnce: true
+    )
+
+    @Test("Only a fresh temporary configuration can be removed, exactly once")
+    func freshConfiguration() async throws {
+        let system = HotspotFixture()
+        system.configured = ["SHOW", "Osmo-Other"]
+        let owner = system.makeOwner()
+        try await owner.host.withAttempt({ true }) { operations in
+            operations.remove("Osmo-Other")
+            try await operations.apply(Self.temporary)
+            operations.remove("SHOW")
+        }
+        #expect(owner.ownedSSID == "Camera")
+        owner.host.remove("Osmo-Other", { true })
+        owner.host.remove("Camera", { false })
+        #expect(system.removed.isEmpty)
+        owner.host.remove("Camera", { true })
+        owner.host.remove("Camera", { true })
+        #expect(system.removed == ["Camera"])
+        #expect(owner.ownedSSID == nil)
+    }
+
+    @Test("A failed lookup or an existing saved profile prevents native replacement")
+    func savedProfile() async {
+        for lookupFails in [false, true] {
+            let system = HotspotFixture()
+            system.lookupFails = lookupFails
+            system.configured = ["Camera"]
+            let owner = system.makeOwner()
+            do {
+                try await owner.host.withAttempt({ true }) { try await $0.apply(Self.temporary) }
+                Issue.record("Expected a refused join")
+            } catch {
+                if lookupFails {
+                    #expect(error is CameraHotspotError)
+                } else {
+                    #expect(error.localizedDescription.contains("Connect Manual DJI SoftAP"))
+                }
+            }
+            owner.host.remove("Camera", { true })
+            #expect(system.applies == 0)
+            #expect(system.removed.isEmpty)
+        }
+    }
+
+    @Test("A reused network or native alreadyAssociated reply never transfers ownership")
+    func existingAssociation() async throws {
+        for alreadyCurrent in [false, true] {
+            let system = HotspotFixture()
+            system.current = alreadyCurrent ? "Camera" : nil
+            system.refusal = .alreadyAssociated
+            let owner = system.makeOwner()
+            try await owner.host.withAttempt({ true }) { operations in
+                try await operations.apply(Self.temporary)
+                operations.remove("Camera")
+            }
+            #expect(system.applies == (alreadyCurrent ? 0 : 1))
+            #expect(owner.ownedSSID == nil)
+            owner.host.remove("Camera", { true })
+            #expect(system.removed.isEmpty)
+        }
+    }
+
+    @Test("A pending first request cannot authorize replacement of a newly visible profile")
+    func pendingBeforeSuccess() async throws {
+        for joined in [false, true] {
+            let system = HotspotFixture()
+            system.refusal = .pending
+            let owner = system.makeOwner()
+            do {
+                try await owner.host.withAttempt({ true }) { operations in
+                    do {
+                        try await operations.apply(Self.temporary)
+                        Issue.record("Expected a pending request")
+                    } catch let refusal as CameraHotspotJoinRefusal {
+                        #expect(refusal.reason == .pending)
+                    }
+                    operations.remove("Camera")
+                    system.refusal = nil
+                    system.current = joined ? "Camera" : nil
+                    system.configured = ["Camera"]
+                    try await operations.apply(Self.temporary)
+                }
+                #expect(joined)
+            } catch DirectSoftAPError.hotspotJoinFailed(let detail) {
+                #expect(!joined)
+                #expect(detail.contains("Connect Manual DJI SoftAP"))
+            }
+            owner.host.remove("Camera", { true })
+            #expect(system.applies == 1)
+            #expect(system.removed.isEmpty)
+            #expect(owner.ownedSSID == nil)
+        }
+    }
+
+    @Test("Retry applies again even if iOS still reports the temporary configuration just removed")
+    func retryBeforeLookupRefresh() async throws {
+        let system = HotspotFixture()
+        let owner = system.makeOwner()
+        try await owner.host.withAttempt({ true }) { operations in
+            try await operations.apply(Self.temporary)
+            operations.remove("Camera")
+            system.current = "Camera"
+            system.configured = ["Camera"]
+            system.refusal = .pending
+            do {
+                try await operations.apply(Self.temporary)
+                Issue.record("Expected a retryable refusal")
+            } catch let refusal as CameraHotspotJoinRefusal {
+                #expect(refusal.retryMayJoin)
+            }
+            system.refusal = nil
+            try await operations.apply(Self.temporary)
+        }
+        #expect(system.applies == 3)
+        #expect(owner.ownedSSID == "Camera")
+        owner.host.remove("Camera", { true })
+        #expect(system.removed == ["Camera", "Camera"])
+        // A new attempt waits for iOS to stop reporting the old profile.
+        system.clearOnNextLookup = true
+        try await owner.host.withAttempt({ true }) { operations in
+            #expect(system.current == nil)
+            try await operations.apply(Self.temporary)
+        }
+        #expect(system.applies == 4)
+        #expect(owner.ownedSSID == "Camera")
+        owner.host.remove("Camera", { true })
+    }
+
+    @Test("Already associated after a retry does not authorize a second removal")
+    func retryAlreadyAssociated() async throws {
+        let system = HotspotFixture()
+        let owner = system.makeOwner()
+        try await owner.host.withAttempt({ true }) { operations in
+            try await operations.apply(Self.temporary)
+            operations.remove("Camera")
+            system.refusal = .alreadyAssociated
+            try await operations.apply(Self.temporary)
+        }
+        owner.host.remove("Camera", { true })
+        #expect(system.applies == 2)
+        #expect(system.removed == ["Camera"])
+        #expect(owner.ownedSSID == nil)
+    }
+
+    @Test("Retry consumes the previous success and a refused apply creates no ownership")
+    func retryAfterSuccess() async {
+        let system = HotspotFixture()
+        let owner = system.makeOwner()
+        do {
+            try await owner.host.withAttempt({ true }) { operations in
+                try await operations.apply(Self.temporary)
+                operations.remove("Camera")
+                system.refusal = .userDenied
+                try await operations.apply(Self.temporary)
+            }
+            Issue.record("Expected the retry to fail")
+        } catch {
+            #expect((error as? CameraHotspotJoinRefusal)?.reason == .userDenied)
+        }
+        owner.host.remove("Camera", { true })
+        #expect(system.applies == 2)
+        #expect(system.removed == ["Camera"])
+        #expect(owner.ownedSSID == nil)
+    }
+
+    @Test("Late native completion after entry invalidation cleans up only a successful apply")
+    func cancelledDuringApply() async {
+        for result: CameraHotspotJoinRefusal.Reason? in [nil, .alreadyAssociated, .userDenied] {
+            let system = HotspotFixture()
+            system.refusal = result
+            system.invalidateOnCompletion = true
+            let owner = system.makeOwner()
+            do {
+                try await owner.host.withAttempt({ system.valid }) { try await $0.apply(Self.temporary) }
+                Issue.record("Expected cancellation")
+            } catch {
+                #expect(error is CancellationError)
+            }
+            #expect(system.removed == (result == nil ? ["Camera"] : []))
+            #expect(owner.ownedSSID == nil)
+        }
+    }
+
+    @Test("Task cancellation awaits the native callback and removes a late successful apply once")
+    func taskCancellation() async {
+        let (started, signal) = AsyncStream<Void>.makeStream()
+        var callback: CheckedContinuation<Void, Never>?
+        var removals: [String] = []
+        let owner = DirectHotspotOwner(
+            native: CameraHotspotOperations(
+                apply: { _ in
+                    await withCheckedContinuation {
+                        callback = $0
+                        signal.finish()
+                    }
+                },
+                remove: { removals.append($0) }
+            ),
+            currentSSID: { nil },
+            configuredSSIDs: { [] }
+        )
+        var completed = false
+        let join = Task { @MainActor in
+            defer {
+                completed = true
+                signal.finish()
+            }
+            try await owner.host.withAttempt({ true }) { try await $0.apply(Self.temporary) }
+        }
+        for await _ in started {}
+        join.cancel()
+        for _ in 0..<5 { await Task.yield() }
+        #expect(!completed)
+        #expect(removals.isEmpty)
+        #expect(callback != nil)
+        callback?.resume()
+        do {
+            try await join.value
+            Issue.record("Expected task cancellation")
+        } catch {
+            #expect(error is CancellationError)
+        }
+        #expect(removals == ["Camera"])
+        #expect(owner.ownedSSID == nil)
+    }
+
+    @Test("Join failure after successful apply cleans up before a later no-apply attempt")
+    func failedRoute() async throws {
+        let system = HotspotFixture()
+        let owner = system.makeOwner()
+        do {
+            try await owner.host.withAttempt({ true }) { operations in
+                try await operations.apply(Self.temporary)
+                throw CameraHotspotError.timedOut
+            }
+            Issue.record("Expected route lookup to fail")
+        } catch CameraHotspotError.timedOut {}
+        try await owner.host.withAttempt({ true }) { _ in }
+        #expect(owner.ownedSSID == nil)
+        #expect(system.removed == ["Camera"])
+    }
+}
+
 @Suite("Direct Camera Wi-Fi (SoftAP) Mode")
 struct DJIDirectSoftAPTests {
 

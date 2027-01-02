@@ -1301,23 +1301,27 @@ public final class DirectSoftAPCoordinator {
 
 // MARK: - Real iOS Direct SoftAP Transport (OpenCineDJIApple)
 
-#if os(iOS)
-/// Serialized native `NEHotspotConfigurationManager` owner implementing `OpenCineCore.CameraHotspotHost`
-/// with `.awaitNativeCompletion` semantics:
-/// 1. Only one native `apply` runs at a time; cancellation awaits native completion so recording
-///    Start never races against a late iOS Wi-Fi switch.
-/// 2. Tracks exact per-attempt ownership (`appliedSSIDs`) so teardown and error cleanup remove ONLY
-///    configurations actually applied by this attempt (never user-created Settings Wi-Fi profiles).
-/// 3. If a native `apply` completes after `isCurrent` becomes false or cancellation occurred,
-///    immediately removes that temporary SSID before throwing `CancellationError`.
+/// OpenCine may request removals for retries and other configured Osmo networks. Only a
+/// successful temporary apply by this owner grants permission to remove an exact SSID.
 @MainActor
-private final class DirectHotspotOwner {
-    private var inFlightNativeApply: Task<Void, Never>?
-    private(set) var appliedSSIDsInLastAttempt: Set<String> = []
-    private let journal: @Sendable (String) -> Void
+final class DirectHotspotOwner {
+    private let native: CameraHotspotOperations
+    private let currentSSID: @MainActor @Sendable () async -> String?
+    private let configuredSSIDs: @MainActor @Sendable () async throws -> [String]
+    private var joining = false
+    private var retrySSID: String?
+    private var lastRemoval: (ssid: String, until: ContinuousClock.Instant)?
+    private var protectedSSID: String?
+    private(set) var ownedSSID: String?
 
-    init(journal: @escaping @Sendable (String) -> Void) {
-        self.journal = journal
+    init(
+        native: CameraHotspotOperations,
+        currentSSID: @escaping @MainActor @Sendable () async -> String?,
+        configuredSSIDs: @escaping @MainActor @Sendable () async throws -> [String]
+    ) {
+        self.native = native
+        self.currentSSID = currentSSID
+        self.configuredSSIDs = configuredSSIDs
     }
 
     var host: CameraHotspotHost {
@@ -1327,138 +1331,155 @@ private final class DirectHotspotOwner {
                 try await self.withAttempt(isCurrent: isCurrent, body: body)
             },
             remove: { [weak self] ssid, isCurrent in
-                guard let self, isCurrent() else { return }
-                self.removeNative(ssid)
+                guard let self, !self.joining, isCurrent() else { return }
+                self.removeIfOwned(ssid)
             },
-            currentSSID: {
-                await Self.fetchCurrentSSID()
-            },
-            configuredSSIDs: {
-                await Self.fetchConfiguredSSIDs()
-            }
+            currentSSID: currentSSID,
+            // OpenCine uses this list only to drop other saved camera networks.
+            configuredSSIDs: { [] }
         )
+    }
+
+    private func removeIfOwned(_ ssid: String) {
+        guard let ownedSSID, ownedSSID.utf8.elementsEqual(ssid.utf8) else { return }
+        self.ownedSSID = nil
+        if joining { retrySSID = ownedSSID }
+        lastRemoval = (ownedSSID, .now + .seconds(1))
+        native.remove(ownedSSID)
+    }
+
+    // Before OpenCine's already-connected shortcut, give a recently removed profile time
+    // to disappear. Never reuse permission to apply across separate attempts.
+    private func waitForRemoval(isCurrent: CameraNetworkIsCurrent) async throws {
+        guard let lastRemoval else { return }
+        while ContinuousClock.now < lastRemoval.until {
+            let current = await currentSSID()
+            guard !Task.isCancelled, isCurrent() else { throw CancellationError() }
+            let configured = try await configuredSSIDs()
+            guard !Task.isCancelled, isCurrent() else { throw CancellationError() }
+            if current != lastRemoval.ssid && !configured.contains(lastRemoval.ssid) { break }
+            try await Task.sleep(for: .milliseconds(100))
+            guard isCurrent() else { throw CancellationError() }
+        }
+        self.lastRemoval = nil
     }
 
     private func withAttempt(
         isCurrent: @escaping CameraNetworkIsCurrent,
         body: @escaping CameraHotspotAttemptBody
     ) async throws {
-        // Wait for any previous native apply to settle before starting a new attempt.
-        await inFlightNativeApply?.value
-        try Task.checkCancellation()
-        guard isCurrent() else { throw CancellationError() }
-
-        appliedSSIDsInLastAttempt = []
+        guard !joining, ownedSSID == nil else { throw DirectSoftAPError.busy }
+        guard !Task.isCancelled, isCurrent() else { throw CancellationError() }
+        joining = true
+        defer {
+            joining = false
+            retrySSID = nil
+            protectedSSID = nil
+        }
+        try await waitForRemoval(isCurrent: isCurrent)
         let operations = CameraHotspotOperations(
-            apply: { [weak self] configuration in
-                guard let self else { throw CancellationError() }
-                try await self.applyNative(configuration, isCurrent: isCurrent)
+            apply: { configuration in
+                try await self.apply(configuration, isCurrent: isCurrent)
             },
-            remove: { [weak self] ssid in
-                self?.removeNative(ssid)
-            }
+            remove: { ssid in self.removeIfOwned(ssid) }
         )
-        try await body(operations)
-        guard !Task.isCancelled, isCurrent() else {
-            for ssid in appliedSSIDsInLastAttempt {
-                removeNative(ssid)
+        do {
+            try await body(operations)
+            guard !Task.isCancelled, isCurrent() else { throw CancellationError() }
+        } catch {
+            if let ownedSSID { removeIfOwned(ownedSSID) }
+            if Task.isCancelled || !isCurrent() { throw CancellationError() }
+            if let protectedSSID, (error as? CameraHotspotJoinRefusal)?.reason == .joinOnceNotSupported {
+                throw DirectSoftAPError.hotspotJoinFailed(
+                    "StageCam kept the existing Wi-Fi configuration for \(protectedSSID). Join it in Settings > Wi-Fi and use Connect Manual DJI SoftAP."
+                )
             }
-            appliedSSIDsInLastAttempt.removeAll()
-            throw CancellationError()
-        }
-    }
-
-    private func applyNative(
-        _ value: CameraHotspotConfiguration,
-        isCurrent: @escaping CameraNetworkIsCurrent
-    ) async throws {
-        await inFlightNativeApply?.value
-        try Task.checkCancellation()
-        guard isCurrent() else { throw CancellationError() }
-
-        let configuration: NEHotspotConfiguration
-        let network: String
-        let exactSSID: String?
-        switch (value.selection, value.security) {
-        case (.ssid(let ssid), .open):
-            configuration = NEHotspotConfiguration(ssid: ssid)
-            network = ssid
-            exactSSID = ssid
-        case (.prefix(let prefix), .open):
-            configuration = NEHotspotConfiguration(ssidPrefix: prefix)
-            network = "\(prefix)…"
-            exactSSID = nil
-        case (.ssid(let ssid), .personal(let passphrase)):
-            configuration = NEHotspotConfiguration(ssid: ssid, passphrase: passphrase, isWEP: false)
-            network = ssid
-            exactSSID = ssid
-        case (.prefix(let prefix), .personal(let passphrase)):
-            configuration = NEHotspotConfiguration(ssidPrefix: prefix, passphrase: passphrase, isWEP: false)
-            network = "\(prefix)…"
-            exactSSID = nil
-        }
-        configuration.joinOnce = value.joinOnce
-
-        if let exactSSID {
-            appliedSSIDsInLastAttempt.insert(exactSSID)
-        }
-
-        // Await native NEHotspotConfigurationManager completion unconditionally (`.awaitNativeCompletion`),
-        // so cancellation / Start Recording never returns while iOS is still switching Wi-Fi.
-        var nativeResult: Result<Void, Error> = .success(())
-        let nativeTask = Task { @MainActor in
-            nativeResult = await withCheckedContinuation { continuation in
-                NEHotspotConfigurationManager.shared.apply(configuration) { error in
-                    let resolved: Result<Void, Error>
-                    if let error {
-                        if let refusal = CameraHotspotJoinRefusal(error: error as NSError, network: network) {
-                            resolved = refusal.reason == .alreadyAssociated ? .success(()) : .failure(refusal)
-                        } else {
-                            resolved = .failure(error)
-                        }
-                    } else {
-                        resolved = .success(())
-                    }
-                    continuation.resume(returning: resolved)
-                }
-            }
-        }
-        inFlightNativeApply = nativeTask
-        await nativeTask.value
-        if inFlightNativeApply == nativeTask {
-            inFlightNativeApply = nil
-        }
-
-        // If cancelled or recording started while native apply ran, immediately undo the temporary
-        // hotspot configuration before returning CancellationError so SHOW is protected.
-        if Task.isCancelled || !isCurrent() {
-            if let exactSSID {
-                journal("direct-softap: removing temporary hotspot \(exactSSID) after native apply settled during cancellation")
-                removeNative(exactSSID)
-                appliedSSIDsInLastAttempt.remove(exactSSID)
-            }
-            throw CancellationError()
-        }
-
-        if case .failure(let error) = nativeResult {
             throw error
         }
     }
 
-    func removeNative(_ ssid: String) {
-        NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
+    private func apply(
+        _ value: CameraHotspotConfiguration,
+        isCurrent: @escaping CameraNetworkIsCurrent
+    ) async throws {
+        guard !Task.isCancelled, isCurrent() else { throw CancellationError() }
+        guard value.joinOnce, case .ssid(let ssid) = value.selection, !ssid.isEmpty else {
+            throw CameraHotspotJoinRefusal(reason: .invalidConfiguration, network: "")
+        }
+        if let ownedSSID {
+            guard ownedSSID.utf8.elementsEqual(ssid.utf8) else { throw CancellationError() }
+            return
+        }
+        // Removal has no completion callback. Both iOS lookups can still show the profile
+        // we just removed. Only retries of that exact SSID in this join reuse its fresh check.
+        let retry = retrySSID?.utf8.elementsEqual(ssid.utf8) == true
+        if !retry {
+            if protectedSSID == nil {
+                let current = await currentSSID()
+                guard !Task.isCancelled, isCurrent() else { throw CancellationError() }
+                if current == ssid {
+                    protectedSSID = ssid
+                    return
+                }
+                // iOS lists this app's configurations only. A failed lookup must not look empty.
+                let existing = try await configuredSSIDs()
+                guard !Task.isCancelled, isCurrent() else { throw CancellationError() }
+                if existing.contains(ssid) { protectedSSID = ssid }
+            }
+            // OpenCine stops retrying for this refusal. Translate it to manual-join guidance above.
+            if protectedSSID != nil {
+                throw CameraHotspotJoinRefusal(reason: .joinOnceNotSupported, network: ssid)
+            }
+        }
+        do {
+            try await native.apply(value)
+            ownedSSID = ssid
+        } catch {
+            guard let refusal = CameraHotspotJoinRefusal(error: error as NSError, network: ssid) else {
+                throw error
+            }
+            guard refusal.reason == .alreadyAssociated else { throw refusal }
+            // The earlier removal already consumed any prior successful apply. This result
+            // gives no permission to remove a second time, even on a retry.
+            retrySSID = nil
+            protectedSSID = ssid
+        }
+        guard !Task.isCancelled, isCurrent() else { throw CancellationError() }
     }
+}
 
-    private static func fetchCurrentSSID() async -> String? {
-        #if targetEnvironment(simulator)
-        return nil
-        #else
-        return await DjiAppleWiFiJoiner.currentSSID()
-        #endif
-    }
-
-    private static func fetchConfiguredSSIDs() async -> [String] {
-        await DjiAppleWiFiJoiner.configuredSSIDs()
+#if os(iOS)
+private extension DirectHotspotOwner {
+    convenience init() {
+        self.init(
+            native: CameraHotspotOperations(
+                apply: { value in
+                    guard case .ssid(let ssid) = value.selection,
+                          case .personal(let passphrase) = value.security
+                    else { throw CameraHotspotJoinRefusal(reason: .invalidConfiguration, network: "") }
+                    let configuration = NEHotspotConfiguration(ssid: ssid, passphrase: passphrase, isWEP: false)
+                    configuration.joinOnce = true
+                    // Await the native result even on cancellation. Start All drains this operation
+                    // so a late Wi-Fi switch cannot race the first recording command.
+                    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                        NEHotspotConfigurationManager.shared.apply(configuration) { error in
+                            if let error {
+                                continuation.resume(throwing: error)
+                            } else {
+                                continuation.resume()
+                            }
+                        }
+                    }
+                },
+                remove: { NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: $0) }
+            ),
+            currentSSID: { await DjiAppleWiFiJoiner.currentSSID() },
+            configuredSSIDs: {
+                try await DjiAppleWiFiJoiner.awaitCallback(timeout: .seconds(3)) { completion in
+                    NEHotspotConfigurationManager.shared.getConfiguredSSIDs { completion(.success($0)) }
+                }
+            }
+        )
     }
 }
 
@@ -1477,7 +1498,7 @@ public final class DJIAppleDirectSoftAPTransport: DirectSoftAPTransport {
             }
             SessionLogStore.shared.append("softap", line)
         }
-        let owner = DirectHotspotOwner(journal: journal)
+        let owner = DirectHotspotOwner()
         self.hotspotOwner = owner
         self.transportHost = DjiAppleTransportHost(
             logSubsystem: logSubsystem,
@@ -1520,7 +1541,7 @@ public final class DJIAppleDirectSoftAPTransport: DirectSoftAPTransport {
         progress("Joining \(ssid) (temporary SoftAP)…")
         do {
             // `persist: false` sets `NEHotspotConfiguration.joinOnce = true` through `hotspotOwner`
-            // (serialized, awaiting native completion on cancel, and tracking exact `appliedSSIDs`).
+            // (serialized, awaiting native completion on cancel, and tracking the owned SSID).
             try await DjiAppleWiFiJoiner.joinCameraAP(
                 ssid: ssid,
                 passphrase: passphrase,
@@ -1530,20 +1551,16 @@ public final class DJIAppleDirectSoftAPTransport: DirectSoftAPTransport {
                 host: transportHost,
                 isCurrent: isAllowedToContinue
             )
-            let didApply = hotspotOwner.appliedSSIDsInLastAttempt.contains(ssid)
+            let didApply = hotspotOwner.ownedSSID == ssid
             return DirectSoftAPHotspotJoinOutcome(
                 localIPv4: DjiAppleWiFiJoiner.cameraLocalIPv4(),
                 appliedTemporaryConfiguration: didApply
             )
         } catch is CancellationError {
-            if hotspotOwner.appliedSSIDsInLastAttempt.contains(ssid) {
-                hotspotOwner.removeNative(ssid)
-            }
             throw CancellationError()
+        } catch let failure as DirectSoftAPError {
+            throw failure
         } catch {
-            if hotspotOwner.appliedSSIDsInLastAttempt.contains(ssid) {
-                hotspotOwner.removeNative(ssid)
-            }
             throw DirectSoftAPError.hotspotJoinFailed(error.localizedDescription)
         }
     }
