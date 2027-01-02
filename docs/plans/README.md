@@ -10,6 +10,8 @@ Pre-app show kit validation and rehearsal checklist in [design.md](../design.md)
 
 ## Phase 1a: Core 4-camera app (hardware feasibility first)
 
+[#217 — Controller thermal logs and rehearsal checklist](phase1-chunk7-endurance.md) supports #14, #29 and #39. Physical checks remain open.
+
 | # | Chunk | Plan | Status |
 |---|---|---|---|
 | 1 | Project skeleton on pinned OpenCine commit + `macos-26` CI (`check-pin.sh --strict`, `build.sh`, `test.sh`) | [phase1-chunk1-skeleton.md](phase1-chunk1-skeleton.md) | **Done** (`2026-12-21`, `Xcode 27.3`, iPad mini 5 + iPhone verified) |

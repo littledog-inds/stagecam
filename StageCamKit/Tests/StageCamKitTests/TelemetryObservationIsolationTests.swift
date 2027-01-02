@@ -720,7 +720,7 @@ struct TelemetryObservationIsolationTests {
         #expect(videoObserverFlag.fired == false)
     }
 
-    @Test("Single thermal notification triggers exactly ONE policy refresh in StageControllerStore")
+    @Test("Controller logs initial state and transitions but refreshes preview policy on every thermal notification")
     func singleThermalNotificationTriggersExactlyOnePolicyRefresh() async throws {
         let center = NotificationCenter()
         let thermalBox = MutableThermalLevelBox(.nominal)
@@ -732,23 +732,51 @@ struct TelemetryObservationIsolationTests {
             modelId: 0x0017,
             lastKnownHost: "192.168.8.101"
         )
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let log = SessionLogStore(fileURL: url, hydrateFromDisk: false, mirrorToOSLog: false)
         let store = StageControllerStore(
             transport: ObsTestDJITransport(),
             persistence: InMemoryShowKitStore(initial: ShowKit(cameras: [cam])),
             secrets: InMemorySecretStore(),
             takeSidecars: InMemoryShowTakeSidecarStore(),
+            activityLog: log,
             notificationCenter: center,
             thermalLevelProvider: { thermalBox.current }
         )
 
         #expect(store.thermalLevel == .nominal)
+        let initial = log.currentEntries().filter { $0.rawCategory == "thermal" }
+        #expect(initial.map(\.message) == ["controller initial=nominal"])
         let refreshesBefore = store.thermalPolicyRefreshCount
+        center.post(name: ProcessInfo.thermalStateDidChangeNotification, object: nil)
+        #expect(store.thermalPolicyRefreshCount == refreshesBefore + 1)
 
         thermalBox.current = .serious
         center.post(name: ProcessInfo.thermalStateDidChangeNotification, object: nil)
 
         #expect(store.thermalLevel == .serious)
-        #expect(store.thermalPolicyRefreshCount == refreshesBefore + 1)
+        #expect(store.thermalPolicyRefreshCount == refreshesBefore + 2)
+        thermalBox.current = .critical
+        store.setWoodstockPreviewActive(true)
+        #expect(store.thermalLevel == .critical)
+        #expect(store.thermalPolicyRefreshCount == refreshesBefore + 3)
+        let session = try #require(store.sessions[cam.id])
+        #expect(!session.liveVideo.policy.decodeEnabled)
+        center.post(name: ProcessInfo.thermalStateDidChangeNotification, object: nil)
+        thermalBox.current = .nominal
+        center.post(name: ProcessInfo.thermalStateDidChangeNotification, object: nil)
+        #expect(session.liveVideo.policy.decodeEnabled)
+
+        let text = await log.sanitizedExportTextAsync()
+        let entries = text.components(separatedBy: "\n").filter { $0.contains("[thermal]") }
+        let messages = entries.map { $0.components(separatedBy: "[INFO] ").last ?? "" }
+        #expect(messages == [
+            "controller initial=nominal",
+            "controller previous=nominal current=serious",
+            "controller previous=serious current=critical",
+            "controller previous=critical current=nominal"
+        ])
     }
 
     @Test("CameraRoster rebuilds ONLY on kit membership, identity, or pane-order changes")
