@@ -35,6 +35,8 @@ swift test --package-path StageCamSync   # macOS post-production sync & FCPXML v
 swift test --package-path StageCamAI     # macOS offline AI editor tests (20 tests, 4 suites)
 ```
 
+On Linux, use the [fuzz-ltc job](../.github/workflows/ci.yml) to check the StageCamSync timecode codec. See [local replay instructions](plans/issue-216-ci-checks.md).
+
 For `AndroidCompanion/` (`34` Kotlin unit tests across `8` test files), run `gradle testDebugUnitTest` and `gradle assembleDebug` with JDK 17 and Android SDK 35.
 
 Physical device deployment requires `Config/Local.xcconfig` (copied from `Config/Local.xcconfig.example`, gitignored) containing your `DEVELOPMENT_TEAM` and `BUNDLE_ID_PREFIX`. Set the team only in `Config/Local.xcconfig`, never in Xcode's Signing & Capabilities pane, which writes `DEVELOPMENT_TEAM` into `project.pbxproj` and fails `scripts/check-pin.sh`.
@@ -49,6 +51,7 @@ Reference hardware: iPad mini 5th gen (A12, iPadOS 26) as the performance baseli
 - `StageCamAppTests/`: app-target unit tests (`7` tests in `1` suite).
 - `StageCamUITests/`: dual-Simulator XCUITest geometry, clipping, accessibility, and functional UI QA (`16` tests across `2` classes, driven by `scripts/ui-qa.sh`).
 - `StageCamKit/`: local Swift 6 package holding all iOS app logic, transport adapters, video parsing, metadata stamping, switcher/cue/shot-recall state, Stage Plot/Auto-Aim, Venue Sound Check, presets, and tests (`643` tests across `69` suites). Keep new iOS logic here so `swift test` covers it on macOS.
+- `Fuzzing/`: Swift libFuzzer checks for CI, outside the app and library targets.
 - `StageCamSync/`: macOS Swift 6 CLI and library (`stagecam-sync`) for deterministic timecode, LTC, and waveform multicam sync + FCPXML v1.11 export.
 - `StageCamAI/`: macOS Swift 6 CLI and library (`stagecam-edit`) for 100% offline Apple Silicon Vision and SoundAnalysis rough cuts.
 - `AndroidCompanion/`: Kotlin + Android Camera2 Camera Node companion app.

@@ -221,3 +221,22 @@ jobs:
         shell: bash
         working-directory: AndroidCompanion
         run: gradle --no-daemon testDebugUnitTest assembleDebug
+
+  fuzz-ltc:
+    name: Check LTC frame round trips (Swift libFuzzer)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Exercise StageCamSync timecode conversion and parity
+        shell: bash
+        run: |
+          swiftc -sanitize=fuzzer -parse-as-library \
+            StageCamSync/Sources/StageCamSyncCore/{RationalTime,SMPTELTC}.swift \
+            Fuzzing/LTC.swift -o /tmp/fuzz-ltc
+          /tmp/fuzz-ltc -max_len=5 -runs=10000
